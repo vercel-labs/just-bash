@@ -385,7 +385,9 @@ export async function traverseFileTree(
           ? await options.fs.stat(item.path)
           : lstat;
     } catch (error) {
-      if (!options.onError) throw error;
+      rethrowFatalExecutionError(error);
+      if (!options.onError || error instanceof FileSystemPolicyError)
+        throw error;
       options.onError(error, item.path, "stat");
       continue;
     }
@@ -435,9 +437,11 @@ export async function traverseFileTree(
     try {
       names = await options.fs.readdir(item.path);
     } catch (error) {
-      if (!options.onError) throw error;
-      budget.checkpoint();
+      rethrowFatalExecutionError(error);
+      if (!options.onError || error instanceof FileSystemPolicyError)
+        throw error;
       options.onError(error, item.path, "readdir");
+      budget.checkpoint();
       continue;
     }
     budget.checkpoint();
