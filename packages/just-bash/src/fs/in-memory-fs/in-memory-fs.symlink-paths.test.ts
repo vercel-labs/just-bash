@@ -127,3 +127,42 @@ describe("InMemoryFs paths that end in a symlink", () => {
     expect(await fs.readFile("/real/dir/f.txt")).toBe("old");
   });
 });
+
+describe("InMemoryFs symlinks whose target is not a plain directory path", () => {
+  it("follows a target that goes through another symlink", async () => {
+    const fs = await setup();
+    await fs.symlink("/real", "/alias");
+    await fs.symlink("/alias/dir", "/chain");
+
+    await fs.writeFile("/chain/a.txt", "a");
+
+    expect(await fs.readFile("/chain/f.txt")).toBe("old");
+    expect(await fs.readFile("/real/dir/a.txt")).toBe("a");
+    expect(await fs.readdir("/chain")).toEqual(["a.txt", "f.txt"]);
+    expect(
+      fs.getAllPaths().filter((path) => path.startsWith("/alias/")),
+    ).toEqual([]);
+  });
+
+  it("follows a relative target that leads to the root", async () => {
+    const fs = await setup();
+    await fs.symlink("..", "/real/up");
+
+    await fs.writeFile("/real/up/x.txt", "x");
+
+    expect(await fs.readFile("/x.txt")).toBe("x");
+    expect(await fs.readdir("/")).toContain("x.txt");
+    expect(fs.getAllPaths().filter((path) => path.startsWith("//"))).toEqual(
+      [],
+    );
+  });
+
+  it("writeFileLazy creates the file in the real directory", async () => {
+    const fs = await setup();
+
+    fs.writeFileLazy("/lnk/lazy.txt", () => "lazy");
+
+    expect(await fs.readFile("/real/dir/lazy.txt")).toBe("lazy");
+    expect(orphans(fs)).toEqual([]);
+  });
+});

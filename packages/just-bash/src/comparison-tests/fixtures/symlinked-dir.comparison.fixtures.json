@@ -7,5 +7,15 @@
     "stdout": "a.txt\nmoved.txt\nsub\nt.txt\nnew\nmore\n",
     "stderr": "",
     "exitCode": 0
+  },
+  "e15226535a4c9586": {
+    "command": "ln -s real alias; ln -s alias/dir chain; ln -s .. sub/up; echo new > chain/a.txt; cat chain/f.txt; ls chain; echo x > sub/up/x.txt; ls real/dir; cat x.txt",
+    "files": {
+      "real/dir/f.txt": "old\n",
+      "sub/.keep": ""
+    },
+    "stdout": "old\na.txt\nf.txt\na.txt\nf.txt\nx\n",
+    "stderr": "",
+    "exitCode": 0
   }
 }

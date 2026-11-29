@@ -38,4 +38,26 @@ describe("writes through a symlinked directory - Real Bash Comparison", () => {
       ].join("; "),
     );
   });
+
+  it("should follow a link through another link and a link to the parent", async () => {
+    const env = await setupFiles(testDir, {
+      "real/dir/f.txt": "old\n",
+      "sub/.keep": "",
+    });
+    await compareOutputs(
+      env,
+      testDir,
+      [
+        "ln -s real alias",
+        "ln -s alias/dir chain",
+        "ln -s .. sub/up",
+        "echo new > chain/a.txt",
+        "cat chain/f.txt",
+        "ls chain",
+        "echo x > sub/up/x.txt",
+        "ls real/dir",
+        "cat x.txt",
+      ].join("; "),
+    );
+  });
 });
