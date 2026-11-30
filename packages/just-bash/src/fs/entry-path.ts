@@ -3,6 +3,7 @@ import type { FsStat, IFileSystem } from "./interface.js";
 interface EntryPathOperations {
   lstat?(path: string): Promise<FsStat>;
   realpath?(path: string): Promise<string>;
+  replaceRegularFile?(path: string, content: Uint8Array, mode: number): boolean;
 }
 
 const entryPathOperations = Symbol("entryPathOperations");
@@ -38,5 +39,18 @@ export function realpathOnMount(
     (fs as FileSystemWithEntryOperations)[entryPathOperations]?.realpath?.(
       path,
     ) ?? fs.realpath(path)
+  );
+}
+
+export function replaceRegularFile(
+  fs: IFileSystem,
+  path: string,
+  content: Uint8Array,
+  mode: number,
+): boolean {
+  return (
+    (fs as FileSystemWithEntryOperations)[
+      entryPathOperations
+    ]?.replaceRegularFile?.(path, content, mode) ?? false
   );
 }

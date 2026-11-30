@@ -65,6 +65,49 @@ describe("tar extraction over existing files", () => {
     }
   });
 
+  it("replaces a file at the byte limit without staging a second body", async () => {
+    const archive = await createArchive([{ name: "data", content: "new" }]);
+    const destination = new InMemoryFs(
+      { "/data": { content: "old", mode: 0o444 } },
+      { maxTotalBytes: 3 },
+    );
+    const fs = new MountableFs({
+      base: new InMemoryFs({ "/archive.tar": archive }),
+    });
+    fs.mount("/dest", destination);
+    const bash = new Bash({ fs, cwd: "/" });
+
+    expect(await bash.exec("tar -xf /archive.tar -C /dest")).toMatchObject({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await destination.readFile("/data")).toBe("new");
+    expect((await destination.stat("/data")).mode).toBe(0o644);
+    expect(await destination.readdir("/")).toEqual(["data"]);
+  });
+
+  it("overwrites a writable file on a mount without exclusive creation", async () => {
+    const archive = await createArchive([{ name: "data", content: "new" }]);
+    const destination = new InMemoryFs({ "/data": "old" });
+    const legacy: { createExclusive?: InMemoryFs["createExclusive"] } =
+      destination;
+    legacy.createExclusive = undefined;
+    const fs = new MountableFs({
+      base: new InMemoryFs({ "/archive.tar": archive }),
+    });
+    fs.mount("/dest", destination);
+    const bash = new Bash({ fs, cwd: "/" });
+
+    expect(await bash.exec("tar -xf /archive.tar -C /dest")).toMatchObject({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await destination.readFile("/data")).toBe("new");
+    expect(await destination.readdir("/")).toEqual(["data"]);
+  });
+
   it.skipIf(process.getuid?.() === 0)(
     "creates a read-only host file's replacement with the backend's default mode",
     async () => {

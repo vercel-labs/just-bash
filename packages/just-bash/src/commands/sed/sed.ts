@@ -563,6 +563,18 @@ export const sedCommand: RuntimeCommand = {
                   );
                   return path;
                 } catch (error) {
+                  if (
+                    error instanceof ExclusiveCreateUnsupportedError &&
+                    (mode & 0o200) !== 0 &&
+                    (
+                      await withDefenseContext(
+                        "in-place destination stat",
+                        () => ctx.fs.lstat(destination),
+                      )
+                    ).isFile
+                  ) {
+                    return undefined;
+                  }
                   if (getErrorCode(error) !== "EEXIST") throw error;
                 }
               }
@@ -571,6 +583,13 @@ export const sedCommand: RuntimeCommand = {
               );
             },
           );
+
+          if (tempPath === undefined) {
+            await withDefenseContext("in-place output write", () =>
+              ctx.fs.writeFile(destination, result.output),
+            );
+            continue;
+          }
 
           try {
             await withDefenseContext("in-place temp write", () =>

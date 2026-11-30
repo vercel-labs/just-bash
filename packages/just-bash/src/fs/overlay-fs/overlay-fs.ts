@@ -235,7 +235,10 @@ export class OverlayFs implements IFileSystem {
 
     // Create mount point directory structure in memory layer
     this.createMountPointDirs();
-    registerFileWriteOpener(this, (path) => this.openFileWrite(path));
+    registerFileWriteOpener(this, async (path, { prepare }) => {
+      await prepare?.();
+      return this.openFileWrite(path);
+    });
   }
 
   /**

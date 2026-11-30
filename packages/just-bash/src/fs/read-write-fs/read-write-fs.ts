@@ -126,8 +126,14 @@ export class ReadWriteFs implements IFileSystem {
     path: string,
     options: FileWriteOpenOptions,
   ): Promise<FileWriteHandle> {
+    const lease = options.scope.reserveHostFileDescriptor();
+    try {
+      await options.prepare?.();
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
     return this.withFilesystemMutation(async () => {
-      const lease = options.scope.reserveHostFileDescriptor();
       let handle: fs.promises.FileHandle | undefined;
       try {
         validatePath(path, "open");

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Bash } from "../../Bash.js";
 import { InMemoryFs } from "../../fs/in-memory-fs/in-memory-fs.js";
+import { MountableFs } from "../../fs/mountable-fs/mountable-fs.js";
 
 describe("sed file permissions", () => {
   it.each([
@@ -35,6 +36,26 @@ describe("sed file permissions", () => {
     });
     expect(await fs.readFile("/target")).toBe("old\n");
     expect((await fs.lstat("/link")).isSymbolicLink).toBe(true);
+  });
+
+  it("edits a regular file on a mount without exclusive creation", async () => {
+    const fs = new InMemoryFs({
+      "/data": { content: "old\n", mode: 0o600 },
+    });
+    const legacy: { createExclusive?: InMemoryFs["createExclusive"] } = fs;
+    legacy.createExclusive = undefined;
+    const mounted = new MountableFs();
+    mounted.mount("/dest", fs);
+    const bash = new Bash({ fs: mounted, cwd: "/dest" });
+
+    expect(await bash.exec("sed -i 's/old/new/' data")).toMatchObject({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(await fs.readFile("/data")).toBe("new\n");
+    expect((await fs.stat("/data")).mode).toBe(0o600);
+    expect(await fs.readdir("/")).toEqual(["data"]);
   });
 
   it("retries an exclusive-create collision in a symlinked directory", async () => {

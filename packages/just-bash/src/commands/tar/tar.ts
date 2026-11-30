@@ -8,9 +8,14 @@
 import { latin1FromBytes } from "../../encoding.js";
 import {
   createExclusiveOn,
+  ExclusiveCreateUnsupportedError,
   replaceFileFromTemp,
 } from "../../fs/create-exclusive.js";
-import { lstatEntry, realpathOnMount } from "../../fs/entry-path.js";
+import {
+  lstatEntry,
+  realpathOnMount,
+  replaceRegularFile,
+} from "../../fs/entry-path.js";
 import { dirname, joinPath } from "../../fs/path-utils.js";
 import { getErrorCode } from "../../interpreter/helpers/errors.js";
 import { createUserRegex } from "../../regex/index.js";
@@ -898,6 +903,7 @@ async function extractTarArchive(
           if (getErrorCode(error) !== "ENOENT") throw error;
           return undefined;
         });
+        let replaced = false;
         if (existing?.isFile) {
           const parent = await ctx.fs.realpath(dirname(targetPath));
           const extractedPath = joinPath(
@@ -912,24 +918,45 @@ async function extractTarArchive(
               `EACCES: could not resolve replacement '${targetPath}'`,
             );
           }
-          await replaceFileFromTemp(ctx.fs, extractedPath, async (tempPath) => {
-            await createExclusiveOn(ctx.fs, tempPath, {
-              mode: entry.mode & 0o777,
-            });
-            const creationMode = (await ctx.fs.stat(tempPath)).mode & 0o777;
-            if (!(creationMode & 0o200)) {
-              await ctx.fs.chmod(tempPath, creationMode | 0o200);
-            }
-            await ctx.fs.writeFile(tempPath, entry.content);
-            if (options.preserve || !(creationMode & 0o200)) {
-              await ctx.fs.chmod(
-                tempPath,
-                options.preserve ? entry.mode : creationMode,
-              );
-            }
+          try {
+            await replaceFileFromTemp(
+              ctx.fs,
+              extractedPath,
+              async (tempPath) => {
+                await createExclusiveOn(ctx.fs, tempPath, {
+                  mode: entry.mode & 0o777,
+                });
+                const creationMode = (await ctx.fs.stat(tempPath)).mode & 0o777;
+                if (!(creationMode & 0o200)) {
+                  await ctx.fs.chmod(tempPath, creationMode | 0o200);
+                }
+                await ctx.fs.writeFile(tempPath, entry.content);
+                if (options.preserve || !(creationMode & 0o200)) {
+                  await ctx.fs.chmod(
+                    tempPath,
+                    options.preserve ? entry.mode : creationMode,
+                  );
+                }
+                ctx.signal?.throwIfAborted();
+              },
+            );
+            replaced = true;
+          } catch (error) {
             ctx.signal?.throwIfAborted();
-          });
-        } else {
+            if (getErrorCode(error) === "ENOSPC") {
+              replaced = replaceRegularFile(
+                ctx.fs,
+                extractedPath,
+                entry.content,
+                options.preserve ? entry.mode : entry.mode & 0o777,
+              );
+              if (!replaced) throw error;
+            } else if (!(error instanceof ExclusiveCreateUnsupportedError)) {
+              throw error;
+            }
+          }
+        }
+        if (!replaced) {
           await ctx.fs.writeFile(targetPath, entry.content);
           if (options.preserve && entry.mode) {
             try {

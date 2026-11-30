@@ -246,6 +246,7 @@ const PATH_ERROR_REASONS = new Map([
 type AcquireFileWrite = (
   path: string,
   append: boolean,
+  prepare?: () => Promise<void>,
 ) => Promise<FileWriteHandle | undefined>;
 
 async function openOutputEntry(
@@ -279,9 +280,11 @@ async function openOutputEntry(
     return { entry: { kind: "dup-out", sourceFd: 2 } };
   }
   try {
-    if (append) await ctx.fs.appendFile(filePath, "", "binary");
-    else await ctx.fs.writeFile(filePath, "", "binary");
-    const write = await acquireWrite(filePath, true);
+    const write = await acquireWrite(filePath, true, () =>
+      append
+        ? ctx.fs.appendFile(filePath, "", "binary")
+        : ctx.fs.writeFile(filePath, "", "binary"),
+    );
     return { entry: { kind: "output", path: filePath, append, write } };
   } catch (error) {
     if (
@@ -428,10 +431,11 @@ async function prepareRedirectionsWithState(
   inheritedStdin: string,
   transaction: RedirectionTransactionState,
 ): Promise<PreparedRedirections> {
-  const acquireWrite: AcquireFileWrite = async (path, append) => {
+  const acquireWrite: AcquireFileWrite = async (path, append, prepare) => {
     const write = await getFileWriteHandle(ctx.fs, path, {
       scope: ctx.executionScope,
       append,
+      prepare,
     });
     if (write) transaction.heldWrites.add(write);
     return write;

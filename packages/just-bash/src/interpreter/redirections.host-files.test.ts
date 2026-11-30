@@ -49,6 +49,19 @@ describe("host-backed redirections", () => {
     expect(await fs.readFile(data, "utf8")).toBe("3:3");
   });
 
+  it("preserves the redirect target when the descriptor limit is reached", async () => {
+    const bash = new Bash({
+      fs: new ReadWriteFs({ root }),
+      cwd: "/",
+      executionLimits: { maxFileDescriptors: 1 },
+    });
+
+    expect(
+      (await bash.exec("exec 3>held; printf replacement >data")).exitCode,
+    ).not.toBe(0);
+    expect(await fs.readFile(data, "utf8")).toBe("original");
+  });
+
   it("keeps hard-linked data isolated when opening a read-write descriptor", async () => {
     const alias = join(root, "alias");
     await fs.link(data, alias);

@@ -2,6 +2,7 @@ import {
   lstatEntry,
   realpathOnMount,
   registerEntryPathOperations,
+  replaceRegularFile,
 } from "../fs/entry-path.js";
 import { assertDefenseContext } from "../security/defense-context.js";
 import type { RuntimeCommandContext } from "../types.js";
@@ -215,6 +216,12 @@ function wrapFileSystem(
       requireDefenseContext,
       component,
       "fs.realpathOnMount",
+    ),
+    replaceRegularFile: wrapFunction(
+      (path, content, mode) => replaceRegularFile(fs, path, content, mode),
+      requireDefenseContext,
+      component,
+      "fs.replaceRegularFile",
     ),
   });
 

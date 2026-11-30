@@ -240,12 +240,20 @@ export class InMemoryFs implements IFileSystem {
         }
       }
     }
-    registerFileWriteOpener(this, (path) => this.openFileWrite(path));
+    registerFileWriteOpener(this, async (path, { prepare }) => {
+      await prepare?.();
+      return this.openFileWrite(path);
+    });
     registerEntryPathOperations(this, {
       lstat: (path) =>
         this.lstat === InMemoryFs.prototype.lstat
           ? this.lstatInternal(path, false)
           : this.lstat(path),
+      replaceRegularFile: (path, content, mode) => {
+        if (this.data.get(normalizePath(path))?.type !== "file") return false;
+        this.writeFileSync(path, content, undefined, { mode });
+        return true;
+      },
     });
   }
 

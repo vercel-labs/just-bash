@@ -12,6 +12,7 @@ export type FileWriteHandle = (
 export interface FileWriteOpenOptions {
   scope: ExecutionScope;
   append: boolean;
+  prepare?: () => Promise<void>;
 }
 
 type OpenFileWrite = (
@@ -32,12 +33,14 @@ export function registerFileWriteOpener(
   openers.set(fs, open);
 }
 
-export function getFileWriteHandle(
+export async function getFileWriteHandle(
   fs: IFileSystem,
   path: string,
   options: FileWriteOpenOptions,
-): Promise<FileWriteHandle | undefined> | undefined {
-  return openers.get(fs)?.(path, options);
+): Promise<FileWriteHandle | undefined> {
+  const open = openers.get(fs);
+  if (open) return open(path, options);
+  await options.prepare?.();
 }
 
 /** The opener is the first owner. FDs, saved state and prepared routes may share it. */
