@@ -37,6 +37,10 @@ describe("quoted case modification of argument lists", () => {
     ],
     ['a=(ab cd); : > Cd-end; set -- pre"${a[@]^}"*', "2\n<preAb>\n<Cd-end>\n"],
     ['shopt -s nullglob; a=(ab cd); set -- pre"${a[@]^}"*', "1\n<preAb>\n"],
+    ['a=(ab cd); x="tail "; set -- $x"${a[@]^}"', "3\n<tail>\n<Ab>\n<Cd>\n"],
+    ['a=(ab cd); x=" tail"; set -- "${a[@]^}"$x', "3\n<Ab>\n<Cd>\n<tail>\n"],
+    ['a=(ab cd); x=" "; set -- pre$x"${a[@]^}"', "3\n<pre>\n<Ab>\n<Cd>\n"],
+    ['a=(ab cd); x="tail"; set -- $x"${a[@]^}"', "2\n<tailAb>\n<Cd>\n"],
   ])("matches Bash for %s", async (script, stdout) => {
     const result = await new Bash().exec(
       `${script}; echo "$#"; while [ "$#" -gt 0 ]; do printf '<%s>\\n' "$1"; shift; done`,
