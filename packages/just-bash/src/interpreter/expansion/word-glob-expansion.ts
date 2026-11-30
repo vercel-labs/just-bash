@@ -23,6 +23,7 @@ import {
   getIfsSeparator,
   isIfsEmpty,
   splitByIfsForExpansion,
+  splitByIfsForExpansionEx,
 } from "../helpers/ifs.js";
 import { resolveNameref } from "../helpers/nameref.js";
 import type { InterpreterContext } from "../types.js";
@@ -623,6 +624,7 @@ async function expandQuotedCaseModification(
 
   const words: { value: string; globPattern: string; hasGlob: boolean }[] = [];
   let bytes = 0;
+  let startsNewWord = false;
   const append = (values: string[], quoted: boolean) => {
     for (let i = 0; i < values.length; i++) {
       const value = values[i];
@@ -632,7 +634,7 @@ async function expandQuotedCaseModification(
       const hasGlob =
         !quoted && hasGlobPattern(value, ctx.state.shoptOptions.extglob);
       const last = words[words.length - 1];
-      if (i === 0 && last) {
+      if (i === 0 && last && !startsNewWord) {
         last.value += value;
         last.globPattern += globPattern;
         last.hasGlob ||= hasGlob;
@@ -645,6 +647,7 @@ async function expandQuotedCaseModification(
         );
       }
     }
+    if (values.length > 0) startsNewWord = false;
   };
 
   for (const part of wordParts) {
@@ -679,14 +682,14 @@ async function expandQuotedCaseModification(
       } else if (part.type === "Literal" || part.type === "Glob") {
         append([value], false);
       } else {
-        append(
-          splitByIfsForExpansion(
-            value,
-            getIfs(ctx.state.env),
-            ctx.limits.maxArrayElements,
-          ),
-          false,
+        const split = splitByIfsForExpansionEx(
+          value,
+          getIfs(ctx.state.env),
+          ctx.limits.maxArrayElements,
         );
+        startsNewWord ||= split.hadLeadingDelimiter;
+        append(split.words, false);
+        startsNewWord ||= split.hadTrailingDelimiter;
       }
     }
   }
