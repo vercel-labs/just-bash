@@ -61,7 +61,6 @@ import {
   computeIsEmpty,
   handleArrayKeys,
   handleAssignDefault,
-  handleCaseModification,
   handleDefaultValue,
   handleErrorIfUnset,
   handleIndirection,
@@ -72,6 +71,7 @@ import {
   handleTransform,
   handleUseAlternative,
   handleVarNamePrefix,
+  prepareCaseModification,
 } from "./expansion/parameter-ops.js";
 import {
   expandVariablesInPattern,
@@ -1112,13 +1112,13 @@ async function expandParameterAsync(
       return handleSubstring(ctx, parameter, value, operation);
 
     case "CaseModification": {
-      const result = await handleCaseModification(
+      const transform = await prepareCaseModification(
         ctx,
-        value,
         operation,
         expandWordPartsAsync,
         expandParameterAsync,
       );
+      const result = transform(value);
       checkStringLength(
         result,
         ctx.limits.maxStringLength,

@@ -14,8 +14,9 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { utf8ByteLength } from "../../encoding.js";
 import { GlobExpander } from "../../shell/glob.js";
-import { GlobError } from "../errors.js";
+import { ExecutionLimitError, GlobError } from "../errors.js";
 import { appendBoundedElements } from "../helpers/bounded-array.js";
 import {
   getIfs,
@@ -23,6 +24,7 @@ import {
   isIfsEmpty,
   splitByIfsForExpansion,
 } from "../helpers/ifs.js";
+import { resolveNameref } from "../helpers/nameref.js";
 import type { InterpreterContext } from "../types.js";
 import { analyzeWordParts } from "./analysis.js";
 import {
@@ -48,8 +50,10 @@ import {
   handleIndirectInAlternative,
   handleIndirectionWithInnerAlternative,
 } from "./indirect-expansion.js";
+import { prepareCaseModification } from "./parameter-ops.js";
 import { getVarNamesWithPrefix } from "./pattern-removal.js";
 import {
+  getPositionalParams,
   handlePositionalPatternRemoval,
   handlePositionalPatternReplacement,
   handlePositionalSlicing,
@@ -84,6 +88,7 @@ export interface WordGlobExpansionDeps {
   expandWordPartsAsync: (
     ctx: InterpreterContext,
     parts: WordPart[],
+    inDoubleQuotes?: boolean,
   ) => Promise<string>;
   expandPart: (
     ctx: InterpreterContext,
@@ -162,6 +167,11 @@ export async function expandWordWithGlobImpl(
   );
   if (positionalResult !== null) {
     return positionalResult;
+  }
+
+  const caseResult = await expandQuotedCaseModification(ctx, wordParts, deps);
+  if (caseResult !== null) {
+    return { values: caseResult, quoted: true };
   }
 
   // Handle unquoted expansion special cases
@@ -512,6 +522,93 @@ async function handlePositionalExpansionCases(
   }
 
   return null;
+}
+
+/**
+ * Case-modify each value before preserving quoted @ words or joining quoted *.
+ */
+async function expandQuotedCaseModification(
+  ctx: InterpreterContext,
+  wordParts: WordPart[],
+  deps: WordGlobExpansionDeps,
+): Promise<string[] | null> {
+  if (wordParts.length !== 1 || wordParts[0].type !== "DoubleQuoted") {
+    return null;
+  }
+  const { parts } = wordParts[0];
+  const arrayParameter = /^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/;
+  const index = parts.findIndex(
+    (part) =>
+      part.type === "ParameterExpansion" &&
+      part.operation?.type === "CaseModification" &&
+      (part.parameter === "@" ||
+        part.parameter === "*" ||
+        arrayParameter.test(part.parameter)),
+  );
+  const part = parts[index];
+  if (
+    part?.type !== "ParameterExpansion" ||
+    part.operation?.type !== "CaseModification"
+  ) {
+    return null;
+  }
+  const array = arrayParameter.exec(part.parameter);
+  const prefix = await deps.expandWordPartsAsync(
+    ctx,
+    parts.slice(0, index),
+    true,
+  );
+
+  let values: string[];
+  if (array) {
+    const name = resolveNameref(ctx, array[1]) ?? array[1];
+    values = getArrayElements(ctx, name).map(([, value]) => value);
+    const scalar = ctx.state.env.get(name);
+    if (values.length === 0 && scalar !== undefined && !name.includes("[")) {
+      values = [scalar];
+    }
+  } else {
+    values = getPositionalParams(ctx);
+  }
+
+  if (values.length > ctx.limits.maxArrayElements) {
+    throw new ExecutionLimitError(
+      `case modification: array element limit exceeded (${ctx.limits.maxArrayElements})`,
+      "array_elements",
+    );
+  }
+  const transform = await prepareCaseModification(
+    ctx,
+    part.operation,
+    deps.expandWordPartsAsync,
+    deps.expandParameterAsync,
+  );
+  const join = (array?.[2] ?? part.parameter) === "*";
+  const separator = join ? getIfsSeparator(ctx.state.env) : "";
+  const suffix = await deps.expandWordPartsAsync(
+    ctx,
+    parts.slice(index + 1),
+    true,
+  );
+  let bytes = utf8ByteLength(prefix) + utf8ByteLength(suffix);
+  bytes += utf8ByteLength(separator) * Math.max(0, values.length - 1);
+  for (let i = 0; i < values.length; i++) {
+    values[i] = transform(values[i]);
+    bytes += utf8ByteLength(values[i]);
+    if (bytes > ctx.limits.maxStringLength) break;
+  }
+  if (bytes > ctx.limits.maxStringLength) {
+    throw new ExecutionLimitError(
+      `case modification: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+      "string_length",
+    );
+  }
+
+  if (join) return [prefix + values.join(separator) + suffix];
+  if (values.length === 0) return prefix || suffix ? [prefix + suffix] : [];
+  values[0] = prefix + values[0];
+  values[values.length - 1] += suffix;
+  return values;
 }
 
 /**

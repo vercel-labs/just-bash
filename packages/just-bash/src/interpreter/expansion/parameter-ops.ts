@@ -484,15 +484,14 @@ export async function handleSubstring(
 }
 
 /**
- * Handle CaseModification operation: ${param^pattern}, ${param,pattern}
+ * Prepare the case transformation once, including any pattern expansion: ${param^pattern}, ${param,pattern}
  */
-export async function handleCaseModification(
+export async function prepareCaseModification(
   ctx: InterpreterContext,
-  value: string,
   operation: CaseModificationOp,
   expandWordPartsAsync: ExpandWordPartsAsyncFn,
   expandParameterAsync: ExpandParameterAsyncFn,
-): Promise<string> {
+): Promise<(value: string) => string> {
   ctx.coverage?.hit("bash:expansion:case_modification");
   if (operation.pattern) {
     const extglob = ctx.state.shoptOptions.extglob;
@@ -518,29 +517,26 @@ export async function handleCaseModification(
         ? (c: string) => c.toUpperCase()
         : (c: string) => c.toLowerCase();
 
-    let result = "";
-    let converted = false;
-    for (const char of value) {
-      if (!operation.all && converted) {
-        result += char;
-      } else if (charPattern.test(char)) {
-        result += transform(char);
-        converted = true;
-      } else {
-        result += char;
+    return (value) => {
+      let result = "";
+      for (const char of value) {
+        result += charPattern.test(char) ? transform(char) : char;
+        if (!operation.all) {
+          return result + value.slice(char.length);
+        }
       }
-    }
-    return result;
+      return result;
+    };
   }
 
   if (operation.direction === "upper") {
     return operation.all
-      ? value.toUpperCase()
-      : value.charAt(0).toUpperCase() + value.slice(1);
+      ? (value) => value.toUpperCase()
+      : (value) => value.charAt(0).toUpperCase() + value.slice(1);
   }
   return operation.all
-    ? value.toLowerCase()
-    : value.charAt(0).toLowerCase() + value.slice(1);
+    ? (value) => value.toLowerCase()
+    : (value) => value.charAt(0).toLowerCase() + value.slice(1);
 }
 
 /**
