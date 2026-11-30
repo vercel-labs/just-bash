@@ -3,6 +3,7 @@ import {
   realpathOnMount,
   registerEntryPathOperations,
   replaceRegularFile,
+  writeFileAt,
 } from "../fs/entry-path.js";
 import { assertDefenseContext } from "../security/defense-context.js";
 import type { RuntimeCommandContext } from "../types.js";
@@ -222,6 +223,12 @@ function wrapFileSystem(
       requireDefenseContext,
       component,
       "fs.replaceRegularFile",
+    ),
+    writeFileAt: wrapFunction(
+      (path, content, position) => writeFileAt(fs, path, content, position),
+      requireDefenseContext,
+      component,
+      "fs.writeFileAt",
     ),
   });
 

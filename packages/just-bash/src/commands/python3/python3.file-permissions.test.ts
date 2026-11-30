@@ -1,6 +1,11 @@
+import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Bash } from "../../Bash.js";
 import { InMemoryFs } from "../../fs/in-memory-fs/in-memory-fs.js";
+import { OverlayFs } from "../../fs/overlay-fs/overlay-fs.js";
+import { ReadWriteFs } from "../../fs/read-write-fs/read-write-fs.js";
 
 describe("python3 file permissions", () => {
   it("appends to a write-only file without replacing existing content", async () => {
@@ -86,6 +91,40 @@ with open('/data', 'w') as file:
     expect((await env.fs.stat("/data")).mode).toBe(0o200);
     await env.fs.chmod("/data", 0o600);
     expect(await env.fs.readFile("/data")).toBe("replacement");
+  });
+
+  it.each([
+    ["in-memory", () => new InMemoryFs()],
+    ["overlay", (root: string) => new OverlayFs({ root, mountPoint: "/" })],
+    ["host", (root: string) => new ReadWriteFs({ root })],
+  ] as const)("writes at the current position of a nonempty write-only %s file", async (_, createFs) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "just-bash-python-write-"));
+    try {
+      const backend = createFs(root);
+      await backend.writeFile("/data", "original");
+      await backend.chmod("/data", 0o200);
+      const env = new Bash({ python: true, fs: backend, cwd: "/" });
+
+      const result = await env.exec(`python3 -c "
+import os
+fd = os.open('/host/data', os.O_WRONLY)
+print(os.write(fd, b'X'))
+os.lseek(fd, 3, os.SEEK_SET)
+print(os.write(fd, b'YZ'))
+os.close(fd)
+"`);
+
+      expect(result).toMatchObject({
+        stdout: "1\n2\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect((await backend.stat("/data")).mode & 0o777).toBe(0o200);
+      await backend.chmod("/data", 0o600);
+      expect(await backend.readFile("/data")).toBe("XriYZnal");
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("does not truncate a read-only file", async () => {

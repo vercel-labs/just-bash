@@ -202,6 +202,7 @@ interface EmscriptenStream {
   hostModified?: boolean;
   hostPath?: string;
   hostAppendOnly?: boolean;
+  hostWriteOnly?: boolean;
 }
 
 interface EmscriptenMount {
@@ -550,12 +551,11 @@ function createHOSTFS(
             throw new FS.ErrnoError(ERRNO_CODES.EFBIG);
           }
           stream.hostPath = path;
+          stream.hostWriteOnly = true;
           if (isAppend) {
             // Append through the backend without reading or replacing its body.
             stream.hostAppendOnly = true;
             stream.position = size;
-          } else if (size === 0) {
-            stream.hostContent = new Uint8Array(0);
           }
           return;
         }
@@ -583,6 +583,7 @@ function createHOSTFS(
         delete stream.hostModified;
         delete stream.hostPath;
         delete stream.hostAppendOnly;
+        delete stream.hostWriteOnly;
       },
 
       read(
@@ -630,7 +631,7 @@ function createHOSTFS(
           );
         }
         const hostPath = stream.hostPath;
-        if (stream.hostAppendOnly && hostPath) {
+        if (stream.hostWriteOnly && hostPath) {
           for (
             let start = offset;
             start < offset + length;
@@ -641,7 +642,15 @@ function createHOSTFS(
               Math.min(start + Size.DATA_BUFFER, offset + length),
             );
             try {
-              tryFSOperation(() => backend.appendFile(hostPath, data));
+              tryFSOperation(() =>
+                stream.hostAppendOnly
+                  ? backend.appendFile(hostPath, data)
+                  : backend.writeFileAt(
+                      hostPath,
+                      data,
+                      position + start - offset,
+                    ),
+              );
             } catch (error) {
               if (start === offset) throw error;
               return start - offset;
@@ -649,17 +658,7 @@ function createHOSTFS(
           }
           return length;
         }
-        let content = stream.hostContent;
-        if (!content) {
-          content = new Uint8Array(0);
-          if (hostPath) {
-            const size = tryFSOperation(() => backend.stat(hostPath).size);
-            if (position !== 0 || length < size) {
-              content = tryFSOperation(() => backend.readFile(hostPath));
-            }
-          }
-          stream.hostContent = content;
-        }
+        let content = stream.hostContent ?? new Uint8Array(0);
         const newSize = Math.max(content.length, position + length);
 
         if (newSize > content.length) {

@@ -61,4 +61,17 @@ describe("OverlayFs moves", () => {
       "EACCES: permission denied, open '/destination'",
     );
   });
+
+  it("keeps a moved file independent of host edits and replacement", async () => {
+    const original = join(root, "source");
+    await fs.writeFile(original, "data");
+    const overlay = new OverlayFs({ root, mountPoint: "/" });
+
+    await overlay.mv("/source", "/destination");
+    await fs.writeFile(original, "edit");
+    expect(await overlay.readFile("/destination")).toBe("data");
+    await fs.rm(original);
+    await fs.writeFile(original, "new inode");
+    expect(await overlay.readFile("/destination")).toBe("data");
+  });
 });

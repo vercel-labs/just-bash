@@ -8,6 +8,7 @@ import {
   realpathOnMount,
   registerEntryPathOperations,
   replaceRegularFile,
+  writeFileAt,
 } from "../entry-path.js";
 import { InMemoryFs } from "../in-memory-fs/in-memory-fs.js";
 import type {
@@ -101,6 +102,10 @@ export class MountableFs implements IFileSystem {
       replaceRegularFile: (path, content, mode) => {
         const { fs, relativePath } = this.routePath(path);
         return replaceRegularFile(fs, relativePath, content, mode);
+      },
+      writeFileAt: (path, content, position) => {
+        const { fs, relativePath } = this.routePath(path);
+        return writeFileAt(fs, relativePath, content, position);
       },
     });
   }

@@ -81,10 +81,31 @@ describe("permission regressions", () => {
 
     expect(result).toMatchObject({
       stdout: "",
-      stderr: "bash: echo: write error: Bad file descriptor\n",
-      exitCode: 1,
+      stderr: "",
+      exitCode: 0,
     });
     expect(await bash.fs.readFile("/f")).toBe("old");
+  });
+
+  it("writes to a host-backed overlay file after renaming it", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "descriptor-rename-"));
+    try {
+      const hostFile = path.join(root, "data");
+      fs.writeFileSync(hostFile, "original", { mode: 0o600 });
+      const overlay = new OverlayFs({ root, mountPoint: "/" });
+      const bash = new Bash({ fs: overlay, cwd: "/" });
+
+      expect(
+        await bash.exec("exec 3<>data; mv data moved; printf X >&3; cat moved"),
+      ).toMatchObject({
+        stdout: "Xriginal",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(fs.readFileSync(hostFile, "utf8")).toBe("original");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("reports code-only permission errors from a command", async () => {

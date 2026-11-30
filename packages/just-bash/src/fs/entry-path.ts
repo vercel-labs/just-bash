@@ -4,6 +4,11 @@ interface EntryPathOperations {
   lstat?(path: string): Promise<FsStat>;
   realpath?(path: string): Promise<string>;
   replaceRegularFile?(path: string, content: Uint8Array, mode: number): boolean;
+  writeFileAt?(
+    path: string,
+    content: Uint8Array,
+    position: number,
+  ): Promise<void>;
 }
 
 const entryPathOperations = Symbol("entryPathOperations");
@@ -53,4 +58,32 @@ export function replaceRegularFile(
       entryPathOperations
     ]?.replaceRegularFile?.(path, content, mode) ?? false
   );
+}
+
+export function mergeFileWrite(
+  current: Uint8Array,
+  content: Uint8Array,
+  position: number,
+): Uint8Array {
+  const result = new Uint8Array(
+    Math.max(current.length, position + content.length),
+  );
+  result.set(current);
+  result.set(content, position);
+  return result;
+}
+
+export async function writeFileAt(
+  fs: IFileSystem,
+  path: string,
+  content: Uint8Array,
+  position: number,
+): Promise<void> {
+  const ops = (fs as FileSystemWithEntryOperations)[entryPathOperations];
+  if (ops?.writeFileAt) return ops.writeFileAt(path, content, position);
+  if (position === 0 && content.length >= (await fs.stat(path)).size) {
+    return fs.writeFile(path, content);
+  }
+  const current = await fs.readFileBuffer(path);
+  await fs.writeFile(path, mergeFileWrite(current, content, position));
 }

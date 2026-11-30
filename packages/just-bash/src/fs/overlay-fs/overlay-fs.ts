@@ -20,6 +20,7 @@ import {
   getEncoding,
   toBuffer,
 } from "../encoding.js";
+import { mergeFileWrite, registerEntryPathOperations } from "../entry-path.js";
 import type {
   CpOptions,
   CreateExclusiveOptions,
@@ -33,9 +34,10 @@ import type {
 } from "../interface.js";
 import {
   type FileWriteHandle,
-  fileWriteHandle,
+  type FileWriteOpenOptions,
   isOpenFileWrite,
   registerFileWriteOpener,
+  VirtualFileWrites,
 } from "../open-file-write.js";
 import {
   DEFAULT_DIR_MODE,
@@ -155,6 +157,7 @@ export class OverlayFs implements IFileSystem {
   private readonly memory: Map<string, MemoryEntry> = new Map();
   private readonly deleted: Set<string> = new Set();
   private nextMemoryIdentity = 1;
+  private readonly openWrites = new VirtualFileWrites();
   private retainedMemoryBytes = 0;
   private entryRevision = 0;
 
@@ -192,6 +195,24 @@ export class OverlayFs implements IFileSystem {
     if (!existing) return;
     this.retainedMemoryBytes -= this.memoryEntryBytes(existing);
     this.memory.delete(path);
+  }
+
+  private detachOpenFile(path: string): void {
+    if (!this.openWrites.has(path)) return;
+    const entry = this.memory.get(path);
+    const size = this.memoryEntryBytes(entry);
+    this.retainedMemoryBytes += size;
+    this.openWrites.unlink(path, {
+      chunks:
+        entry?.type === "file"
+          ? [entry.content, ...(entry.appendChunks ?? [])]
+          : [],
+      size,
+      resize: (added, released) => {
+        this.assertMemoryCapacity(added, released);
+        this.retainedMemoryBytes += added - released;
+      },
+    });
   }
 
   private identityFor(entry: MemoryEntry): string {
@@ -235,9 +256,13 @@ export class OverlayFs implements IFileSystem {
 
     // Create mount point directory structure in memory layer
     this.createMountPointDirs();
-    registerFileWriteOpener(this, async (path, { prepare }) => {
-      await prepare?.();
-      return this.openFileWrite(path);
+    registerFileWriteOpener(this, async (path, options) => {
+      await options.prepare?.();
+      return this.openFileWrite(path, options);
+    });
+    registerEntryPathOperations(this, {
+      writeFileAt: (path, content, position) =>
+        this.writeFileAt(path, content, position),
     });
   }
 
@@ -629,10 +654,20 @@ export class OverlayFs implements IFileSystem {
     }
   }
 
+  private readMovedHostFile(
+    file: HostFileReference,
+    path: string,
+  ): Promise<Uint8Array>;
+  private readMovedHostFile(
+    file: HostFileReference,
+    path: string,
+    maximumSnapshotSize: number,
+  ): Promise<Uint8Array | undefined>;
   private async readMovedHostFile(
     file: HostFileReference,
     path: string,
-  ): Promise<Uint8Array> {
+    maximumSnapshotSize?: number,
+  ): Promise<Uint8Array | undefined> {
     const canonical = this.resolveRealPath_(this.toRealPath(file.path));
     if (!canonical)
       throw new Error(`ENOENT: no such file or directory, open '${path}'`);
@@ -647,6 +682,12 @@ export class OverlayFs implements IFileSystem {
         const stat = await handle.stat();
         if (!stat.isFile() || stat.dev !== file.dev || stat.ino !== file.ino) {
           throw new Error(`ENOENT: backing file changed, open '${path}'`);
+        }
+        if (
+          maximumSnapshotSize !== undefined &&
+          stat.size > maximumSnapshotSize
+        ) {
+          return undefined;
         }
         if (this.maxFileReadSize > 0 && stat.size > this.maxFileReadSize) {
           throw new Error(
@@ -725,6 +766,7 @@ export class OverlayFs implements IFileSystem {
       if (!existingEntry.appendChunks) existingEntry.appendChunks = [];
       existingEntry.appendChunks.push(newBuffer);
       this.retainedMemoryBytes += newBuffer.byteLength;
+      this.entryRevision++;
       existingEntry.mtime = new Date();
       this.deleted.delete(normalized);
       return;
@@ -765,6 +807,44 @@ export class OverlayFs implements IFileSystem {
     this.deleted.delete(normalized);
   }
 
+  private async writeFileAt(
+    path: string,
+    content: Uint8Array,
+    position: number,
+  ): Promise<void> {
+    this.assertWritable(`write '${path}'`);
+    const revision = this.entryRevision;
+    const normalized = await this.realpath(path);
+    const stat = await this.assertFileWritable(normalized, path);
+    if (!stat?.isFile)
+      throw new Error(`EACCES: not a regular file, write '${path}'`);
+    const current =
+      position === 0 && content.length >= stat.size
+        ? new Uint8Array(0)
+        : await this.readFileBufferInternal(normalized, new Set(), path, false);
+    const target = await this.assertFileWritable(normalized, path);
+    if (
+      revision !== this.entryRevision ||
+      target?.identity !== stat.identity ||
+      target?.mode !== stat.mode
+    ) {
+      throw new Error(`EAGAIN: file changed, write '${path}'`);
+    }
+    this.assertMemoryCapacity(
+      Math.max(current.length, position + content.length),
+      this.memoryEntryBytes(this.memory.get(normalized)),
+    );
+    this.ensureParentDirs(normalized);
+    this.setMemoryEntry(normalized, {
+      type: "file",
+      content: mergeFileWrite(current, content, position),
+      mode: stat.mode & 0o7777,
+      mtime: new Date(),
+      identity: stat.identity,
+    });
+    this.deleted.delete(normalized);
+  }
+
   private async assertFileWritable(
     normalized: string,
     path: string,
@@ -789,11 +869,13 @@ export class OverlayFs implements IFileSystem {
 
   private async openFileWrite(
     path: string,
+    { scope }: FileWriteOpenOptions,
   ): Promise<FileWriteHandle | undefined> {
     this.assertWritable(`open '${path}'`);
     const stat = await this.assertFileWritable(normalizePath(path), path);
     if (stat?.isFile && stat.identity) {
-      return fileWriteHandle(this, path, stat.identity);
+      const resolved = await this.realpath(path);
+      return this.openWrites.open(this, resolved, stat.identity, scope);
     }
   }
 
@@ -1345,6 +1427,7 @@ export class OverlayFs implements IFileSystem {
     }
 
     // Remove from memory layer
+    this.detachOpenFile(normalized);
     this.deleteMemoryEntry(normalized);
 
     // Only add a tombstone when hiding a real-FS path.
@@ -1429,11 +1512,19 @@ export class OverlayFs implements IFileSystem {
       entry: MemoryEntry;
       hideHost: boolean;
     }> = [];
+    const snapshotCapacity = this.maxMemoryBytes - this.retainedMemoryBytes;
+    let remainingSnapshotBytes = snapshotCapacity;
     for (let index = 0; index < pending.length; index++) {
       const current = pending[index];
-      const entry =
-        this.memory.get(current.path) ??
-        (await this.moveHostEntry(current.path, current.stat));
+      let entry = this.memory.get(current.path);
+      if (!entry) {
+        entry = await this.moveHostEntry(
+          current.path,
+          current.stat,
+          remainingSnapshotBytes,
+        );
+        remainingSnapshotBytes -= this.memoryEntryBytes(entry);
+      }
       entries.push({
         path: current.path,
         entry,
@@ -1450,6 +1541,7 @@ export class OverlayFs implements IFileSystem {
     if (revision !== this.entryRevision) {
       throw new Error(`EAGAIN: filesystem changed during move '${src}'`);
     }
+    this.assertMemoryCapacity(snapshotCapacity - remainingSnapshotBytes);
     this.ensureParentDirs(destination);
     // Delete the old index entries first so a move charges each in-memory body once.
     for (const { path, hideHost } of entries) {
@@ -1461,7 +1553,9 @@ export class OverlayFs implements IFileSystem {
         path === source
           ? destination
           : joinPath(destination, path.slice(source.length + 1));
+      this.detachOpenFile(target);
       this.setMemoryEntry(target, entry);
+      this.openWrites.rename(path, target);
       this.deleted.delete(target);
     }
   }
@@ -1469,6 +1563,7 @@ export class OverlayFs implements IFileSystem {
   private async moveHostEntry(
     path: string,
     stat: FsStat,
+    remainingSnapshotBytes: number,
   ): Promise<MemoryEntry> {
     const metadata = { mode: stat.mode & 0o7777, mtime: stat.mtime };
     if (stat.isDirectory) return { type: "directory", ...metadata };
@@ -1482,12 +1577,34 @@ export class OverlayFs implements IFileSystem {
     if (!stat.isFile || stat.dev === undefined || stat.ino === undefined) {
       throw new Error(`EPERM: operation not permitted, mv '${path}'`);
     }
+    const hostFile = { path, dev: stat.dev, ino: stat.ino, size: stat.size };
+    let snapshot: Uint8Array | undefined;
+    if (
+      (stat.mode & 0o400) !== 0 &&
+      stat.size <= remainingSnapshotBytes &&
+      (this.maxFileReadSize <= 0 || stat.size <= this.maxFileReadSize)
+    ) {
+      try {
+        snapshot = await this.readMovedHostFile(
+          hostFile,
+          path,
+          remainingSnapshotBytes,
+        );
+      } catch (error) {
+        if (
+          !isPermissionDenied(error) &&
+          !(error instanceof Error && error.message.startsWith("EFBIG:"))
+        ) {
+          throw error;
+        }
+      }
+    }
     return {
       type: "file",
-      content: new Uint8Array(0),
+      content: snapshot ?? new Uint8Array(0),
       ...metadata,
       identity: `real:${stat.dev}:${stat.ino}`,
-      hostFile: { path, dev: stat.dev, ino: stat.ino, size: stat.size },
+      hostFile: snapshot === undefined ? hostFile : undefined,
     };
   }
 

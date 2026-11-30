@@ -37,6 +37,7 @@ export const OpCode = {
   REALPATH: 13,
   RENAME: 14,
   COPY_FILE: 15,
+  WRITE_FILE_AT: 16,
   // Special operations for I/O
   WRITE_STDOUT: 100,
   WRITE_STDERR: 101,

@@ -1,4 +1,5 @@
 import type { ExecutionScope, ResourceLease } from "../execution-scope.js";
+import { toBuffer } from "./encoding.js";
 import type { BufferEncoding, IFileSystem } from "./interface.js";
 
 const openIdentity = Symbol("openIdentity");
@@ -48,7 +49,7 @@ export function manageFileWrite(
   write: FileWriteHandle,
   close: () => Promise<void>,
   scope: ExecutionScope,
-  lease: ResourceLease,
+  lease?: ResourceLease,
 ): FileWriteHandle {
   scope.consumeWork(0, "file redirection");
   let files = scopeFiles.get(scope);
@@ -71,7 +72,7 @@ export function manageFileWrite(
   let closing: Promise<void> | undefined;
   const dispose = (): Promise<void> => {
     if (!closing) {
-      lease.release();
+      lease?.release();
       closing = close().finally(() => active.delete(dispose));
     }
     return closing;
@@ -93,17 +94,84 @@ export function releaseFileWrite(write: FileWriteHandle | undefined): void {
   }
 }
 
-export function fileWriteHandle(
-  fs: IFileSystem,
-  path: string,
-  identity: string,
-): FileWriteHandle {
-  return (content, encoding, append) => {
-    const options = { encoding, [openIdentity]: identity };
-    return append
-      ? fs.appendFile(path, content, options)
-      : fs.writeFile(path, content, options);
-  };
+type DetachedFile = {
+  chunks: Uint8Array[];
+  size: number;
+  resize: (added: number, released: number) => void;
+};
+
+type VirtualWriteBinding = {
+  target: { path: string } | { file: DetachedFile };
+  owners: number;
+};
+
+export class VirtualFileWrites {
+  private readonly bindings = new Map<string, VirtualWriteBinding>();
+
+  open(
+    fs: IFileSystem,
+    path: string,
+    identity: string,
+    scope: ExecutionScope,
+  ): FileWriteHandle {
+    const binding: VirtualWriteBinding = this.bindings.get(path) ?? {
+      target: { path },
+      owners: 0,
+    };
+    const write: FileWriteHandle = async (content, encoding, append) => {
+      const { target } = binding;
+      if ("file" in target) {
+        const { file } = target;
+        const buffer = toBuffer(content, encoding);
+        file.resize(buffer.length, append ? 0 : file.size);
+        if (!append) {
+          file.chunks = [];
+          file.size = 0;
+        }
+        if (buffer.length) file.chunks.push(buffer);
+        file.size += buffer.length;
+        return;
+      }
+      const options = { encoding, [openIdentity]: identity };
+      if (append) await fs.appendFile(target.path, content, options);
+      else await fs.writeFile(target.path, content, options);
+    };
+    const handle = manageFileWrite(
+      write,
+      async () => {
+        if (--binding.owners !== 0) return;
+        const { target } = binding;
+        if ("path" in target) this.bindings.delete(target.path);
+        else {
+          target.file.resize(0, target.file.size);
+          target.file.chunks = [];
+        }
+      },
+      scope,
+    );
+    binding.owners++;
+    this.bindings.set(path, binding);
+    return handle;
+  }
+
+  has(path: string): boolean {
+    return this.bindings.has(path);
+  }
+
+  unlink(path: string, file: DetachedFile): void {
+    const binding = this.bindings.get(path);
+    if (!binding) return;
+    binding.target = { file };
+    this.bindings.delete(path);
+  }
+
+  rename(source: string, destination: string): void {
+    const active = this.bindings.get(source);
+    if (!active) return;
+    active.target = { path: destination };
+    this.bindings.delete(source);
+    this.bindings.set(destination, active);
+  }
 }
 
 export function isOpenFileWrite(
