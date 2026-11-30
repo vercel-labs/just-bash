@@ -21,6 +21,22 @@ describe("quoted case modification of argument lists", () => {
     ['IFS=:; a=(ab cd); set -- "pre${a[*]^}post"', "1\n<preAb:Cdpost>\n"],
     ['a=(ab ba); set -- "${a[@]^[b]}"', "2\n<ab>\n<Ba>\n"],
     ['a=AB BA=BA; set -- "${a,[B]}" "${BA,[B]}"', "2\n<AB>\n<bA>\n"],
+    ['a=(ab cd); set -- pre"${a[@]^}"post', "2\n<preAb>\n<Cdpost>\n"],
+    [
+      'a=(ab cd); b=(ef gh); set -- "${a[@]^}-${b[@]^}"',
+      "3\n<Ab>\n<Cd-Ef>\n<Gh>\n",
+    ],
+    [
+      'a=(ab cd); b=(EF GH); set -- "${a[@]^}""${b[@],}"',
+      "3\n<Ab>\n<CdeF>\n<gH>\n",
+    ],
+    ['a=(ab cd); set -- ef gh; set -- "$@${a[@]^}"', "3\n<ef>\n<ghAb>\n<Cd>\n"],
+    [
+      'a=("a*" cd); : > preAxpost; set -- pre"${a[@]^}"post',
+      "2\n<preA*>\n<Cdpost>\n",
+    ],
+    ['a=(ab cd); : > Cd-end; set -- pre"${a[@]^}"*', "2\n<preAb>\n<Cd-end>\n"],
+    ['shopt -s nullglob; a=(ab cd); set -- pre"${a[@]^}"*', "1\n<preAb>\n"],
   ])("matches Bash for %s", async (script, stdout) => {
     const result = await new Bash().exec(
       `${script}; echo "$#"; while [ "$#" -gt 0 ]; do printf '<%s>\\n' "$1"; shift; done`,
@@ -37,6 +53,16 @@ describe("quoted case modification of argument lists", () => {
     expect(result.stderr).toContain(
       "case modification: string length limit exceeded",
     );
+    expect(result.stdout).toBe("");
+  });
+
+  it("checks the total number of arguments across adjacent expansions", async () => {
+    const bash = new Bash({ executionLimits: { maxArrayElements: 3 } });
+    const result = await bash.exec(
+      'a=(ab cd); set -- "${a[@]^}${a[@]^}${a[@]^}"; echo reached',
+    );
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("word expansion");
     expect(result.stdout).toBe("");
   });
 });
