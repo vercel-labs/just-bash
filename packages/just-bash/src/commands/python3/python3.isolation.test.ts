@@ -36,13 +36,15 @@ describe("python3 isolation flags", () => {
     }
   });
 
-  it("should accept -I before a script file", { timeout: 60000 }, async () => {
+  it("passes --help after a script file", { timeout: 60000 }, async () => {
     const bash = new Bash({ python: true });
-    await bash.writeFile("/tmp/iso.py", "print('from script')\n");
-    const result = await bash.exec("python3 -I /tmp/iso.py");
-    expect(result.stderr).toBe("");
-    expect(result.stdout).toBe("from script\n");
-    expect(result.exitCode).toBe(0);
+    await bash.writeFile("/tmp/iso.py", "import sys; print(sys.argv)\n");
+    for (const flags of ["", "-I ", "-I -- "]) {
+      const result = await bash.exec(`python3 ${flags}/tmp/iso.py --help`);
+      expect(result.stdout, flags).toBe("['/tmp/iso.py', '--help']\n");
+      expect(result.stderr, flags).toBe("");
+      expect(result.exitCode, flags).toBe(0);
+    }
   });
 
   it(
@@ -61,10 +63,33 @@ describe("python3 isolation flags", () => {
     },
   );
 
+  it("passes --help to modules", { timeout: 60000 }, async () => {
+    const bash = new Bash({ python: true });
+    for (const flags of ["-m", "-I -m", "-Im"]) {
+      const result = await bash.exec(`python3 ${flags} json.tool --help`);
+      expect(result.stdout, flags).toContain("usage:");
+      expect(result.stdout, flags).toContain("--sort-keys");
+      expect(result.stderr, flags).toBe("");
+      expect(result.exitCode, flags).toBe(0);
+    }
+  });
+
+  it.each([
+    "-m --help",
+    "-Im --help",
+  ])("treats --help as the module operand in %s", async (args) => {
+    const bash = new Bash({ python: true });
+    const result = await bash.exec(`python3 ${args}`);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("python3: No module named '--help'\n");
+    expect(result.exitCode).toBe(1);
+  });
+
   it.each([
     "-IV",
     "-I -V",
     "-VV",
+    "-IVc --help",
     "-IVc 'print(1)'",
     "-IVc'print(1)'",
     "-IVmjson.tool",
@@ -78,12 +103,16 @@ describe("python3 isolation flags", () => {
     expect(result.exitCode).toBe(0);
   });
 
-  it("should accept -c with attached code", { timeout: 60000 }, async () => {
+  it("handles -c code operands", { timeout: 60000 }, async () => {
     const bash = new Bash({ python: true });
     const result = await bash.exec(`python3 -c'print(1)'`);
     expect(result.stderr).toBe("");
     expect(result.stdout).toBe("1\n");
     expect(result.exitCode).toBe(0);
+    const help = await bash.exec("python3 -Ic --help");
+    expect(help.stdout).toBe("");
+    expect(help.stderr).toMatch(/(?:TypeError|NameError):/);
+    expect(help.exitCode).toBe(1);
   });
 
   it(
@@ -96,8 +125,8 @@ describe("python3 isolation flags", () => {
         "-Ic 'import sys; print(sys.argv)'",
         "-Ic'import sys; print(sys.argv)'",
       ]) {
-        const result = await bash.exec(`python3 ${option} -Z --`);
-        expect(result.stdout, option).toBe("['-c', '-Z', '--']\n");
+        const result = await bash.exec(`python3 ${option} -Z --help --`);
+        expect(result.stdout, option).toBe("['-c', '-Z', '--help', '--']\n");
         expect(result.stderr, option).toBe("");
         expect(result.exitCode, option).toBe(0);
       }
@@ -121,9 +150,9 @@ describe("python3 isolation flags", () => {
       const bash = new Bash({ python: true });
       for (const option of ["-I -", "-I -- -"]) {
         const result = await bash.exec(
-          `echo 'import sys; print(sys.argv)' | python3 ${option} foo -Z`,
+          `echo 'import sys; print(sys.argv)' | python3 ${option} foo -Z --help`,
         );
-        expect(result.stdout, option).toBe("['-', 'foo', '-Z']\n");
+        expect(result.stdout, option).toBe("['-', 'foo', '-Z', '--help']\n");
         expect(result.stderr, option).toBe("");
         expect(result.exitCode, option).toBe(0);
       }
@@ -133,8 +162,8 @@ describe("python3 isolation flags", () => {
   it("stops option parsing at --", { timeout: 60000 }, async () => {
     const bash = new Bash({ python: true });
     await bash.writeFile("/tmp/-iso.py", "import sys; print(sys.argv)\n");
-    const result = await bash.exec("cd /tmp; python3 -I -- -iso.py -Z");
-    expect(result.stdout).toBe("['-iso.py', '-Z']\n");
+    const result = await bash.exec("cd /tmp; python3 -I -- -iso.py -Z --help");
+    expect(result.stdout).toBe("['-iso.py', '-Z', '--help']\n");
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
   });
@@ -155,6 +184,8 @@ describe("python3 isolation flags", () => {
     ["-Z", "-Z"],
     ["-IZ", "-IZ"],
     ["-IVZ", "-IVZ"],
+    ["-IVZ --help", "-IVZ"],
+    ["-IZh", "-IZh"],
     ["-V -Z", "-Z"],
     ["--version -Z", "-Z"],
   ])("rejects unknown options in %s", async (args, unknownOption) => {
@@ -229,12 +260,13 @@ python3 -I -c 'import os, sys; print(os.environ["PYTHONPATH"]); print("/tmp/evil
     },
   );
 
-  it("does not change sys.flags", { timeout: 60000 }, async () => {
+  it("keeps isolation flags as no-ops", { timeout: 60000 }, async () => {
     const bash = new Bash({ python: true });
-    const program = `-c 'import sys; print(sys.flags)'`;
-    const baseline = await bash.exec(`python3 ${program}`);
-    const flagged = await bash.exec(`python3 -IEsP ${program}`);
-    expect(baseline.stdout).toMatch(/^sys\.flags\(.+\)\n$/);
+    const code = `-c 'import sys; print(sys.flags); print(sys.path); breakpoint(); sys.path.append("/tmp/added"); print(sys.path[-1])'`;
+    const baseline = await bash.exec(`PYTHONBREAKPOINT=0 python3 ${code}`);
+    const flagged = await bash.exec(`PYTHONBREAKPOINT=0 python3 -IEsP ${code}`);
+    expect(baseline.stdout).toMatch(/^sys\.flags\(.+\)\n/);
+    expect(baseline.stdout).toContain("\n/tmp/added\n");
     expect(baseline.stderr).toBe("");
     expect(baseline.exitCode).toBe(0);
     expect(flagged.stdout).toBe(baseline.stdout);
@@ -242,47 +274,24 @@ python3 -I -c 'import os, sys; print(os.environ["PYTHONPATH"]); print("/tmp/evil
     expect(flagged.exitCode).toBe(0);
   });
 
-  it("documents the compatibility-only options", async () => {
+  it.each([
+    "--help",
+    "-h",
+    "-I --help",
+    "-Ih",
+    "-V --help",
+    "-IhZ",
+    "--help -Z",
+  ])("shows help for %s and documents compatibility no-ops", async (args) => {
     const bash = new Bash({ python: true });
-    const result = await bash.exec("python3 --help");
-    expect(result.stdout).toBe(
-      [
-        "python3 - Execute Python code via CPython Emscripten",
-        "",
-        "Usage: python3 [OPTIONS] [-c CODE | -m MODULE | FILE] [ARGS...]",
-        "",
-        "Description:",
-        "  Execute Python code using CPython compiled to WebAssembly via Emscripten.",
-        "",
-        "  This command runs Python in an isolated environment with access to",
-        "  the virtual filesystem. Standard library modules are available.",
-        "",
-        "Options:",
-        "  -c CODE     Execute CODE as Python script",
-        "  -m MODULE   Run library module as a script",
-        "  -I          Accepted for compatibility (does not enable isolated mode)",
-        "  -E          Accepted for compatibility (does not alter environment handling)",
-        "  -s          Accepted for compatibility (user site not added to sys.path)",
-        "  -P          Accepted for compatibility (script directory not added to sys.path)",
-        "  --version   Show Python version",
-        "  --help      Show this help",
-        "",
-        "Examples:",
-        '  python3 -c "print(1 + 2)"',
-        '  python3 -c "import sys; print(sys.version)"',
-        "  python3 script.py",
-        "  python3 script.py arg1 arg2",
-        `  echo 'print("hello")' | python3`,
-        "",
-        "Notes:",
-        "  CPython runs in WebAssembly, so execution may be slower than native Python.",
-        "  Standard library modules are available (no pip install).",
-        "  Maximum execution time is 30 seconds by default.",
-        "  sys.path is fixed: it excludes the working and script directories,",
-        "  user site-packages, and any user-supplied PYTHONPATH.",
-        "  These compatibility flags do not change sys.flags or environment handling.",
-        "",
-      ].join("\n"),
+    const result = await bash.exec(`python3 ${args}`);
+    expect(result.stdout).toContain("Usage: python3 [OPTIONS]");
+    expect(result.stdout).toContain("-I          Compatibility no-op");
+    expect(result.stdout).toContain("-E          Compatibility no-op");
+    expect(result.stdout).toContain("-s          Compatibility no-op");
+    expect(result.stdout).toContain("-P          Compatibility no-op");
+    expect(result.stdout).toContain(
+      "These flags do not change sys.flags, PYTHONBREAKPOINT handling, or sys.path.",
     );
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);

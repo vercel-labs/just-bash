@@ -28,7 +28,7 @@ import type {
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
-import { hasHelpFlag, showHelp } from "../help.js";
+import { showHelp } from "../help.js";
 import { BridgeHandler } from "../worker-bridge/bridge-handler.js";
 import { createSharedBuffer } from "../worker-bridge/protocol.js";
 import { WorkerRequestController } from "../worker-request-controller.js";
@@ -47,12 +47,12 @@ const python3Help = {
   options: [
     "-c CODE     Execute CODE as Python script",
     "-m MODULE   Run library module as a script",
-    "-I          Accepted for compatibility (does not enable isolated mode)",
-    "-E          Accepted for compatibility (does not alter environment handling)",
-    "-s          Accepted for compatibility (user site not added to sys.path)",
-    "-P          Accepted for compatibility (script directory not added to sys.path)",
+    "-I          Compatibility no-op (does not enable isolated mode)",
+    "-E          Compatibility no-op (does not change environment handling)",
+    "-s          Compatibility no-op (does not change user-site handling)",
+    "-P          Compatibility no-op (does not change path handling)",
     "--version   Show Python version",
-    "--help      Show this help",
+    "-h, --help  Show this help",
   ],
   examples: [
     'python3 -c "print(1 + 2)"',
@@ -65,9 +65,10 @@ const python3Help = {
     "CPython runs in WebAssembly, so execution may be slower than native Python.",
     "Standard library modules are available (no pip install).",
     "Maximum execution time is 30 seconds by default.",
-    "sys.path is fixed: it excludes the working and script directories,",
-    "user site-packages, and any user-supplied PYTHONPATH.",
-    "These compatibility flags do not change sys.flags or environment handling.",
+    "Initial sys.path is not populated from the working or script directory,",
+    "user site-packages, or user-supplied PYTHONPATH.",
+    "These flags do not change sys.flags, PYTHONBREAKPOINT handling, or sys.path.",
+    "Python code can still modify sys.path at runtime.",
   ],
 };
 
@@ -102,6 +103,9 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
       result.scriptArgs = args.slice(i + 1);
       break;
     }
+    if (arg === "--help") {
+      return showHelp(python3Help);
+    }
     if (arg === "--version") {
       result.showVersion = true;
       continue;
@@ -111,6 +115,9 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
     // -c and -m consume the rest of the bundle or the next argument.
     for (let j = 1; j < arg.length; j++) {
       const flag = arg[j];
+      if (flag === "h") {
+        return showHelp(python3Help);
+      }
       if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
         continue;
       }
@@ -627,10 +634,6 @@ export const python3Command: RuntimeCommand = {
     args: string[],
     ctx: RuntimeCommandContext,
   ): Promise<ExecResult> {
-    if (hasHelpFlag(args)) {
-      return showHelp(python3Help);
-    }
-
     const parsed = parseArgs(args);
     if ("exitCode" in parsed) return parsed;
 
