@@ -142,40 +142,40 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
       // sys.path with no script/cwd directory or user site-packages, and
       // PYTHONPATH never reaches sys.path), so they change nothing here.
       if (/^-[A-Za-z]/.test(arg)) {
-                for (let j = 1; j < arg.length; j++) {
-                            const flag = arg[j];
-                            if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
-                                          continue;
-                            }
-                            if (flag === "c" || flag === "m") {
-                                          const rest = arg.slice(j + 1);
-                                          if (rest.length === 0 && i + 1 >= args.length) {
-                                                          return {
-                                                                            stdout: "",
-                                                                            stderr: `python3: option requires an argument -- '${flag}'\n`,
-                                                                            exitCode: 2,
-                                                          };
-                                          }
-                                          const value = rest.length > 0 ? rest : args[i + 1];
-                                          if (flag === "c") {
-                                                          result.code = value;
-                                          } else {
-                                                          result.module = value;
-                                          }
-                                          result.scriptArgs = args.slice(rest.length > 0 ? i + 1 : i + 2);
-                                          return result;
-                            }
-                            if (flag === "V") {
-                                          result.showVersion = true;
-                                          return result;
-                            }
-                            return {
-                                          stdout: "",
-                                          stderr: `python3: unrecognized option '${arg}'\n`,
-                                          exitCode: 2,
-                            };
-                }
-                continue;
+        for (let j = 1; j < arg.length; j++) {
+          const flag = arg[j];
+          if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
+            continue;
+          }
+          if (flag === "c" || flag === "m") {
+            const rest = arg.slice(j + 1);
+            if (rest.length === 0 && i + 1 >= args.length) {
+              return {
+                stdout: "",
+                stderr: `python3: option requires an argument -- '${flag}'\n`,
+                exitCode: 2,
+              };
+            }
+            const value = rest.length > 0 ? rest : args[i + 1];
+            if (flag === "c") {
+              result.code = value;
+            } else {
+              result.module = value;
+            }
+            result.scriptArgs = args.slice(rest.length > 0 ? i + 1 : i + 2);
+            return result;
+          }
+          if (flag === "V") {
+            result.showVersion = true;
+            return result;
+          }
+          return {
+            stdout: "",
+            stderr: `python3: unrecognized option '${arg}'\n`,
+            exitCode: 2,
+          };
+        }
+        continue;
       }
       return {
         stdout: "",
@@ -355,7 +355,7 @@ function processNextExecution(queueState: QueueState): void {
       success: false,
       error: sanitizeHostErrorMessage(message),
     });
-    if (queueState.activeExecution === next) {
+    if (queueState.activeExecution?.executionId === next.executionId) {
       queueState.activeExecution = null;
       processNextExecution(queueState);
     }
@@ -399,8 +399,8 @@ function processNextExecution(queueState: QueueState): void {
         queueState.poisonedError = error;
         if (queueState.activeExecution?.executionId === next.executionId) {
           queueState.activeExecution = null;
+          processNextExecution(queueState);
         }
-        processNextExecution(queueState);
         return;
       }
     }
