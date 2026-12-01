@@ -1306,7 +1306,7 @@ function applyUpdate(
         return applyToContainer(val);
       }
 
-            case "Paren": {
+case "Paren": {
         return updateRecursive(val, path.expr, transform);
       }
 
@@ -1330,6 +1330,7 @@ function applyUpdate(
           `Invalid path expression in assignment: ${detail} is not supported`,
         );
       }
+    }
   }
 
   const transformer = (current: QueryValue): QueryValue => {
