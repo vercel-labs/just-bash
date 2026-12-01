@@ -54,6 +54,16 @@ describe("quoted case modification of argument lists", () => {
       `: > starX; a=(x); set -- {'star*',other}"\${a[@]^}"`,
       "2\n<star*X>\n<otherX>\n",
     ],
+    [
+      'a=(x); set -- ~{/,other}"${a[@]^}" {~,other}/"${a[@]^}"',
+      "4\n</tmp/a b/X>\n<~otherX>\n</tmp/a b/X>\n<other/X>\n",
+      { HOME: "/tmp/a b" },
+    ],
+    [
+      'a=(x); set -- {\\~,other}/"${a[@]^}" pre{~,other}/"${a[@]^}"',
+      "4\n<~/X>\n<other/X>\n<pre~/X>\n<preother/X>\n",
+      { HOME: "/tmp/a b" },
+    ],
     ['a=(x); set -- ~/"${a[@]^}"', "1\n</tmp/a b/X>\n", { HOME: "/tmp/a b" }],
     [
       'IFS=:; a=(ab cd); b=("x:y" z); set -- ${b[@]}"${a[@]^}"',

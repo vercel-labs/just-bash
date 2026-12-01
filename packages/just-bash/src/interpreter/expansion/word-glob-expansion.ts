@@ -64,6 +64,7 @@ import {
   handlePositionalSlicing,
   handleSimplePositionalExpansion,
 } from "./positional-params.js";
+import { applyTildeExpansion } from "./tilde.js";
 import {
   handleUnquotedArrayKeys,
   handleUnquotedArrayPatternRemoval,
@@ -147,7 +148,8 @@ export async function expandWordWithGlobImpl(
   } = analyzeWordParts(wordParts);
 
   if (wordParts.some(hasQuotedCaseModification)) {
-    const alternatives = deps.hasBraceExpansion(wordParts)
+    const hasBraces = deps.hasBraceExpansion(wordParts);
+    const alternatives = hasBraces
       ? await deps.expandBracesInPartsAsync(ctx, wordParts, true)
       : [wordParts];
     const values: string[] = [];
@@ -158,7 +160,11 @@ export async function expandWordWithGlobImpl(
       );
       appendBoundedElements(
         values,
-        await expandQuotedCaseModification(ctx, parts, deps),
+        await expandQuotedCaseModification(
+          ctx,
+          hasBraces ? expandBraceTildePrefix(ctx, parts) : parts,
+          deps,
+        ),
         ctx.limits.maxArrayElements,
         "word expansion",
       );
@@ -635,6 +641,35 @@ function checkCaseExpansionLength(
       "string_length",
     );
   }
+}
+
+/** Expand a tilde prefix assembled by braces while preserving later quoting. */
+function expandBraceTildePrefix(
+  ctx: InterpreterContext,
+  parts: WordPart[],
+): WordPart[] {
+  const first = parts[0];
+  if (first?.type !== "Literal" || !first.value.startsWith("~")) return parts;
+
+  let prefix = "";
+  for (const [index, part] of parts.entries()) {
+    if (part.type !== "Literal") return parts;
+    const slash = part.value.indexOf("/");
+    if (slash === -1) {
+      prefix += part.value;
+      continue;
+    }
+    prefix += part.value.slice(0, slash);
+    const home = applyTildeExpansion(ctx, prefix);
+    if (home === prefix) return parts;
+    return [
+      { type: "SingleQuoted", value: home },
+      { type: "Literal", value: part.value.slice(slash) },
+      ...parts.slice(index + 1),
+    ];
+  }
+  const home = applyTildeExpansion(ctx, prefix);
+  return home === prefix ? parts : [{ type: "SingleQuoted", value: home }];
 }
 
 function hasQuotedCaseModification(part: WordPart): boolean {

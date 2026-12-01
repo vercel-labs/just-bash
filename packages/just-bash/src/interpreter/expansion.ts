@@ -416,7 +416,14 @@ async function expandBracesInPartsAsync(
           );
           for (const exp of expanded) {
             if (preserveParts) {
-              pushBraceValue(braceValues, exp);
+              pushBraceValue(
+                braceValues,
+                exp.map((part) =>
+                  typeof part !== "string" && part.type === "TildeExpansion"
+                    ? `~${part.user ?? ""}`
+                    : part,
+                ),
+              );
               continue;
             }
             // Join all parts, expanding any deferred WordParts
