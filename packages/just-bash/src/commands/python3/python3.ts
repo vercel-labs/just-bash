@@ -47,6 +47,11 @@ const python3Help = {
   options: [
     "-c CODE     Execute CODE as Python script",
     "-m MODULE   Run library module as a script",
+        "-I          Isolated mode: ignore PYTHON* variables, user site, script directory",
+        "-E          Ignore PYTHON* environment variables",
+        "-s          Don't add the user site-packages directory",
+        "-P          Don't prepend the script directory to sys.path",
+  
     "--version   Show Python version",
     "--help      Show this help",
   ],
@@ -61,6 +66,9 @@ const python3Help = {
     "CPython runs in WebAssembly, so execution may be slower than native Python.",
     "Standard library modules are available (no pip install).",
     "Maximum execution time is 30 seconds by default.",
+        "The sandbox is already isolated: sys.path never includes the working",
+        "directory, the script directory, or user site-packages, and PYTHONPATH",
+        "does not affect sys.path, so -I, -E, -s and -P run code normally.",
   ],
 };
 
@@ -128,6 +136,48 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
     }
 
     if (arg.startsWith("-") && arg !== "-") {
+            // Bundled short options: isolation flags (-I, -E, -s, -P), optionally
+            // ending in -c, -m or -V, as real python3 accepts (e.g. -Ic, -IE).
+            // The text after a bundled -c/-m is its argument (e.g. -c'print(1)').
+            // The sandbox already provides what these flags promise (a fixed
+            // sys.path with no script/cwd directory or user site-packages, and
+            // PYTHONPATH never reaches sys.path), so they change nothing here.
+            if (/^-[A-Za-z]/.test(arg)) {
+                      for (let j = 1; j < arg.length; j++) {
+                                  const flag = arg[j];
+                                  if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
+                                                continue;
+                                  }
+                                  if (flag === "c" || flag === "m") {
+                                                const rest = arg.slice(j + 1);
+                                                if (rest.length === 0 && i + 1 >= args.length) {
+                                                                return {
+                                                                                  stdout: "",
+                                                                                  stderr: `python3: option requires an argument -- '${flag}'\n`,
+                                                                                  exitCode: 2,
+                                                                };
+                                                }
+                                                const value = rest.length > 0 ? rest : args[i + 1];
+                                                if (flag === "c") {
+                                                                result.code = value;
+                                                } else {
+                                                                result.module = value;
+                                                }
+                                                result.scriptArgs = args.slice(rest.length > 0 ? i + 1 : i + 2);
+                                                return result;
+                                  }
+                                  if (flag === "V") {
+                                                result.showVersion = true;
+                                                return result;
+                                  }
+                                  return {
+                                                stdout: "",
+                                                stderr: `python3: unrecognized option '${arg}'\n`,
+                                                exitCode: 2,
+                                  };
+                      }
+                      continue;
+            }
       return {
         stdout: "",
         stderr: `python3: unrecognized option '${arg}'\n`,
