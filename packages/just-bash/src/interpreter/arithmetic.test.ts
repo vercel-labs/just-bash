@@ -498,6 +498,24 @@ describe("arithmetic evaluation", () => {
       });
     });
 
+    it("preserves compound operators across line continuations", async () => {
+      const script = [
+        "i=3",
+        "((i>\\",
+        "= 3)) && echo ge",
+        "((i<\\",
+        "= 3)) && echo le",
+        "((i>>\\",
+        "= 1))",
+        'echo "$i"',
+      ].join("\n");
+      expect(await new Bash().exec(script)).toMatchObject({
+        stdout: "ge\nle\n1\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
     it.each([
       "i > =3",
       "i > = 3",

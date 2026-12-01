@@ -1164,7 +1164,8 @@ export class Parser {
         this.advance();
       } else {
         const { value, start } = this.current();
-        const adjacent = this.peek(-1).end === start;
+        const gap = this._input.slice(this.peek(-1).end, start);
+        const adjacent = /^(?:\\\n)*$/.test(gap);
         const lastChar = exprStr[exprStr.length - 1];
         // The lexer can put "=" and its operand in one token, as in ((i>=3)).
         // Preserve compound operators only when their source characters touch.
