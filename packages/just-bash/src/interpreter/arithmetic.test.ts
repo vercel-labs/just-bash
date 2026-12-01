@@ -484,6 +484,29 @@ describe("arithmetic evaluation", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    it.each([
+      "",
+      " ",
+    ])("preserves compound operators with spacing %j", async (space) => {
+      const result = await new Bash().exec(
+        `i=3; ((i${space}>=${space}3)) && echo ge; ((i${space}<=${space}3)) && echo le; ((i${space}>>=${space}1)); echo "$i"`,
+      );
+      expect(result).toMatchObject({
+        stdout: "ge\nle\n1\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.each([
+      "i > =3",
+      "i > = 3",
+    ])("rejects split comparison %s", async (expression) => {
+      const result = await new Bash().exec(`i=3; ((${expression}))`);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("syntax error");
+    });
+
     it("should work with assignments", async () => {
       const env = new Bash();
       const result = await env.exec("(( x = 5 + 3 )); echo $x");

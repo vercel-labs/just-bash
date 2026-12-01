@@ -1163,18 +1163,18 @@ export class Parser {
         exprStr += ")";
         this.advance();
       } else {
-        const value = this.current().value;
-        // Add space between tokens, but not before operators that can form compounds
-        // (like | followed by = to form |=) or after operators that form compounds
-        const lastChar = exprStr.length > 0 ? exprStr[exprStr.length - 1] : "";
+        const { value, start } = this.current();
+        const adjacent = this.peek(-1).end === start;
+        const lastChar = exprStr[exprStr.length - 1];
+        // The lexer can put "=" and its operand in one token, as in ((i>=3)).
+        // Preserve compound operators only when their source characters touch.
+        const joinsOperator =
+          adjacent &&
+          ((value.startsWith("=") && /[|&^+\-*/%<>]$/.test(exprStr)) ||
+            (value === "<" && lastChar === "<") ||
+            (value === ">" && lastChar === ">"));
         const needsSpace =
-          exprStr.length > 0 &&
-          !exprStr.endsWith(" ") &&
-          // Don't add space before = after operators that can form compound assignments
-          !(value === "=" && /[|&^+\-*/%<>]$/.test(exprStr)) &&
-          // Don't add space before second < or > (for << or >>)
-          !(value === "<" && lastChar === "<") &&
-          !(value === ">" && lastChar === ">");
+          exprStr.length > 0 && !exprStr.endsWith(" ") && !joinsOperator;
         if (needsSpace) {
           exprStr += " ";
         }
