@@ -165,4 +165,44 @@ describe("InMemoryFs symlinks whose target is not a plain directory path", () =>
     expect(await fs.readFile("/real/dir/lazy.txt")).toBe("lazy");
     expect(orphans(fs)).toEqual([]);
   });
+
+  it.each([
+    ["/missing/../safe", "ENOENT"],
+    ["/missing/child/../../safe", "ENOENT"],
+    ["/file/../safe", "ENOTDIR"],
+    ["/file/child/../../safe", "ENOTDIR"],
+    ["file/../safe", "ENOTDIR"],
+  ])("rejects target %s before resolving ..", async (target, code) => {
+    const fs = new InMemoryFs({ "/safe/value": "safe", "/file": "file" });
+    await fs.symlink(target, "/alias");
+
+    await expect(fs.readFile("/alias/value")).rejects.toThrow(`${code}:`);
+    await expect(fs.writeFile("/alias/value", "changed")).rejects.toThrow(
+      `${code}:`,
+    );
+    expect(await fs.readFile("/safe/value")).toBe("safe");
+    expect(await fs.exists("/alias/value")).toBe(false);
+  });
+
+  it("validates components reached through nested symlink targets", async () => {
+    const fs = new InMemoryFs({ "/safe/value": "safe" });
+    await fs.symlink("/missing", "/broken");
+    await fs.symlink("/broken/../safe", "/alias");
+
+    await expect(fs.writeFile("/alias/value", "changed")).rejects.toThrow(
+      "ENOENT:",
+    );
+    expect(await fs.readFile("/safe/value")).toBe("safe");
+  });
+
+  it("allows existing directories before .. and creates ordinary parents", async () => {
+    const fs = await setup();
+    await fs.symlink("/real/dir/../dir", "/alias");
+
+    await fs.writeFile("/alias/new/deep/file", "through alias");
+    await fs.writeFile("/new/deep/file", "plain path");
+
+    expect(await fs.readFile("/real/dir/new/deep/file")).toBe("through alias");
+    expect(await fs.readFile("/new/deep/file")).toBe("plain path");
+  });
 });

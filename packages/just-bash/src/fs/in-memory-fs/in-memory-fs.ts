@@ -247,6 +247,18 @@ export class InMemoryFs implements IFileSystem {
     }
   }
 
+  private assertNotDirectory(
+    path: string,
+    syscall: string,
+    original: string,
+  ): void {
+    if (this.data.get(path)?.type === "directory") {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, ${syscall} '${original}'`,
+      );
+    }
+  }
+
   // Sync method for writing files
   writeFileSync(
     path: string,
@@ -255,7 +267,8 @@ export class InMemoryFs implements IFileSystem {
     metadata?: { mode?: number; mtime?: Date },
   ): void {
     validatePath(path, "write");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "write");
+    this.assertNotDirectory(normalized, "write", path);
     this.ensureParentDirs(normalized);
 
     // Store content - convert to Uint8Array for internal storage
@@ -284,7 +297,8 @@ export class InMemoryFs implements IFileSystem {
     metadata?: { mode?: number; mtime?: Date },
   ): void {
     validatePath(path, "write");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "write");
+    this.assertNotDirectory(normalized, "write", path);
     this.ensureParentDirs(normalized);
 
     this.setEntry(normalized, {
@@ -381,7 +395,7 @@ export class InMemoryFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "append");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "append");
     const existing = this.data.get(normalized);
 
     if (existing && existing.type === "directory") {
@@ -446,7 +460,7 @@ export class InMemoryFs implements IFileSystem {
   async stat(path: string): Promise<FsStat> {
     validatePath(path, "stat");
     // Resolve all symlinks in the path (including intermediate components)
-    const resolvedPath = this.resolvePathWithSymlinks(path);
+    const resolvedPath = this.resolvePathWithSymlinks(path, "stat");
     let entry = this.data.get(resolvedPath);
 
     if (!entry) {
@@ -533,8 +547,8 @@ export class InMemoryFs implements IFileSystem {
    * Resolve symlinks in intermediate path components only (not the final component).
    * Used by lstat which should not follow the final symlink.
    */
-  private resolveIntermediateSymlinks(path: string): string {
-    return this.resolveSymlinks(path, false, "lstat");
+  private resolveIntermediateSymlinks(path: string, syscall = "lstat"): string {
+    return this.resolveSymlinks(path, false, syscall);
   }
 
   /**
@@ -542,8 +556,8 @@ export class InMemoryFs implements IFileSystem {
    * For example: /home/user/linkdir/file.txt where linkdir is a symlink to "subdir"
    * would resolve to /home/user/subdir/file.txt
    */
-  private resolvePathWithSymlinks(path: string): string {
-    return this.resolveSymlinks(path, true, "open");
+  private resolvePathWithSymlinks(path: string, syscall = "open"): string {
+    return this.resolveSymlinks(path, true, syscall);
   }
 
   /**
@@ -559,13 +573,37 @@ export class InMemoryFs implements IFileSystem {
     const pending = normalizePath(path).split("/").filter(Boolean).reverse();
     let resolved = "/";
     let hops = 0;
+    let invalidParent: "ENOENT" | "ENOTDIR" | undefined;
 
     while (pending.length > 0) {
       const part = pending.pop() as string;
       if (part === ".") continue;
       if (part === "..") {
+        const current = this.data.get(resolved);
+        const error =
+          invalidParent ??
+          (!current
+            ? "ENOENT"
+            : current.type !== "directory"
+              ? "ENOTDIR"
+              : undefined);
+        if (error) {
+          const message =
+            error === "ENOENT"
+              ? "no such file or directory"
+              : "not a directory";
+          throw new Error(`${error}: ${message}, ${syscall} '${path}'`);
+        }
         resolved = dirname(resolved);
         continue;
+      }
+
+      // Preserve missing-parent auto-creation, but remember the first invalid
+      // ancestor so a later `..` cannot erase an invalid target traversal.
+      if (!invalidParent) {
+        const parent = this.data.get(resolved);
+        if (!parent) invalidParent = "ENOENT";
+        else if (parent.type !== "directory") invalidParent = "ENOTDIR";
       }
 
       const next = joinPath(resolved, part);
@@ -582,7 +620,10 @@ export class InMemoryFs implements IFileSystem {
         );
       }
       if (entry.target.startsWith("/")) resolved = "/";
-      pending.push(...entry.target.split("/").filter(Boolean).reverse());
+      const parts = entry.target.split("/");
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i]) pending.push(parts[i]);
+      }
     }
 
     return resolved;
@@ -613,7 +654,7 @@ export class InMemoryFs implements IFileSystem {
     // lookup — which does resolve — could not find.
     const parent = dirname(normalized);
     const resolvedParent =
-      parent === "/" ? "/" : this.resolvePathWithSymlinks(parent);
+      parent === "/" ? "/" : this.resolvePathWithSymlinks(parent, syscall);
     const target = joinPath(
       resolvedParent,
       normalized.slice(normalized.lastIndexOf("/") + 1),
@@ -658,7 +699,7 @@ export class InMemoryFs implements IFileSystem {
    */
   mkdirSync(path: string, options?: MkdirOptions): void {
     validatePath(path, "mkdir");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "mkdir");
 
     if (this.data.has(normalized)) {
       const entry = this.data.get(normalized);
@@ -733,7 +774,7 @@ export class InMemoryFs implements IFileSystem {
 
   async rm(path: string, options?: RmOptions): Promise<void> {
     validatePath(path, "rm");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "rm");
     const entry = this.data.get(normalized);
 
     if (!entry) {
@@ -760,12 +801,25 @@ export class InMemoryFs implements IFileSystem {
   async cp(src: string, dest: string, options?: CpOptions): Promise<void> {
     validatePath(src, "cp");
     validatePath(dest, "cp");
-    const srcNorm = this.resolveIntermediateSymlinks(src);
-    const destNorm = this.resolveIntermediateSymlinks(dest);
+    const srcNorm = this.resolveIntermediateSymlinks(src, "cp");
+    const destNorm = this.resolveIntermediateSymlinks(dest, "cp");
     const srcEntry = this.data.get(srcNorm);
 
     if (!srcEntry) {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
+    }
+
+    const destEntry = this.data.get(destNorm);
+    if (srcEntry.type !== "directory") {
+      if (
+        srcNorm === destNorm ||
+        (srcEntry.type === "file" &&
+          destEntry?.type === "file" &&
+          this.identityFor(srcEntry) === this.identityFor(destEntry))
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
+      }
+      this.assertNotDirectory(destNorm, "cp", dest);
     }
 
     if (srcEntry.type === "file") {
@@ -789,12 +843,17 @@ export class InMemoryFs implements IFileSystem {
     } else if (srcEntry.type === "symlink") {
       // Copy the symlink itself (not its target)
       this.ensureParentDirs(destNorm);
-      this.data.set(destNorm, { ...srcEntry });
+      this.setEntry(destNorm, { ...srcEntry });
     } else if (srcEntry.type === "directory") {
       if (!options?.recursive) {
         throw new Error(`EISDIR: is a directory, cp '${src}'`);
       }
-      if (isSameOrDescendantPath(srcNorm, destNorm)) {
+      // A final destination symlink is followed by the recursive child copies.
+      const resolvedDest =
+        destEntry?.type === "symlink"
+          ? this.resolvePathWithSymlinks(destNorm, "cp")
+          : destNorm;
+      if (isSameOrDescendantPath(srcNorm, resolvedDest)) {
         throw new Error(`EINVAL: cannot copy '${src}' into itself, '${dest}'`);
       }
       await this.mkdir(destNorm, { recursive: true });
@@ -810,14 +869,13 @@ export class InMemoryFs implements IFileSystem {
   async mv(src: string, dest: string): Promise<void> {
     validatePath(src, "mv");
     validatePath(dest, "mv");
-    const srcNorm = this.resolveIntermediateSymlinks(src);
-    const destNorm = this.resolveIntermediateSymlinks(dest);
-    if (srcNorm === destNorm) return;
-
+    const srcNorm = this.resolveIntermediateSymlinks(src, "mv");
+    const destNorm = this.resolveIntermediateSymlinks(dest, "mv");
     const source = this.data.get(srcNorm);
     if (!source) {
       throw new Error(`ENOENT: no such file or directory, mv '${src}'`);
     }
+    if (srcNorm === destNorm) return;
     if (
       source.type === "directory" &&
       isSameOrDescendantPath(srcNorm, destNorm)
@@ -826,6 +884,10 @@ export class InMemoryFs implements IFileSystem {
     }
 
     if (source.type === "directory") {
+      // A rename acts on the final entry, not the directory a symlink targets.
+      if (this.data.get(destNorm)?.type === "symlink") {
+        throw new Error(`ENOTDIR: not a directory, mv '${dest}'`);
+      }
       await this.mkdir(destNorm, { recursive: true });
       const children = await this.readdir(srcNorm);
       for (const child of children) {
@@ -835,6 +897,7 @@ export class InMemoryFs implements IFileSystem {
       return;
     }
 
+    this.assertNotDirectory(destNorm, "mv", dest);
     this.ensureParentDirs(destNorm);
     // Reuse the same body while the old path still retains it. The accounting
     // helper therefore sees an existing reference and a rename never needs
@@ -855,7 +918,7 @@ export class InMemoryFs implements IFileSystem {
   // Change file/directory permissions
   async chmod(path: string, mode: number): Promise<void> {
     validatePath(path, "chmod");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "chmod");
     const entry = this.data.get(normalized);
 
     if (!entry) {
@@ -868,7 +931,7 @@ export class InMemoryFs implements IFileSystem {
   // Create a symbolic link
   async symlink(target: string, linkPath: string): Promise<void> {
     validatePath(linkPath, "symlink");
-    const normalized = this.resolveIntermediateSymlinks(linkPath);
+    const normalized = this.resolveIntermediateSymlinks(linkPath, "symlink");
 
     if (this.data.has(normalized)) {
       throw new Error(`EEXIST: file already exists, symlink '${linkPath}'`);
@@ -887,8 +950,8 @@ export class InMemoryFs implements IFileSystem {
   async link(existingPath: string, newPath: string): Promise<void> {
     validatePath(existingPath, "link");
     validatePath(newPath, "link");
-    const existingNorm = this.resolveIntermediateSymlinks(existingPath);
-    const newNorm = this.resolveIntermediateSymlinks(newPath);
+    const existingNorm = this.resolveIntermediateSymlinks(existingPath, "link");
+    const newNorm = this.resolveIntermediateSymlinks(newPath, "link");
 
     const entry = this.data.get(existingNorm);
     if (!entry) {
@@ -927,7 +990,7 @@ export class InMemoryFs implements IFileSystem {
   // Read the target of a symbolic link
   async readlink(path: string): Promise<string> {
     validatePath(path, "readlink");
-    const normalized = this.resolveIntermediateSymlinks(path);
+    const normalized = this.resolveIntermediateSymlinks(path, "readlink");
     const entry = this.data.get(normalized);
 
     if (!entry) {
@@ -948,7 +1011,7 @@ export class InMemoryFs implements IFileSystem {
   async realpath(path: string): Promise<string> {
     validatePath(path, "realpath");
     // resolvePathWithSymlinks already resolves all symlinks
-    const resolved = this.resolvePathWithSymlinks(path);
+    const resolved = this.resolvePathWithSymlinks(path, "realpath");
 
     // Verify the path exists
     if (!this.data.has(resolved)) {
@@ -967,7 +1030,7 @@ export class InMemoryFs implements IFileSystem {
   async utimes(path: string, _atime: Date, mtime: Date): Promise<void> {
     validatePath(path, "utimes");
     const normalized = normalizePath(path);
-    const resolved = this.resolvePathWithSymlinks(normalized);
+    const resolved = this.resolvePathWithSymlinks(normalized, "utimes");
     const entry = this.data.get(resolved);
 
     if (!entry) {
