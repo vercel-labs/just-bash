@@ -41,8 +41,27 @@ describe("quoted case modification of argument lists", () => {
     ['a=(ab cd); x=" tail"; set -- "${a[@]^}"$x', "3\n<Ab>\n<Cd>\n<tail>\n"],
     ['a=(ab cd); x=" "; set -- pre$x"${a[@]^}"', "3\n<pre>\n<Ab>\n<Cd>\n"],
     ['a=(ab cd); x="tail"; set -- $x"${a[@]^}"', "2\n<tailAb>\n<Cd>\n"],
-  ])("matches Bash for %s", async (script, stdout) => {
-    const result = await new Bash().exec(
+    [
+      'shopt -s extglob; : > AbX; a=(x); set -- @("$(printf Ab)"|Other)"${a[@]^}"',
+      "1\n<AbX>\n",
+    ],
+    [
+      'a=(ab cd); b=(ef gh); set -- "${a[@]:0:2}${b[@]^}"',
+      "3\n<ab>\n<cdEf>\n<Gh>\n",
+    ],
+    ['a=(ab cd); set -- {x,y}"${a[@]^}"', "4\n<xAb>\n<Cd>\n<yAb>\n<Cd>\n"],
+    [
+      `: > starX; a=(x); set -- {'star*',other}"\${a[@]^}"`,
+      "2\n<star*X>\n<otherX>\n",
+    ],
+    ['a=(x); set -- ~/"${a[@]^}"', "1\n</tmp/a b/X>\n", { HOME: "/tmp/a b" }],
+    [
+      'IFS=:; a=(ab cd); b=("x:y" z); set -- ${b[@]}"${a[@]^}"',
+      "4\n<x>\n<y>\n<zAb>\n<Cd>\n",
+    ],
+    ['a=(); x=; set -- "$x${a[@]^}"', "0\n"],
+  ])("matches Bash for %s", async (...[script, stdout, env]) => {
+    const result = await new Bash({ env }).exec(
       `${script}; echo "$#"; while [ "$#" -gt 0 ]; do printf '<%s>\\n' "$1"; shift; done`,
     );
     expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
