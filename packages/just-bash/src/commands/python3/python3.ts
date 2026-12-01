@@ -50,8 +50,7 @@ const python3Help = {
         "-I          Isolated mode: ignore PYTHON* variables, user site, script directory",
         "-E          Ignore PYTHON* environment variables",
         "-s          Don't add the user site-packages directory",
-        "-P          Don't prepend the script directory to sys.path",
-  
+        "-P          Don't prepend the script directory to sys.path",  
     "--version   Show Python version",
     "--help      Show this help",
   ],
