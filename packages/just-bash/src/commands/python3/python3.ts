@@ -47,10 +47,10 @@ const python3Help = {
   options: [
     "-c CODE     Execute CODE as Python script",
     "-m MODULE   Run library module as a script",
-    "-I          Isolated mode: ignore PYTHON* variables, user site, script directory",
-    "-E          Ignore PYTHON* environment variables",
-    "-s          Don't add the user site-packages directory",
-    "-P          Don't prepend the script directory to sys.path",
+    "-I          Accepted for compatibility (does not enable isolated mode)",
+    "-E          Accepted for compatibility (does not alter environment handling)",
+    "-s          Accepted for compatibility (user site not added to sys.path)",
+    "-P          Accepted for compatibility (script directory not added to sys.path)",
     "--version   Show Python version",
     "--help      Show this help",
   ],
@@ -65,9 +65,9 @@ const python3Help = {
     "CPython runs in WebAssembly, so execution may be slower than native Python.",
     "Standard library modules are available (no pip install).",
     "Maximum execution time is 30 seconds by default.",
-    "The sandbox is already isolated: sys.path never includes the working",
-    "directory, the script directory, or user site-packages, and PYTHONPATH",
-    "does not affect sys.path, so -I, -E, -s and -P run code normally.",
+    "sys.path is fixed: it excludes the working and script directories,",
+    "user site-packages, and any user-supplied PYTHONPATH.",
+    "These compatibility flags do not change sys.flags or environment handling.",
   ],
 };
 
@@ -88,117 +88,59 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
     scriptArgs: [],
   };
 
-  if (args.length === 0) {
-    return result;
-  }
-
-  const firstArgIndex = args.findIndex((arg) => {
-    return !arg.startsWith("-") || arg === "-" || arg === "--";
-  });
-
-  for (
-    let i = 0;
-    i < (firstArgIndex === -1 ? args.length : firstArgIndex);
-    i++
-  ) {
+  for (let i = 0; i < args.length; i++) {
     const arg = args[i];
 
-    if (arg === "-c") {
-      if (i + 1 >= args.length) {
-        return {
-          stdout: "",
-          stderr: "python3: option requires an argument -- 'c'\n",
-          exitCode: 2,
-        };
-      }
-      result.code = args[i + 1];
+    if (arg === "--") {
+      result.scriptFile = args[i + 1] ?? null;
       result.scriptArgs = args.slice(i + 2);
-      return result;
+      break;
     }
-
-    if (arg === "-m") {
-      if (i + 1 >= args.length) {
-        return {
-          stdout: "",
-          stderr: "python3: option requires an argument -- 'm'\n",
-          exitCode: 2,
-        };
-      }
-      result.module = args[i + 1];
-      result.scriptArgs = args.slice(i + 2);
-      return result;
+    if (arg === "-" || !arg.startsWith("-")) {
+      // Preserve `-` as the sentinel for a program read from stdin.
+      result.scriptFile = arg;
+      result.scriptArgs = args.slice(i + 1);
+      break;
     }
-
-    if (arg === "--version" || arg === "-V") {
+    if (arg === "--version") {
       result.showVersion = true;
-      return result;
+      continue;
     }
 
-    if (arg.startsWith("-") && arg !== "-") {
-      // Bundled short options: isolation flags (-I, -E, -s, -P), optionally
-      // ending in -c, -m or -V, as real python3 accepts (e.g. -Ic, -IE).
-      // The text after a bundled -c/-m is its argument (e.g. -c'print(1)').
-      // The sandbox already provides what these flags promise (a fixed
-      // sys.path with no script/cwd directory or user site-packages, and
-      // PYTHONPATH never reaches sys.path), so they change nothing here.
-      if (/^-[A-Za-z]/.test(arg)) {
-        for (let j = 1; j < arg.length; j++) {
-          const flag = arg[j];
-          if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
-            continue;
-          }
-          if (flag === "c" || flag === "m") {
-            const rest = arg.slice(j + 1);
-            if (rest.length === 0 && i + 1 >= args.length) {
-              return {
-                stdout: "",
-                stderr: `python3: option requires an argument -- '${flag}'\n`,
-                exitCode: 2,
-              };
-            }
-            const value = rest.length > 0 ? rest : args[i + 1];
-            if (flag === "c") {
-              result.code = value;
-            } else {
-              result.module = value;
-            }
-            result.scriptArgs = args.slice(rest.length > 0 ? i + 1 : i + 2);
-            return result;
-          }
-          if (flag === "V") {
-            result.showVersion = true;
-            return result;
-          }
+    // Short options may be bundled. Isolation flags are compatibility no-ops;
+    // -c and -m consume the rest of the bundle or the next argument.
+    for (let j = 1; j < arg.length; j++) {
+      const flag = arg[j];
+      if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
+        continue;
+      }
+      if (flag === "V") {
+        result.showVersion = true;
+        continue;
+      }
+      if (flag === "c" || flag === "m") {
+        const rest = arg.slice(j + 1);
+        if (rest.length === 0 && i + 1 >= args.length) {
           return {
             stdout: "",
-            stderr: `python3: unrecognized option '${arg}'\n`,
+            stderr: `python3: option requires an argument -- '${flag}'\n`,
             exitCode: 2,
           };
         }
-        continue;
+        const value = rest.length > 0 ? rest : args[i + 1];
+        if (flag === "c") {
+          result.code = value;
+        } else {
+          result.module = value;
+        }
+        result.scriptArgs = args.slice(rest.length > 0 ? i + 1 : i + 2);
+        return result;
       }
       return {
         stdout: "",
         stderr: `python3: unrecognized option '${arg}'\n`,
         exitCode: 2,
       };
-    }
-  }
-
-  if (firstArgIndex !== -1) {
-    const arg = args[firstArgIndex];
-    if (arg === "--") {
-      if (firstArgIndex + 1 < args.length) {
-        result.scriptFile = args[firstArgIndex + 1];
-        result.scriptArgs = args.slice(firstArgIndex + 2);
-      }
-    } else {
-      // `-` is the conventional CPython sentinel for "read program from
-      // standard input" (see `man python3`). It must NOT be treated as a
-      // file path. Carry it through as a sentinel so execute() can route
-      // to the stdin branch while still preserving any trailing scriptArgs.
-      result.scriptFile = arg;
-      result.scriptArgs = args.slice(firstArgIndex + 1);
     }
   }
 
