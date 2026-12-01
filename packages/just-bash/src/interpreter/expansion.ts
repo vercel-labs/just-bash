@@ -325,6 +325,7 @@ type BraceExpandedPart = string | WordPart;
 async function expandBracesInPartsAsync(
   ctx: InterpreterContext,
   parts: WordPart[],
+  preserveParts = false,
   operationCounter: { count: number } = { count: 0 },
 ): Promise<BraceExpandedPart[][]> {
   const chargeBraceOperation = (): void => {
@@ -336,7 +337,10 @@ async function expandBracesInPartsAsync(
       "brace expansion",
     );
   };
-  const pushBraceValue = (values: string[], value: string): void => {
+  const pushBraceValue = (
+    values: BraceExpandedPart[][],
+    value: BraceExpandedPart[],
+  ): void => {
     if (values.length >= ctx.limits.maxBraceExpansionResults) {
       throw new ExecutionLimitError(
         `brace expansion result limit exceeded (${ctx.limits.maxBraceExpansionResults})`,
@@ -351,7 +355,7 @@ async function expandBracesInPartsAsync(
 
   for (const part of parts) {
     if (part.type === "BraceExpansion") {
-      const braceValues: string[] = [];
+      const braceValues: BraceExpandedPart[][] = [];
       let hasInvalidRange = false;
       let invalidRangeLiteral = "";
       for (const item of part.items) {
@@ -369,7 +373,7 @@ async function expandBracesInPartsAsync(
           );
           if (range.expanded) {
             for (const val of range.expanded) {
-              pushBraceValue(braceValues, val);
+              pushBraceValue(braceValues, [val]);
             }
           } else {
             hasInvalidRange = true;
@@ -381,9 +385,14 @@ async function expandBracesInPartsAsync(
           const expanded = await expandBracesInPartsAsync(
             ctx,
             item.word.parts,
+            preserveParts,
             operationCounter,
           );
           for (const exp of expanded) {
+            if (preserveParts) {
+              pushBraceValue(braceValues, exp);
+              continue;
+            }
             // Join all parts, expanding any deferred WordParts
             const joinedParts: string[] = [];
             for (const p of exp) {
@@ -393,7 +402,7 @@ async function expandBracesInPartsAsync(
                 joinedParts.push(await expandPart(ctx, p));
               }
             }
-            pushBraceValue(braceValues, joinedParts.join(""));
+            pushBraceValue(braceValues, [joinedParts.join("")]);
           }
         }
       }
@@ -427,7 +436,7 @@ async function expandBracesInPartsAsync(
             );
           }
           chargeBraceOperation();
-          newResults.push([...result, val]);
+          newResults.push([...result, ...val]);
         }
       }
       results = newResults;
@@ -484,6 +493,7 @@ function createWordGlobDeps(): WordGlobExpansionDeps {
     expandWordAsync,
     expandWordForGlobbing,
     expandWordWithBracesAsync,
+    expandBracesInPartsAsync,
     expandWordPartsAsync,
     expandPart,
     expandParameterAsync,
