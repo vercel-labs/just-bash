@@ -171,6 +171,7 @@ export class Parser {
     if (this.ownsParseBudget) this.parseBudget.reset();
     const exitDepth = this.ownsParseBudget ? undefined : this.enterDepth();
     try {
+      this._input = "";
       this.tokens = tokens;
       this.pos = 0;
       this.pendingHeredocs = [];
@@ -1163,14 +1164,19 @@ export class Parser {
         exprStr += ")";
         this.advance();
       } else {
-        const { value, start } = this.current();
-        const gap = this._input.slice(this.peek(-1).end, start);
-        const adjacent = /^(?:\\\n)*$/.test(gap);
+        const { value, start, singleQuoted } = this.current();
+        const previousEnd = this.peek(-1).end;
+        const adjacent =
+          previousEnd === start ||
+          (previousEnd < start &&
+            start <= this._input.length &&
+            /^(?:\\\n)+$/.test(this._input.slice(previousEnd, start)));
         const lastChar = exprStr[exprStr.length - 1];
         // The lexer can put "=" and its operand in one token, as in ((i>=3)).
-        // Preserve compound operators only when their source characters touch.
+        // Single quotes remain literal in Bash arithmetic.
         const joinsOperator =
           adjacent &&
+          !singleQuoted &&
           ((value.startsWith("=") && /[|&^+\-*/%<>]$/.test(exprStr)) ||
             (value === "<" && lastChar === "<") ||
             (value === ">" && lastChar === ">"));

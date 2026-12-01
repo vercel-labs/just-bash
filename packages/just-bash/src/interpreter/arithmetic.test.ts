@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { Lexer } from "../parser/lexer.js";
+import { Parser } from "../parser/parser.js";
 
 describe("arithmetic evaluation", () => {
   describe("binary operators", () => {
@@ -519,10 +521,31 @@ describe("arithmetic evaluation", () => {
     it.each([
       "i > =3",
       "i > = 3",
+      "4>'=3'",
     ])("rejects split comparison %s", async (expression) => {
       const result = await new Bash().exec(`i=3; ((${expression}))`);
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("syntax error");
+    });
+
+    it("uses token offsets for pre-tokenized arithmetic commands", () => {
+      const parser = new Parser();
+      const command = (source: string) =>
+        parser.parseTokens(new Lexer(source).tokenize()).statements[0]
+          .pipelines[0].commands[0];
+      const syntaxError = {
+        type: "ArithmeticCommand",
+        expression: { expression: { type: "ArithSyntaxError" } },
+      };
+      expect(command("((i>=3))")).toMatchObject({
+        type: "ArithmeticCommand",
+        expression: { expression: { type: "ArithBinary", operator: ">=" } },
+      });
+      expect(command("((i>  =3))")).toMatchObject(syntaxError);
+
+      // The source for an earlier parse must not affect the next token stream.
+      parser.parse("((i>\\\n=3))");
+      expect(command("((i>  =3))")).toMatchObject(syntaxError);
     });
 
     it("should work with assignments", async () => {
