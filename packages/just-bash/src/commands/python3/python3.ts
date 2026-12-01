@@ -92,15 +92,11 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
 
-    if (arg === "--") {
-      result.scriptFile = args[i + 1] ?? null;
-      result.scriptArgs = args.slice(i + 2);
-      break;
-    }
-    if (arg === "-" || !arg.startsWith("-")) {
+    if (arg === "--" || arg === "-" || !arg.startsWith("-")) {
       // Preserve `-` as the sentinel for a program read from stdin.
-      result.scriptFile = arg;
-      result.scriptArgs = args.slice(i + 1);
+      const scriptIndex = arg === "--" ? i + 1 : i;
+      result.scriptFile = args[scriptIndex] ?? null;
+      result.scriptArgs = args.slice(scriptIndex + 1);
       break;
     }
     if (arg === "--help") {
@@ -118,7 +114,7 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
       if (flag === "h") {
         return showHelp(python3Help);
       }
-      if (flag === "I" || flag === "E" || flag === "s" || flag === "P") {
+      if ("IEsP".includes(flag)) {
         continue;
       }
       if (flag === "V") {
@@ -127,20 +123,15 @@ function parseArgs(args: string[]): ParsedArgs | ExecResult {
       }
       if (flag === "c" || flag === "m") {
         const rest = arg.slice(j + 1);
-        if (rest.length === 0 && i + 1 >= args.length) {
+        if (!rest && i + 1 >= args.length) {
           return {
             stdout: "",
             stderr: `python3: option requires an argument -- '${flag}'\n`,
             exitCode: 2,
           };
         }
-        const value = rest.length > 0 ? rest : args[i + 1];
-        if (flag === "c") {
-          result.code = value;
-        } else {
-          result.module = value;
-        }
-        result.scriptArgs = args.slice(rest.length > 0 ? i + 1 : i + 2);
+        result[flag === "c" ? "code" : "module"] = rest || args[i + 1];
+        result.scriptArgs = args.slice(i + (rest ? 1 : 2));
         return result;
       }
       return {
