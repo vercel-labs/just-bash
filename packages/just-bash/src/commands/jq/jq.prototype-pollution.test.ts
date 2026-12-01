@@ -306,16 +306,15 @@ describe("jq prototype pollution defense", () => {
   });
 
   describe("iterator update with dangerous keys", () => {
-    it("should handle .[] = update when object has dangerous keys", async () => {
+    it("preserves and updates dangerous keys without polluting prototypes", async () => {
       const env = new Bash();
-      // When iterating over values and updating, dangerous keys should be skipped
       const result = await env.exec(
-        `echo '{"a":1,"__proto__":2}' | jq '.[] |= . + 10'`,
+        `echo '{"a":1,"__proto__":2}' | jq -c '.[] |= . + 10'`,
       );
+      expect(result.stdout).toBe('{"a":11,"__proto__":12}\n');
+      expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
-      const parsed = JSON.parse(result.stdout.trim());
-      // Only 'a' should be updated
-      expect(parsed.a).toBe(11);
+      expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
     });
   });
 

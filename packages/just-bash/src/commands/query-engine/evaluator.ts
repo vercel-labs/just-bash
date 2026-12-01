@@ -169,6 +169,18 @@ export function chargeQueryWork(ctx: EvalContext, count = 1): void {
   ctx.budget.operations += count;
 }
 
+function enterQueryEvaluation(ctx: EvalContext): void {
+  chargeQueryWork(ctx);
+  ctx.budget.callDepth++;
+  if (ctx.budget.callDepth > ctx.limits.maxDepth) {
+    ctx.budget.callDepth--;
+    throw queryLimitError(
+      `query depth limit exceeded (${ctx.limits.maxDepth})`,
+      "recursion",
+    );
+  }
+}
+
 export function assertQueryResultCapacity(
   ctx: EvalContext,
   current: number,
@@ -529,16 +541,7 @@ export function evaluate(
     ctx = { ...ctx, root: value, currentPath: [] };
   }
 
-  chargeQueryWork(ctx);
-  ctx.budget.callDepth++;
-  if (ctx.budget.callDepth > ctx.limits.maxDepth) {
-    ctx.budget.callDepth--;
-    throw queryLimitError(
-      `query depth limit exceeded (${ctx.limits.maxDepth})`,
-      "recursion",
-    );
-  }
-
+  enterQueryEvaluation(ctx);
   try {
     const results = evaluateNode(value, ast, ctx);
     // Enforce the public evaluator contract as well as individual builders.
@@ -972,7 +975,7 @@ function evaluateNode(
     }
 
     case "UpdateOp": {
-      return [applyUpdate(value, ast.path, ast.op, ast.value, ctx)];
+      return applyUpdate(value, ast.path, ast.op, ast.value, ctx);
     }
 
     case "Reduce": {
@@ -1081,7 +1084,7 @@ function applyUpdate(
   op: string,
   valueExpr: AstNode,
   ctx: EvalContext,
-): QueryValue {
+): QueryValue[] {
   function computeNewValue(
     current: QueryValue,
     newVal: QueryValue,
@@ -1134,214 +1137,300 @@ function applyUpdate(
     }
   }
 
-  function updateRecursive(
-    val: QueryValue,
-    path: AstNode,
-    transform: (current: QueryValue) => QueryValue,
+  type UpdateTransform = (
+    current: QueryValue,
+    selected: QueryValue,
+  ) => QueryValue;
+
+  function applyTransform(
+    transform: UpdateTransform,
+    current: QueryValue,
+    selected: QueryValue,
   ): QueryValue {
-    switch (path.type) {
-      case "Identity":
-        return transform(val);
-
-      case "Field": {
-        // Defense against prototype pollution: skip dangerous keys
-        if (!isSafeKey(path.name)) {
-          return val;
-        }
-        if (path.base) {
-          return updateRecursive(val, path.base, (baseVal) => {
-            if (
-              baseVal &&
-              typeof baseVal === "object" &&
-              !Array.isArray(baseVal)
-            ) {
-              const obj = nullPrototypeCopy(baseVal);
-              const current = Object.hasOwn(obj, path.name)
-                ? obj[path.name]
-                : undefined;
-              safeSet(obj, path.name, transform(current));
-              return obj;
-            }
-            return baseVal;
-          });
-        }
-        if (val && typeof val === "object" && !Array.isArray(val)) {
-          const obj = nullPrototypeCopy(val);
-          const current = Object.hasOwn(obj, path.name)
-            ? obj[path.name]
-            : undefined;
-          safeSet(obj, path.name, transform(current));
-          return obj;
-        }
-        return val;
-      }
-
-      case "Index": {
-        const indices = evaluate(root, path.index, ctx);
-        let idx = indices[0];
-
-        // Non-finite indices cannot allocate, so they are ordinary catchable jq
-        // errors. Prospective allocation limits below remain fatal.
-        if (typeof idx === "number" && Number.isNaN(idx)) {
-          throw new Error("Cannot set array element at NaN index");
-        }
-        if (typeof idx === "number" && !Number.isFinite(idx)) {
-          throw new Error("array index must be finite");
-        }
-
-        // Truncate float index to integer for assignment
-        if (typeof idx === "number" && !Number.isInteger(idx)) {
-          idx = Math.trunc(idx);
-        }
-
-        if (path.base) {
-          return updateRecursive(val, path.base, (baseVal) => {
-            if (typeof idx === "number" && Array.isArray(baseVal)) {
-              const arr = [...baseVal];
-              const i = idx < 0 ? arr.length + idx : idx;
-              if (i >= 0) {
-                assertQueryResultCapacity(ctx, 0, i + 1);
-                if (arr.length <= i) arr.length = i + 1;
-                for (let fill = baseVal.length; fill < i; fill++)
-                  arr[fill] = null;
-                arr[i] = transform(arr[i]);
-              }
-              return arr;
-            }
-            if (
-              typeof idx === "string" &&
-              baseVal &&
-              typeof baseVal === "object" &&
-              !Array.isArray(baseVal)
-            ) {
-              // Defense against prototype pollution: skip dangerous keys
-              if (!isSafeKey(idx)) {
-                return baseVal;
-              }
-              const obj = nullPrototypeCopy(baseVal);
-              const current = Object.hasOwn(obj, idx) ? obj[idx] : undefined;
-              safeSet(obj, idx, transform(current));
-              return obj;
-            }
-            return baseVal;
-          });
-        }
-
-        if (typeof idx === "number") {
-          // jq: Array index too large
-          const MAX_ARRAY_INDEX = 536870911;
-          if (!Number.isSafeInteger(idx) || idx > MAX_ARRAY_INDEX) {
-            throw new Error("Array index too large");
-          }
-          // jq: Out of bounds negative array index when base is null/non-array
-          if (idx < 0 && (!val || !Array.isArray(val))) {
-            throw new Error("Out of bounds negative array index");
-          }
-          if (Array.isArray(val)) {
-            const arr = [...val];
-            const i = idx < 0 ? arr.length + idx : idx;
-            if (i >= 0) {
-              assertQueryResultCapacity(ctx, 0, i + 1);
-              if (arr.length <= i) arr.length = i + 1;
-              for (let fill = val.length; fill < i; fill++) arr[fill] = null;
-              arr[i] = transform(arr[i]);
-            }
-            return arr;
-          }
-          // Create array if val is null
-          if (val === null || val === undefined) {
-            assertQueryResultCapacity(ctx, 0, idx + 1);
-            const arr: QueryValue[] = new Array(idx + 1).fill(null);
-            arr[idx] = transform(null);
-            return arr;
-          }
-          return val;
-        }
-        if (
-          typeof idx === "string" &&
-          val &&
-          typeof val === "object" &&
-          !Array.isArray(val)
-        ) {
-          // Defense against prototype pollution: skip dangerous keys
-          if (!isSafeKey(idx)) {
-            return val;
-          }
-          const obj = nullPrototypeCopy(val);
-          const current = Object.hasOwn(obj, idx) ? obj[idx] : undefined;
-          safeSet(obj, idx, transform(current));
-          return obj;
-        }
-        return val;
-      }
-
-      case "Iterate": {
-        const applyToContainer = (container: QueryValue): QueryValue => {
-          if (Array.isArray(container)) {
-            assertQueryResultCapacity(ctx, 0, container.length);
-            const result: QueryValue[] = [];
-            for (const item of container) {
-              chargeQueryWork(ctx);
-              result.push(transform(item));
-            }
-            return result;
-          }
-          if (container && typeof container === "object") {
-            // Use null-prototype to prevent prototype pollution
-            const obj: Record<string, unknown> = Object.create(null);
-            for (const [k, v] of Object.entries(container)) {
-              // Defense against prototype pollution: skip dangerous keys
-              if (isSafeKey(k)) {
-                safeSet(obj, k, transform(v));
-              }
-            }
-            return obj;
-          }
-          return container;
-        };
-
-        if (path.base) {
-          return updateRecursive(val, path.base, applyToContainer);
-        }
-        return applyToContainer(val);
-      }
-
-      case "Paren": {
-        return updateRecursive(val, path.expr, transform);
-      }
-
-      case "Pipe": {
-        // Update through a pipe: apply the right-hand update inside the
-        // value the left-hand path selects, instead of at the root.
-        return updateRecursive(val, path.left, (leftVal) =>
-          updateRecursive(leftVal, path.right, transform),
-        );
-      }
-
-      default: {
-        // Filters such as select()/map()/first()/getpath() cannot be
-        // resolved to static paths yet. Fail loudly instead of silently
-        // writing the value at the wrong location (see #783).
-        const detail =
-          path.type === "Call"
-            ? `function ${path.name}`
-            : `a ${path.type} expression`;
-        throw new Error(
-          `Invalid path expression in assignment: ${detail} is not supported`,
-        );
-      }
+    // Continuations can nest as deeply as the path itself, so account for
+    // their stack frames as well as calls to updateRecursive.
+    enterQueryEvaluation(ctx);
+    try {
+      return transform(current, selected);
+    } finally {
+      ctx.budget.callDepth--;
     }
   }
 
-  const transformer = (current: QueryValue): QueryValue => {
-    if (op === "|=") {
-      return computeNewValue(current, current);
-    }
-    const newVals = evaluate(root, valueExpr, ctx);
-    return computeNewValue(current, newVals[0] ?? null);
-  };
+  // Keep the original selection separate from the progressively updated value:
+  // dynamic indices must not change when an earlier selected path is written.
+  function updateRecursive(
+    val: QueryValue,
+    selected: QueryValue,
+    path: AstNode,
+    transform: UpdateTransform,
+  ): QueryValue {
+    enterQueryEvaluation(ctx);
+    try {
+      switch (path.type) {
+        case "Identity":
+          return applyTransform(transform, val, selected);
 
-  return updateRecursive(root, pathExpr, transformer);
+        case "Field": {
+          // Defense against prototype pollution: skip dangerous keys
+          if (!isSafeKey(path.name)) {
+            return val;
+          }
+          const applyToObject = (
+            baseVal: QueryValue,
+            selectedBase: QueryValue,
+          ): QueryValue => {
+            const object = asQueryRecord(baseVal);
+            if (!object && baseVal !== null && baseVal !== undefined) {
+              const type = Array.isArray(baseVal) ? "array" : typeof baseVal;
+              throw new Error(
+                `Cannot index ${type} with string "${path.name}"`,
+              );
+            }
+            if (object) chargeQueryWork(ctx, Object.keys(object).length);
+            const obj: Record<string, QueryValue> = object
+              ? nullPrototypeCopy(object)
+              : Object.create(null);
+            const current = Object.hasOwn(obj, path.name)
+              ? obj[path.name]
+              : null;
+            const selectedObject = asQueryRecord(selectedBase);
+            const selectedField =
+              selectedObject && Object.hasOwn(selectedObject, path.name)
+                ? selectedObject[path.name]
+                : null;
+            safeSet(
+              obj,
+              path.name,
+              applyTransform(transform, current, selectedField),
+            );
+            return obj;
+          };
+          return path.base
+            ? updateRecursive(val, selected, path.base, applyToObject)
+            : applyToObject(val, selected);
+        }
+
+        case "Index": {
+          // Select indices from the original input to this expression. A pipe
+          // supplies its selected left value, whereas .base[.key] uses the
+          // input to the whole expression rather than .base.
+          const indices = evaluate(selected, path.index, ctx);
+          let updated = val;
+          for (const idx of indices) {
+            chargeQueryWork(ctx);
+            const applyToContainer = (
+              baseVal: QueryValue,
+              selectedBase: QueryValue,
+            ): QueryValue => {
+              if (typeof idx === "number") {
+                // Non-finite indices are catchable jq errors. Allocation limits
+                // below remain fatal execution-limit errors.
+                if (Number.isNaN(idx)) {
+                  throw new Error("Cannot set array element at NaN index");
+                }
+                if (!Number.isFinite(idx)) {
+                  throw new Error("array index must be finite");
+                }
+                const index = Math.trunc(idx);
+                const MAX_ARRAY_INDEX = 536870911;
+                if (!Number.isSafeInteger(index) || index > MAX_ARRAY_INDEX) {
+                  throw new Error("Array index too large");
+                }
+                if (
+                  !Array.isArray(baseVal) &&
+                  baseVal !== null &&
+                  baseVal !== undefined
+                ) {
+                  throw new Error(`Cannot index ${typeof baseVal} with number`);
+                }
+                const base = Array.isArray(baseVal) ? baseVal : [];
+                const i = index < 0 ? base.length + index : index;
+                if (i < 0)
+                  throw new Error("Out of bounds negative array index");
+                assertQueryResultCapacity(ctx, 0, Math.max(base.length, i + 1));
+                chargeQueryWork(ctx, base.length);
+                const arr: QueryValue[] = [...base];
+                if (i >= arr.length) {
+                  const oldLength = arr.length;
+                  chargeQueryWork(ctx, i + 1 - oldLength);
+                  arr.length = i + 1;
+                  arr.fill(null, oldLength, i);
+                }
+                const selectedArray = Array.isArray(selectedBase)
+                  ? selectedBase
+                  : [];
+                const selectedIndex =
+                  index < 0 ? selectedArray.length + index : index;
+                const selectedItem =
+                  selectedIndex >= 0 && selectedIndex < selectedArray.length
+                    ? (selectedArray[selectedIndex] ?? null)
+                    : null;
+                arr[i] = applyTransform(
+                  transform,
+                  arr[i] ?? null,
+                  selectedItem,
+                );
+                return arr;
+              }
+              if (typeof idx === "string") {
+                // Preserve the existing policy for explicit dangerous-key writes.
+                if (!isSafeKey(idx)) return baseVal;
+                const object = asQueryRecord(baseVal);
+                if (!object && baseVal !== null && baseVal !== undefined) {
+                  const type = Array.isArray(baseVal)
+                    ? "array"
+                    : typeof baseVal;
+                  throw new Error(`Cannot index ${type} with string "${idx}"`);
+                }
+                if (object) chargeQueryWork(ctx, Object.keys(object).length);
+                const obj: Record<string, QueryValue> = object
+                  ? nullPrototypeCopy(object)
+                  : Object.create(null);
+                const current = Object.hasOwn(obj, idx) ? obj[idx] : null;
+                const selectedObject = asQueryRecord(selectedBase);
+                const selectedItem =
+                  selectedObject && Object.hasOwn(selectedObject, idx)
+                    ? selectedObject[idx]
+                    : null;
+                safeSet(
+                  obj,
+                  idx,
+                  applyTransform(transform, current, selectedItem),
+                );
+                return obj;
+              }
+              const type =
+                baseVal == null
+                  ? "null"
+                  : Array.isArray(baseVal)
+                    ? "array"
+                    : typeof baseVal;
+              const indexType =
+                idx === null
+                  ? "null"
+                  : Array.isArray(idx)
+                    ? "array"
+                    : typeof idx;
+              throw new Error(`Cannot index ${type} with ${indexType}`);
+            };
+            // jq visits each index before advancing through its base paths.
+            updated = path.base
+              ? updateRecursive(updated, selected, path.base, applyToContainer)
+              : applyToContainer(updated, selected);
+          }
+          return updated;
+        }
+
+        case "Iterate": {
+          const applyToContainer = (
+            container: QueryValue,
+            selectedContainer: QueryValue,
+          ): QueryValue => {
+            if (Array.isArray(container)) {
+              const selectedArray = Array.isArray(selectedContainer)
+                ? selectedContainer
+                : [];
+              assertQueryResultCapacity(
+                ctx,
+                0,
+                Math.max(container.length, selectedArray.length),
+              );
+              chargeQueryWork(ctx, container.length);
+              const result: QueryValue[] = [...container];
+              for (let i = 0; i < selectedArray.length; i++) {
+                chargeQueryWork(ctx);
+                result[i] = applyTransform(
+                  transform,
+                  result[i] ?? null,
+                  selectedArray[i] ?? null,
+                );
+              }
+              return result;
+            }
+            const object = asQueryRecord(container);
+            const selectedObject = asQueryRecord(selectedContainer);
+            if (object) {
+              // A null prototype lets us preserve every existing key, including
+              // __proto__ and constructor, without invoking prototype setters.
+              chargeQueryWork(ctx, Object.keys(object).length);
+              const obj = nullPrototypeCopy(object);
+              if (selectedObject) {
+                for (const k in selectedObject) {
+                  const own = Object.hasOwn(selectedObject, k);
+                  chargeQueryWork(ctx);
+                  if (own) {
+                    const current = Object.hasOwn(obj, k) ? obj[k] : null;
+                    obj[k] = applyTransform(
+                      transform,
+                      current,
+                      selectedObject[k],
+                    );
+                  }
+                }
+              }
+              return obj;
+            }
+            return container;
+          };
+
+          if (path.base) {
+            return updateRecursive(val, selected, path.base, applyToContainer);
+          }
+          return applyToContainer(val, selected);
+        }
+
+        case "Paren": {
+          return updateRecursive(val, selected, path.expr, transform);
+        }
+
+        case "Pipe": {
+          // Apply the right-hand path to the left selection, retaining the
+          // original left value for dynamic index expressions.
+          return updateRecursive(
+            val,
+            selected,
+            path.left,
+            (leftVal, leftSelected) =>
+              updateRecursive(leftVal, leftSelected, path.right, transform),
+          );
+        }
+
+        default: {
+          // Filters such as select()/map()/first()/getpath() cannot be
+          // resolved to static paths yet. Fail loudly instead of silently
+          // writing the value at the wrong location (see #783).
+          const detail =
+            path.type === "Call"
+              ? `function ${path.name}`
+              : `a ${path.type} expression`;
+          throw new Error(
+            `Invalid path expression in assignment: ${detail} is not supported`,
+          );
+        }
+      }
+    } finally {
+      ctx.budget.callDepth--;
+    }
+  }
+
+  if (op === "|=") {
+    return [
+      updateRecursive(root, root, pathExpr, (current) =>
+        computeNewValue(current, current),
+      ),
+    ];
+  }
+
+  // Plain and compound assignments evaluate the RHS against the original
+  // input, even when the path selects nothing. Each RHS value produces an
+  // independently updated document.
+  const newValues = evaluate(root, valueExpr, ctx);
+  return boundedFlatMap(ctx, newValues, (newVal) => [
+    updateRecursive(root, root, pathExpr, (current) =>
+      computeNewValue(current, newVal),
+    ),
+  ]);
 }
 
 function applyDel(
