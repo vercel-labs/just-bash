@@ -1306,7 +1306,7 @@ function applyUpdate(
         return applyToContainer(val);
       }
 
-case "Paren": {
+      case "Paren": {
         return updateRecursive(val, path.expr, transform);
       }
 
