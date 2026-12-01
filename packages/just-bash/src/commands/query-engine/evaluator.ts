@@ -1306,14 +1306,30 @@ function applyUpdate(
         return applyToContainer(val);
       }
 
-      case "Pipe": {
-        const leftResult = updateRecursive(val, path.left, (x) => x);
-        return updateRecursive(leftResult, path.right, transform);
+            case "Paren": {
+        return updateRecursive(val, path.expr, transform);
       }
 
-      default:
-        return transform(val);
-    }
+      case "Pipe": {
+        // Update through a pipe: apply the right-hand update inside the
+        // value the left-hand path selects, instead of at the root.
+        return updateRecursive(val, path.left, (leftVal) =>
+          updateRecursive(leftVal, path.right, transform),
+        );
+      }
+
+      default: {
+        // Filters such as select()/map()/first()/getpath() cannot be
+        // resolved to static paths yet. Fail loudly instead of silently
+        // writing the value at the wrong location (see #783).
+        const detail =
+          path.type === "Call"
+            ? `function ${path.name}`
+            : `a ${path.type} expression`;
+        throw new Error(
+          `Invalid path expression in assignment: ${detail} is not supported`,
+        );
+      }
   }
 
   const transformer = (current: QueryValue): QueryValue => {
