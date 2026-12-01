@@ -401,7 +401,14 @@ export const yqCommand: RuntimeCommand = {
         ctx.limits.maxStringLength,
         ctx.limits.maxOutputSize,
       );
-      const separator = options.joinOutput ? "" : "\n";
+      // Multiple in-place YAML results must remain separate documents, even
+      // when join-output suppresses the final newline.
+      const separator =
+        options.inplace && options.outputFormat === "yaml"
+          ? "\n---\n"
+          : options.joinOutput
+            ? ""
+            : "\n";
       const output = new BoundedStringBuilder(
         maxOutputSize,
         "yq output",

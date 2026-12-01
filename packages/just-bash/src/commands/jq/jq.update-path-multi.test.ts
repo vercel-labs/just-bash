@@ -48,6 +48,62 @@ describe("jq update path selection", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  it.each([
+    "=",
+    "|=",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "//=",
+  ])("does not materialize a missing parent with an empty %s selection", async (op) => {
+    const result = await new Bash().exec(`jq -c '(.a[2] | .[empty]) ${op} 1'`, {
+      stdin: '{"a":[]}',
+    });
+    expect(result.stdout).toBe('{"a":[]}\n');
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("does not allocate an oversized array for an empty descendant", () => {
+    const input = { a: [] };
+    const [result] = evaluate(input, parse("(.a[500000000] | .[empty]) = 1"), {
+      limits: { maxArrayElements: 2, maxIterations: 50 },
+    });
+    expect(result).toBe(input);
+  });
+
+  it.each([
+    ".__proto__",
+    '.["constructor"]',
+    '.["prototype"]',
+  ])("does not create a missing parent for blocked key %s", async (path) => {
+    const result = await new Bash().exec(`jq -c '(.a | ${path}) = 1'`, {
+      stdin: "{}",
+    });
+    expect(result.stdout).toBe("{}\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("preserves prototype-sensitive keys when rebuilding string-indexed objects", async () => {
+    const before = Object.getOwnPropertyDescriptors(Object.prototype);
+    const result = await new Bash().exec(
+      `jq -c '(.a | .["__proto__","constructor","prototype","hasOwnProperty","toString","valueOf"]) = 9'`,
+      {
+        stdin:
+          '{"a":{"__proto__":1,"constructor":2,"prototype":3,"hasOwnProperty":4,"toString":5,"valueOf":6}}',
+      },
+    );
+    expect(result.stdout).toBe(
+      '{"a":{"__proto__":1,"constructor":2,"prototype":3,"hasOwnProperty":9,"toString":9,"valueOf":9}}\n',
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(Object.getOwnPropertyDescriptors(Object.prototype)).toEqual(before);
+  });
+
   it("rebuilds iterated objects with a null prototype", () => {
     const input = JSON.parse(
       '{"a":{"__proto__":1,"constructor":2,"prototype":3,"safe":4}}',
@@ -95,6 +151,48 @@ describe("jq update path selection", () => {
       }),
     ).toThrow(ExecutionLimitError);
     expect(budget.callDepth).toBe(0);
+  });
+
+  it.each([
+    "Paren",
+    "Pipe",
+    "Field",
+    "Index",
+    "Iterate",
+  ] as const)("bounds %s update-path recursion and work", (type) => {
+    let path: AstNode = { type: "Identity" };
+    for (let i = 0; i < 2500; i++) {
+      if (type === "Paren") path = { type, expr: path };
+      if (type === "Pipe")
+        path = { type, left: path, right: { type: "Identity" } };
+      if (type === "Field") path = { type, base: path, name: "a" };
+      if (type === "Index")
+        path = { type, base: path, index: { type: "Literal", value: 0 } };
+      if (type === "Iterate") path = { type, base: path };
+    }
+    const ast: AstNode = {
+      type: "UpdateOp",
+      op: "|=",
+      path,
+      value: { type: "Identity" },
+    };
+    const budget = { operations: 0, callDepth: 0 };
+    expect(() =>
+      evaluate(null, ast, { budget, limits: { maxDepth: 8 } }),
+    ).toThrow(ExecutionLimitError);
+    expect(budget.callDepth).toBe(0);
+    expect(() => evaluate(null, ast)).toThrow(ExecutionLimitError);
+    expect(() =>
+      evaluate(null, ast, { limits: { maxDepth: 100, maxIterations: 8 } }),
+    ).toThrow(ExecutionLimitError);
+  });
+
+  it("allows update paths within the depth and work limits", () => {
+    expect(
+      evaluate({ a: 1 }, parse("(((.a | .))) |= . + 1"), {
+        limits: { maxDepth: 32, maxIterations: 100 },
+      }),
+    ).toEqual([{ a: 2 }]);
   });
 
   it("does not let try/catch suppress update-path depth limits", async () => {

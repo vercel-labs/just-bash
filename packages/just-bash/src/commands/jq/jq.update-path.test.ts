@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { Bash } from "../../Bash.js";
-import { ExecutionLimitError } from "../../interpreter/errors.js";
-import { type AstNode, evaluate, parse } from "../query-engine/index.js";
 
 describe("jq assignment through parenthesized paths", () => {
   const input = '{"rows":[{"id":"a","s":"x"},{"id":"b","s":"x"}]}';
@@ -144,6 +142,48 @@ describe("jq assignment through parenthesized paths", () => {
       '{"a":[1]}\n',
     ],
     [
+      "does not create a missing parent for an empty piped index",
+      "{}",
+      "(.a | .[empty]) = 1",
+      "{}\n",
+    ],
+    [
+      "does not create parents for an empty index after a string index",
+      "{}",
+      '(.a["b"] | .[empty]) = 1',
+      "{}\n",
+    ],
+    [
+      "does not extend an array for an empty descendant selection",
+      '{"a":[]}',
+      "(.a[3] | .[empty]) = 1",
+      '{"a":[]}\n',
+    ],
+    [
+      "does not create missing array and object ancestors for an empty selection",
+      "{}",
+      "(.a[3] | .b | .[empty]) = 1",
+      "{}\n",
+    ],
+    [
+      "only rebuilds iterated children with selected descendants",
+      '{"a":[{},{"b":{"x":0}}]}',
+      '(.a[] | .b | .[if . == null then empty else "x" end]) = 1',
+      '{"a":[{},{"b":{"x":1}}]}\n',
+    ],
+    [
+      "still creates a field when its selected value remains null",
+      "{}",
+      ".a |= .",
+      '{"a":null}\n',
+    ],
+    [
+      "applies nonempty indices in a mixed selection",
+      "{}",
+      "(.a | .[empty,0]) = 1",
+      '{"a":[1]}\n',
+    ],
+    [
       "creates an object for a null field base",
       '{"a":null}',
       "(.a | .b) = 1",
@@ -253,47 +293,5 @@ describe("jq assignment through parenthesized paths", () => {
       `jq: parse error: Invalid path expression in assignment: a ${type} expression is not supported\n`,
     );
     expect(result.exitCode).toBe(5);
-  });
-
-  it.each([
-    "Paren",
-    "Pipe",
-    "Field",
-    "Index",
-    "Iterate",
-  ] as const)("bounds %s update-path recursion and work", (type) => {
-    let path: AstNode = { type: "Identity" };
-    for (let i = 0; i < 2500; i++) {
-      if (type === "Paren") path = { type, expr: path };
-      if (type === "Pipe")
-        path = { type, left: path, right: { type: "Identity" } };
-      if (type === "Field") path = { type, base: path, name: "a" };
-      if (type === "Index")
-        path = { type, base: path, index: { type: "Literal", value: 0 } };
-      if (type === "Iterate") path = { type, base: path };
-    }
-    const ast: AstNode = {
-      type: "UpdateOp",
-      op: "|=",
-      path,
-      value: { type: "Identity" },
-    };
-    const budget = { operations: 0, callDepth: 0 };
-    expect(() =>
-      evaluate(null, ast, { budget, limits: { maxDepth: 8 } }),
-    ).toThrow(ExecutionLimitError);
-    expect(budget.callDepth).toBe(0);
-    expect(() => evaluate(null, ast)).toThrow(ExecutionLimitError);
-    expect(() =>
-      evaluate(null, ast, { limits: { maxDepth: 100, maxIterations: 8 } }),
-    ).toThrow(ExecutionLimitError);
-  });
-
-  it("allows update paths within the depth and work limits", () => {
-    expect(
-      evaluate({ a: 1 }, parse("(((.a | .))) |= . + 1"), {
-        limits: { maxDepth: 32, maxIterations: 100 },
-      }),
-    ).toEqual([{ a: 2 }]);
   });
 });

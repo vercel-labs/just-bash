@@ -45,13 +45,19 @@ export function compare(a: QueryValue, b: QueryValue): number {
  * Values from b override values from a, except nested objects are merged recursively.
  * Filters out dangerous keys (__proto__, constructor, prototype) to prevent prototype pollution.
  * Uses null-prototype objects to prevent prototype pollution via inherited properties.
+ * Calls beforeCopy before allocating each copy when a work budget is supplied.
  */
 export function deepMerge(
   a: Record<string, unknown>,
   b: Record<string, unknown>,
-  options: { maxDepth?: number; visit?: () => void } = {},
+  options: {
+    maxDepth?: number;
+    visit?: () => void;
+    beforeCopy?: (count: number) => void;
+  } = {},
 ): Record<string, unknown> {
   const maxDepth = options.maxDepth ?? 2000;
+  options.beforeCopy?.(Object.keys(a).length);
   const root = nullPrototypeCopy(a);
   const stack: Array<{
     target: Record<string, unknown>;
@@ -77,6 +83,7 @@ export function deepMerge(
         : null;
       const sourceRec = asQueryRecord(frame.source[key]);
       if (targetRec && sourceRec) {
+        options.beforeCopy?.(Object.keys(targetRec).length);
         const child = nullPrototypeCopy(targetRec);
         safeSet(frame.target, key, child);
         stack.push({
