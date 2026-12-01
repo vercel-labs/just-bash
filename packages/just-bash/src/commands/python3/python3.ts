@@ -355,7 +355,7 @@ function processNextExecution(queueState: QueueState): void {
       success: false,
       error: sanitizeHostErrorMessage(message),
     });
-    if (queueState.activeExecution?.executionId === next.executionId) {
+    if (queueState.activeExecution === next) {
       queueState.activeExecution = null;
       processNextExecution(queueState);
     }
@@ -399,8 +399,8 @@ function processNextExecution(queueState: QueueState): void {
         queueState.poisonedError = error;
         if (queueState.activeExecution?.executionId === next.executionId) {
           queueState.activeExecution = null;
-          processNextExecution(queueState);
         }
+        processNextExecution(queueState);
         return;
       }
     }
