@@ -150,7 +150,7 @@ try {
   cpythonEntryPath = require.resolve(
     "../../../vendor/cpython-emscripten/python.cjs",
   );
-} catch (e) {
+} catch (_e) {
   // Fallback: resolve relative to this file
   cpythonEntryPath =
     dirname(import.meta.url).replace("file://", "") +
@@ -1461,7 +1461,7 @@ sys.exit(_jb_exit_code)
   // Write the script to a temp file in MEMFS and execute via callMain
   try {
     Module.FS.mkdir("/tmp");
-  } catch (e) {
+  } catch (_e) {
     // Already exists
   }
 
