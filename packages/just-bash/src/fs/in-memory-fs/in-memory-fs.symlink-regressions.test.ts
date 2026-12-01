@@ -68,12 +68,13 @@ describe("InMemoryFs symlink path regressions", () => {
 
   it("releases quota when a copied symlink replaces the last file reference", async () => {
     const fs = new InMemoryFs(undefined, { maxTotalBytes: 8 });
-    await fs.writeFile("/dest", "12345678");
+    await fs.writeFile("/real/dest", "12345678");
+    await fs.symlink("/real", "/alias");
     await fs.symlink("/target", "/source");
 
-    await fs.cp("/source", "/dest");
+    await fs.cp("/source", "/alias/dest");
 
-    expect(await fs.readlink("/dest")).toBe("/target");
+    expect(await fs.readlink("/real/dest")).toBe("/target");
     await expect(fs.writeFile("/other", "12345678")).resolves.toBeUndefined();
     expect(await fs.readFile("/other")).toBe("12345678");
   });
@@ -162,6 +163,77 @@ describe("InMemoryFs symlink path regressions", () => {
     expect(await fs.readFile("/dest/f")).toBe("source");
     expect(await fs.readFile("/dest/keep")).toBe("keep");
     expect(await fs.readlink("/alias")).toBe("/dest");
+  });
+
+  it.each([
+    "/missing",
+    "/victim",
+  ])("does not copy directories through a destination symlink to %s", async (target) => {
+    const fs = new InMemoryFs({ "/src/f": "source", "/victim": "keep" });
+    await fs.mkdir("/empty");
+    await fs.symlink(target, "/alias");
+    const paths = fs.getAllPaths();
+
+    for (const source of ["/empty", "/src"]) {
+      await expect(
+        fs.cp(source, "/alias", { recursive: true }),
+      ).rejects.toThrow("EEXIST:");
+    }
+    expect(fs.getAllPaths()).toEqual(paths);
+    expect(await fs.readFile("/victim")).toBe("keep");
+  });
+
+  it("rejects moving a directory onto a file through an alias", async () => {
+    const fs = new InMemoryFs({ "/src/f": "source", "/dest/file": "keep" });
+    await fs.symlink("/dest", "/alias");
+
+    await expect(fs.mv("/src", "/alias/file")).rejects.toThrow("ENOTDIR:");
+    expect(await fs.readFile("/src/f")).toBe("source");
+    expect(await fs.readFile("/dest/file")).toBe("keep");
+  });
+
+  it("does not merge a moved directory into a non-empty destination", async () => {
+    const fs = new InMemoryFs({ "/src/f": "source", "/dest/src/f": "keep" });
+    await fs.symlink("/dest", "/alias");
+
+    await expect(fs.mv("/src", "/alias/src")).rejects.toThrow("ENOTEMPTY:");
+    expect(await fs.readFile("/src/f")).toBe("source");
+    expect(await fs.readFile("/dest/src/f")).toBe("keep");
+  });
+
+  it("keeps both names when moving a file onto its hard link", async () => {
+    const fs = new InMemoryFs(
+      { "/real/source": "12345678" },
+      { maxTotalBytes: 8 },
+    );
+    await fs.link("/real/source", "/real/hard");
+    await fs.symlink("/real", "/alias");
+
+    await fs.mv("/alias/source", "/real/hard");
+
+    expect(await fs.readFile("/real/source")).toBe("12345678");
+    expect(await fs.readFile("/real/hard")).toBe("12345678");
+    await expect(fs.writeFile("/other", "x")).rejects.toThrow("ENOSPC:");
+  });
+
+  it("ignores missing symlink parents with force, but not invalid ones", async () => {
+    const fs = new InMemoryFs({ "/file": "keep" });
+    await fs.symlink("/missing", "/dangling");
+    await fs.symlink("/file", "/notdir");
+    await fs.symlink("/loop", "/loop");
+    const paths = fs.getAllPaths();
+
+    await expect(
+      fs.rm("/dangling/child", { force: true }),
+    ).resolves.toBeUndefined();
+    await expect(fs.rm("/dangling/child")).rejects.toThrow("ENOENT:");
+    await expect(fs.rm("/notdir/child", { force: true })).rejects.toThrow(
+      "ENOTDIR:",
+    );
+    await expect(fs.rm("/loop/child", { force: true })).rejects.toThrow(
+      "ELOOP:",
+    );
+    expect(fs.getAllPaths()).toEqual(paths);
   });
 
   it("resolves a target with many components without argument spread", async () => {

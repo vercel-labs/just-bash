@@ -85,6 +85,19 @@ describe("InMemoryFs paths through a symlinked directory", () => {
     expect(orphans(fs)).toEqual([]);
   });
 
+  it("preserves a moved directory's identity when replacing an empty one", async () => {
+    const fs = await setup();
+    await fs.mkdir("/src");
+    await fs.chmod("/src", 0o700);
+    await fs.mkdir("/real/dir/empty");
+    const source = await fs.stat("/src");
+
+    await fs.mv("/src", "/lnk/empty");
+
+    expect(await fs.stat("/real/dir/empty")).toEqual(source);
+    expect(await fs.exists("/src")).toBe(false);
+  });
+
   it("chmod changes the real file", async () => {
     const fs = await setup();
 
@@ -157,6 +170,17 @@ describe("InMemoryFs symlinks whose target is not a plain directory path", () =>
     );
   });
 
+  it("allows 40 symlink hops but rejects the next one", async () => {
+    const fs = new InMemoryFs({ "/real/file": "content" });
+    for (let i = 0; i < 40; i++) {
+      await fs.symlink(i === 0 ? "/real" : `/link${i - 1}`, `/link${i}`);
+    }
+    await fs.symlink("/link39", "/overflow");
+
+    expect(await fs.readFile("/link39/file")).toBe("content");
+    await expect(fs.readFile("/overflow/file")).rejects.toThrow("ELOOP:");
+  });
+
   it("writeFileLazy creates the file in the real directory", async () => {
     const fs = await setup();
 
@@ -204,5 +228,54 @@ describe("InMemoryFs symlinks whose target is not a plain directory path", () =>
 
     expect(await fs.readFile("/real/dir/new/deep/file")).toBe("through alias");
     expect(await fs.readFile("/new/deep/file")).toBe("plain path");
+  });
+
+  it.each([
+    ["/missing", "ENOENT"],
+    ["/missing/deep", "ENOENT"],
+    ["/file", "ENOTDIR"],
+    ["/file/deep", "ENOTDIR"],
+    ["", "ENOENT"],
+  ])("rejects traversal through target %j", async (target, code) => {
+    const fs = new InMemoryFs({ "/file": "keep" });
+    await fs.symlink(target, "/alias");
+    const paths = fs.getAllPaths();
+
+    await expect(fs.writeFile("/alias/deep/new", "new")).rejects.toThrow(
+      `${code}:`,
+    );
+    await expect(
+      fs.createExclusive("/alias/deep/new", { mode: 0o600 }),
+    ).rejects.toThrow(`${code}:`);
+    expect(fs.getAllPaths()).toEqual(paths);
+    expect(await fs.readFile("/file")).toBe("keep");
+  });
+
+  it.each([
+    ["/file/.", "ENOTDIR"],
+    ["/file/", "ENOTDIR"],
+    ["/missing/.", "ENOENT"],
+    ["/missing/", "ENOENT"],
+  ])("requires a directory for target %s", async (target, code) => {
+    const fs = new InMemoryFs({ "/file": "keep" });
+    await fs.symlink(target, "/alias");
+
+    await expect(fs.stat("/alias")).rejects.toThrow(`${code}:`);
+    expect(await fs.readFile("/file")).toBe("keep");
+  });
+
+  it.each([
+    false,
+    true,
+  ])("keeps final symlink collisions exclusive (directory=%s)", async (directory) => {
+    const fs = new InMemoryFs({ "/real/victim": "keep" });
+    await fs.symlink("/real", "/alias");
+    await fs.symlink("/real/victim", "/real/taken");
+
+    await expect(
+      fs.createExclusive("/alias/taken", { directory, mode: 0o600 }),
+    ).rejects.toThrow("EEXIST:");
+    expect(await fs.readlink("/real/taken")).toBe("/real/victim");
+    expect(await fs.readFile("/real/victim")).toBe("keep");
   });
 });

@@ -60,4 +60,43 @@ describe("writes through a symlinked directory - Real Bash Comparison", () => {
       ].join("; "),
     );
   });
+
+  it("copies a directory into a symlinked directory", async () => {
+    const env = await setupFiles(testDir, {
+      "src/nested/file": "copy\n",
+      "dest/.keep": "",
+    });
+    await compareOutputs(
+      env,
+      testDir,
+      "ln -s dest alias; cp -r src alias; cat dest/src/nested/file; ls dest/src",
+    );
+  });
+
+  it("does not merge a moved directory through a symlink", async () => {
+    const env = await setupFiles(testDir, {
+      "src/file": "source\n",
+      "dest/src/file": "keep\n",
+    });
+    await compareOutputs(
+      env,
+      testDir,
+      "ln -s dest alias; mv src alias 2>/dev/null && echo moved || echo refused; cat src/file dest/src/file",
+    );
+  });
+
+  it("does not create a dangling symlink's directory target", async () => {
+    const env = await setupFiles(testDir, { "src/file": "source\n" });
+    await compareOutputs(
+      env,
+      testDir,
+      [
+        "ln -s missing alias",
+        "mkdir -p alias 2>/dev/null && echo created || echo refused",
+        "cp -r src alias 2>/dev/null && echo copied || echo refused",
+        "readlink alias",
+        "cat src/file",
+      ].join("; "),
+    );
+  });
 });
