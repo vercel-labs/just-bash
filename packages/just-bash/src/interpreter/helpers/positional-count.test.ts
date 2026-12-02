@@ -1,0 +1,66 @@
+import { describe, expect, it } from "vitest";
+import { Bash } from "../../Bash.js";
+
+const LIMIT_ERROR = "positional parameter limit exceeded (10)";
+
+function seeded(count: string): Bash {
+  return new Bash({
+    env: { "#": count, "1": "a", "2": "b" },
+    executionLimits: { maxArrayElements: 10 },
+  });
+}
+
+describe("positional parameter limit", () => {
+  it.each([
+    ["shift", "shift"],
+    ["shift 0", "shift 0"],
+    ["$*", "echo $*"],
+    ['"$*"', 'echo "$*"'],
+    ['"$@"', 'echo "$@"'],
+    ["$@", "echo $@"],
+    ["$# in echo", "echo $#"],
+    ["${#@}", 'echo "${#@}"'],
+    ["${@:2}", 'echo "${@:2}"'],
+    ["${!#}", 'echo "${!#}"'],
+    ["v=$@", "v=$@"],
+    ["for x", "for x; do :; done"],
+    ["function call", "f() { :; }; f"],
+    ["getopts", "getopts a opt"],
+  ])("throws ExecutionLimitError for %s when $# is above the limit", async (_, script) => {
+    const result = await seeded("11").exec(`${script}; echo after`);
+    expect(result.exitCode).toBe(126);
+    expect(result.stderr).toContain(LIMIT_ERROR);
+    expect(result.stdout).not.toContain("after");
+  });
+
+  it("keeps working when $# is exactly the limit", async () => {
+    const result = await seeded("10").exec(
+      'shift; echo "$# [$1] [$*]"; f() { echo "$#"; }; f x y',
+    );
+    expect(result.stdout).toBe("9 [b] [b        ]\n2\n");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("fails fast on a huge seeded $# with default limits", async () => {
+    const env = new Bash({ env: { "#": "1000000000", "1": "a" } });
+    const result = await env.exec('shift; echo "$*"');
+    expect(result.exitCode).toBe(126);
+    expect(result.stderr).toContain("positional parameter limit exceeded");
+  });
+
+  it("keeps a non numeric $# behaving as before", async () => {
+    const env = new Bash({ env: { "#": "abc" } });
+    const result = await env.exec('echo "[$#] [$*]"; shift; echo "$#"');
+    expect(result.stdout).toBe("[abc] []\n0\n");
+  });
+
+  it.each([
+    ["set --", "set -- 1 2 3 4 5 6 7 8 9 10 11"],
+    ["function arguments", "f() { :; }; f 1 2 3 4 5 6 7 8 9 10 11"],
+  ])("rejects %s past the limit", async (_, script) => {
+    const env = new Bash({ executionLimits: { maxArrayElements: 10 } });
+    const result = await env.exec(`${script}; echo after`);
+    expect(result.exitCode).toBe(126);
+    expect(result.stdout).not.toContain("after");
+  });
+});
