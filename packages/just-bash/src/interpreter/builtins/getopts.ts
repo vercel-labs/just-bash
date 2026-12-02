@@ -15,6 +15,7 @@
  */
 
 import type { ExecResult } from "../../types.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import { failure } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -44,7 +45,7 @@ export function handleGetopts(
     argsToProcess = args.slice(2);
   } else {
     // Use positional parameters
-    const paramCount = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+    const paramCount = positionalCount(ctx);
     argsToProcess = [];
     for (let i = 1; i <= paramCount; i++) {
       argsToProcess.push(ctx.state.env.get(String(i)) || "");

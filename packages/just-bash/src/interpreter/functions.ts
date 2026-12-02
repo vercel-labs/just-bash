@@ -11,6 +11,7 @@ import type { ExecResult } from "../types.js";
 import { clearLocalVarStackForScope } from "./builtins/variable-assignment.js";
 import { ControlFlowError, ExitError, ReturnError } from "./errors.js";
 import { cloneArray } from "./helpers/array.js";
+import { positionalCount } from "./helpers/positional-count.js";
 import { OK, result, throwExecutionLimit } from "./helpers/result.js";
 import { POSIX_SPECIAL_BUILTINS } from "./helpers/shell-constants.js";
 import {
@@ -91,7 +92,7 @@ export async function callFunction(
   ctx.state.localExportedVars.push(new Set());
 
   const savedPositional = new Map<string, string | undefined>();
-  const oldPositionalCount = Number.parseInt(ctx.state.env.get("#") ?? "0", 10);
+  const oldPositionalCount = positionalCount(ctx);
   const positionalExtent = Math.max(args.length, oldPositionalCount);
   for (let i = 0; i < positionalExtent; i++) {
     const key = String(i + 1);

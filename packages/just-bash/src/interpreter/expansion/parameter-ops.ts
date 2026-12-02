@@ -33,6 +33,7 @@ import {
 import { getArrayElement, setArrayElement } from "../helpers/array.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
 import { getNamerefTarget, isNameref } from "../helpers/nameref.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import { escapeRegex } from "../helpers/regex.js";
 import type { InterpreterContext } from "../types.js";
 import { patternToRegex } from "./pattern.js";
@@ -387,7 +388,7 @@ export async function handleSubstring(
 
   // Handle special case for ${@:offset} and ${*:offset}
   if (parameter === "@" || parameter === "*") {
-    const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+    const numParams = positionalCount(ctx);
     const params: string[] = [];
     for (let i = 1; i <= numParams; i++) {
       params.push(ctx.state.env.get(String(i)) || "");
@@ -728,7 +729,7 @@ export function computeIsEmpty(
   value: string,
   inDoubleQuotes: boolean,
 ): { isEmpty: boolean; effectiveValue: string } {
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
 
   // Check if this is an array expansion: varname[*] or varname[@]
   const arrayExpMatch = parameter.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/);

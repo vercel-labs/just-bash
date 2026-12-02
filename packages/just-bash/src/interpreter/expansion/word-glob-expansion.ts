@@ -23,6 +23,7 @@ import {
   isIfsEmpty,
   splitByIfsForExpansion,
 } from "../helpers/ifs.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import type { InterpreterContext } from "../types.js";
 import { analyzeWordParts } from "./analysis.js";
 import {
@@ -704,7 +705,7 @@ async function expandDoubleQuotedWithWordProducing(
       }
     }
   } else {
-    const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+    const numParams = positionalCount(ctx);
     values = [];
     for (let i = 1; i <= numParams; i++) {
       values.push(ctx.state.env.get(String(i)) || "");

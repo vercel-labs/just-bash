@@ -92,6 +92,7 @@ import {
   splitByIfsForExpansion,
 } from "./helpers/ifs.js";
 import { isNameref, resolveNameref } from "./helpers/nameref.js";
+import { positionalCount } from "./helpers/positional-count.js";
 import { recordSubstitutionExit } from "./helpers/substitution-status.js";
 import { getLiteralValue, isQuotedPart } from "./helpers/word-parts.js";
 import { openProcessSubstitution } from "./process-substitution.js";
@@ -546,7 +547,7 @@ export function hasQuotedMultiValueAt(
   ctx: InterpreterContext,
   word: WordNode,
 ): boolean {
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   // Only a problem if there are 2+ positional parameters
   if (numParams < 2) return false;
 

@@ -23,6 +23,7 @@ import { evaluateArithmetic } from "../arithmetic.js";
 import { ArithmeticError } from "../errors.js";
 import { setArrayElement } from "../helpers/array.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import type { InterpreterContext } from "../types.js";
 import { getArrayElements, getVariable, isVariableSet } from "./variable.js";
 import { getVariableAttributes } from "./variable-attrs.js";
@@ -97,7 +98,7 @@ export async function handleIndirectArrayExpansion(
     // Handle ${!ref} where ref='@' or ref='*' (no array)
     if (!indirOp.innerOp) {
       if (refValue === "@" || refValue === "*") {
-        const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+        const numParams = positionalCount(ctx);
         const params: string[] = [];
         for (let i = 1; i <= numParams; i++) {
           params.push(ctx.state.env.get(String(i)) || "");
