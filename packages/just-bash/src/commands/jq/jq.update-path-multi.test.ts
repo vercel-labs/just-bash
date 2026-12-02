@@ -66,6 +66,32 @@ describe("jq update path selection", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  it.each([
+    "=",
+    "+=",
+    "/=",
+    "%=",
+  ])("emits each %s RHS result even when no paths are selected", async (op) => {
+    const result = await new Bash().exec(`jq -c '.a[empty] ${op} (1,2)'`, {
+      stdin: '{"a":[]}',
+    });
+    expect(result.stdout).toBe('{"a":[]}\n{"a":[]}\n');
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it.each([
+    "/=",
+    "%=",
+  ])("does not apply %s zero to an empty selection", async (op) => {
+    const result = await new Bash().exec(`jq -c '.a[empty] ${op} 0'`, {
+      stdin: '{"a":[]}',
+    });
+    expect(result.stdout).toBe('{"a":[]}\n');
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
   it("does not allocate an oversized array for an empty descendant", () => {
     const input = { a: [] };
     const [result] = evaluate(input, parse("(.a[500000000] | .[empty]) = 1"), {

@@ -391,6 +391,21 @@ export const yqCommand: RuntimeCommand = {
           items = [parseInput(input, options, dataLimits)];
         }
         values = evaluate(items, ast, evalOptions);
+      } else if (options.inplace && options.inputFormat === "yaml") {
+        // An in-place result may itself contain multiple documents. Evaluate
+        // each input document independently, but share the command budget.
+        const documents = parseAllYamlDocuments(input, dataLimits);
+        values = [];
+        for (const document of documents.length > 0 ? documents : [null]) {
+          const results = evaluate(document, ast, evalOptions);
+          if (results.length > ctx.limits.maxQueryElements - values.length) {
+            throw new ExecutionLimitError(
+              `query result element limit exceeded (${ctx.limits.maxQueryElements})`,
+              "array_elements",
+            );
+          }
+          for (const result of results) values.push(result);
+        }
       } else {
         const parsed = parseInput(input, options, dataLimits);
         values = evaluate(parsed, ast, evalOptions);

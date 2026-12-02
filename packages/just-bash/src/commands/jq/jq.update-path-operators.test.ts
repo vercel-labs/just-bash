@@ -15,7 +15,26 @@ describe("jq compound path updates", () => {
     ],
     ["repeats strings", '{"a":"ab"}', ".a *= 2", '{"a":"abab"}\n'],
     ["splits strings", '{"a":"a,b,c"}', '.a /= ","', '{"a":["a","b","c"]}\n'],
+    [
+      "splits Unicode code points",
+      '{"a":"a😀b"}',
+      '.a /= ""',
+      '{"a":["a","😀","b"]}\n',
+    ],
+    ["splits an empty string", '{"a":""}', '.a /= ","', '{"a":[]}\n'],
+    [
+      "repeats a string from a number",
+      '{"a":2}',
+      '.a *= "xy"',
+      '{"a":"xyxy"}\n',
+    ],
     ["computes a remainder", '{"a":7}', ".a %= 4", '{"a":3}\n'],
+    [
+      "truncates fractional remainder operands",
+      '{"a":-5.5}',
+      ".a %= 2.9",
+      '{"a":-1}\n',
+    ],
   ])("%s using binary operator semantics", async (_name, stdin, filter, stdout) => {
     const result = await new Bash().exec(`jq -c '${filter}'`, { stdin });
     expect(result.stdout).toBe(stdout);
@@ -42,6 +61,29 @@ describe("jq compound path updates", () => {
       stdin: '{"a":7}',
     });
     expect(caught.stdout).toBe(`"number (7) and number (0) ${message}"\n`);
+    expect(caught.stderr).toBe("");
+    expect(caught.exitCode).toBe(0);
+  });
+
+  it.each([
+    ['.a += "x"', 'number (1) and string ("x") cannot be added'],
+    ['.a /= "x"', 'number (1) and string ("x") cannot be divided'],
+    ['.a %= "x"', 'number (1) and string ("x") cannot be divided (remainder)'],
+    [
+      ".a %= 0.5",
+      "number (1) and number (0.5) cannot be divided (remainder) because the divisor is zero",
+    ],
+  ])("reports %s errors instead of replacing a value with null", async (filter, message) => {
+    const env = new Bash();
+    const result = await env.exec(`jq -c '${filter}'`, { stdin: '{"a":1}' });
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(`jq: parse error: ${message}\n`);
+    expect(result.exitCode).toBe(5);
+
+    const caught = await env.exec(`jq -c 'try (${filter}) catch .'`, {
+      stdin: '{"a":1}',
+    });
+    expect(caught.stdout).toBe(`${JSON.stringify(message)}\n`);
     expect(caught.stderr).toBe("");
     expect(caught.exitCode).toBe(0);
   });
@@ -158,5 +200,10 @@ describe("jq compound path updates", () => {
         limits: { maxArrayElements: 3 },
       }),
     ).toEqual([["a", "b", "c"]]);
+    expect(
+      evaluate("a😀b", parse('. /= ""'), {
+        limits: { maxArrayElements: 3 },
+      }),
+    ).toEqual([["a", "😀", "b"]]);
   });
 });

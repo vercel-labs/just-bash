@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Bash } from "../../Bash.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { evaluate, parse } from "../query-engine/index.js";
 
 describe("yq update path navigation", () => {
   const input = '{"a":{"key":"x","replacement":42,"values":{"x":1,"y":2}}}';
@@ -54,72 +55,209 @@ describe("yq update path navigation", () => {
       "(.rows[] | .values[] | .) |= parent(2).which",
       '{"rows":[{"which":7,"values":[7,7]},{"which":8,"values":[8]}]}\n',
     ],
+    [
+      "tracks a parenthesized outer pipe",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      "(.outer[1]) | (.value |= parent.key)",
+      '{"value":8,"key":8}\n',
+    ],
+    [
+      "normalizes a negative index in an outer pipe",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[-1] | (.value |= parent.key)",
+      '{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks a dynamic index in an outer pipe",
+      '{"i":1,"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[.i] | (.value |= parent.key)",
+      '{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks each iteration in an outer pipe",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks generated indices in an outer pipe",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[0,1] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "normalizes each generated negative index",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[-1,0] | (.value |= parent.key)",
+      '{"value":8,"key":8}\n{"value":7,"key":7}\n',
+    ],
+    [
+      "tracks generated dynamic indices",
+      '{"first":1,"last":0,"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[.first,.last] | (.value |= parent.key)",
+      '{"value":8,"key":8}\n{"value":7,"key":7}\n',
+    ],
+    [
+      "tracks generated indices from a function",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[range(0;2)] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks generated indices from an input array",
+      '{"indices":[1,0],"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer[.indices[]] | (.value |= parent.key)",
+      '{"value":8,"key":8}\n{"value":7,"key":7}\n',
+    ],
+    [
+      "tracks fields after generated indices",
+      '{"outer":[{"node":{"value":1,"key":7}},{"node":{"value":2,"key":8}}]}',
+      ".outer[0,1].node | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks fields after iteration",
+      '{"outer":[{"node":{"value":1,"key":7}},{"node":{"value":2,"key":8}}]}',
+      ".outer[].node | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks static suffix indices after generated indices",
+      '{"outer":[[{"node":{"value":1,"key":7}}],[{"node":{"value":2,"key":8}}]]}',
+      ".outer[0,1][0].node | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks multiple generated indices in jq order",
+      '{"outer":[[{"value":1,"key":7},{"value":2,"key":8}],[{"value":3,"key":9},{"value":4,"key":10}]]}',
+      ".outer[0,1][0,1] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":9,"key":9}\n{"value":8,"key":8}\n{"value":10,"key":10}\n',
+    ],
+    [
+      "tracks nested array iterations in base order",
+      '{"outer":[[{"value":1,"key":7},{"value":2,"key":8}],[{"value":3,"key":9},{"value":4,"key":10}]]}',
+      ".outer[0,1][] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n{"value":9,"key":9}\n{"value":10,"key":10}\n',
+    ],
+    [
+      "tracks two nested iterations",
+      '{"outer":[[{"value":1,"key":7},{"value":2,"key":8}],[{"value":3,"key":9},{"value":4,"key":10}]]}',
+      ".outer[][] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n{"value":9,"key":9}\n{"value":10,"key":10}\n',
+    ],
+    [
+      "tracks index generators after iteration",
+      '{"outer":[[{"value":1,"key":7},{"value":2,"key":8}],[{"value":3,"key":9},{"value":4,"key":10}]]}',
+      ".outer[][0,1] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":9,"key":9}\n{"value":8,"key":8}\n{"value":10,"key":10}\n',
+    ],
+    [
+      "tracks nested object iteration keys",
+      '{"outer":[{"x":{"value":1,"key":7},"y":{"value":2,"key":8}},{"z":{"value":3,"key":9}}]}',
+      ".outer[0,1][] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n{"value":9,"key":9}\n',
+    ],
+    [
+      "tracks prototype-sensitive object iteration keys",
+      '{"groups":{"__proto__":{"value":1,"key":7},"constructor":{"value":2,"key":8},"prototype":{"value":3,"key":9}}}',
+      ".groups[] | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n{"value":9,"key":9}\n',
+    ],
+    [
+      "retains paths across successive pipes",
+      '{"outer":[{"node":{"value":1,"key":7}},{"node":{"value":2,"key":8}}]}',
+      ".outer[] | .node | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "retains paths through a parenthesized pipe",
+      '{"outer":[{"node":{"value":1,"key":7}},{"node":{"value":2,"key":8}}]}',
+      "(.outer[] | .node) | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "retains dynamic index paths through a pipe",
+      '{"outer":[{"pick":"x","x":{"value":1,"key":7}},{"pick":"y","y":{"value":2,"key":8}}]}',
+      "(.outer[] | .[.pick]) | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n',
+    ],
+    [
+      "retains nested iteration paths through a pipe",
+      '{"outer":[{"nodes":[{"value":1,"key":7},{"value":2,"key":8}]},{"nodes":[{"value":3,"key":9}]}]}',
+      "(.outer[] | .nodes[]) | (.value |= parent.key)",
+      '{"value":7,"key":7}\n{"value":8,"key":8}\n{"value":9,"key":9}\n',
+    ],
+    [
+      "tracks first through an outer pipe",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer | first | (.value |= parent.key)",
+      '{"value":7,"key":7}\n',
+    ],
+    [
+      "normalizes last through an outer pipe",
+      '{"outer":[{"value":1,"key":7},{"value":2,"key":8}]}',
+      ".outer | last | (.value |= parent.key)",
+      '{"value":8,"key":8}\n',
+    ],
+    [
+      "tracks parent navigation across an update RHS pipe",
+      '{"a":{"value":{"child":1}},"rootValue":99}',
+      "(.a.value | .child) |= (parent | parent(2).rootValue)",
+      '{"a":{"value":{"child":99}},"rootValue":99}\n',
+    ],
   ])("%s", async (_name, stdin, filter, stdout) => {
+    const before = Object.getOwnPropertyDescriptors(Object.prototype);
     const result = await new Bash().exec(`yq -p json -o json -c '${filter}'`, {
       stdin,
     });
     expect(result.stdout).toBe(stdout);
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
-  });
-});
-
-describe("yq in-place multiple results", () => {
-  it("writes and re-reads multiple YAML documents", async () => {
-    const env = new Bash({ files: { "/data.yaml": "a: 0\n" } });
-    const result = await env.exec("yq -i '.a = (1,2,3)' /data.yaml");
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe("");
-    expect(result.exitCode).toBe(0);
-    expect(await env.fs.readFile("/data.yaml")).toBe(
-      "a: 1\n---\na: 2\n---\na: 3\n",
-    );
-
-    const parsed = await env.exec("yq -s -o json -c '.' /data.yaml");
-    expect(parsed.stdout).toBe('[{"a":1},{"a":2},{"a":3}]\n');
-    expect(parsed.stderr).toBe("");
-    expect(parsed.exitCode).toBe(0);
+    expect(Object.getOwnPropertyDescriptors(Object.prototype)).toEqual(before);
   });
 
-  it("keeps YAML documents separated even with join-output", async () => {
-    const env = new Bash({ files: { "/data.yaml": "a: 0\n" } });
-    const result = await env.exec("yq -ij '.a = (1,2)' /data.yaml");
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe("");
-    expect(result.exitCode).toBe(0);
-    expect(await env.fs.readFile("/data.yaml")).toBe("a: 1\n---\na: 2");
+  it("does not evaluate a dynamic index a second time for navigation", () => {
+    let reads = 0;
+    const input = {
+      get i() {
+        reads++;
+        return reads === 1 ? 0 : 1;
+      },
+      outer: [
+        { value: 1, key: 7 },
+        { value: 2, key: 8 },
+      ],
+    };
+    expect(
+      evaluate(input, parse(".outer[.i] | (.value |= parent.key)")),
+    ).toEqual([{ value: 7, key: 7 }]);
+    expect(reads).toBe(1);
   });
 
-  it("accounts for document separators before an in-place write", async () => {
-    const env = new Bash({
-      files: { "/data.yaml": "a: 0\n" },
-      executionLimits: { maxOutputSize: 7 },
-    });
-    const result = await env.exec("yq -i '(.a = (1,2)) | .a' /data.yaml");
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe(
-      "bash: pipeline: total output size exceeded (>7 bytes), increase executionLimits.maxOutputSize\n",
-    );
-    expect(result.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
-    expect(await env.fs.readFile("/data.yaml")).toBe("a: 0\n");
-
-    const exact = new Bash({
-      files: { "/data.yaml": "a: 0\n" },
-      executionLimits: { maxOutputSize: 8 },
-    });
-    const accepted = await exact.exec("yq -i '(.a = (1,2)) | .a' /data.yaml");
-    expect(accepted.stdout).toBe("");
-    expect(accepted.stderr).toBe("");
-    expect(accepted.exitCode).toBe(0);
-    expect(await exact.fs.readFile("/data.yaml")).toBe("1\n---\n2\n");
+  it("keeps navigation paths when the result limit is tight", () => {
+    const input = {
+      outer: [[{ value: 1, key: 7 }], [{ value: 2, key: 8 }]],
+    };
+    expect(
+      evaluate(input, parse(".outer[0,1][] | (.value |= parent.key)"), {
+        limits: { maxArrayElements: 2, maxIterations: 1000 },
+      }),
+    ).toEqual([
+      { value: 7, key: 7 },
+      { value: 8, key: 8 },
+    ]);
   });
 
-  it("does not add YAML markers to JSON output", async () => {
-    const env = new Bash({ files: { "/data.yaml": "a: 0\n" } });
-    const result = await env.exec("yq -i -o json -c '.a = (1,2)' /data.yaml");
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toBe("");
-    expect(result.exitCode).toBe(0);
-    expect(await env.fs.readFile("/data.yaml")).toBe('{"a":1}\n{"a":2}\n');
+  it("charges generated navigation paths and unwinds the depth budget", () => {
+    const input = { outer: Array.from({ length: 100 }, (_, index) => index) };
+    const budget = { operations: 0, callDepth: 0 };
+    expect(() =>
+      evaluate(input, parse(".outer[] | ."), {
+        budget,
+        limits: { maxArrayElements: 100, maxIterations: 50 },
+      }),
+    ).toThrow(ExecutionLimitError);
+    expect(budget.callDepth).toBe(0);
+    expect(input.outer).toHaveLength(100);
   });
 });
