@@ -9,7 +9,7 @@
   "c59d911b04b85554": {
     "command": "cd /; CDPATH=/tmp; OLDPWD=; cd -; pwd",
     "files": {},
-    "stdout": "\n/\n",
+    "stdout": "/tmp\n/tmp\n",
     "stderr": "",
     "exitCode": 0
   }
