@@ -54,9 +54,17 @@ describe("cd builtin", () => {
       expect(result.env.PWD).toBe("/tmp");
     });
 
-    it("cd - accepts an empty OLDPWD without changing directory", async () => {
+    it("cd - searches CDPATH when OLDPWD is empty", async () => {
       const bash = new Bash();
       const result = await bash.exec("CDPATH=/tmp; OLDPWD=; cd -; pwd");
+      expect(result.stdout).toBe("/tmp\n/tmp\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
+    it("cd - keeps cwd unchanged when OLDPWD is empty and CDPATH is unset", async () => {
+      const bash = new Bash();
+      const result = await bash.exec("unset CDPATH; OLDPWD=; cd -; pwd");
       expect(result.stdout).toBe("\n/home/user\n");
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
