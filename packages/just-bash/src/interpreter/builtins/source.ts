@@ -6,8 +6,8 @@ import { type ParseException, parse } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError, ExitError, ReturnError } from "../errors.js";
 import {
-  clearPositionalParams,
   replacePositionalParams,
+  restorePositionalParams,
 } from "../helpers/positional.js";
 import { failure, result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
@@ -25,6 +25,7 @@ export async function handleSource(
   if (sourceArgs.length === 0) {
     return result("", "bash: source: filename argument required\n", 2);
   }
+  ctx.state.positionalSetBySet = false;
 
   const filename = sourceArgs[0];
   let _resolvedPath: string | null = null;
@@ -93,16 +94,11 @@ export async function handleSource(
   const cleanup = (): void => {
     ctx.state.sourceDepth--;
     ctx.state.currentSource = savedSource;
-    // Restore positional parameters if we changed them
     if (sourceArgs.length > 1) {
-      clearPositionalParams(ctx.state.env);
-      for (const [key, value] of savedPositional) {
-        if (value === undefined) {
-          ctx.state.env.delete(key);
-        } else {
-          ctx.state.env.set(key, value);
-        }
+      if (ctx.state.callDepth > 0 || !ctx.state.positionalSetBySet) {
+        restorePositionalParams(ctx.state.env, savedPositional);
       }
+      ctx.state.positionalSetBySet = false;
     }
   };
 

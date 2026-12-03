@@ -90,6 +90,7 @@ export async function executePipeline(
     // This prevents variable assignments (e.g., ${cmd=echo}) from leaking to parent
     const savedEnv = runsInSubshell ? new Map(ctx.state.env) : null;
     const savedArrays = runsInSubshell ? cloneArrays(ctx.state.arrays) : null;
+    const savedPositionalSetBySet = ctx.state.positionalSetBySet;
 
     let result: ExecResult;
     const outputCheckpoint = ctx.executionScope.outputBytesUsed;
@@ -127,6 +128,7 @@ export async function executePipeline(
         if (savedEnv) {
           ctx.state.env = savedEnv;
           ctx.state.arrays = savedArrays ?? new Map();
+          ctx.state.positionalSetBySet = savedPositionalSetBySet;
         }
         throw error;
       }
@@ -150,6 +152,7 @@ export async function executePipeline(
     if (savedEnv) {
       ctx.state.env = savedEnv;
       ctx.state.arrays = savedArrays ?? new Map();
+      ctx.state.positionalSetBySet = savedPositionalSetBySet;
     }
 
     // Charge every stage before it can become a retained pipeline

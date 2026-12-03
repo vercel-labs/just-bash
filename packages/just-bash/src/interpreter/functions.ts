@@ -12,8 +12,8 @@ import { clearLocalVarStackForScope } from "./builtins/variable-assignment.js";
 import { ControlFlowError, ExitError, ReturnError } from "./errors.js";
 import { cloneArray } from "./helpers/array.js";
 import {
-  clearPositionalParams,
   replacePositionalParams,
+  restorePositionalParams,
 } from "./helpers/positional.js";
 import { OK, result, throwExecutionLimit } from "./helpers/result.js";
 import { POSIX_SPECIAL_BUILTINS } from "./helpers/shell-constants.js";
@@ -160,14 +160,8 @@ export async function callFunction(
       }
     }
 
-    clearPositionalParams(ctx.state.env);
-    for (const [key, value] of savedPositional) {
-      if (value === undefined) {
-        ctx.state.env.delete(key);
-      } else {
-        ctx.state.env.set(key, value);
-      }
-    }
+    restorePositionalParams(ctx.state.env, savedPositional);
+    ctx.state.positionalSetBySet = false;
 
     // Pop from call stack tracking
     ctx.state.funcNameStack?.shift();
