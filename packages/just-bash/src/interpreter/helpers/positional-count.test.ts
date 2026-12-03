@@ -33,6 +33,29 @@ describe("positional parameter limit", () => {
     expect(result.stdout).not.toContain("after");
   });
 
+  it.each([
+    ["${foo:-bar}", 'echo "${foo:-bar}"', "bar\n"],
+    ["${HOME:+set}", 'echo "${HOME:+set}"', "set\n"],
+    ["a plain redirect", "echo ok > /tmp/out; cat /tmp/out", "ok\n"],
+  ])("leaves %s alone when $# is above the limit", async (_, script, stdout) => {
+    const result = await seeded("11").exec(script);
+    expect(result.stdout).toBe(stdout);
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("bounds a bare for loop over a token heavy $@", async () => {
+    const env = new Bash({
+      env: { "#": "2", "1": "a", "2": "b", "@": "w ".repeat(100_000) },
+      executionLimits: { maxArrayElements: 10 },
+    });
+    const result = await env.exec("for x; do :; done; echo after");
+    expect(result.exitCode).toBe(126);
+    expect(result.stderr).toContain(
+      "for-loop expansion element limit exceeded (10)",
+    );
+    expect(result.stdout).not.toContain("after");
+  });
+
   it("keeps working when $# is exactly the limit", async () => {
     const result = await seeded("10").exec(
       'shift; echo "$# [$1] [$*]"; f() { echo "$#"; }; f x y',

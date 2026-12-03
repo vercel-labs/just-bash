@@ -547,30 +547,17 @@ export function hasQuotedMultiValueAt(
   ctx: InterpreterContext,
   word: WordNode,
 ): boolean {
-  const numParams = positionalCount(ctx);
-  // Only a problem if there are 2+ positional parameters
-  if (numParams < 2) return false;
-
-  // Check for "$@" inside DoubleQuoted parts
-  function checkParts(parts: WordPart[]): boolean {
-    for (const part of parts) {
-      if (part.type === "DoubleQuoted") {
-        // Check inside the double-quoted part
-        for (const innerPart of part.parts) {
-          if (
-            innerPart.type === "ParameterExpansion" &&
-            innerPart.parameter === "@" &&
-            !innerPart.operation // plain $@ without operations
-          ) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
-
-  return checkParts(word.parts);
+  const hasQuotedAt = word.parts.some(
+    (part) =>
+      part.type === "DoubleQuoted" &&
+      part.parts.some(
+        (inner) =>
+          inner.type === "ParameterExpansion" &&
+          inner.parameter === "@" &&
+          !inner.operation,
+      ),
+  );
+  return hasQuotedAt && positionalCount(ctx) >= 2;
 }
 
 /**

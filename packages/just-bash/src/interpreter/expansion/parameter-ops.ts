@@ -729,18 +729,17 @@ export function computeIsEmpty(
   value: string,
   inDoubleQuotes: boolean,
 ): { isEmpty: boolean; effectiveValue: string } {
-  const numParams = positionalCount(ctx);
-
   // Check if this is an array expansion: varname[*] or varname[@]
   const arrayExpMatch = parameter.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/);
 
   if (parameter === "*") {
     // $* is only "empty" if no positional params exist
-    return { isEmpty: numParams === 0, effectiveValue: value };
+    return { isEmpty: positionalCount(ctx) === 0, effectiveValue: value };
   }
 
   if (parameter === "@") {
     // $@ is "empty" if no params OR exactly one empty param
+    const numParams = positionalCount(ctx);
     return {
       isEmpty:
         numParams === 0 || (numParams === 1 && ctx.state.env.get("1") === ""),
