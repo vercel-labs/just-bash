@@ -128,4 +128,18 @@ describe("more than nine positional parameters", () => {
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
   });
+
+  it("should hide and restore seeded parameters after a gap above nine", async () => {
+    const env = new Bash({
+      env: { "11": "outer" },
+      files: { "/s.sh": `echo "[$#][\${11}]"\n` },
+    });
+    await env.exec("chmod +x /s.sh");
+    const result = await env.exec(
+      `f () { echo "[$#][\${11}]"; }; f x; source /s.sh y; /s.sh z; echo "[\${11}]"; set -- a; echo "[\${11}]"`,
+    );
+    expect(result.stdout).toBe("[1][]\n[1][]\n[1][]\n[outer]\n[]\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
 });

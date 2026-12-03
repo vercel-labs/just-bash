@@ -1,15 +1,7 @@
-const SINGLE_DIGIT_PARAMS = 9;
-
-function inParamRange(
-  env: Map<string, string>,
-  i: number,
-  min: number,
-): boolean {
-  return i <= Math.max(min, SINGLE_DIGIT_PARAMS) || env.has(String(i));
-}
+const isPositionalKey = (key: string): boolean => /^[1-9]\d*$/.test(key);
 
 export function clearPositionalParams(env: Map<string, string>): void {
-  for (let i = 1; inParamRange(env, i, 0); i++) env.delete(String(i));
+  for (const key of env.keys()) if (isPositionalKey(key)) env.delete(key);
 }
 
 export function replacePositionalParams(
@@ -17,10 +9,20 @@ export function replacePositionalParams(
   args: string[],
 ): Map<string, string | undefined> {
   const saved = new Map<string, string | undefined>();
-  for (let i = 1; inParamRange(env, i, args.length); i++) {
-    saved.set(String(i), env.get(String(i)));
-  }
+  for (const [key, value] of env)
+    if (isPositionalKey(key)) saved.set(key, value);
   clearPositionalParams(env);
   for (const [i, arg] of args.entries()) env.set(String(i + 1), arg);
   return saved;
+}
+
+export function restorePositionalParams(
+  env: Map<string, string>,
+  saved: Map<string, string | undefined>,
+): void {
+  clearPositionalParams(env);
+  for (const [key, value] of saved) {
+    if (value === undefined) env.delete(key);
+    else env.set(key, value);
+  }
 }
