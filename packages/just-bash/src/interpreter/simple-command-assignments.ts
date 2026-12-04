@@ -746,6 +746,7 @@ export async function computeIndexedArrayIndex(
       const arithAst = parseArithmeticExpression(parser, evalExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression, false);
     } catch (e) {
+      if (e instanceof ExecutionLimitError) throw e;
       if (e instanceof ExitError) throw e;
       if (e instanceof ArithmeticError) {
         const lineNum = ctx.state.currentLine;
@@ -872,7 +873,8 @@ async function processScalarAssignment(
         const arithAst = parseArithmeticExpression(parser, value);
         finalValue = String(await evaluateArithmetic(ctx, arithAst.expression));
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ExecutionLimitError) throw error;
       finalValue = "0";
     }
   } else {
@@ -942,7 +944,8 @@ async function computeNamerefArrayKey(
       const parser = new Parser();
       const arithAst = parseArithmeticExpression(parser, subscriptExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression, false);
-    } catch {
+    } catch (error) {
+      if (error instanceof ExecutionLimitError) throw error;
       const varValue = ctx.state.env.get(subscriptExpr);
       index = varValue ? Number.parseInt(varValue, 10) : 0;
     }

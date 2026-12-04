@@ -1213,6 +1213,7 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          if (error instanceof ExecutionLimitError) throw error;
           return failure(
             `bash: arithmetic expression: ${(error as Error).message}\n`,
           );
@@ -1249,6 +1250,7 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          if (error instanceof ExecutionLimitError) throw error;
           const exitCode = error instanceof ArithmeticError ? 1 : 2;
           return failure(
             `bash: conditional expression: ${(error as Error).message}\n`,
