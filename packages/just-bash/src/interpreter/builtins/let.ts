@@ -15,6 +15,7 @@
  */
 
 import type { ArithmeticCommandNode } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parse } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
 import { evaluateArithmetic } from "../arithmetic.js";
@@ -93,6 +94,7 @@ export async function handleLet(
         }
       }
     } catch (error) {
+      rethrowFatalExecutionError(error);
       return failure(`bash: let: ${expr}: ${(error as Error).message}\n`);
     }
   }

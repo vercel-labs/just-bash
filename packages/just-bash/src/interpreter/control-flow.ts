@@ -48,6 +48,7 @@ import {
   BREAK_CONTINUE_STATUS,
   handleLoopError,
 } from "./helpers/loop.js";
+import { positionalCount } from "./helpers/positional-count.js";
 import { failure, throwExecutionLimit } from "./helpers/result.js";
 import {
   type PreparedRedirections,
@@ -226,7 +227,15 @@ async function executeForBody(
 
   let words: string[] = [];
   if (node.words === null) {
-    words = (ctx.state.env.get("@") || "").split(" ").filter(Boolean);
+    positionalCount(ctx);
+    for (const [word] of (ctx.state.env.get("@") || "").matchAll(/[^ ]+/g)) {
+      appendBoundedElements(
+        words,
+        [word],
+        ctx.limits.maxArrayElements,
+        "for-loop expansion",
+      );
+    }
   } else if (node.words.length === 0) {
     words = [];
   } else {

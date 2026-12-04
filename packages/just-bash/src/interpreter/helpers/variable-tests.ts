@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { evaluateArithmetic } from "../arithmetic.js";
@@ -52,7 +53,8 @@ export async function evaluateVariableTest(
       const parser = new Parser();
       const arithAst = parseArithmeticExpression(parser, indexExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // If parsing fails, try simple numeric
       if (/^-?\d+$/.test(indexExpr)) {
         index = Number.parseInt(indexExpr, 10);
