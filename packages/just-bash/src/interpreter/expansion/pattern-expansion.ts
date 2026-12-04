@@ -121,6 +121,7 @@ async function executeCommandSubstitutionFromString(
   ctx.state.bashPid = ctx.state.nextVirtualPid++;
   const savedEnv = new Map(ctx.state.env);
   const savedArrays = cloneArrays(ctx.state.arrays);
+  const savedPositionalSetBySet = ctx.state.positionalSetBySet;
   const savedCwd = ctx.state.cwd;
   const savedSuppressVerbose = ctx.state.suppressVerbose;
   ctx.state.suppressVerbose = true;
@@ -131,6 +132,7 @@ async function executeCommandSubstitutionFromString(
     const exitCode = result.exitCode;
     ctx.state.env = savedEnv;
     ctx.state.arrays = savedArrays;
+    ctx.state.positionalSetBySet = savedPositionalSetBySet;
     ctx.state.cwd = savedCwd;
     ctx.state.suppressVerbose = savedSuppressVerbose;
     recordSubstitutionExit(ctx.state, exitCode);
@@ -143,6 +145,7 @@ async function executeCommandSubstitutionFromString(
   } catch (error) {
     ctx.state.env = savedEnv;
     ctx.state.arrays = savedArrays;
+    ctx.state.positionalSetBySet = savedPositionalSetBySet;
     ctx.state.cwd = savedCwd;
     ctx.state.bashPid = savedBashPid;
     ctx.state.suppressVerbose = savedSuppressVerbose;

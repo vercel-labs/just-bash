@@ -820,6 +820,7 @@ async function expandPart(
       // modify parent environment (e.g., aliases defined inside $() should not leak)
       const savedEnv = new Map(ctx.state.env);
       const savedArrays = cloneArrays(ctx.state.arrays);
+      const savedPositionalSetBySet = ctx.state.positionalSetBySet;
       const savedCwd = ctx.state.cwd;
       // Suppress verbose mode (set -v) inside command substitutions
       // bash only prints verbose output for the main script
@@ -831,6 +832,7 @@ async function expandPart(
         const exitCode = result.exitCode;
         ctx.state.env = savedEnv;
         ctx.state.arrays = savedArrays;
+        ctx.state.positionalSetBySet = savedPositionalSetBySet;
         ctx.state.cwd = savedCwd;
         ctx.state.suppressVerbose = savedSuppressVerbose;
         // Store the exit code for $?
@@ -855,6 +857,7 @@ async function expandPart(
         // Restore environment on error as well
         ctx.state.env = savedEnv;
         ctx.state.arrays = savedArrays;
+        ctx.state.positionalSetBySet = savedPositionalSetBySet;
         ctx.state.cwd = savedCwd;
         ctx.state.bashPid = savedBashPid;
         ctx.substitutionDepth = savedDepth;
