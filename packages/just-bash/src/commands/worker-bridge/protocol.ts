@@ -37,6 +37,7 @@ export const OpCode = {
   REALPATH: 13,
   RENAME: 14,
   COPY_FILE: 15,
+  WRITE_FILE_AT: 16,
   // Special operations for I/O
   WRITE_STDOUT: 100,
   WRITE_STDERR: 101,
@@ -93,7 +94,7 @@ const Offset = {
 } as const;
 
 /** Buffer sizes */
-const Size = {
+export const Size = {
   CONTROL_REGION: 32,
   PATH_BUFFER: 4096,
   // 8MB limit for FS read/write, HTTP responses, and tool invocation results.

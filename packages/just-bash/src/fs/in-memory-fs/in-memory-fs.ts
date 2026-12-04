@@ -5,6 +5,7 @@ import {
 } from "../../encoding.js";
 import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import { fromBuffer, getEncoding, toBuffer } from "../encoding.js";
+import { mergeFileWrite, registerEntryPathOperations } from "../entry-path.js";
 import type {
   BufferEncoding,
   CpOptions,
@@ -27,6 +28,13 @@ import type {
   WriteFileOptions,
 } from "../interface.js";
 import {
+  type FileWriteHandle,
+  type FileWriteOpenOptions,
+  isOpenFileWrite,
+  registerFileWriteOpener,
+  VirtualFileWrites,
+} from "../open-file-write.js";
+import {
   DEFAULT_DIR_MODE,
   DEFAULT_FILE_MODE,
   dirname,
@@ -39,6 +47,7 @@ import {
   SYMLINK_MODE,
   validatePath,
 } from "../path-utils.js";
+import { ReadPermissionError } from "../permission-utils.js";
 
 // Re-export for backwards compatibility
 export type {
@@ -83,6 +92,7 @@ export class InMemoryFs implements IFileSystem {
   private data: Map<string, FsEntry> = new Map();
   private entryIdentities = new WeakMap<FsEntry, string>();
   private nextEntryIdentity = 1;
+  private readonly openWrites = new VirtualFileWrites();
   private readonly maxTotalBytes: number;
   private retainedBytes = 0;
   /** Number of directory entries retaining each hard-link-compatible buffer. */
@@ -112,6 +122,13 @@ export class InMemoryFs implements IFileSystem {
    */
   private assertCanAllocate(path: string, prospectiveBytes: number): void {
     const releasedBytes = this.wouldReleaseBytes(this.data.get(path));
+    this.assertCapacity(prospectiveBytes, releasedBytes);
+  }
+
+  private assertCapacity(
+    prospectiveBytes: number,
+    releasedBytes: number,
+  ): void {
     if (
       !Number.isSafeInteger(prospectiveBytes) ||
       prospectiveBytes < 0 ||
@@ -121,6 +138,38 @@ export class InMemoryFs implements IFileSystem {
         `ENOSPC: in-memory filesystem byte limit exceeded (${this.maxTotalBytes} bytes)`,
       );
     }
+  }
+
+  private detachOpenFile(path: string): void {
+    if (!this.openWrites.has(path)) return;
+    const content = this.materializedContent(this.data.get(path));
+    const base = content === null ? new Uint8Array(0) : toBuffer(content);
+    if (content instanceof Uint8Array && content.length) {
+      this.contentReferences.set(
+        content,
+        (this.contentReferences.get(content) ?? 0) + 1,
+      );
+    } else {
+      this.retainedBytes += base.length;
+    }
+    let original =
+      content instanceof Uint8Array && content.length ? content : undefined;
+    this.openWrites.unlink(path, {
+      chunks: base.length ? [base] : [],
+      size: base.length,
+      resize: (added, released) => {
+        const refs = original ? (this.contentReferences.get(original) ?? 0) : 0;
+        const credit =
+          released - (original && released && refs > 1 ? original.length : 0);
+        this.assertCapacity(added, credit);
+        if (original && released) {
+          if (refs > 1) this.contentReferences.set(original, refs - 1);
+          else this.contentReferences.delete(original);
+          original = undefined;
+        }
+        this.retainedBytes += added - credit;
+      },
+    });
   }
 
   /** Replace one path while updating retained storage in constant time. */
@@ -232,6 +281,28 @@ export class InMemoryFs implements IFileSystem {
         }
       }
     }
+    registerFileWriteOpener(this, async (path, options) => {
+      await options.prepare?.();
+      return this.openFileWrite(path, options);
+    });
+    registerEntryPathOperations(this, {
+      lstat: (path) =>
+        this.lstat === InMemoryFs.prototype.lstat
+          ? this.lstatInternal(path, false)
+          : this.lstat(path),
+      replaceRegularFile: (path, content, mode) => {
+        const target = normalizePath(path);
+        if (this.data.get(target)?.type !== "file") return false;
+        if (this.openWrites.has(target)) {
+          this.assertCapacity(content.length, 0);
+          this.detachOpenFile(target);
+        }
+        this.writeFileSync(path, content, undefined, { mode });
+        return true;
+      },
+      writeFileAt: (path, content, position) =>
+        this.writeFileAt(path, content, position),
+    });
   }
 
   private ensureParentDirs(path: string): void {
@@ -319,6 +390,7 @@ export class InMemoryFs implements IFileSystem {
     };
     this.assertCanAllocate(path, buffer.byteLength);
     this.setEntry(path, materialized);
+    this.entryIdentities.set(materialized, this.identityFor(entry));
     return materialized;
   }
 
@@ -351,6 +423,9 @@ export class InMemoryFs implements IFileSystem {
         `EISDIR: illegal operation on a directory, read '${path}'`,
       );
     }
+    if ((entry.mode & 0o400) === 0) {
+      throw new Error(`EACCES: permission denied, open '${path}'`);
+    }
 
     // Materialize lazy files on first read
     if ("lazy" in entry) {
@@ -373,7 +448,61 @@ export class InMemoryFs implements IFileSystem {
     content: FileContent,
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
-    this.writeFileSync(path, content, options);
+    validatePath(path, "write");
+    const resolvedPath = this.resolvePathWithSymlinks(path);
+    const entry = this.data.get(resolvedPath);
+    const identity =
+      entry?.type === "file" ? this.identityFor(entry) : undefined;
+    const opened = isOpenFileWrite(options, identity, path);
+    if (!opened && entry?.type === "file" && (entry.mode & 0o200) === 0) {
+      throw new Error(`EACCES: permission denied, open '${path}'`);
+    }
+    this.writeFileSync(
+      path,
+      content,
+      options,
+      entry?.type === "file" ? { mode: entry.mode } : undefined,
+    );
+    const replacement = this.data.get(resolvedPath);
+    if (identity && replacement && resolvedPath === normalizePath(path)) {
+      this.entryIdentities.set(replacement, identity);
+    }
+  }
+
+  private async writeFileAt(
+    path: string,
+    content: Uint8Array,
+    position: number,
+  ): Promise<void> {
+    validatePath(path, "write");
+    const resolved = this.resolvePathWithSymlinks(path);
+    let entry = this.data.get(resolved);
+    if (entry?.type !== "file") {
+      throw new Error(`EACCES: not a regular file, write '${path}'`);
+    }
+    if (!(entry.mode & 0o200)) {
+      throw new Error(`EACCES: permission denied, open '${path}'`);
+    }
+    if ("lazy" in entry) entry = await this.materializeLazy(resolved, entry);
+    const current = toBuffer(entry.content);
+    this.assertCanAllocate(
+      resolved,
+      Math.max(current.length, position + content.length),
+    );
+    await this.writeFile(resolved, mergeFileWrite(current, content, position));
+  }
+
+  private async openFileWrite(
+    path: string,
+    { scope }: FileWriteOpenOptions,
+  ): Promise<FileWriteHandle | undefined> {
+    const resolved = this.resolvePathWithSymlinks(path);
+    const entry = this.data.get(resolved);
+    if (entry?.type !== "file") return undefined;
+    if ((entry.mode & 0o200) === 0) {
+      throw new Error(`EACCES: permission denied, open '${path}'`);
+    }
+    return this.openWrites.open(this, resolved, this.identityFor(entry), scope);
   }
 
   async appendFile(
@@ -383,6 +512,20 @@ export class InMemoryFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "append");
     const normalized = normalizePath(path);
+    const resolvedPath = this.resolvePathWithSymlinks(path);
+    const resolvedEntry = this.data.get(resolvedPath);
+    const identity =
+      resolvedEntry?.type === "file"
+        ? this.identityFor(resolvedEntry)
+        : undefined;
+    const opened = isOpenFileWrite(options, identity, path);
+    if (
+      !opened &&
+      resolvedEntry?.type === "file" &&
+      (resolvedEntry.mode & 0o200) === 0
+    ) {
+      throw new Error(`EACCES: permission denied, open '${path}'`);
+    }
     const existing = this.data.get(normalized);
 
     if (existing && existing.type === "directory") {
@@ -420,14 +563,23 @@ export class InMemoryFs implements IFileSystem {
       combined.set(existingBuffer);
       combined.set(newBuffer, existingBuffer.length);
 
-      this.setEntry(normalized, {
+      const appended: FileEntry = {
         type: "file",
         content: combined,
         mode: materialized.mode,
         mtime: new Date(),
-      });
+      };
+      this.setEntry(normalized, appended);
+      this.entryIdentities.set(appended, this.identityFor(materialized));
     } else {
-      this.writeFileSync(path, content, options);
+      this.writeFileSync(
+        path,
+        content,
+        options,
+        resolvedEntry?.type === "file"
+          ? { mode: resolvedEntry.mode }
+          : undefined,
+      );
     }
   }
 
@@ -455,7 +607,11 @@ export class InMemoryFs implements IFileSystem {
     }
 
     // Materialize lazy files to get accurate size
-    if (entry.type === "file" && "lazy" in entry) {
+    if (
+      entry.type === "file" &&
+      "lazy" in entry &&
+      (entry.mode & 0o400) !== 0
+    ) {
       entry = await this.materializeLazy(resolvedPath, entry);
     }
 
@@ -482,6 +638,13 @@ export class InMemoryFs implements IFileSystem {
   }
 
   async lstat(path: string): Promise<FsStat> {
+    return this.lstatInternal(path, true);
+  }
+
+  private async lstatInternal(
+    path: string,
+    loadContent: boolean,
+  ): Promise<FsStat> {
     validatePath(path, "lstat");
     // Resolve intermediate symlinks but NOT the final component
     const resolvedPath = this.resolveIntermediateSymlinks(path);
@@ -504,7 +667,12 @@ export class InMemoryFs implements IFileSystem {
     }
 
     // Materialize lazy files to get accurate size
-    if (entry.type === "file" && "lazy" in entry) {
+    if (
+      entry.type === "file" &&
+      "lazy" in entry &&
+      loadContent &&
+      (entry.mode & 0o400) !== 0
+    ) {
       entry = await this.materializeLazy(resolvedPath, entry);
     }
 
@@ -804,6 +972,7 @@ export class InMemoryFs implements IFileSystem {
       }
     }
 
+    this.detachOpenFile(normalized);
     this.deleteEntry(normalized);
   }
 
@@ -818,8 +987,19 @@ export class InMemoryFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
     }
 
+    if (srcEntry.type === "file" && (srcEntry.mode & 0o400) === 0) {
+      throw new ReadPermissionError(src);
+    }
+
+    const resolvedDest = this.resolvePathWithSymlinks(destNorm);
+    const destEntry = this.data.get(resolvedDest);
+    if (destEntry?.type === "file" && (destEntry.mode & 0o200) === 0) {
+      throw new Error(`EACCES: permission denied, open '${dest}'`);
+    }
+
     if (srcEntry.type === "file") {
       this.ensureParentDirs(destNorm);
+      const mode = destEntry?.type === "file" ? destEntry.mode : srcEntry.mode;
       // Deep copy: create a new Uint8Array to avoid sharing the buffer reference
       if ("content" in srcEntry) {
         const sourceBytes =
@@ -831,10 +1011,10 @@ export class InMemoryFs implements IFileSystem {
           srcEntry.content instanceof Uint8Array
             ? new Uint8Array(srcEntry.content)
             : srcEntry.content;
-        this.setEntry(destNorm, { ...srcEntry, content: contentCopy });
+        this.setEntry(destNorm, { ...srcEntry, content: contentCopy, mode });
       } else {
         // Lazy file - copy the lazy reference (will be materialized on read)
-        this.setEntry(destNorm, { ...srcEntry });
+        this.setEntry(destNorm, { ...srcEntry, mode });
       }
     } else if (srcEntry.type === "symlink") {
       // Copy the symlink itself (not its target)
@@ -886,11 +1066,13 @@ export class InMemoryFs implements IFileSystem {
     }
 
     this.ensureParentDirs(destNorm);
+    this.detachOpenFile(destNorm);
     // Reuse the same body while the old path still retains it. The accounting
     // helper therefore sees an existing reference and a rename never needs
     // temporary capacity equal to the file size.
     this.setEntry(destNorm, source);
     this.deleteEntry(srcNorm);
+    this.openWrites.rename(srcNorm, destNorm);
   }
 
   // Get all paths (useful for debugging/glob)

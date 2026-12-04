@@ -1,3 +1,10 @@
+import {
+  lstatEntry,
+  realpathOnMount,
+  registerEntryPathOperations,
+  replaceRegularFile,
+  writeFileAt,
+} from "../fs/entry-path.js";
 import { assertDefenseContext } from "../security/defense-context.js";
 import type { RuntimeCommandContext } from "../types.js";
 
@@ -197,6 +204,33 @@ function wrapFileSystem(
       "fs.createExclusive",
     );
   }
+
+  registerEntryPathOperations(wrappedFs, {
+    lstat: wrapFunction(
+      (path) => lstatEntry(fs, path),
+      requireDefenseContext,
+      component,
+      "fs.lstatEntry",
+    ),
+    realpath: wrapFunction(
+      (path) => realpathOnMount(fs, path),
+      requireDefenseContext,
+      component,
+      "fs.realpathOnMount",
+    ),
+    replaceRegularFile: wrapFunction(
+      (path, content, mode) => replaceRegularFile(fs, path, content, mode),
+      requireDefenseContext,
+      component,
+      "fs.replaceRegularFile",
+    ),
+    writeFileAt: wrapFunction(
+      (path, content, position) => writeFileAt(fs, path, content, position),
+      requireDefenseContext,
+      component,
+      "fs.writeFileAt",
+    ),
+  });
 
   return wrappedFs;
 }

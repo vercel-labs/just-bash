@@ -6,6 +6,7 @@
  */
 
 import { fromBuffer } from "../../fs/encoding.js";
+import { writeFileAt } from "../../fs/entry-path.js";
 import type { IFileSystem } from "../../fs/interface.js";
 import {
   sanitizeErrorMessage,
@@ -155,6 +156,9 @@ export class BridgeHandler {
         case OpCode.WRITE_FILE:
           await this.handleWriteFile();
           break;
+        case OpCode.WRITE_FILE_AT:
+          await this.handleWriteFile(this.protocol.getFlags() >>> 0);
+          break;
         case OpCode.STAT:
           await this.handleStat();
           break;
@@ -236,11 +240,12 @@ export class BridgeHandler {
     }
   }
 
-  private async handleWriteFile(): Promise<void> {
+  private async handleWriteFile(position?: number): Promise<void> {
     const path = this.resolvePath(this.protocol.getPath());
     const data = this.protocol.getData();
     try {
-      await this.fs.writeFile(path, data);
+      if (position === undefined) await this.fs.writeFile(path, data);
+      else await writeFileAt(this.fs, path, data, position);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
       this.setErrorFromException(e);
