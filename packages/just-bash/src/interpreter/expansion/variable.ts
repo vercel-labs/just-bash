@@ -10,6 +10,7 @@
  */
 
 import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { BASH_VERSION } from "../../shell-metadata.js";
@@ -354,7 +355,7 @@ export async function getVariable(
         const arithAst = parseArithmeticExpression(parser, subscript);
         index = await evaluateArithmetic(ctx, arithAst.expression);
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         // Fall back to simple variable lookup for backwards compatibility
         const evalValue = ctx.state.env.get(subscript);
         index = evalValue ? Number.parseInt(evalValue, 10) : 0;
@@ -573,7 +574,7 @@ export async function isVariableSet(
         const arithAst = parseArithmeticExpression(parser, subscript);
         index = await evaluateArithmetic(ctx, arithAst.expression);
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         const evalValue = ctx.state.env.get(subscript);
         index = evalValue ? Number.parseInt(evalValue, 10) : 0;
         if (Number.isNaN(index)) index = 0;

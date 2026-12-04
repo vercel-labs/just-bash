@@ -28,6 +28,7 @@ import {
 } from "../encoding.js";
 import { ExecutionOutputAccumulator } from "../execution-output.js";
 import type { ExecutionScope } from "../execution-scope.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { mapToRecord } from "../helpers/env.js";
 import type { ExecutionLimits } from "../limits.js";
@@ -1213,7 +1214,7 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
-          if (error instanceof ExecutionLimitError) throw error;
+          rethrowFatalExecutionError(error);
           return failure(
             `bash: arithmetic expression: ${(error as Error).message}\n`,
           );
@@ -1250,7 +1251,7 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
-          if (error instanceof ExecutionLimitError) throw error;
+          rethrowFatalExecutionError(error);
           const exitCode = error instanceof ArithmeticError ? 1 : 2;
           return failure(
             `bash: conditional expression: ${(error as Error).message}\n`,

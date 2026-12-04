@@ -15,11 +15,11 @@
  */
 
 import { boundedJoin } from "../../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
 import { evaluateArithmetic } from "../arithmetic.js";
-import { ExecutionLimitError } from "../errors.js";
 import { applyAssignmentTildeExpansion } from "../expansion/tilde.js";
 import {
   assertArrayKeysFit,
@@ -147,7 +147,7 @@ async function evaluateIntegerValue(
     const result = await evaluateArithmetic(ctx, arithAst.expression);
     return String(result);
   } catch (error) {
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // If parsing fails, return 0 (bash behavior for invalid expressions)
     return "0";
   }
@@ -545,7 +545,7 @@ export async function handleDeclare(
                   const arithAst = parseArithmeticExpression(parser, indexExpr);
                   index = await evaluateArithmetic(ctx, arithAst.expression);
                 } catch (error) {
-                  if (error instanceof ExecutionLimitError) throw error;
+                  rethrowFatalExecutionError(error);
                   // If parsing fails, treat as 0 (like unset variable)
                   index = 0;
                 }
@@ -624,7 +624,7 @@ export async function handleDeclare(
         const arithAst = parseArithmeticExpression(parser, indexExpr);
         index = await evaluateArithmetic(ctx, arithAst.expression);
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         // If parsing fails, try to parse as simple number
         const num = parseInt(indexExpr, 10);
         index = Number.isNaN(num) ? 0 : num;

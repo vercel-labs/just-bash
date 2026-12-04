@@ -3,6 +3,7 @@
  */
 
 import { boundedJoin } from "../../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
@@ -251,8 +252,8 @@ export async function handleLocal(
         const parser = new Parser();
         const arithAst = parseArithmeticExpression(parser, indexExpr);
         index = await evaluateArithmetic(ctx, arithAst.expression);
-      } catch {
-        // If parsing fails, try to parse as simple number
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         const num = parseInt(indexExpr, 10);
         index = Number.isNaN(num) ? 0 : num;
       }

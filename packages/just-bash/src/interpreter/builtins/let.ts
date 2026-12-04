@@ -15,10 +15,10 @@
  */
 
 import type { ArithmeticCommandNode } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parse } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
 import { evaluateArithmetic } from "../arithmetic.js";
-import { ExecutionLimitError } from "../errors.js";
 import { failure, result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -94,7 +94,7 @@ export async function handleLet(
         }
       }
     } catch (error) {
-      if (error instanceof ExecutionLimitError) throw error;
+      rethrowFatalExecutionError(error);
       return failure(`bash: let: ${expr}: ${(error as Error).message}\n`);
     }
   }

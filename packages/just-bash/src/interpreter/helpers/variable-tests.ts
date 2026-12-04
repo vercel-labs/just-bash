@@ -1,7 +1,7 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { evaluateArithmetic } from "../arithmetic.js";
-import { ExecutionLimitError } from "../errors.js";
 import type { InterpreterContext } from "../types.js";
 import {
   getArrayIndices,
@@ -54,7 +54,7 @@ export async function evaluateVariableTest(
       const arithAst = parseArithmeticExpression(parser, indexExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression);
     } catch (error) {
-      if (error instanceof ExecutionLimitError) throw error;
+      rethrowFatalExecutionError(error);
       // If parsing fails, try simple numeric
       if (/^-?\d+$/.test(indexExpr)) {
         index = Number.parseInt(indexExpr, 10);

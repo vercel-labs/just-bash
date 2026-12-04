@@ -11,6 +11,7 @@
  */
 
 import type { ConditionalExpressionNode } from "../ast/types.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import { createUserRegex } from "../regex/index.js";
@@ -869,7 +870,7 @@ async function evalArithExpr(
     const arithAst = parseArithmeticExpression(parser, expr);
     return await evaluateArithmetic(ctx, arithAst.expression);
   } catch (error) {
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // If parsing fails, try simple numeric
     return parseNumeric(expr);
   }
