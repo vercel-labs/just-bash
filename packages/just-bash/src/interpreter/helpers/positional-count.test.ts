@@ -36,6 +36,7 @@ describe("positional parameter limit", () => {
   it.each([
     ["${a[$#]}", 'a=(x y); echo "${a[$#]}"'],
     ["a[$#]=z", "a=(x y); a[$#]=z"],
+    ["a compound assignment", "a=(['a[$#]']=x)"],
     ["an integer assignment", "declare -i n; n='a[$#]'"],
     ["declare -i", "declare -i n='a[$#]'"],
     ["declare", "declare 'b[$#]=z'"],
