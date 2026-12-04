@@ -34,6 +34,28 @@ describe("positional parameter limit", () => {
   });
 
   it.each([
+    ["${a[$#]}", 'a=(x y); echo "${a[$#]}"'],
+    ["a[$#]=z", "a=(x y); a[$#]=z"],
+    ["an integer assignment", "declare -i n; n='a[$#]'"],
+    ["declare -i", "declare -i n='a[$#]'"],
+    ["declare", "declare 'b[$#]=z'"],
+    ["declare -a", "declare -a b='([$#]=z)'"],
+    ["readonly", "readonly 'b[$#]=z'"],
+    ["a nameref write", "a=(x y); declare -n r='a[$#]'; r=z"],
+    ["unset", "a=(x y); unset 'a[$#]'"],
+    ["test -v", "a=(x y); test -v 'a[$#]'"],
+    ["[[ -eq ]]", "[[ 'a[$#]' -eq 0 ]]"],
+    ["[[ $# ]]", "[[ $# -gt 0 ]]"],
+    ["let", "let 'x = a[$#]'"],
+    ["(( ))", "a=(x y); (( a[$#] ))"],
+  ])("throws ExecutionLimitError for $# inside %s when $# is above the limit", async (_, script) => {
+    const result = await seeded("11").exec(`${script}; echo after`);
+    expect(result.exitCode).toBe(126);
+    expect(result.stderr).toContain(LIMIT_ERROR);
+    expect(result.stdout).not.toContain("after");
+  });
+
+  it.each([
     ["${foo:-bar}", 'echo "${foo:-bar}"', "bar\n"],
     ["${HOME:+set}", 'echo "${HOME:+set}"', "set\n"],
     ["a plain redirect", "echo ok > /tmp/out; cat /tmp/out", "ok\n"],
