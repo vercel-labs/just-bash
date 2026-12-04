@@ -729,6 +729,11 @@ async function executeWithRunInner(
   let bridgeRequests = 0;
   let bridgeLimitExceeded = false;
   let bridgeLimitReported = false;
+  // The filesystem change the guest is currently blocked in, if any. The
+  // guest is single-threaded and its synchronous fs calls block it, so at
+  // most one mutation can be in flight. Kept so a timeout can let it land
+  // before js-exec returns (#780).
+  let pendingFsMutation: Promise<unknown> | undefined;
   const bridgeLimitMessage = `JavaScript runtime exceeded the ${ctx.limits.maxJsBridgeRequests} bridge request limit.`;
   const consumeBridgeRequest = (): boolean => {
     if (bridgeRequests >= ctx.limits.maxJsBridgeRequests) {
@@ -798,6 +803,70 @@ async function executeWithRunInner(
       };
     } catch (error) {
       return { ok: false, error: sanitize(getErrorMessage(error)) };
+    }
+  };
+  // Like attempt, but for the filesystem mutations (writeFile, appendFile,
+  // cp, mv, rm, mkdir, symlink, chmod). The pending mutation is tracked so
+  // a timeout can wait for it to land before js-exec returns (#780).
+  // Reads need no tracking: a read in flight changes nothing the next
+  // command could observe.
+  const attemptMutation = async <T>(
+    operation: () => Promise<T>,
+  ): Promise<HostResult<T>> => {
+    if (requestedExitCode !== undefined) {
+      return { error: "process.exit() already requested", ok: false };
+    }
+    if (!consumeBridgeRequest()) {
+      return { error: bridgeLimitMessage, ok: false };
+    }
+    const pending = DefenseInDepthBox.runUntrustedAsync(operation);
+    pendingFsMutation = pending;
+    try {
+      return { ok: true, value: await pending };
+    } catch (error) {
+      return { ok: false, error: sanitizeErrorMessage(getErrorMessage(error)) };
+    } finally {
+      if (pendingFsMutation === pending) pendingFsMutation = undefined;
+    }
+  };
+  // Wait for the filesystem change the guest started to land after the run
+  // timed out or was aborted, so the next command observes it (#780).
+  // Bounded so js-exec can never hang on a stalled filesystem: at most one
+  // more maxJsTimeoutMs, and it stops immediately when the caller aborts
+  // the execution. The timer is always cleared before returning, so no
+  // timer or callback outlives the command.
+  const drainPendingFsMutation = async (): Promise<void> => {
+    const pending = pendingFsMutation;
+    if (pending === undefined) return;
+    const settled = pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    const drainMs =
+      ctx.limits.maxJsTimeoutMs === Number.POSITIVE_INFINITY
+        ? RUN_MAX_LIMIT_VALUE
+        : ctx.limits.maxJsTimeoutMs;
+    let timer: ReturnType<typeof _setTimeoutIfFinite>;
+    const timedOut = new Promise<void>((resolve) => {
+      timer = _setTimeoutIfFinite(() => resolve(), drainMs);
+    });
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => {
+      if (ctx.signal === undefined) return;
+      if (ctx.signal.aborted) {
+        resolve();
+        return;
+      }
+      onAbort = () => resolve();
+      ctx.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([settled, timedOut, aborted]);
+    } finally {
+      _clearFiniteTimeout(timer);
+      if (onAbort !== undefined) {
+        ctx.signal?.removeEventListener("abort", onAbort);
+      }
     }
   };
   const toFileData = (data: unknown): string | Uint8Array => {
@@ -895,12 +964,12 @@ async function executeWithRunInner(
               return Buffer.from(data).toString("base64");
             }),
           fsWrite: (path: string, data: unknown) =>
-            attempt(
+            attemptMutation(
               async () =>
                 await ctx.fs.writeFile(resolve(path), toFileData(data)),
             ),
           fsAppend: (path: string, data: unknown) =>
-            attempt(
+            attemptMutation(
               async () =>
                 await ctx.fs.appendFile(resolve(path), toFileData(data)),
             ),
@@ -915,27 +984,35 @@ async function executeWithRunInner(
           fsReaddir: (path: string) =>
             attempt(async () => await ctx.fs.readdir(resolve(path))),
           fsMkdir: (path: string, recursive: boolean) =>
-            attempt(
+            attemptMutation(
               async () => await ctx.fs.mkdir(resolve(path), { recursive }),
             ),
           fsRm: (path: string, recursive: boolean, force: boolean) =>
-            attempt(
+            attemptMutation(
               async () => await ctx.fs.rm(resolve(path), { force, recursive }),
             ),
           fsExists: (path: string) =>
             attempt(async () => await ctx.fs.exists(resolve(path))),
           fsSymlink: (target: string, path: string) =>
-            attempt(async () => await ctx.fs.symlink(target, resolve(path))),
+            attemptMutation(
+              async () => await ctx.fs.symlink(target, resolve(path)),
+            ),
           fsReadlink: (path: string) =>
             attempt(async () => await ctx.fs.readlink(resolve(path))),
           fsChmod: (path: string, mode: number) =>
-            attempt(async () => await ctx.fs.chmod(resolve(path), mode)),
+            attemptMutation(
+              async () => await ctx.fs.chmod(resolve(path), mode),
+            ),
           fsRealpath: (path: string) =>
             attempt(async () => await ctx.fs.realpath(resolve(path))),
           fsRename: (from: string, to: string) =>
-            attempt(async () => await ctx.fs.mv(resolve(from), resolve(to))),
+            attemptMutation(
+              async () => await ctx.fs.mv(resolve(from), resolve(to)),
+            ),
           fsCopy: (from: string, to: string) =>
-            attempt(async () => await ctx.fs.cp(resolve(from), resolve(to))),
+            attemptMutation(
+              async () => await ctx.fs.cp(resolve(from), resolve(to)),
+            ),
           stdout: (value: string) => appendOutput("stdout", value),
           stderr: (value: string) => appendOutput("stderr", value),
           async fetch(
@@ -1224,6 +1301,10 @@ ${bootstrap}
       error instanceof RunTimeoutError ||
       error instanceof RunAbortedError
     ) {
+      // The worker is terminated without waiting for the host function the
+      // guest was blocked in (#780). Let a filesystem change the script
+      // started land before returning, so the next command observes it.
+      await drainPendingFsMutation();
       output.exitCode = 124;
       appendDiagnostic(
         `js-exec: ${error instanceof RunTimeoutError || deadlineSignal.aborted ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
