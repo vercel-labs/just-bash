@@ -26,7 +26,7 @@ describe("uniq command", () => {
     const result = await env.exec("uniq -c /test/adjacent.txt");
     expect(result.stdout).toBe(
       "      2 apple\n      3 banana\n      1 cherry\n",
-      );
+  );
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
   });
