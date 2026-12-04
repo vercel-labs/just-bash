@@ -94,7 +94,8 @@
     "files": {},
     "stdout": "      2 a\n      1 b\n",
     "stderr": "",
-    "exitCode": 0
+    "exitCode": 0,
+    "locked": true
   },
   "d2218cb430d74d51": {
     "command": "uniq -u test.txt",
