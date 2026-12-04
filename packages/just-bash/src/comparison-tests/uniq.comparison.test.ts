@@ -65,6 +65,16 @@ describe("uniq command - Real Bash Comparison", () => {
       });
       await compareOutputs(env, testDir, "uniq -c test.txt", uniqCountOptions);
     });
+
+    it("should match GNU output for the #777 repro input", async () => {
+      const env = await setupFiles(testDir, {});
+      await compareOutputs(
+        env,
+        testDir,
+        "printf 'a\\na\\nb\\n' | uniq -c",
+        uniqCountOptions,
+    );
+    });
   });
 
   describe("-d flag (duplicates only)", () => {
