@@ -53,6 +53,7 @@ export async function callFunction(
   /** A redirection on the call site (`f < file`) gave the function its own fd 0. */
   stdinRedirected = false,
 ): Promise<ExecResult> {
+  const oldPositionalCount = positionalCount(ctx);
   ctx.state.callDepth++;
   if (ctx.state.callDepth > ctx.limits.maxCallDepth) {
     ctx.state.callDepth--;
@@ -92,7 +93,6 @@ export async function callFunction(
   ctx.state.localExportedVars.push(new Set());
 
   const savedPositional = new Map<string, string | undefined>();
-  const oldPositionalCount = positionalCount(ctx);
   const positionalExtent = Math.max(args.length, oldPositionalCount);
   for (let i = 0; i < positionalExtent; i++) {
     const key = String(i + 1);

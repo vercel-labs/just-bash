@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { FunctionDefNode } from "../../ast/types.js";
 import { Bash } from "../../Bash.js";
+import { resolveLimits } from "../../limits.js";
+import { ExecutionLimitError } from "../errors.js";
+import { callFunction } from "../functions.js";
+import type { InterpreterContext } from "../types.js";
 
 const LIMIT_ERROR = "positional parameter limit exceeded (10)";
 
@@ -108,5 +113,39 @@ describe("positional parameter limit", () => {
     const result = await env.exec(`${script}; echo after`);
     expect(result.exitCode).toBe(126);
     expect(result.stdout).not.toContain("after");
+  });
+
+  it("leaves the call stack untouched when a function call hits the limit", async () => {
+    const state = {
+      env: new Map([["#", "11"]]),
+      callDepth: 2,
+      funcNameStack: ["outer", "main"],
+      callLineStack: [3, 1],
+      sourceStack: ["main", "main"],
+      localScopes: [new Map(), new Map()],
+      localArrayScopes: [new Map(), new Map()],
+      localExportedVars: [new Set(), new Set()],
+    };
+    const before = structuredClone(state);
+    const ctx = {
+      state,
+      limits: resolveLimits({ maxArrayElements: 10 }),
+    } as unknown as InterpreterContext;
+    const func = { type: "FunctionDef", name: "f" } as FunctionDefNode;
+    await expect(callFunction(ctx, func, [])).rejects.toThrow(
+      ExecutionLimitError,
+    );
+    expect(state).toEqual(before);
+  });
+
+  it("keeps later exec calls working after a function call hits the limit", async () => {
+    const env = seeded("11");
+    const failed = await env.exec("f() { :; }; f");
+    expect(failed.exitCode).toBe(126);
+    const result = await env.exec(
+      'set --; f() { echo "${FUNCNAME[*]} $#"; }; f x; echo "[${FUNCNAME[*]}]"',
+    );
+    expect(result.stdout).toBe("f 1\n[]\n");
+    expect(result.exitCode).toBe(0);
   });
 });
