@@ -111,6 +111,7 @@ describe("oversized pattern compilation limits", () => {
     ["${x#$p}", `${build64K}\nx=abc; echo "\${x#$p}"`],
     ["${x//$p/}", `${build64K}\nx=abc; echo "\${x//$p/}"`],
     ["grep", `${build64K}\necho x | grep "$p"`],
+    ["rg", `${build64K}\necho x | rg "$p"`],
     ["sed", `${build64K}\necho x | sed "s/$p/y/"`],
     ["awk", `${build64K}\necho x | awk -v p="$p" '$0 ~ p'`],
     ["expr", `${build64K}\nexpr x : "$p"`],
@@ -134,7 +135,7 @@ describe("oversized pattern compilation limits", () => {
     expect(elapsedMs).toBeLessThan(2_000);
   });
 
-  it("handles unclosed bracket and extglob patterns in linear time", async () => {
+  it("handles unclosed bracket, escaped bracket, and extglob patterns in linear time", async () => {
     const bash = new Bash({
       executionLimitProfile: "hardened",
       executionLimits: { maxExecutionTimeMs: 5_000 },
@@ -146,10 +147,23 @@ describe("oversized pattern compilation limits", () => {
     const extglobs = await bash.exec(
       "shopt -s extglob\np='*('; for i in {1..13}; do p=$p$p; done\ncase x in $p) ;; esac",
     );
+    const escapedBrackets = await bash.exec(
+      "p='[\\]'; for i in {1..13}; do p=$p$p; done\nx=abc; echo \"${x#$p}\"",
+    );
+    const deepExtglob = await bash.exec(
+      "shopt -s extglob\na=''; b=''; for ((i=0; i<300; i++)); do a+='@('; b+=')'; done\np=\"${a}x${b}\"\nx=x; echo \"${x#$p}\"",
+    );
+    const globExtglob = await bash.exec(
+      "shopt -s extglob\ntouch /tmp/a\np='*('; for i in {1..13}; do p=$p$p; done\necho /tmp/$p",
+    );
     const elapsedMs = Date.now() - startedAt;
 
     expect(brackets.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
     expect(extglobs.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
+    expect(escapedBrackets.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
+    expect(deepExtglob.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
+    expect(deepExtglob.stderr).toContain("extglob maximum depth");
+    expect(globExtglob.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
     expect(elapsedMs).toBeLessThan(2_000);
   });
 });

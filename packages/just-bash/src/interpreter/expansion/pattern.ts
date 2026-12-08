@@ -18,6 +18,13 @@
 import { DEFAULT_MAX_REGEX_PATTERN_LENGTH } from "../../regex/index.js";
 import { ExecutionLimitError } from "../errors.js";
 
+const MAX_EXTGLOB_DEPTH = 256;
+
+interface PatternScanState {
+  parenMap: Map<number, number> | null;
+  failedBrackets: Set<number>;
+}
+
 /**
  * Convert a shell glob pattern to a regex string.
  * @param pattern - The glob pattern (*, ?, [...])
@@ -35,12 +42,40 @@ export function patternToRegex(
       "string_length",
     );
   }
-  let regex = "";
-  let i = 0;
-  let parenMap: Map<number, number> | null = null;
-  let noCloseBracket = false;
+  const state: PatternScanState = {
+    parenMap: null,
+    failedBrackets: new Set(),
+  };
+  return patternToRegexRange(
+    pattern,
+    0,
+    pattern.length,
+    greedy,
+    extglob,
+    state,
+    0,
+  );
+}
 
-  while (i < pattern.length) {
+function patternToRegexRange(
+  pattern: string,
+  start: number,
+  end: number,
+  greedy: boolean,
+  extglob: boolean,
+  state: PatternScanState,
+  depth: number,
+): string {
+  if (depth > MAX_EXTGLOB_DEPTH) {
+    throw new ExecutionLimitError(
+      `extglob maximum depth (${MAX_EXTGLOB_DEPTH}) exceeded`,
+      "recursion",
+    );
+  }
+  let regex = "";
+  let i = start;
+
+  while (i < end) {
     const char = pattern[i];
 
     // Check for extglob patterns: @(...), *(...), +(...), ?(...), !(...)
@@ -51,21 +86,32 @@ export function patternToRegex(
         char === "+" ||
         char === "?" ||
         char === "!") &&
-      i + 1 < pattern.length &&
+      i + 1 < end &&
       pattern[i + 1] === "("
     ) {
-      // Find the matching closing paren (handle nesting) in O(1) via lazy O(n) map
-      if (parenMap === null) {
-        parenMap = buildMatchingParenMap(pattern);
+      // Find the matching closing paren (handle nesting) in O(1) via shared O(n) map
+      if (state.parenMap === null) {
+        state.parenMap = buildMatchingParenMap(pattern);
       }
-      const closeIdx = parenMap.get(i + 1) ?? -1;
-      if (closeIdx !== -1) {
-        const content = pattern.slice(i + 2, closeIdx);
-        // Split on | but handle nested extglob patterns
-        const alternatives = splitExtglobAlternatives(content);
-        // Convert each alternative recursively
-        const altRegexes = alternatives.map((alt) =>
-          patternToRegex(alt, greedy, extglob),
+      const closeIdx = state.parenMap.get(i + 1) ?? -1;
+      if (closeIdx !== -1 && closeIdx < end) {
+        // Split on | within (i + 2, closeIdx) without copying substrings
+        const alternatives = splitExtglobAlternativeRanges(
+          pattern,
+          i + 2,
+          closeIdx,
+        );
+        // Convert each alternative recursively, reusing the shared paren map
+        const altRegexes = alternatives.map(([altStart, altEnd]) =>
+          patternToRegexRange(
+            pattern,
+            altStart,
+            altEnd,
+            greedy,
+            extglob,
+            state,
+            depth + 1,
+          ),
         );
         const altGroup = altRegexes.length > 0 ? altRegexes.join("|") : "(?:)";
 
@@ -93,7 +139,7 @@ export function patternToRegex(
 
     if (char === "\\") {
       // Shell escape: \X means literal X
-      if (i + 1 < pattern.length) {
+      if (i + 1 < end) {
         const next = pattern[i + 1];
         // Escape for regex if it's a regex special char
         if (/[\\^$.|+(){}[\]*?]/.test(next)) {
@@ -114,11 +160,10 @@ export function patternToRegex(
       regex += ".";
       i++;
     } else if (char === "[") {
-      // Character class - find the matching ]
-      if (!noCloseBracket && pattern.indexOf("]", i + 1) === -1) {
-        noCloseBracket = true;
-      }
-      const classEnd = noCloseBracket ? -1 : findCharClassEnd(pattern, i);
+      // Character class - find the matching ] without quadratic rescanning
+      const classEnd = state.failedBrackets.has(i)
+        ? -1
+        : findCharClassEnd(pattern, i, end, state.failedBrackets);
       if (classEnd === -1) {
         // No matching ], escape the [
         regex += "\\[";
@@ -166,64 +211,67 @@ function buildMatchingParenMap(pattern: string): Map<number, number> {
 }
 
 /**
- * Split extglob pattern content on | handling nested patterns
+ * Split extglob pattern content on top-level | as [start, end] index ranges.
  */
-function splitExtglobAlternatives(content: string): string[] {
-  const alternatives: string[] = [];
-  let current = "";
+function splitExtglobAlternativeRanges(
+  pattern: string,
+  start: number,
+  end: number,
+): [number, number][] {
+  const alternatives: [number, number][] = [];
+  let altStart = start;
   let depth = 0;
-  let i = 0;
+  let i = start;
 
-  while (i < content.length) {
-    const c = content[i];
+  while (i < end) {
+    const c = pattern[i];
     if (c === "\\") {
-      // Escaped character
-      current += c;
-      if (i + 1 < content.length) {
-        current += content[i + 1];
-        i += 2;
-      } else {
-        i++;
-      }
+      i += i + 1 < end ? 2 : 1;
       continue;
     }
     if (c === "(") {
       depth++;
-      current += c;
     } else if (c === ")") {
       depth--;
-      current += c;
     } else if (c === "|" && depth === 0) {
-      alternatives.push(current);
-      current = "";
-    } else {
-      current += c;
+      alternatives.push([altStart, i]);
+      altStart = i + 1;
     }
     i++;
   }
-  alternatives.push(current);
+  alternatives.push([altStart, end]);
   return alternatives;
 }
 
 /**
- * Find the end of a character class starting at position i (where pattern[i] is '[')
+ * Find the end of a character class starting at position start (where pattern[start] is '[')
+ * within [start, end). When no closing ']' is found, records top-level '[' positions visited
+ * along the scan in failedBrackets so subsequent iterations skip them in O(1).
  */
-function findCharClassEnd(pattern: string, start: number): number {
+function findCharClassEnd(
+  pattern: string,
+  start: number,
+  end: number,
+  failedBrackets: Set<number>,
+): number {
   let i = start + 1;
+  const visitedOpenBrackets: number[] = [];
+  let noCloseQuote = false;
+  let noClosePosix = false;
 
   // Handle negation
-  if (i < pattern.length && pattern[i] === "^") {
+  if (i < end && pattern[i] === "^") {
     i++;
   }
 
   // A ] immediately after [ or [^ is literal, not closing
-  if (i < pattern.length && pattern[i] === "]") {
+  if (i < end && pattern[i] === "]") {
     i++;
   }
 
-  while (i < pattern.length) {
+  while (i < end) {
     // Handle escape sequences - \] should not end the class
-    if (pattern[i] === "\\" && i + 1 < pattern.length) {
+    if (pattern[i] === "\\" && i + 1 < end) {
       i += 2; // Skip both the backslash and the escaped character
       continue;
     }
@@ -233,27 +281,34 @@ function findCharClassEnd(pattern: string, start: number): number {
     }
 
     // Handle single quotes inside character class (bash extension)
-    if (pattern[i] === "'") {
+    if (pattern[i] === "'" && !noCloseQuote) {
       const closeQuote = pattern.indexOf("'", i + 1);
-      if (closeQuote !== -1) {
+      if (closeQuote !== -1 && closeQuote < end) {
         i = closeQuote + 1;
         continue;
       }
+      noCloseQuote = true;
     }
 
     // Handle POSIX classes [:name:]
-    if (
-      pattern[i] === "[" &&
-      i + 1 < pattern.length &&
-      pattern[i + 1] === ":"
-    ) {
-      const closePos = pattern.indexOf(":]", i + 2);
-      if (closePos !== -1) {
-        i = closePos + 2;
-        continue;
+    if (pattern[i] === "[" && i + 1 < end && pattern[i + 1] === ":") {
+      if (!noClosePosix) {
+        const closePos = pattern.indexOf(":]", i + 2);
+        if (closePos !== -1 && closePos + 1 < end) {
+          i = closePos + 2;
+          continue;
+        }
+        noClosePosix = true;
       }
+    } else if (pattern[i] === "[") {
+      visitedOpenBrackets.push(i);
     }
     i++;
+  }
+
+  failedBrackets.add(start);
+  for (const idx of visitedOpenBrackets) {
+    failedBrackets.add(idx);
   }
   return -1;
 }

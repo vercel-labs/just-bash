@@ -55,7 +55,6 @@ export async function handleCd(
   // CDPATH support: if target doesn't start with / or ., search CDPATH directories
   // CDPATH is only used for relative paths that don't start with .
   if (
-    target !== "" &&
     !target.startsWith("/") &&
     !target.startsWith("./") &&
     !target.startsWith("../") &&

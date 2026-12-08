@@ -10,15 +10,21 @@
 
 import type { IFileSystem } from "../fs/interface.js";
 import { ExecutionLimitError } from "../interpreter/errors.js";
-import { createUserRegex, type RegexLike } from "../regex/index.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+  type RegexLike,
+} from "../regex/index.js";
 import { DEFAULT_BATCH_SIZE } from "../utils/constants.js";
 import {
-  findMatchingParen,
+  buildMatchingParenMap,
   globignorePatternToRegex,
   posixClassToRegex,
   splitExtglobAlternatives,
   splitGlobignorePatterns,
 } from "./glob-to-regex.js";
+
+const MAX_EXTGLOB_DEPTH = 256;
 
 export interface GlobOptions {
   globstar?: boolean;
@@ -808,6 +814,12 @@ export class GlobExpander {
    * Convert a glob pattern to a RegExp
    */
   private patternToRegex(pattern: string): RegexLike {
+    if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2) {
+      throw new ExecutionLimitError(
+        `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+        "string_length",
+      );
+    }
     const regex = this.patternToRegexStr(pattern);
     return createUserRegex(`^${regex}$`);
   }
@@ -815,19 +827,41 @@ export class GlobExpander {
   /**
    * Convert a glob pattern to a regex string (without anchors)
    */
-  private patternToRegexStr(pattern: string): string {
+  private patternToRegexStr(pattern: string, depth = 0): string {
+    return this.patternToRegexStrRange(
+      pattern,
+      0,
+      pattern.length,
+      { parenMap: null },
+      depth,
+    );
+  }
+
+  private patternToRegexStrRange(
+    pattern: string,
+    start: number,
+    end: number,
+    state: { parenMap: Map<number, number> | null },
+    depth: number,
+  ): string {
+    if (depth > MAX_EXTGLOB_DEPTH) {
+      throw new ExecutionLimitError(
+        `extglob maximum depth (${MAX_EXTGLOB_DEPTH}) exceeded`,
+        "recursion",
+      );
+    }
     let regex = "";
     let inQuotedSection = false;
 
-    for (let i = 0; i < pattern.length; i++) {
+    for (let i = start; i < end; i++) {
       // Check for quote markers (from splitExtglobAlternatives)
       // \x00QUOTE_START\x00 is 13 chars, \x00QUOTE_END\x00 is 11 chars
-      if (pattern.slice(i, i + 13) === "\x00QUOTE_START\x00") {
+      if (i + 13 <= end && pattern.slice(i, i + 13) === "\x00QUOTE_START\x00") {
         inQuotedSection = true;
         i += 12; // Will be incremented by loop
         continue;
       }
-      if (pattern.slice(i, i + 11) === "\x00QUOTE_END\x00") {
+      if (i + 11 <= end && pattern.slice(i, i + 11) === "\x00QUOTE_END\x00") {
         inQuotedSection = false;
         i += 10; // Will be incremented by loop
         continue;
@@ -849,19 +883,52 @@ export class GlobExpander {
       if (
         this.extglob &&
         (c === "@" || c === "*" || c === "+" || c === "?" || c === "!") &&
-        i + 1 < pattern.length &&
+        i + 1 < end &&
         pattern[i + 1] === "("
       ) {
-        // Find the matching closing paren (handle nesting)
-        const closeIdx = findMatchingParen(pattern, i + 1);
-        if (closeIdx !== -1) {
-          const content = pattern.slice(i + 2, closeIdx);
-          // Split on | but handle nested extglob patterns
-          const alternatives = splitExtglobAlternatives(content);
-          // Convert each alternative recursively
-          const altRegexes = alternatives.map((alt) =>
-            this.patternToRegexStr(alt),
-          );
+        // Find the matching closing paren (handle nesting) in O(1) via shared O(n) map
+        if (state.parenMap === null) {
+          state.parenMap = buildMatchingParenMap(pattern);
+        }
+        const closeIdx = state.parenMap.get(i + 1) ?? -1;
+        if (closeIdx !== -1 && closeIdx < end) {
+          const singleQuoteIdx = pattern.indexOf("'", i + 2);
+          const hasSingleQuote =
+            singleQuoteIdx !== -1 && singleQuoteIdx < closeIdx;
+          let altRegexes: string[];
+          let altLengthsFn: () => (number | null)[];
+          if (hasSingleQuote) {
+            const content = pattern.slice(i + 2, closeIdx);
+            const alternatives = splitExtglobAlternatives(content);
+            altRegexes = alternatives.map((alt) =>
+              this.patternToRegexStr(alt, depth + 1),
+            );
+            altLengthsFn = () =>
+              alternatives.map((alt) =>
+                this.computePatternLength(alt, depth + 1),
+              );
+          } else {
+            const ranges = splitGlobExtglobRanges(pattern, i + 2, closeIdx);
+            altRegexes = ranges.map(([altStart, altEnd]) =>
+              this.patternToRegexStrRange(
+                pattern,
+                altStart,
+                altEnd,
+                state,
+                depth + 1,
+              ),
+            );
+            altLengthsFn = () =>
+              ranges.map(([altStart, altEnd]) =>
+                this.computePatternLengthRange(
+                  pattern,
+                  altStart,
+                  altEnd,
+                  state,
+                  depth + 1,
+                ),
+              );
+          }
           const altGroup =
             altRegexes.length > 0 ? altRegexes.join("|") : "(?:)";
 
@@ -881,13 +948,11 @@ export class GlobExpander {
             // !(...) - match anything except the patterns
             // When !(pattern) is followed by more pattern content, we need special handling
             // to ensure proper backtracking. Check if there's more pattern after this.
-            const hasMorePattern = closeIdx < pattern.length - 1;
+            const hasMorePattern = closeIdx < end - 1;
             if (hasMorePattern) {
               // Try to compute fixed lengths for the alternatives
               // If all alternatives have the same fixed length, use length-based matching
-              const lengths = alternatives.map((alt) =>
-                this.computePatternLength(alt),
-              );
+              const lengths = altLengthsFn();
               const allSameLength =
                 lengths.every((l) => l !== null) &&
                 lengths.every((l) => l === lengths[0]);
@@ -938,31 +1003,31 @@ export class GlobExpander {
         let classContent = "[";
 
         // Handle negation
-        if (j < pattern.length && (pattern[j] === "^" || pattern[j] === "!")) {
+        if (j < end && (pattern[j] === "^" || pattern[j] === "!")) {
           classContent += "^";
           j++;
         }
 
         // Handle ] as first character (literal])
-        if (j < pattern.length && pattern[j] === "]") {
+        if (j < end && pattern[j] === "]") {
           classContent += "\\]";
           j++;
         }
 
         // Find the end of the character class first (to check if dash is at end)
         let classEnd = j;
-        while (classEnd < pattern.length) {
-          if (pattern[classEnd] === "\\" && classEnd + 1 < pattern.length) {
+        while (classEnd < end) {
+          if (pattern[classEnd] === "\\" && classEnd + 1 < end) {
             classEnd += 2;
             continue;
           }
           if (
             pattern[classEnd] === "[" &&
-            classEnd + 1 < pattern.length &&
+            classEnd + 1 < end &&
             pattern[classEnd + 1] === ":"
           ) {
             const posixEnd = pattern.indexOf(":]", classEnd + 2);
-            if (posixEnd !== -1) {
+            if (posixEnd !== -1 && posixEnd + 1 < end) {
               classEnd = posixEnd + 2;
               continue;
             }
@@ -977,15 +1042,11 @@ export class GlobExpander {
         const classStartPos = j;
 
         // Parse until closing ]
-        while (j < pattern.length && pattern[j] !== "]") {
+        while (j < end && pattern[j] !== "]") {
           // Check for POSIX character class [[:name:]]
-          if (
-            pattern[j] === "[" &&
-            j + 1 < pattern.length &&
-            pattern[j + 1] === ":"
-          ) {
+          if (pattern[j] === "[" && j + 1 < end && pattern[j + 1] === ":") {
             const posixEnd = pattern.indexOf(":]", j + 2);
-            if (posixEnd !== -1) {
+            if (posixEnd !== -1 && posixEnd + 1 < end) {
               const posixClass = pattern.slice(j + 2, posixEnd);
               const regexClass = posixClassToRegex(posixClass);
               classContent += regexClass;
@@ -995,7 +1056,7 @@ export class GlobExpander {
           }
 
           // Handle escaped characters in character class
-          if (pattern[j] === "\\" && j + 1 < pattern.length) {
+          if (pattern[j] === "\\" && j + 1 < end) {
             classContent += `\\${pattern[j + 1]}`;
             j += 2;
             continue;
@@ -1021,7 +1082,7 @@ export class GlobExpander {
         classContent += "]";
         regex += classContent;
         i = j;
-      } else if (c === "\\" && i + 1 < pattern.length) {
+      } else if (c === "\\" && i + 1 < end) {
         // Escaped character - treat next char as literal
         const nextChar = pattern[i + 1];
         if (/[.+^${}()|\\*?[\]]/.test(nextChar)) {
@@ -1046,20 +1107,43 @@ export class GlobExpander {
    * Returns null if the pattern has variable length (contains *, +, etc.).
    * Used to optimize !() extglob patterns.
    */
-  private computePatternLength(pattern: string): number | null {
-    let length = 0;
-    let i = 0;
-    let inQuotedSection = false;
+  private computePatternLength(pattern: string, depth = 0): number | null {
+    return this.computePatternLengthRange(
+      pattern,
+      0,
+      pattern.length,
+      { parenMap: null },
+      depth,
+    );
+  }
 
-    while (i < pattern.length) {
+  private computePatternLengthRange(
+    pattern: string,
+    start: number,
+    end: number,
+    state: { parenMap: Map<number, number> | null },
+    depth: number,
+  ): number | null {
+    if (depth > MAX_EXTGLOB_DEPTH) {
+      throw new ExecutionLimitError(
+        `extglob maximum depth (${MAX_EXTGLOB_DEPTH}) exceeded`,
+        "recursion",
+      );
+    }
+    let length = 0;
+    let i = start;
+    let inQuotedSection = false;
+    let noCloseBracket = false;
+
+    while (i < end) {
       // Check for quote markers (from splitExtglobAlternatives)
       // \x00QUOTE_START\x00 is 13 chars, \x00QUOTE_END\x00 is 11 chars
-      if (pattern.slice(i, i + 13) === "\x00QUOTE_START\x00") {
+      if (i + 13 <= end && pattern.slice(i, i + 13) === "\x00QUOTE_START\x00") {
         inQuotedSection = true;
         i += 13;
         continue;
       }
-      if (pattern.slice(i, i + 11) === "\x00QUOTE_END\x00") {
+      if (i + 11 <= end && pattern.slice(i, i + 11) === "\x00QUOTE_END\x00") {
         inQuotedSection = false;
         i += 11;
         continue;
@@ -1077,16 +1161,33 @@ export class GlobExpander {
       // Check for extglob patterns
       if (
         (c === "@" || c === "*" || c === "+" || c === "?" || c === "!") &&
-        i + 1 < pattern.length &&
+        i + 1 < end &&
         pattern[i + 1] === "("
       ) {
-        const closeIdx = findMatchingParen(pattern, i + 1);
-        if (closeIdx !== -1) {
+        if (state.parenMap === null) {
+          state.parenMap = buildMatchingParenMap(pattern);
+        }
+        const closeIdx = state.parenMap.get(i + 1) ?? -1;
+        if (closeIdx !== -1 && closeIdx < end) {
           if (c === "@") {
             // @() matches exactly one occurrence - get length of alternatives
-            const content = pattern.slice(i + 2, closeIdx);
-            const alts = splitExtglobAlternatives(content);
-            const altLengths = alts.map((a) => this.computePatternLength(a));
+            const singleQuoteIdx = pattern.indexOf("'", i + 2);
+            const hasSingleQuote =
+              singleQuoteIdx !== -1 && singleQuoteIdx < closeIdx;
+            const altLengths = hasSingleQuote
+              ? splitExtglobAlternatives(pattern.slice(i + 2, closeIdx)).map(
+                  (a) => this.computePatternLength(a, depth + 1),
+                )
+              : splitGlobExtglobRanges(pattern, i + 2, closeIdx).map(
+                  ([altStart, altEnd]) =>
+                    this.computePatternLengthRange(
+                      pattern,
+                      altStart,
+                      altEnd,
+                      state,
+                      depth + 1,
+                    ),
+                );
             // All alternatives must have same length for fixed length
             if (
               altLengths.every((l) => l !== null) &&
@@ -1113,13 +1214,16 @@ export class GlobExpander {
       }
       if (c === "[") {
         // Character class matches exactly 1 char
-        const closeIdx = pattern.indexOf("]", i + 1);
-        if (closeIdx !== -1) {
+        const closeIdx = noCloseBracket ? -1 : pattern.indexOf("]", i + 1);
+        if (closeIdx !== -1 && closeIdx < end) {
           length += 1;
           i = closeIdx + 1;
           continue;
         }
         // No closing bracket - treat as literal
+        if (closeIdx === -1) {
+          noCloseBracket = true;
+        }
         length += 1;
         i++;
         continue;
@@ -1127,7 +1231,7 @@ export class GlobExpander {
       if (c === "\\") {
         // Escaped char
         length += 1;
-        i += 2;
+        i += i + 1 < end ? 2 : 1;
         continue;
       }
       // Regular character
@@ -1137,4 +1241,49 @@ export class GlobExpander {
 
     return length;
   }
+}
+
+function splitGlobExtglobRanges(
+  pattern: string,
+  start: number,
+  end: number,
+): [number, number][] {
+  const alternatives: [number, number][] = [];
+  let altStart = start;
+  let depth = 0;
+  let inQuotedSection = false;
+  let i = start;
+
+  while (i < end) {
+    if (i + 13 <= end && pattern.slice(i, i + 13) === "\x00QUOTE_START\x00") {
+      inQuotedSection = true;
+      i += 13;
+      continue;
+    }
+    if (i + 11 <= end && pattern.slice(i, i + 11) === "\x00QUOTE_END\x00") {
+      inQuotedSection = false;
+      i += 11;
+      continue;
+    }
+    if (inQuotedSection) {
+      i++;
+      continue;
+    }
+    const c = pattern[i];
+    if (c === "\\") {
+      i += i + 1 < end ? 2 : 1;
+      continue;
+    }
+    if (c === "(") {
+      depth++;
+    } else if (c === ")") {
+      depth--;
+    } else if (c === "|" && depth === 0) {
+      alternatives.push([altStart, i]);
+      altStart = i + 1;
+    }
+    i++;
+  }
+  alternatives.push([altStart, end]);
+  return alternatives;
 }
