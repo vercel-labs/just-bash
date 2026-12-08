@@ -195,4 +195,41 @@ describe("oversized pattern compilation limits", () => {
     expect(extglobBracketOutside.stdout).toBe("nomatch\n");
     expect(elapsedMs).toBeLessThan(2_000);
   });
+
+  it("preserves bracket matching across extglob alternatives", async () => {
+    const bash = new Bash();
+    const altBracket = await bash.exec(
+      "p='@([[|[ab])'; [[ b == $p ]] && echo match || echo nomatch",
+    );
+    const threeAlts = await bash.exec(
+      "p='@([[|[ab]|foo)'; [[ a == $p ]] && echo match || echo nomatch",
+    );
+    const caseAltBracket = await bash.exec(
+      "shopt -s extglob; p='@([[|[ab])'; case b in $p) echo match;; *) echo nomatch;; esac",
+    );
+
+    expect(altBracket.exitCode).toBe(0);
+    expect(altBracket.stdout).toBe("match\n");
+    expect(threeAlts.exitCode).toBe(0);
+    expect(threeAlts.stdout).toBe("match\n");
+    expect(caseAltBracket.exitCode).toBe(0);
+    expect(caseAltBracket.stdout).toBe("match\n");
+  });
+
+  it("propagates ExecutionLimitError when rg loads an oversized .gitignore pattern", async () => {
+    const bash = new Bash({
+      executionLimitProfile: "hardened",
+      executionLimits: { maxExecutionTimeMs: 5_000 },
+    });
+    const result = await bash.exec(
+      `${build64K}\nmkdir -p /tmp/rg-ignore\nprintf '%s\\n' "$p" > /tmp/rg-ignore/.gitignore\necho needle > /tmp/rg-ignore/file.txt\nrg needle /tmp/rg-ignore`,
+      { signal: AbortSignal.timeout(2_000) },
+    );
+
+    expect(result.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      "regular expression pattern length limit exceeded",
+    );
+  });
 });

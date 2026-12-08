@@ -70,6 +70,22 @@ describe("cd builtin", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    it("cd - respects leading empty CDPATH entry when OLDPWD is empty", async () => {
+      const bash = new Bash();
+      const result = await bash.exec("CDPATH=:/tmp; OLDPWD=; cd -; pwd");
+      expect(result.stdout).toBe("/home/user\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
+    it('cd "" does not search CDPATH', async () => {
+      const bash = new Bash();
+      const result = await bash.exec('CDPATH=/tmp; cd ""; pwd');
+      expect(result.stdout).toBe("/home/user\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
     it("should handle cd -", async () => {
       const env = new Bash();
       await env.exec("mkdir -p /tmp/orig /tmp/new");

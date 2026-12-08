@@ -566,7 +566,7 @@ function assertExtglobDepth(pattern: string, maximum: number): void {
 
 interface CondPatternScanState {
   parenMap: Map<number, number> | null;
-  noCloseBracket: boolean;
+  noCloseBracketFrom: number;
 }
 
 /**
@@ -576,7 +576,7 @@ interface CondPatternScanState {
 function patternToRegexStr(pattern: string, extglob: boolean): string {
   const state: CondPatternScanState = {
     parenMap: null,
-    noCloseBracket: false,
+    noCloseBracketFrom: Number.POSITIVE_INFINITY,
   };
   return patternToRegexStrRange(pattern, 0, pattern.length, extglob, state);
 }
@@ -589,7 +589,7 @@ function patternToRegexStrRange(
   state: CondPatternScanState,
 ): string {
   let regex = "";
-  let noCloseBracketInRange = state.noCloseBracket;
+  let noCloseBracketInRange = false;
   for (let i = start; i < end; i++) {
     const char = pattern[i];
 
@@ -701,15 +701,18 @@ function patternToRegexStrRange(
     } else if (char === "?") {
       regex += ".";
     } else if (char === "[") {
-      const closeIdx = noCloseBracketInRange ? -1 : pattern.indexOf("]", i + 1);
+      let closeIdx = -1;
+      if (!noCloseBracketInRange && i + 1 < state.noCloseBracketFrom) {
+        closeIdx = pattern.indexOf("]", i + 1);
+        if (closeIdx === -1) {
+          state.noCloseBracketFrom = Math.min(state.noCloseBracketFrom, i + 1);
+        }
+      }
       if (closeIdx !== -1 && closeIdx < end) {
         regex += pattern.slice(i, closeIdx + 1);
         i = closeIdx;
       } else {
         noCloseBracketInRange = true;
-        if (closeIdx === -1) {
-          state.noCloseBracket = true;
-        }
         regex += "\\[";
       }
     } else if (/[\\^$.|+(){}]/.test(char)) {
@@ -792,7 +795,7 @@ function computePatternLengthRange(
 ): number | null {
   let length = 0;
   let i = start;
-  let noCloseBracketInRange = state.noCloseBracket;
+  let noCloseBracketInRange = false;
 
   while (i < end) {
     const c = pattern[i];
@@ -847,7 +850,13 @@ function computePatternLengthRange(
     }
     if (c === "[") {
       // Character class matches exactly 1 char
-      const closeIdx = noCloseBracketInRange ? -1 : pattern.indexOf("]", i + 1);
+      let closeIdx = -1;
+      if (!noCloseBracketInRange && i + 1 < state.noCloseBracketFrom) {
+        closeIdx = pattern.indexOf("]", i + 1);
+        if (closeIdx === -1) {
+          state.noCloseBracketFrom = Math.min(state.noCloseBracketFrom, i + 1);
+        }
+      }
       if (closeIdx !== -1 && closeIdx < end) {
         length += 1;
         i = closeIdx + 1;
@@ -855,9 +864,6 @@ function computePatternLengthRange(
       }
       // No closing bracket - treat as literal
       noCloseBracketInRange = true;
-      if (closeIdx === -1) {
-        state.noCloseBracket = true;
-      }
       length += 1;
       i++;
       continue;
