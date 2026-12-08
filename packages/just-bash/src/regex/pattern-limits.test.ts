@@ -166,4 +166,33 @@ describe("oversized pattern compilation limits", () => {
     expect(globExtglob.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
     expect(elapsedMs).toBeLessThan(2_000);
   });
+
+  it("handles repeated malformed POSIX prefixes below the regex cap in linear time", async () => {
+    const bash = new Bash({
+      executionLimitProfile: "hardened",
+      executionLimits: { maxExecutionTimeMs: 5_000 },
+    });
+    const startedAt = Date.now();
+    // 4096 chars of `[:` expands to ~6 KiB regex (well below 16 KiB cap)
+    const malformedPosix = await bash.exec(
+      "p='[:'; for i in {1..11}; do p=$p$p; done\nx=abc; echo \"${x#$p}\"",
+    );
+    // Same with a trailing escaped `\]` so `indexOf("]")` succeeds and tests failedBrackets memoization
+    const malformedPosixEscaped = await bash.exec(
+      'p=\'[:\'; for i in {1..11}; do p=$p$p; done\np="${p}\\\\]"\nx=abc; echo "${x#$p}"',
+    );
+    // Extglob containing unclosed `[` followed by a `]` outside the extglob range
+    const extglobBracketOutside = await bash.exec(
+      "shopt -s extglob\np='['; for i in {1..11}; do p=$p$p; done\np=\"@($p)]\"\ncase x in $p) echo match;; *) echo nomatch;; esac",
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(malformedPosix.exitCode).toBe(0);
+    expect(malformedPosix.stdout).toBe("abc\n");
+    expect(malformedPosixEscaped.exitCode).toBe(0);
+    expect(malformedPosixEscaped.stdout).toBe("abc\n");
+    expect(extglobBracketOutside.exitCode).toBe(0);
+    expect(extglobBracketOutside.stdout).toBe("nomatch\n");
+    expect(elapsedMs).toBeLessThan(2_000);
+  });
 });

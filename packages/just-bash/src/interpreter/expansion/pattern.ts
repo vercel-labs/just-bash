@@ -74,6 +74,7 @@ function patternToRegexRange(
   }
   let regex = "";
   let i = start;
+  let noCloseBracket = false;
 
   while (i < end) {
     const char = pattern[i];
@@ -161,9 +162,16 @@ function patternToRegexRange(
       i++;
     } else if (char === "[") {
       // Character class - find the matching ] without quadratic rescanning
-      const classEnd = state.failedBrackets.has(i)
-        ? -1
-        : findCharClassEnd(pattern, i, end, state.failedBrackets);
+      if (!noCloseBracket) {
+        const nextBracket = pattern.indexOf("]", i + 1);
+        if (nextBracket === -1 || nextBracket >= end) {
+          noCloseBracket = true;
+        }
+      }
+      const classEnd =
+        noCloseBracket || state.failedBrackets.has(i)
+          ? -1
+          : findCharClassEnd(pattern, i, end, state.failedBrackets);
       if (classEnd === -1) {
         // No matching ], escape the [
         regex += "\\[";
@@ -300,6 +308,7 @@ function findCharClassEnd(
         }
         noClosePosix = true;
       }
+      visitedOpenBrackets.push(i);
     } else if (pattern[i] === "[") {
       visitedOpenBrackets.push(i);
     }

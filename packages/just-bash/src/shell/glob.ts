@@ -1220,10 +1220,8 @@ export class GlobExpander {
           i = closeIdx + 1;
           continue;
         }
-        // No closing bracket - treat as literal
-        if (closeIdx === -1) {
-          noCloseBracket = true;
-        }
+        // No closing bracket within [i + 1, end) - treat remaining '[' as literal
+        noCloseBracket = true;
         length += 1;
         i++;
         continue;
