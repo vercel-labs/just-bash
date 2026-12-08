@@ -11,9 +11,13 @@
  */
 
 import type { ConditionalExpressionNode } from "../ast/types.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
-import { createUserRegex } from "../regex/index.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+} from "../regex/index.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import { ExecutionLimitError } from "./errors.js";
@@ -128,7 +132,8 @@ export async function evaluateConditional(
               }
             }
             return match !== null;
-          } catch {
+          } catch (error) {
+            rethrowFatalExecutionError(error);
             // Invalid regex pattern is a syntax error (exit code 2)
             throw new Error("syntax error in regular expression");
           }
@@ -521,6 +526,12 @@ export function matchPattern(
   extglob = false,
   maxDepth = 256,
 ): boolean {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
   if (extglob) assertExtglobDepth(pattern, maxDepth);
   const regex = `^${patternToRegexStr(pattern, extglob)}$`;
   // Use 's' flag (dotAll) so that * matches newlines in the value
@@ -559,6 +570,8 @@ function assertExtglobDepth(pattern: string, maximum: number): void {
  */
 function patternToRegexStr(pattern: string, extglob: boolean): string {
   let regex = "";
+  let parenMap: Map<number, number> | null = null;
+  let noCloseBracket = false;
   for (let i = 0; i < pattern.length; i++) {
     const char = pattern[i];
 
@@ -573,8 +586,11 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
       i + 1 < pattern.length &&
       pattern[i + 1] === "("
     ) {
-      // Find the matching closing paren (handle nesting)
-      const closeIdx = findMatchingParen(pattern, i + 1);
+      // Find the matching closing paren (handle nesting) in O(1) via lazy O(n) map
+      if (parenMap === null) {
+        parenMap = buildMatchingParenMap(pattern);
+      }
+      const closeIdx = parenMap.get(i + 1) ?? -1;
       if (closeIdx !== -1) {
         const content = pattern.slice(i + 2, closeIdx);
         // Split on | but handle nested extglob patterns
@@ -658,11 +674,12 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
     } else if (char === "?") {
       regex += ".";
     } else if (char === "[") {
-      const closeIdx = pattern.indexOf("]", i + 1);
+      const closeIdx = noCloseBracket ? -1 : pattern.indexOf("]", i + 1);
       if (closeIdx !== -1) {
         regex += pattern.slice(i, closeIdx + 1);
         i = closeIdx;
       } else {
+        noCloseBracket = true;
         regex += "\\[";
       }
     } else if (/[\\^$.|+(){}]/.test(char)) {
@@ -675,28 +692,27 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
 }
 
 /**
- * Find the matching closing parenthesis, handling nesting
+ * Build a map from opening '(' index to matching closing ')' index in O(n).
  */
-function findMatchingParen(pattern: string, openIdx: number): number {
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < pattern.length && depth > 0) {
+function buildMatchingParenMap(pattern: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
     if (c === "\\") {
-      i += 2; // Skip escaped char
+      i++;
       continue;
     }
     if (c === "(") {
-      depth++;
-    } else if (c === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
+      stack.push(i);
+    } else if (c === ")" && stack.length > 0) {
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        map.set(openIdx, i);
       }
     }
-    i++;
   }
-  return -1;
+  return map;
 }
 
 /**
@@ -750,6 +766,7 @@ function computePatternLength(
 ): number | null {
   let length = 0;
   let i = 0;
+  let parenMap: Map<number, number> | null = null;
 
   while (i < pattern.length) {
     const c = pattern[i];
@@ -761,7 +778,10 @@ function computePatternLength(
       i + 1 < pattern.length &&
       pattern[i + 1] === "("
     ) {
-      const closeIdx = findMatchingParen(pattern, i + 1);
+      if (parenMap === null) {
+        parenMap = buildMatchingParenMap(pattern);
+      }
+      const closeIdx = parenMap.get(i + 1) ?? -1;
       if (closeIdx !== -1) {
         if (c === "@") {
           // @() matches exactly one occurrence - get length of alternatives

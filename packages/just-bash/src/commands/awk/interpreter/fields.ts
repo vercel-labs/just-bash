@@ -5,6 +5,7 @@
  */
 
 import { utf8ByteLength } from "../../../encoding.js";
+import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
 import { ConstantRegex, createUserRegex } from "../../../regex/index.js";
 import type { AwkRuntimeContext } from "./context.js";
@@ -149,7 +150,8 @@ export function setFieldSeparator(ctx: AwkRuntimeContext, fs: string): void {
   } else {
     try {
       ctx.fieldSep = createUserRegex(fs);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       ctx.fieldSep = createUserRegex(fs.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     }
   }

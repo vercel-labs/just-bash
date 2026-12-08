@@ -8,6 +8,7 @@
  */
 
 import type { WordNode, WordPart } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { createUserRegex } from "../../regex/index.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
 import { escapeRegex } from "../helpers/regex.js";
@@ -146,7 +147,8 @@ export async function handleArrayPatternReplacement(
     for (const value of values) {
       replacedValues.push(re.replace(value, replacement));
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Invalid regex - return values unchanged
     replacedValues.push(...values);
   }

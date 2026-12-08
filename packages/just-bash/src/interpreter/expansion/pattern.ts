@@ -15,6 +15,9 @@
  * Callers should wrap regex compilation in try/catch to handle invalid patterns.
  */
 
+import { DEFAULT_MAX_REGEX_PATTERN_LENGTH } from "../../regex/index.js";
+import { ExecutionLimitError } from "../errors.js";
+
 /**
  * Convert a shell glob pattern to a regex string.
  * @param pattern - The glob pattern (*, ?, [...])
@@ -26,8 +29,16 @@ export function patternToRegex(
   greedy: boolean,
   extglob = false,
 ): string {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
   let regex = "";
   let i = 0;
+  let parenMap: Map<number, number> | null = null;
+  let noCloseBracket = false;
 
   while (i < pattern.length) {
     const char = pattern[i];
@@ -43,8 +54,11 @@ export function patternToRegex(
       i + 1 < pattern.length &&
       pattern[i + 1] === "("
     ) {
-      // Find the matching closing paren (handle nesting)
-      const closeIdx = findMatchingParen(pattern, i + 1);
+      // Find the matching closing paren (handle nesting) in O(1) via lazy O(n) map
+      if (parenMap === null) {
+        parenMap = buildMatchingParenMap(pattern);
+      }
+      const closeIdx = parenMap.get(i + 1) ?? -1;
       if (closeIdx !== -1) {
         const content = pattern.slice(i + 2, closeIdx);
         // Split on | but handle nested extglob patterns
@@ -101,7 +115,10 @@ export function patternToRegex(
       i++;
     } else if (char === "[") {
       // Character class - find the matching ]
-      const classEnd = findCharClassEnd(pattern, i);
+      if (!noCloseBracket && pattern.indexOf("]", i + 1) === -1) {
+        noCloseBracket = true;
+      }
+      const classEnd = noCloseBracket ? -1 : findCharClassEnd(pattern, i);
       if (classEnd === -1) {
         // No matching ], escape the [
         regex += "\\[";
@@ -125,28 +142,27 @@ export function patternToRegex(
 }
 
 /**
- * Find the matching closing parenthesis, handling nesting
+ * Build a map from opening '(' index to matching closing ')' index in O(n).
  */
-function findMatchingParen(pattern: string, openIdx: number): number {
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < pattern.length && depth > 0) {
+function buildMatchingParenMap(pattern: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
     if (c === "\\") {
-      i += 2; // Skip escaped char
+      i++;
       continue;
     }
     if (c === "(") {
-      depth++;
-    } else if (c === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
+      stack.push(i);
+    } else if (c === ")" && stack.length > 0) {
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        map.set(openIdx, i);
       }
     }
-    i++;
   }
-  return -1;
+  return map;
 }
 
 /**
