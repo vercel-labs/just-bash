@@ -329,7 +329,7 @@ function createHOSTFS(
       ENOTDIR: 54,
       EISDIR: 31,
       EINVAL: 28,
-      EFBIG: 27,
+      EFBIG: 22,
       EMFILE: 33,
       ENOSPC: 51,
       ESPIPE: 70,
@@ -552,9 +552,19 @@ function createHOSTFS(
           } else {
             content = backend.readFile(path);
           }
-        } catch (_e) {
+        } catch (e) {
           if (isCreate && isWrite) {
             content = new Uint8Array(0);
+          } else if (
+            e instanceof Error &&
+            e.message.toLowerCase().includes("too large")
+          ) {
+            // The worker bridge caps a single result at 8 MiB
+            // (Size.DATA_BUFFER in worker-bridge/protocol.ts, "Result too
+            // large" / "Data too large"), and the host fs layers report
+            // oversize reads as "EFBIG: file too large". Either way the
+            // file exists but is too large to read — not a missing file.
+            throw new FS.ErrnoError(ERRNO_CODES.EFBIG);
           } else {
             throw new FS.ErrnoError(ERRNO_CODES.ENOENT);
           }
