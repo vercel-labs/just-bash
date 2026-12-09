@@ -44,6 +44,33 @@ describe("redirection transactions - Real Bash Comparison", () => {
     );
   });
 
+  it("keeps an output descriptor attached across rename", async () => {
+    const env = await setupFiles(testDirectory, {});
+    await compareOutputs(
+      env,
+      testDirectory,
+      "exec 3>data; mv data moved; printf written >&3; cat moved",
+    );
+  });
+
+  it("writes through an unlinked descriptor without reopening its path", async () => {
+    const env = await setupFiles(testDirectory, {});
+    await compareOutputs(
+      env,
+      testDirectory,
+      'exec 3>data; rm data; printf new >data; printf old >&3; printf "%s:" "$?"; cat data',
+    );
+  });
+
+  it("leaves the sed replacement unchanged when an older descriptor writes", async () => {
+    const env = await setupFiles(testDirectory, { data: "initial\n" });
+    await compareOutputs(
+      env,
+      testDirectory,
+      'exec 3>>data; sed -i s/initial/replacement/ data; printf old >&3; printf "%s:" "$?"; cat data',
+    );
+  });
+
   it("binds fd1 and fd2 heredocs independently from stdin", async () => {
     const env = await setupFiles(testDirectory, {});
     await compareOutputs(

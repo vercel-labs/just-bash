@@ -21,6 +21,7 @@ import {
   getEncoding,
   toBuffer,
 } from "../encoding.js";
+import { registerEntryPathOperations } from "../entry-path.js";
 import type {
   CpOptions,
   CreateExclusiveOptions,
@@ -32,6 +33,12 @@ import type {
   RmOptions,
   WriteFileOptions,
 } from "../interface.js";
+import {
+  type FileWriteHandle,
+  type FileWriteOpenOptions,
+  manageFileWrite,
+  registerFileWriteOpener,
+} from "../open-file-write.js";
 import { resolvePath as resolveVPath } from "../path-utils.js";
 import {
   isPathWithinRoot,
@@ -111,6 +118,145 @@ export class ReadWriteFs implements IFileSystem {
 
     // Compute canonical root (resolves symlinks like /var -> /private/var on macOS)
     this.canonicalRoot = fs.realpathSync(this.root);
+    registerFileWriteOpener(this, (path, options) =>
+      this.openFileWrite(path, options),
+    );
+    registerEntryPathOperations(this, {
+      writeFileAt: (path, content, position) =>
+        this.writeFileAt(path, content, position),
+    });
+  }
+
+  private async openFileWrite(
+    path: string,
+    options: FileWriteOpenOptions,
+  ): Promise<FileWriteHandle> {
+    const lease = options.scope.reserveHostFileDescriptor();
+    try {
+      await options.prepare?.();
+    } catch (error) {
+      lease.release();
+      throw error;
+    }
+    return this.withFilesystemMutation(async () => {
+      let handle: fs.promises.FileHandle | undefined;
+      try {
+        const opened = await this.openValidatedWriteHandle(
+          path,
+          options.append,
+        );
+        handle = opened;
+        return manageFileWrite(
+          (content, encoding, append) =>
+            this.withFilesystemMutation(async () => {
+              try {
+                // Keep the existing hard-link isolation even after opening a descriptor.
+                if ((await opened.stat()).nlink > 1) {
+                  throw new Error(
+                    `EACCES: file has multiple links, write '${path}'`,
+                  );
+                }
+                if (!append) await opened.truncate(0);
+                await this.writeToHandle(
+                  opened,
+                  path,
+                  toBuffer(content, encoding),
+                  append ? null : 0,
+                );
+              } catch (error) {
+                this.sanitizeError(error, path, "write");
+              }
+            }),
+          () => opened.close(),
+          options.scope,
+          lease,
+        );
+      } catch (error) {
+        lease.release();
+        await handle?.close().catch(() => {});
+        this.sanitizeError(error, path, "open");
+      }
+    });
+  }
+
+  private async openValidatedWriteHandle(
+    path: string,
+    append: boolean,
+  ): Promise<fs.promises.FileHandle> {
+    validatePath(path, "open");
+    const realPath = this.toRealPath(path);
+    let canonical = this.resolveAndValidate(realPath, path);
+    const before = await fs.promises.lstat(canonical);
+    if (!before.isFile())
+      throw new Error(`EACCES: not a regular file, open '${path}'`);
+    if (before.nlink > 1) {
+      await this.appendFileUnlocked(path, "");
+      canonical = this.resolveAndValidate(realPath, path);
+    }
+    const handle = await fs.promises.open(
+      canonical,
+      fs.constants.O_WRONLY |
+        fs.constants.O_NONBLOCK |
+        fs.constants.O_NOFOLLOW |
+        (append ? fs.constants.O_APPEND : 0),
+    );
+    try {
+      const opened = await handle.stat();
+      const current = await fs.promises.lstat(
+        this.resolveAndValidate(realPath, path),
+      );
+      if (
+        !opened.isFile() ||
+        opened.nlink !== 1 ||
+        opened.dev !== current.dev ||
+        opened.ino !== current.ino
+      ) {
+        throw new Error(`EACCES: file identity changed, open '${path}'`);
+      }
+      return handle;
+    } catch (error) {
+      await handle.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  private async writeToHandle(
+    handle: fs.promises.FileHandle,
+    path: string,
+    content: Uint8Array,
+    position: number | null,
+  ): Promise<void> {
+    let offset = 0;
+    while (offset < content.byteLength) {
+      const { bytesWritten } = await handle.write(
+        content,
+        offset,
+        content.byteLength - offset,
+        position === null ? null : position + offset,
+      );
+      if (!bytesWritten)
+        throw new Error(`EIO: write made no progress, '${path}'`);
+      offset += bytesWritten;
+    }
+  }
+
+  private async writeFileAt(
+    path: string,
+    content: Uint8Array,
+    position: number,
+  ): Promise<void> {
+    await this.withFilesystemMutation(async () => {
+      try {
+        const handle = await this.openValidatedWriteHandle(path, false);
+        try {
+          await this.writeToHandle(handle, path, content, position);
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        this.sanitizeError(error, path, "write");
+      }
+    });
   }
 
   /**
