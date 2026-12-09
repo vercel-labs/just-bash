@@ -124,6 +124,20 @@ describe.skipIf(process.platform === "win32")(
       expect(fs.lstatSync(path.join(root, "src")).isSymbolicLink()).toBe(true);
     });
 
+    it("preserves an existing destination when moving a symlink whose target has a trailing slash on a regular file", async () => {
+      fs.writeFileSync(path.join(root, "file"), "plain");
+      fs.writeFileSync(path.join(root, "dest"), "KEEP-ME");
+      fs.symlinkSync("file/", path.join(root, "src"));
+      const rwfs = new ReadWriteFs({ root, allowSymlinks: true });
+      const renameSpy = vi.spyOn(fs.promises, "rename");
+
+      await expect(rwfs.mv("/src", "/dest")).rejects.toThrow("EACCES");
+
+      expect(renameSpy).not.toHaveBeenCalled();
+      expect(fs.readFileSync(path.join(root, "dest"), "utf8")).toBe("KEEP-ME");
+      expect(fs.lstatSync(path.join(root, "src")).isSymbolicLink()).toBe(true);
+    });
+
     it("preserves an existing destination when moving a symlink whose target already uses 40 symlink hops", async () => {
       fs.writeFileSync(path.join(root, "leaf"), "ok");
       fs.symlinkSync("leaf", path.join(root, "hop0"));

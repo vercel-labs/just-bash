@@ -103,7 +103,13 @@ export function resolvePathComponentsWithinRoot(
   if (!fsRoot) return null;
 
   const sepRe = nodePath.sep === "\\" ? /[/\\]+/ : /\/+/;
+  const hasTrailingSep = (p: string, minLen: number): boolean =>
+    p.length > minLen &&
+    (p.endsWith("/") || (nodePath.sep === "\\" && p.endsWith("\\")));
   const stack: string[] = [];
+  if (hasTrailingSep(absolutePath, fsRoot.length)) {
+    stack.push(".");
+  }
   const initialParts = absolutePath
     .slice(fsRoot.length)
     .split(sepRe)
@@ -196,6 +202,9 @@ export function resolvePathComponentsWithinRoot(
         current = targetRoot;
         currentIsNonDir = false;
         missingDepth = 0;
+        if (hasTrailingSep(target, targetRoot.length)) {
+          stack.push(".");
+        }
         const targetParts = target
           .slice(targetRoot.length)
           .split(sepRe)
@@ -204,6 +213,9 @@ export function resolvePathComponentsWithinRoot(
           stack.push(targetParts[i]);
         }
       } else {
+        if (hasTrailingSep(target, 0)) {
+          stack.push(".");
+        }
         const targetParts = target.split(sepRe).filter(Boolean);
         for (let i = targetParts.length - 1; i >= 0; i--) {
           stack.push(targetParts[i]);
