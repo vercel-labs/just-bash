@@ -62,7 +62,7 @@ export type ExpandWordPartsAsyncFn = (
 /**
  * Get positional parameters from context
  */
-function getPositionalParams(ctx: InterpreterContext): string[] {
+export function getPositionalParams(ctx: InterpreterContext): string[] {
   const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
   if (numParams > ctx.limits.maxArrayElements) {
     throw new ExecutionLimitError(
