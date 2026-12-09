@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { Lexer } from "../parser/lexer.js";
+import { Parser } from "../parser/parser.js";
 
 describe("arithmetic evaluation", () => {
   describe("binary operators", () => {
@@ -482,6 +484,68 @@ describe("arithmetic evaluation", () => {
       const result = await env.exec("(( 0 )); echo $?");
       expect(result.stdout).toBe("1\n");
       expect(result.exitCode).toBe(0);
+    });
+
+    it.each([
+      "",
+      " ",
+    ])("preserves compound operators with spacing %j", async (space) => {
+      const result = await new Bash().exec(
+        `i=3; ((i${space}>=${space}3)) && echo ge; ((i${space}<=${space}3)) && echo le; ((i${space}>>=${space}1)); echo "$i"`,
+      );
+      expect(result).toMatchObject({
+        stdout: "ge\nle\n1\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it("preserves compound operators across line continuations", async () => {
+      const script = [
+        "i=3",
+        "((i>\\",
+        "= 3)) && echo ge",
+        "((i<\\",
+        "= 3)) && echo le",
+        "((i>>\\",
+        "= 1))",
+        'echo "$i"',
+      ].join("\n");
+      expect(await new Bash().exec(script)).toMatchObject({
+        stdout: "ge\nle\n1\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.each([
+      "i > =3",
+      "i > = 3",
+      "4>'=3'",
+    ])("rejects split comparison %s", async (expression) => {
+      const result = await new Bash().exec(`i=3; ((${expression}))`);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("syntax error");
+    });
+
+    it("uses token offsets for pre-tokenized arithmetic commands", () => {
+      const parser = new Parser();
+      const command = (source: string) =>
+        parser.parseTokens(new Lexer(source).tokenize()).statements[0]
+          .pipelines[0].commands[0];
+      const syntaxError = {
+        type: "ArithmeticCommand",
+        expression: { expression: { type: "ArithSyntaxError" } },
+      };
+      expect(command("((i>=3))")).toMatchObject({
+        type: "ArithmeticCommand",
+        expression: { expression: { type: "ArithBinary", operator: ">=" } },
+      });
+      expect(command("((i>  =3))")).toMatchObject(syntaxError);
+
+      // The source for an earlier parse must not affect the next token stream.
+      parser.parse("((i>\\\n=3))");
+      expect(command("((i>  =3))")).toMatchObject(syntaxError);
     });
 
     it("should work with assignments", async () => {
