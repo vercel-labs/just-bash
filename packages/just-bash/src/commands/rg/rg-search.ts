@@ -271,7 +271,8 @@ export async function executeSearch(
       );
       regex = regexResult.regex;
       kResetGroup = regexResult.kResetGroup;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `rg: invalid regex: ${patterns.join(", ")}\n`,

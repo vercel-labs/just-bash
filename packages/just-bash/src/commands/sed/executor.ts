@@ -1,5 +1,6 @@
 // Executor for sed commands
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex } from "../../regex/index.js";
 import { createStringBuilder } from "../../utils/string-builder.js";
@@ -95,7 +96,8 @@ function matchesAddress(
       const pattern = normalizeForJs(breToEre(rawPattern));
       const regex = createUserRegex(pattern);
       return regex.test(line);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return false;
     }
   }
@@ -600,7 +602,8 @@ function executeCommand(
             state.lineNumberOutput.push(state.patternSpace);
           }
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Invalid regex, skip
       }
       break;

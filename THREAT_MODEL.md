@@ -189,7 +189,7 @@ The following components are **trusted** and outside the scope of just-bash's ru
 | Fork bomb | Recursive function calls | maxCallDepth (100) | `src/limits.ts` |
 | Command flood | Thousands of commands | maxCommandCount (10K) | `src/limits.ts` |
 | Memory exhaustion | String/array growth | maxStringLength (10MB), maxArrayElements (100K) | `src/limits.ts` |
-| Regex DoS (ReDoS) | Catastrophic backtracking | re2js (linear-time regex engine) | `src/regex/user-regex.ts` |
+| Regex DoS (ReDoS) | Catastrophic backtracking or oversized pattern compilation | re2js 2.x (linear-time parser and matching) + `DEFAULT_MAX_REGEX_PATTERN_LENGTH` (16 KiB) | `src/regex/user-regex.ts` |
 | process.exit() | Terminate host process | Blocked by defense-in-depth | `src/security/blocked-globals.ts` |
 | process.abort() | Crash host process | Blocked by defense-in-depth | `src/security/blocked-globals.ts` |
 | process.kill() | Signal host/other procs | Blocked by defense-in-depth | `src/security/blocked-globals.ts` |
