@@ -118,6 +118,15 @@ export interface QueryExecutionLimits {
 
 export type ResolvedQueryExecutionLimits = Required<QueryExecutionLimits>;
 
+type NavigationIteration = number | string[];
+
+interface NavigationTrace {
+  indices: Map<AstNode, QueryValue[] | undefined>;
+  iterations: Map<AstNode, NavigationIteration[] | undefined>;
+  pipes: Map<AstNode, (string | number)[][] | undefined>;
+  retained: number;
+}
+
 export interface EvalContext {
   vars: Map<string, QueryValue>;
   limits: ResolvedQueryExecutionLimits;
@@ -132,6 +141,8 @@ export interface EvalContext {
   root?: QueryValue;
   /** Current path from root for parent navigation */
   currentPath?: (string | number)[];
+  /** Indices already evaluated while tracing a pipe's left-hand path. */
+  navigationTrace?: NavigationTrace;
   funcs?: Map<
     string,
     { params: string[]; body: AstNode; closure?: Map<string, unknown> }
@@ -167,6 +178,18 @@ export function chargeQueryWork(ctx: EvalContext, count = 1): void {
     );
   }
   ctx.budget.operations += count;
+}
+
+function enterQueryEvaluation(ctx: EvalContext): void {
+  chargeQueryWork(ctx);
+  ctx.budget.callDepth++;
+  if (ctx.budget.callDepth > ctx.limits.maxDepth) {
+    ctx.budget.callDepth--;
+    throw queryLimitError(
+      `query depth limit exceeded (${ctx.limits.maxDepth})`,
+      "recursion",
+    );
+  }
 }
 
 export function assertQueryResultCapacity(
@@ -259,6 +282,7 @@ function withVar(
     defenseContextChecked: ctx.defenseContextChecked,
     root: ctx.root,
     currentPath: ctx.currentPath,
+    navigationTrace: ctx.navigationTrace,
     funcs: ctx.funcs,
     labels: ctx.labels,
     coverage: ctx.coverage,
@@ -321,33 +345,204 @@ function bindPattern(
   }
 }
 
+function getPathChild(value: QueryValue, key: string | number): QueryValue {
+  if (Array.isArray(value)) {
+    return typeof key === "number" ? value[key] : undefined;
+  }
+  const object = asQueryRecord(value);
+  return object && typeof key === "string" && Object.hasOwn(object, key)
+    ? object[key]
+    : undefined;
+}
+
 function getValueAtPath(
   root: QueryValue,
   path: (string | number)[],
 ): QueryValue {
-  let v = root;
-  for (const key of path) {
-    if (v && typeof v === "object") {
-      if (Array.isArray(v)) {
-        if (typeof key === "number") {
-          v = v[key];
-        } else {
-          return undefined;
-        }
-      } else {
-        // Defense against prototype pollution: only access own properties
-        const obj = asQueryRecord(v);
-        if (obj && typeof key === "string" && Object.hasOwn(obj, key)) {
-          v = obj[key];
-        } else {
-          return undefined;
-        }
-      }
+  let value = root;
+  for (const key of path) value = getPathChild(value, key);
+  return value;
+}
+
+// Navigation keeps absolute array positions so parent lookup can read the root.
+function normalizeNavigationPath(
+  root: QueryValue,
+  path: readonly (string | number)[],
+): (string | number)[] {
+  if (
+    path.every(
+      (key) => typeof key !== "number" || (Number.isInteger(key) && key >= 0),
+    )
+  ) {
+    return [...path];
+  }
+  const normalized: (string | number)[] = [];
+  let value = root;
+  for (let i = 0; i < path.length; i++) {
+    const key = path[i];
+    let resolved = key;
+    if (
+      Array.isArray(value) &&
+      typeof key === "number" &&
+      Number.isFinite(key)
+    ) {
+      resolved = Math.trunc(key);
+      if (resolved < 0) resolved += value.length;
+    }
+    normalized.push(resolved);
+    if (i + 1 < path.length) value = getPathChild(value, resolved);
+  }
+  return normalized;
+}
+
+function literalIndex(ast: AstNode): string | number | undefined {
+  let negative = false;
+  while (true) {
+    if (ast.type === "Paren") ast = ast.expr;
+    else if (ast.type === "UnaryOp" && ast.op === "-") {
+      negative = !negative;
+      ast = ast.operand;
+    } else break;
+  }
+  if (ast.type !== "Literal") return undefined;
+  if (typeof ast.value === "number") return negative ? -ast.value : ast.value;
+  if (!negative && typeof ast.value === "string") return ast.value;
+  return undefined;
+}
+
+function createNavigationTrace(
+  ast: AstNode,
+  ctx: EvalContext,
+): NavigationTrace {
+  const indices = new Map<AstNode, QueryValue[] | undefined>();
+  const iterations = new Map<AstNode, NavigationIteration[] | undefined>();
+  const pipes = new Map<AstNode, (string | number)[][] | undefined>();
+  while (true) {
+    chargeQueryWork(ctx);
+    if (ast.type === "Paren") {
+      ast = ast.expr;
+    } else if (
+      ast.type === "Field" ||
+      ast.type === "Index" ||
+      ast.type === "Iterate"
+    ) {
+      if (ast.type === "Index") indices.set(ast, undefined);
+      if (ast.type === "Iterate") iterations.set(ast, undefined);
+      if (!ast.base) break;
+      ast = ast.base;
+    } else if (ast.type === "Pipe") {
+      pipes.set(ast, undefined);
+      break;
     } else {
-      return undefined;
+      break;
     }
   }
-  return v;
+  return { indices, iterations, pipes, retained: 0 };
+}
+
+function discardNavigationTrace(trace: NavigationTrace): void {
+  trace.indices.clear();
+  trace.iterations.clear();
+  trace.pipes.clear();
+}
+
+function reserveNavigationTrace(
+  ctx: EvalContext,
+  trace: NavigationTrace,
+  count: number,
+): void {
+  const capacity = Math.min(
+    Number.MAX_SAFE_INTEGER,
+    ctx.limits.maxArrayElements + ctx.limits.maxIterations,
+  );
+  if (
+    !Number.isSafeInteger(count) ||
+    count < 0 ||
+    count > capacity - trace.retained
+  ) {
+    throw queryLimitError(
+      `query navigation limit exceeded (${capacity})`,
+      "array_elements",
+    );
+  }
+  trace.retained += count;
+}
+
+function recordNavigationIndices(
+  ctx: EvalContext,
+  ast: AstNode,
+  indices: QueryValue[],
+): void {
+  const trace = ctx.navigationTrace;
+  if (!trace?.indices.has(ast)) return;
+  // Repeated evaluations cannot be correlated to one path. Bound retained
+  // generator values; single indices are already bounded by path depth.
+  const extra = Math.max(0, indices.length - 1);
+  if (trace.indices.get(ast) !== undefined) {
+    discardNavigationTrace(trace);
+    return;
+  }
+  reserveNavigationTrace(ctx, trace, extra);
+  trace.indices.set(ast, indices);
+}
+
+function beginNavigationIteration(ctx: EvalContext, ast: AstNode): void {
+  const trace = ctx.navigationTrace;
+  if (!trace?.iterations.has(ast)) return;
+  if (trace.iterations.get(ast) !== undefined) discardNavigationTrace(trace);
+  else trace.iterations.set(ast, []);
+}
+
+function recordNavigationIteration(
+  ctx: EvalContext,
+  ast: AstNode,
+  container: QueryValue,
+  count: number,
+): void {
+  const trace = ctx.navigationTrace;
+  const batches = trace?.iterations.get(ast);
+  if (!trace || !batches) return;
+  assertQueryResultCapacity(ctx, 0, count);
+  const object = asQueryRecord(container);
+  const cost = object ? count + 1 : 1;
+  reserveNavigationTrace(ctx, trace, cost);
+  chargeQueryWork(ctx, cost);
+  const keys: NavigationIteration = object ? Object.keys(object) : count;
+  if (typeof keys !== "number" && keys.length !== count) {
+    discardNavigationTrace(trace);
+    return;
+  }
+  batches.push(keys);
+}
+
+function recordNavigationPipe(
+  ctx: EvalContext,
+  ast: AstNode,
+  paths: (string | number)[][] | null,
+): void {
+  const trace = ctx.navigationTrace;
+  if (!trace?.pipes.has(ast)) return;
+  if (paths === null || trace.pipes.get(ast) !== undefined) {
+    discardNavigationTrace(trace);
+    return;
+  }
+  reserveNavigationTrace(ctx, trace, paths.length);
+  trace.pipes.set(ast, paths);
+}
+
+function resolveNavigationIndex(
+  ast: Extract<AstNode, { type: "Index" }>,
+  trace?: NavigationTrace,
+): string | number | undefined {
+  const indices = trace?.indices.get(ast);
+  if (indices !== undefined) {
+    const index = indices[0];
+    return indices.length === 1 &&
+      (typeof index === "number" || typeof index === "string")
+      ? index
+      : undefined;
+  }
+  return literalIndex(ast.index);
 }
 
 /**
@@ -355,39 +550,31 @@ function getValueAtPath(
  * Returns null if the AST is not a simple path expression.
  * Handles Pipe nodes with parent/root to track path adjustments.
  */
-function extractPathFromAst(ast: AstNode): (string | number)[] | null {
+function extractPathFromAst(
+  ast: AstNode,
+  trace?: NavigationTrace,
+): (string | number)[] | null {
+  while (ast.type === "Paren") ast = ast.expr;
   if (ast.type === "Identity") return [];
   if (ast.type === "Field") {
-    const basePath = ast.base ? extractPathFromAst(ast.base) : [];
+    const basePath = ast.base ? extractPathFromAst(ast.base, trace) : [];
     if (basePath === null) return null;
     return [...basePath, ast.name];
   }
-  if (ast.type === "Index" && ast.index.type === "Literal") {
-    const basePath = ast.base ? extractPathFromAst(ast.base) : [];
+  if (ast.type === "Index") {
+    const basePath = ast.base ? extractPathFromAst(ast.base, trace) : [];
     if (basePath === null) return null;
-    const idx = ast.index.value;
-    if (typeof idx === "number" || typeof idx === "string") {
-      return [...basePath, idx];
-    }
-    return null;
+    const index = resolveNavigationIndex(ast, trace);
+    return index === undefined ? null : [...basePath, index];
   }
   // Handle Pipe nodes to track path through parent/root calls
   if (ast.type === "Pipe") {
-    const leftPath = extractPathFromAst(ast.left);
+    const leftPath = extractPathFromAst(ast.left, trace);
     if (leftPath === null) return null;
     // Apply right side transformation to the path
-    return applyPathTransform(leftPath, ast.right);
+    return applyPathTransform(leftPath, ast.right, trace);
   }
-  // Handle parent/root builtins for path adjustment
   if (ast.type === "Call") {
-    if (ast.name === "parent") {
-      // parent without context returns null (needs base path from pipe)
-      return null;
-    }
-    if (ast.name === "root") {
-      // root resets to document root
-      return null;
-    }
     // first without args is .[0], last without args is .[-1]
     if (ast.name === "first" && ast.args.length === 0) {
       return [0];
@@ -400,21 +587,118 @@ function extractPathFromAst(ast: AstNode): (string | number)[] | null {
   return null;
 }
 
+function tracedNavigationPaths(
+  ast: AstNode,
+  basePath: (string | number)[],
+  trace: NavigationTrace,
+  ctx: EvalContext,
+): (string | number)[][] | null {
+  const segments: (
+    | { type: "keys"; keys: (string | number)[] }
+    | { type: "iterate"; batches: NavigationIteration[] }
+  )[] = [];
+  let originPaths: (string | number)[][] | undefined;
+  while (true) {
+    chargeQueryWork(ctx);
+    if (ast.type === "Paren") {
+      ast = ast.expr;
+    } else if (ast.type === "Identity") {
+      break;
+    } else if (ast.type === "Field") {
+      segments.push({ type: "keys", keys: [ast.name] });
+      if (!ast.base) break;
+      ast = ast.base;
+    } else if (ast.type === "Index") {
+      let keys = trace.indices.get(ast);
+      if (keys === undefined) {
+        const index = literalIndex(ast.index);
+        if (index === undefined) return null;
+        keys = [index];
+      }
+      chargeQueryWork(ctx, keys.length);
+      if (
+        !keys.every(
+          (key): key is string | number =>
+            typeof key === "string" || typeof key === "number",
+        )
+      )
+        return null;
+      segments.push({ type: "keys", keys });
+      if (!ast.base) break;
+      ast = ast.base;
+    } else if (ast.type === "Iterate") {
+      const batches = trace.iterations.get(ast);
+      if (!batches) return null;
+      segments.push({ type: "iterate", batches });
+      if (!ast.base) break;
+      ast = ast.base;
+    } else if (ast.type === "Pipe") {
+      originPaths = trace.pipes.get(ast);
+      if (originPaths === undefined) return null;
+      break;
+    } else {
+      return null;
+    }
+  }
+
+  let paths: (string | number)[][] = originPaths ?? [basePath];
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const segment = segments[i];
+    const next: (string | number)[][] = [];
+    const append = (path: (string | number)[], key: string | number): void => {
+      if (path.length >= ctx.limits.maxDepth) {
+        throw queryLimitError(
+          `query depth limit exceeded (${ctx.limits.maxDepth})`,
+          "recursion",
+        );
+      }
+      chargeQueryWork(ctx, path.length + 1);
+      next.push([...path, key]);
+    };
+    if (segment.type === "keys") {
+      assertQueryResultCapacity(ctx, 0, paths.length * segment.keys.length);
+      // Index streams are outermost; base selections vary fastest.
+      for (const key of segment.keys) {
+        chargeQueryWork(ctx);
+        for (const path of paths) append(path, key);
+      }
+    } else {
+      if (segment.batches.length !== paths.length) return null;
+      let count = 0;
+      for (const batch of segment.batches) {
+        chargeQueryWork(ctx);
+        const length = typeof batch === "number" ? batch : batch.length;
+        assertQueryResultCapacity(ctx, count, length);
+        count += length;
+      }
+      // Iteration visits every child of one base before moving to the next.
+      for (let j = 0; j < paths.length; j++) {
+        const batch = segment.batches[j];
+        if (typeof batch === "number") {
+          for (let key = 0; key < batch; key++) append(paths[j], key);
+        } else {
+          for (const key of batch) append(paths[j], key);
+        }
+      }
+    }
+    paths = next;
+  }
+  return paths;
+}
+
 /**
  * Apply a path transformation (like parent or root) to a base path.
  */
 function applyPathTransform(
   basePath: (string | number)[],
   ast: AstNode,
+  trace?: NavigationTrace,
 ): (string | number)[] | null {
+  while (ast.type === "Paren") ast = ast.expr;
   if (ast.type === "Call") {
     if (ast.name === "parent") {
-      // Get levels - default is 1, or extract from literal arg
-      let levels = 1;
-      if (ast.args.length > 0 && ast.args[0].type === "Literal") {
-        const arg = ast.args[0].value;
-        if (typeof arg === "number") levels = arg;
-      }
+      const levels = ast.args.length > 0 ? literalIndex(ast.args[0]) : 1;
+      if (typeof levels !== "number") return null;
       if (levels >= 0) {
         // Positive: go up n levels
         return basePath.slice(0, Math.max(0, basePath.length - levels));
@@ -427,25 +711,19 @@ function applyPathTransform(
     if (ast.name === "root") {
       return [];
     }
+    const indexPath = extractPathFromAst(ast);
+    if (indexPath !== null) return [...basePath, ...indexPath];
   }
-  // For Field/Index on right side, extend the path
-  if (ast.type === "Field") {
-    const rightPath = extractPathFromAst(ast);
-    if (rightPath !== null) {
-      return [...basePath, ...rightPath];
-    }
+  // Field and index paths extend the current location.
+  if (ast.type === "Field" || ast.type === "Index") {
+    const rightPath = extractPathFromAst(ast, trace);
+    if (rightPath !== null) return [...basePath, ...rightPath];
   }
-  if (ast.type === "Index" && ast.index.type === "Literal") {
-    const rightPath = extractPathFromAst(ast);
-    if (rightPath !== null) {
-      return [...basePath, ...rightPath];
-    }
-  }
-  // For nested pipes, recurse
   if (ast.type === "Pipe") {
-    const afterLeft = applyPathTransform(basePath, ast.left);
-    if (afterLeft === null) return null;
-    return applyPathTransform(afterLeft, ast.right);
+    const afterLeft = applyPathTransform(basePath, ast.left, trace);
+    return afterLeft === null
+      ? null
+      : applyPathTransform(afterLeft, ast.right, trace);
   }
   // Identity doesn't change path
   if (ast.type === "Identity") {
@@ -453,6 +731,27 @@ function applyPathTransform(
   }
   // For other transformations, we lose path tracking
   return null;
+}
+
+function hasNavigationTrace(trace: NavigationTrace): boolean {
+  return (
+    trace.indices.size > 0 || trace.iterations.size > 0 || trace.pipes.size > 0
+  );
+}
+
+function resolveNavigationPaths(
+  ast: AstNode,
+  basePath: (string | number)[],
+  trace: NavigationTrace,
+  resultCount: number,
+  ctx: EvalContext,
+): (string | number)[][] | null {
+  if (resultCount === 0) return [];
+  const path = applyPathTransform(basePath, ast, trace);
+  if (path !== null) return resultCount === 1 ? [path] : null;
+  if (!hasNavigationTrace(trace)) return null;
+  const paths = tracedNavigationPaths(ast, basePath, trace, ctx);
+  return paths?.length === resultCount ? paths : null;
 }
 
 export interface EvaluateOptions {
@@ -529,16 +828,7 @@ export function evaluate(
     ctx = { ...ctx, root: value, currentPath: [] };
   }
 
-  chargeQueryWork(ctx);
-  ctx.budget.callDepth++;
-  if (ctx.budget.callDepth > ctx.limits.maxDepth) {
-    ctx.budget.callDepth--;
-    throw queryLimitError(
-      `query depth limit exceeded (${ctx.limits.maxDepth})`,
-      "recursion",
-    );
-  }
-
+  enterQueryEvaluation(ctx);
   try {
     const results = evaluateNode(value, ast, ctx);
     // Enforce the public evaluator contract as well as individual builders.
@@ -589,6 +879,7 @@ function evaluateNode(
       // jq evaluates the index against the input, not the base, and before
       // the base; the base varies fastest
       const indices = evaluate(value, ast.index, ctx);
+      recordNavigationIndices(ctx, ast, indices);
       if (indices.length === 0) return [];
       const bases = ast.base ? evaluate(value, ast.base, ctx) : [value];
       return boundedFlatMap(ctx, indices, (idx) =>
@@ -653,30 +944,92 @@ function evaluateNode(
     }
 
     case "Iterate": {
+      beginNavigationIteration(ctx, ast);
       const bases = ast.base ? evaluate(value, ast.base, ctx) : [value];
       return boundedFlatMap(ctx, bases, (v) => {
-        if (Array.isArray(v)) return v;
-        if (v && typeof v === "object") return Object.values(v);
+        if (Array.isArray(v)) {
+          recordNavigationIteration(ctx, ast, v, v.length);
+          return v;
+        }
+        if (v && typeof v === "object") {
+          const values = Object.values(v);
+          recordNavigationIteration(ctx, ast, v, values.length);
+          return values;
+        }
+        recordNavigationIteration(ctx, ast, v, 0);
         return [];
       });
     }
 
     case "Pipe": {
-      const leftResults = evaluate(value, ast.left, ctx);
-      const leftPath = extractPathFromAst(ast.left);
+      const trace = createNavigationTrace(ast.left, ctx);
+      const leftResults = evaluate(
+        value,
+        ast.left,
+        hasNavigationTrace(trace) ? { ...ctx, navigationTrace: trace } : ctx,
+      );
+      const leftPaths = resolveNavigationPaths(
+        ast.left,
+        ctx.currentPath ?? [],
+        trace,
+        leftResults.length,
+        ctx,
+      );
       const pipeResults: QueryValue[] = [];
-      for (const v of leftResults) {
+      const capturePipe = ctx.navigationTrace?.pipes.has(ast) ?? false;
+      let outputPaths: (string | number)[][] | null = capturePipe ? [] : null;
+      for (let i = 0; i < leftResults.length; i++) {
         try {
-          if (leftPath !== null) {
-            const newCtx = {
-              ...ctx,
-              currentPath: [...(ctx.currentPath ?? []), ...leftPath],
-            };
-            const next = evaluate(v, ast.right, newCtx);
-            appendQueryResults(ctx, pipeResults, next);
-          } else {
-            const next = evaluate(v, ast.right, ctx);
-            appendQueryResults(ctx, pipeResults, next);
+          const path = leftPaths?.[i] ?? null;
+          if (path !== null && path.length > ctx.limits.maxDepth) {
+            throw queryLimitError(
+              `query depth limit exceeded (${ctx.limits.maxDepth})`,
+              "recursion",
+            );
+          }
+          if (path !== null) chargeQueryWork(ctx, path.length);
+          const currentPath =
+            path === null ? null : normalizeNavigationPath(ctx.root, path);
+          let nextCtx = currentPath === null ? ctx : { ...ctx, currentPath };
+          const rightTrace =
+            outputPaths !== null
+              ? createNavigationTrace(ast.right, ctx)
+              : undefined;
+          if (rightTrace && hasNavigationTrace(rightTrace)) {
+            nextCtx = { ...nextCtx, navigationTrace: rightTrace };
+          }
+          const next = evaluate(leftResults[i], ast.right, nextCtx);
+          appendQueryResults(ctx, pipeResults, next);
+          if (outputPaths !== null && next.length > 0) {
+            const nestedPaths =
+              currentPath === null || !rightTrace
+                ? null
+                : resolveNavigationPaths(
+                    ast.right,
+                    currentPath,
+                    rightTrace,
+                    next.length,
+                    ctx,
+                  );
+            if (nestedPaths === null) {
+              outputPaths = null;
+            } else {
+              assertQueryResultCapacity(
+                ctx,
+                outputPaths.length,
+                nestedPaths.length,
+              );
+              for (const outputPath of nestedPaths) {
+                if (outputPath.length > ctx.limits.maxDepth) {
+                  throw queryLimitError(
+                    `query depth limit exceeded (${ctx.limits.maxDepth})`,
+                    "recursion",
+                  );
+                }
+                chargeQueryWork(ctx, outputPath.length);
+                outputPaths.push(outputPath);
+              }
+            }
           }
         } catch (e) {
           if (e instanceof BreakError) {
@@ -685,6 +1038,7 @@ function evaluateNode(
           throw e;
         }
       }
+      if (capturePipe) recordNavigationPipe(ctx, ast, outputPaths);
       return pipeResults;
     }
     case "Comma": {
@@ -972,7 +1326,7 @@ function evaluateNode(
     }
 
     case "UpdateOp": {
-      return [applyUpdate(value, ast.path, ast.op, ast.value, ctx)];
+      return applyUpdate(value, ast.path, ast.op, ast.value, ctx);
     }
 
     case "Reduce": {
@@ -1081,52 +1435,21 @@ function applyUpdate(
   op: string,
   valueExpr: AstNode,
   ctx: EvalContext,
-): QueryValue {
+): QueryValue[] {
   function computeNewValue(
     current: QueryValue,
     newVal: QueryValue,
+    currentCtx: EvalContext,
   ): QueryValue {
     switch (op) {
       case "=":
         return newVal;
-      case "|=": {
-        const results = evaluate(current, valueExpr, ctx);
-        return results[0] ?? null;
-      }
       case "+=":
-        if (typeof current === "number" && typeof newVal === "number")
-          return current + newVal;
-        if (typeof current === "string" && typeof newVal === "string")
-          return current + newVal;
-        if (Array.isArray(current) && Array.isArray(newVal)) {
-          assertQueryResultCapacity(ctx, current.length, newVal.length);
-          return [...current, ...newVal];
-        }
-        if (
-          current &&
-          newVal &&
-          typeof current === "object" &&
-          typeof newVal === "object"
-        ) {
-          return nullPrototypeMerge(current, newVal);
-        }
-        return newVal;
       case "-=":
-        if (typeof current === "number" && typeof newVal === "number")
-          return current - newVal;
-        return current;
       case "*=":
-        if (typeof current === "number" && typeof newVal === "number")
-          return current * newVal;
-        return current;
       case "/=":
-        if (typeof current === "number" && typeof newVal === "number")
-          return current / newVal;
-        return current;
       case "%=":
-        if (typeof current === "number" && typeof newVal === "number")
-          return current % newVal;
-        return current;
+        return applyBinaryValue(current, op.slice(0, -1), newVal, currentCtx);
       case "//=":
         return current === null || current === false ? newVal : current;
       default:
@@ -1134,197 +1457,491 @@ function applyUpdate(
     }
   }
 
-  function updateRecursive(
-    val: QueryValue,
-    path: AstNode,
-    transform: (current: QueryValue) => QueryValue,
+  // A selected null is distinct from no selected path: the former may need to
+  // create a missing parent, while the latter must leave the document intact.
+  const noSelection = Symbol("no selection");
+  interface UpdatePath {
+    key: string | number;
+    parent: UpdatePath | null;
+  }
+  type UpdateContext = EvalContext & { updatePath: UpdatePath | null };
+  type UpdateTransform = (
+    current: QueryValue,
+    selected: QueryValue,
+    currentCtx: UpdateContext,
+  ) => QueryValue;
+  const updateCtx: UpdateContext = { ...ctx, updatePath: null };
+
+  function applyTransform(
+    transform: UpdateTransform,
+    current: QueryValue,
+    selected: QueryValue,
+    currentCtx: UpdateContext,
   ): QueryValue {
-    switch (path.type) {
-      case "Identity":
-        return transform(val);
-
-      case "Field": {
-        // Defense against prototype pollution: skip dangerous keys
-        if (!isSafeKey(path.name)) {
-          return val;
-        }
-        if (path.base) {
-          return updateRecursive(val, path.base, (baseVal) => {
-            if (
-              baseVal &&
-              typeof baseVal === "object" &&
-              !Array.isArray(baseVal)
-            ) {
-              const obj = nullPrototypeCopy(baseVal);
-              const current = Object.hasOwn(obj, path.name)
-                ? obj[path.name]
-                : undefined;
-              safeSet(obj, path.name, transform(current));
-              return obj;
-            }
-            return baseVal;
-          });
-        }
-        if (val && typeof val === "object" && !Array.isArray(val)) {
-          const obj = nullPrototypeCopy(val);
-          const current = Object.hasOwn(obj, path.name)
-            ? obj[path.name]
-            : undefined;
-          safeSet(obj, path.name, transform(current));
-          return obj;
-        }
-        return val;
-      }
-
-      case "Index": {
-        const indices = evaluate(root, path.index, ctx);
-        let idx = indices[0];
-
-        // Non-finite indices cannot allocate, so they are ordinary catchable jq
-        // errors. Prospective allocation limits below remain fatal.
-        if (typeof idx === "number" && Number.isNaN(idx)) {
-          throw new Error("Cannot set array element at NaN index");
-        }
-        if (typeof idx === "number" && !Number.isFinite(idx)) {
-          throw new Error("array index must be finite");
-        }
-
-        // Truncate float index to integer for assignment
-        if (typeof idx === "number" && !Number.isInteger(idx)) {
-          idx = Math.trunc(idx);
-        }
-
-        if (path.base) {
-          return updateRecursive(val, path.base, (baseVal) => {
-            if (typeof idx === "number" && Array.isArray(baseVal)) {
-              const arr = [...baseVal];
-              const i = idx < 0 ? arr.length + idx : idx;
-              if (i >= 0) {
-                assertQueryResultCapacity(ctx, 0, i + 1);
-                if (arr.length <= i) arr.length = i + 1;
-                for (let fill = baseVal.length; fill < i; fill++)
-                  arr[fill] = null;
-                arr[i] = transform(arr[i]);
-              }
-              return arr;
-            }
-            if (
-              typeof idx === "string" &&
-              baseVal &&
-              typeof baseVal === "object" &&
-              !Array.isArray(baseVal)
-            ) {
-              // Defense against prototype pollution: skip dangerous keys
-              if (!isSafeKey(idx)) {
-                return baseVal;
-              }
-              const obj = nullPrototypeCopy(baseVal);
-              const current = Object.hasOwn(obj, idx) ? obj[idx] : undefined;
-              safeSet(obj, idx, transform(current));
-              return obj;
-            }
-            return baseVal;
-          });
-        }
-
-        if (typeof idx === "number") {
-          // jq: Array index too large
-          const MAX_ARRAY_INDEX = 536870911;
-          if (!Number.isSafeInteger(idx) || idx > MAX_ARRAY_INDEX) {
-            throw new Error("Array index too large");
-          }
-          // jq: Out of bounds negative array index when base is null/non-array
-          if (idx < 0 && (!val || !Array.isArray(val))) {
-            throw new Error("Out of bounds negative array index");
-          }
-          if (Array.isArray(val)) {
-            const arr = [...val];
-            const i = idx < 0 ? arr.length + idx : idx;
-            if (i >= 0) {
-              assertQueryResultCapacity(ctx, 0, i + 1);
-              if (arr.length <= i) arr.length = i + 1;
-              for (let fill = val.length; fill < i; fill++) arr[fill] = null;
-              arr[i] = transform(arr[i]);
-            }
-            return arr;
-          }
-          // Create array if val is null
-          if (val === null || val === undefined) {
-            assertQueryResultCapacity(ctx, 0, idx + 1);
-            const arr: QueryValue[] = new Array(idx + 1).fill(null);
-            arr[idx] = transform(null);
-            return arr;
-          }
-          return val;
-        }
-        if (
-          typeof idx === "string" &&
-          val &&
-          typeof val === "object" &&
-          !Array.isArray(val)
-        ) {
-          // Defense against prototype pollution: skip dangerous keys
-          if (!isSafeKey(idx)) {
-            return val;
-          }
-          const obj = nullPrototypeCopy(val);
-          const current = Object.hasOwn(obj, idx) ? obj[idx] : undefined;
-          safeSet(obj, idx, transform(current));
-          return obj;
-        }
-        return val;
-      }
-
-      case "Iterate": {
-        const applyToContainer = (container: QueryValue): QueryValue => {
-          if (Array.isArray(container)) {
-            assertQueryResultCapacity(ctx, 0, container.length);
-            const result: QueryValue[] = [];
-            for (const item of container) {
-              chargeQueryWork(ctx);
-              result.push(transform(item));
-            }
-            return result;
-          }
-          if (container && typeof container === "object") {
-            // Use null-prototype to prevent prototype pollution
-            const obj: Record<string, unknown> = Object.create(null);
-            for (const [k, v] of Object.entries(container)) {
-              // Defense against prototype pollution: skip dangerous keys
-              if (isSafeKey(k)) {
-                safeSet(obj, k, transform(v));
-              }
-            }
-            return obj;
-          }
-          return container;
-        };
-
-        if (path.base) {
-          return updateRecursive(val, path.base, applyToContainer);
-        }
-        return applyToContainer(val);
-      }
-
-      case "Pipe": {
-        const leftResult = updateRecursive(val, path.left, (x) => x);
-        return updateRecursive(leftResult, path.right, transform);
-      }
-
-      default:
-        return transform(val);
+    // Continuations can nest as deeply as the path itself, so account for
+    // their stack frames as well as calls to updateRecursive.
+    enterQueryEvaluation(currentCtx);
+    try {
+      return transform(current, selected, currentCtx);
+    } finally {
+      currentCtx.budget.callDepth--;
     }
   }
 
-  const transformer = (current: QueryValue): QueryValue => {
-    if (op === "|=") {
-      return computeNewValue(current, current);
+  function childContext(
+    currentCtx: UpdateContext,
+    key: string | number,
+    targetKey: string | number = key,
+  ): UpdateContext {
+    const path = currentCtx.currentPath ?? [];
+    if (path.length >= currentCtx.limits.maxDepth) {
+      throw queryLimitError(
+        `query depth limit exceeded (${currentCtx.limits.maxDepth})`,
+        "recursion",
+      );
     }
-    const newVals = evaluate(root, valueExpr, ctx);
-    return computeNewValue(current, newVals[0] ?? null);
-  };
+    chargeQueryWork(currentCtx, path.length + 1 + (op === "|=" ? 1 : 0));
+    return {
+      ...currentCtx,
+      currentPath: [...path, key],
+      // The original navigation path can differ from the current target after
+      // an earlier update grows an array and a negative index is resolved.
+      updatePath:
+        op === "|=" ? { parent: currentCtx.updatePath, key: targetKey } : null,
+    };
+  }
 
-  return updateRecursive(root, pathExpr, transformer);
+  function updateObject(
+    baseVal: QueryValue,
+    selectedBase: QueryValue,
+    key: string,
+    transform: UpdateTransform,
+    currentCtx: UpdateContext,
+  ): QueryValue {
+    // This helper stays on the stack while the continuation runs.
+    enterQueryEvaluation(currentCtx);
+    try {
+      if (!isSafeKey(key)) return noSelection;
+      const object = asQueryRecord(baseVal);
+      if (!object && baseVal !== null && baseVal !== undefined) {
+        const type = Array.isArray(baseVal) ? "array" : typeof baseVal;
+        throw new Error(`Cannot index ${type} with string "${key}"`);
+      }
+      const current = object && Object.hasOwn(object, key) ? object[key] : null;
+      const selectedObject = asQueryRecord(selectedBase);
+      const selectedItem =
+        selectedObject && Object.hasOwn(selectedObject, key)
+          ? selectedObject[key]
+          : null;
+      const updated = applyTransform(
+        transform,
+        current,
+        selectedItem,
+        childContext(currentCtx, key),
+      );
+      if (updated === noSelection) return noSelection;
+      if (object) chargeQueryWork(currentCtx, Object.keys(object).length);
+      const result: Record<string, QueryValue> = object
+        ? nullPrototypeCopy(object)
+        : Object.create(null);
+      safeSet(result, key, updated);
+      return result;
+    } finally {
+      currentCtx.budget.callDepth--;
+    }
+  }
+
+  // Keep the original selection separate from the progressively updated value:
+  // dynamic indices must not change when an earlier selected path is written.
+  function updateRecursive(
+    val: QueryValue,
+    selected: QueryValue,
+    path: AstNode,
+    currentCtx: UpdateContext,
+    transform: UpdateTransform,
+  ): QueryValue {
+    enterQueryEvaluation(currentCtx);
+    try {
+      switch (path.type) {
+        case "Identity":
+          return applyTransform(transform, val, selected, currentCtx);
+
+        case "Field": {
+          // Defense against prototype pollution: skip dangerous keys.
+          if (!isSafeKey(path.name)) return noSelection;
+          const applyToObject: UpdateTransform = (
+            baseVal,
+            selectedBase,
+            baseCtx,
+          ) =>
+            updateObject(baseVal, selectedBase, path.name, transform, baseCtx);
+          return path.base
+            ? updateRecursive(
+                val,
+                selected,
+                path.base,
+                currentCtx,
+                applyToObject,
+              )
+            : applyToObject(val, selected, currentCtx);
+        }
+
+        case "Index": {
+          // Select indices from the original input to this expression. A pipe
+          // supplies its selected left value, whereas .base[.key] uses the
+          // input to the whole expression rather than .base.
+          const indices = evaluate(selected, path.index, currentCtx);
+          let updated = val;
+          let found = false;
+          for (const idx of indices) {
+            chargeQueryWork(currentCtx);
+            const applyToContainer: UpdateTransform = (
+              baseVal,
+              selectedBase,
+              baseCtx,
+            ): QueryValue => {
+              if (typeof idx === "number") {
+                // Non-finite indices are catchable jq errors. Allocation limits
+                // below remain fatal execution-limit errors.
+                if (Number.isNaN(idx)) {
+                  throw new Error("Cannot set array element at NaN index");
+                }
+                if (!Number.isFinite(idx)) {
+                  throw new Error("array index must be finite");
+                }
+                const index = Math.trunc(idx);
+                const MAX_ARRAY_INDEX = 536870911;
+                if (!Number.isSafeInteger(index) || index > MAX_ARRAY_INDEX) {
+                  throw new Error("Array index too large");
+                }
+                if (
+                  !Array.isArray(baseVal) &&
+                  baseVal !== null &&
+                  baseVal !== undefined
+                ) {
+                  throw new Error(`Cannot index ${typeof baseVal} with number`);
+                }
+                const base = Array.isArray(baseVal) ? baseVal : [];
+                const i = index < 0 ? base.length + index : index;
+                if (i < 0)
+                  throw new Error("Out of bounds negative array index");
+                const selectedArray = Array.isArray(selectedBase)
+                  ? selectedBase
+                  : [];
+                const selectedIndex =
+                  index < 0 ? selectedArray.length + index : index;
+                const selectedItem =
+                  selectedIndex >= 0 && selectedIndex < selectedArray.length
+                    ? (selectedArray[selectedIndex] ?? null)
+                    : null;
+                const child = applyTransform(
+                  transform,
+                  base[i] ?? null,
+                  selectedItem,
+                  childContext(
+                    baseCtx,
+                    selectedIndex >= 0 ? selectedIndex : i,
+                    i,
+                  ),
+                );
+                if (child === noSelection) return noSelection;
+                const length = Math.max(base.length, i + 1);
+                assertQueryResultCapacity(baseCtx, 0, length);
+                chargeQueryWork(baseCtx, length);
+                const arr: QueryValue[] = [...base];
+                if (i >= arr.length) {
+                  const oldLength = arr.length;
+                  arr.length = i + 1;
+                  arr.fill(null, oldLength, i);
+                }
+                arr[i] = child;
+                return arr;
+              }
+              if (typeof idx === "string") {
+                return updateObject(
+                  baseVal,
+                  selectedBase,
+                  idx,
+                  transform,
+                  baseCtx,
+                );
+              }
+              const type =
+                baseVal == null
+                  ? "null"
+                  : Array.isArray(baseVal)
+                    ? "array"
+                    : typeof baseVal;
+              const indexType =
+                idx === null
+                  ? "null"
+                  : Array.isArray(idx)
+                    ? "array"
+                    : typeof idx;
+              throw new Error(`Cannot index ${type} with ${indexType}`);
+            };
+            // jq visits each index before advancing through its base paths.
+            const next = path.base
+              ? updateRecursive(
+                  updated,
+                  selected,
+                  path.base,
+                  currentCtx,
+                  applyToContainer,
+                )
+              : applyToContainer(updated, selected, currentCtx);
+            if (next !== noSelection) {
+              updated = next;
+              found = true;
+            }
+          }
+          return found ? updated : noSelection;
+        }
+
+        case "Iterate": {
+          const applyToContainer: UpdateTransform = (
+            container,
+            selectedContainer,
+            containerCtx,
+          ): QueryValue => {
+            if (Array.isArray(container)) {
+              const selectedArray = Array.isArray(selectedContainer)
+                ? selectedContainer
+                : [];
+              let result: QueryValue[] | undefined;
+              for (let i = 0; i < selectedArray.length; i++) {
+                chargeQueryWork(containerCtx);
+                const child = applyTransform(
+                  transform,
+                  (result ?? container)[i] ?? null,
+                  selectedArray[i] ?? null,
+                  childContext(containerCtx, i),
+                );
+                if (child === noSelection) continue;
+                if (!result) {
+                  assertQueryResultCapacity(containerCtx, 0, container.length);
+                  chargeQueryWork(containerCtx, container.length);
+                  result = [...container];
+                }
+                if (i >= result.length) {
+                  assertQueryResultCapacity(containerCtx, 0, i + 1);
+                  chargeQueryWork(containerCtx, i + 1 - result.length);
+                  const oldLength = result.length;
+                  result.length = i + 1;
+                  result.fill(null, oldLength, i);
+                }
+                result[i] = child;
+              }
+              return result ?? noSelection;
+            }
+            const object = asQueryRecord(container);
+            const selectedObject = asQueryRecord(selectedContainer);
+            if (object && selectedObject) {
+              // A null prototype lets us preserve every existing key, including
+              // __proto__ and constructor, without invoking prototype setters.
+              let result: typeof object | undefined;
+              for (const key in selectedObject) {
+                const own = Object.hasOwn(selectedObject, key);
+                chargeQueryWork(containerCtx);
+                if (!own) continue;
+                const currentObject = result ?? object;
+                const current = Object.hasOwn(currentObject, key)
+                  ? currentObject[key]
+                  : null;
+                const child = applyTransform(
+                  transform,
+                  current,
+                  selectedObject[key],
+                  childContext(containerCtx, key),
+                );
+                if (child === noSelection) continue;
+                if (!result) {
+                  chargeQueryWork(containerCtx, Object.keys(object).length);
+                  result = nullPrototypeCopy(object);
+                }
+                result[key] = child;
+              }
+              return result ?? noSelection;
+            }
+            if (!object) {
+              throw new Error(
+                `Cannot iterate over ${describeQueryValue(container)}`,
+              );
+            }
+            return noSelection;
+          };
+
+          return path.base
+            ? updateRecursive(
+                val,
+                selected,
+                path.base,
+                currentCtx,
+                applyToContainer,
+              )
+            : applyToContainer(val, selected, currentCtx);
+        }
+
+        case "Paren":
+          return updateRecursive(
+            val,
+            selected,
+            path.expr,
+            currentCtx,
+            transform,
+          );
+
+        case "Pipe": {
+          // Apply the right-hand path to each original left selection and its
+          // navigation context, while retaining any earlier updates.
+          return updateRecursive(
+            val,
+            selected,
+            path.left,
+            currentCtx,
+            (leftVal, leftSelected, leftCtx) =>
+              updateRecursive(
+                leftVal,
+                leftSelected,
+                path.right,
+                leftCtx,
+                transform,
+              ),
+          );
+        }
+
+        default: {
+          // Filters such as select()/map()/first()/getpath() cannot be
+          // resolved to static paths yet. Fail loudly instead of silently
+          // writing the value at the wrong location (see #783).
+          const detail =
+            path.type === "Call"
+              ? `function ${path.name}`
+              : `a ${path.type} expression`;
+          throw new Error(
+            `Invalid path expression in assignment: ${detail} is not supported`,
+          );
+        }
+      }
+    } finally {
+      currentCtx.budget.callDepth--;
+    }
+  }
+
+  if (op === "|=") {
+    // Defer deletions until all selected paths have been visited. Splicing an
+    // array immediately would shift the remaining indices, including duplicates.
+    interface Deletion {
+      remove: boolean;
+      children: Map<string | number, Deletion>;
+    }
+    const deletions: Deletion = { remove: false, children: new Map() };
+
+    function markDeletion(path: UpdatePath | null): void {
+      const keys: (string | number)[] = [];
+      while (path) {
+        chargeQueryWork(ctx);
+        keys.push(path.key);
+        path = path.parent;
+      }
+      let node = deletions;
+      for (let i = keys.length - 1; i >= 0; i--) {
+        if (node.remove) return;
+        const key = keys[i];
+        let child = node.children.get(key);
+        if (!child) {
+          chargeQueryWork(ctx);
+          child = { remove: false, children: new Map() };
+          node.children.set(key, child);
+        }
+        node = child;
+      }
+      node.remove = true;
+      node.children.clear();
+    }
+
+    function deleteSelected(value: QueryValue, node: Deletion): QueryValue {
+      enterQueryEvaluation(ctx);
+      try {
+        if (node.remove) return null;
+        if (Array.isArray(value)) {
+          let result: QueryValue[] | undefined;
+          for (let i = 0; i < value.length; i++) {
+            chargeQueryWork(ctx);
+            const child = node.children.get(i);
+            const removed = child?.remove === true;
+            const next =
+              child && !removed ? deleteSelected(value[i], child) : value[i];
+            if (!result && (removed || next !== value[i])) {
+              assertQueryResultCapacity(ctx, 0, i);
+              chargeQueryWork(ctx, i);
+              result = value.slice(0, i);
+            }
+            if (result && !removed) {
+              assertQueryResultCapacity(ctx, result.length);
+              result.push(next);
+            }
+          }
+          return result ?? value;
+        }
+        const object = asQueryRecord(value);
+        if (!object) return value;
+        let result: typeof object | undefined;
+        for (const [key, child] of node.children) {
+          chargeQueryWork(ctx);
+          if (typeof key !== "string" || !Object.hasOwn(object, key)) continue;
+          const next = child.remove
+            ? noSelection
+            : deleteSelected(object[key], child);
+          if (!child.remove && next === object[key]) continue;
+          if (!result) {
+            chargeQueryWork(ctx, Object.keys(object).length);
+            result = nullPrototypeCopy(object);
+          }
+          if (child.remove) delete result[key];
+          else result[key] = next;
+        }
+        return result ?? value;
+      } finally {
+        ctx.budget.callDepth--;
+      }
+    }
+
+    const updated = updateRecursive(
+      root,
+      root,
+      pathExpr,
+      updateCtx,
+      (current, _selected, currentCtx) => {
+        const results = evaluate(current, valueExpr, currentCtx);
+        if (results.length > 0) return results[0];
+        markDeletion(currentCtx.updatePath);
+        return noSelection;
+      },
+    );
+    const result = updated === noSelection ? root : updated;
+    return [
+      deletions.remove || deletions.children.size > 0
+        ? deleteSelected(result, deletions)
+        : result,
+    ];
+  }
+
+  // Plain and compound assignments evaluate the RHS against the original
+  // input, even when the path selects nothing. Each RHS value produces an
+  // independently updated document.
+  const newValues = evaluate(root, valueExpr, ctx);
+  return boundedFlatMap(ctx, newValues, (newVal) => {
+    const updated = updateRecursive(
+      root,
+      root,
+      pathExpr,
+      updateCtx,
+      (current, _selected, currentCtx) =>
+        computeNewValue(current, newVal, currentCtx),
+    );
+    return [updated === noSelection ? root : updated];
+  });
 }
 
 function applyDel(
@@ -1625,134 +2242,199 @@ function evalBinaryOp(
   chargeQueryWork(ctx, resultCount);
 
   return leftVals.flatMap((l) =>
-    rightVals.map((r) => {
-      switch (op) {
-        case "+":
-          // jq: null + x = x, x + null = x
-          if (l === null) return r;
-          if (r === null) return l;
-          if (typeof l === "number" && typeof r === "number") return l + r;
-          if (typeof l === "string" && typeof r === "string") {
-            const maxStringLength = ctx.limits.maxStringLength;
-            const combinedBytes = utf8ByteLength(l) + utf8ByteLength(r);
-            if (combinedBytes > maxStringLength) {
-              throw new ExecutionLimitError(
-                `string size limit exceeded (${maxStringLength} bytes)`,
-                "string_length",
-              );
-            }
-            return l + r;
-          }
-          if (Array.isArray(l) && Array.isArray(r)) {
-            assertQueryResultCapacity(ctx, l.length, r.length);
-            return [...l, ...r];
-          }
-          if (
-            l &&
-            r &&
-            typeof l === "object" &&
-            typeof r === "object" &&
-            !Array.isArray(l) &&
-            !Array.isArray(r)
-          ) {
-            return nullPrototypeMerge(l, r);
-          }
-          return null;
-        case "-":
-          if (typeof l === "number" && typeof r === "number") return l - r;
-          if (Array.isArray(l) && Array.isArray(r)) {
-            const rSet = new Set(r.map((x) => JSON.stringify(x)));
-            return l.filter((x) => !rSet.has(JSON.stringify(x)));
-          }
-          if (typeof l === "string" && typeof r === "string") {
-            // jq: strings cannot be subtracted - format truncates long strings
-            // jq format: "string (\"truncated...) - no closing quote when truncated
-            const formatStr = (s: string) =>
-              s.length > 10 ? `"${s.slice(0, 10)}...` : JSON.stringify(s);
-            throw new Error(
-              `string (${formatStr(l)}) and string (${formatStr(r)}) cannot be subtracted`,
-            );
-          }
-          return null;
-        case "*":
-          if (typeof l === "number" && typeof r === "number") return l * r;
-          if (typeof l === "string" && typeof r === "number") {
-            if (!Number.isFinite(r)) {
-              throw new Error(`invalid string repetition count: ${r}`);
-            }
-            const repeatCount = Math.trunc(r);
-            if (repeatCount < 0) return null;
-            const inputBytes = utf8ByteLength(l);
-            const maxStringLength = ctx.limits.maxStringLength;
-            if (
-              inputBytes > 0 &&
-              repeatCount > Math.floor(maxStringLength / inputBytes)
-            ) {
-              throw new ExecutionLimitError(
-                `string size limit exceeded (${maxStringLength} bytes)`,
-                "string_length",
-              );
-            }
-            return l.repeat(repeatCount);
-          }
-          {
-            const lObj = asQueryRecord(l);
-            const rObj = asQueryRecord(r);
-            if (lObj && rObj) {
-              return deepMerge(lObj, rObj, {
-                maxDepth: ctx.limits.maxDepth,
-                visit: () => chargeQueryWork(ctx),
-              });
-            }
-          }
-          return null;
-        case "/":
-          if (typeof l === "number" && typeof r === "number") {
-            if (r === 0) {
-              throw new Error(
-                `number (${l}) and number (${r}) cannot be divided because the divisor is zero`,
-              );
-            }
-            return l / r;
-          }
-          if (typeof l === "string" && typeof r === "string") return l.split(r);
-          return null;
-        case "%":
-          if (typeof l === "number" && typeof r === "number") {
-            if (r === 0) {
-              throw new Error(
-                `number (${l}) and number (${r}) cannot be divided (remainder) because the divisor is zero`,
-              );
-            }
-            // jq: special handling for infinity modulo (but not NaN)
-            if (!Number.isFinite(l) && !Number.isNaN(l)) {
-              if (!Number.isFinite(r) && !Number.isNaN(r)) {
-                // -infinity % infinity = -1, others = 0
-                return l < 0 && r > 0 ? -1 : 0;
-              }
-              // infinity % finite = 0
-              return 0;
-            }
-            return l % r;
-          }
-          return null;
-        case "==":
-          return deepEqual(l, r);
-        case "!=":
-          return !deepEqual(l, r);
-        case "<":
-          return compare(l, r) < 0;
-        case "<=":
-          return compare(l, r) <= 0;
-        case ">":
-          return compare(l, r) > 0;
-        case ">=":
-          return compare(l, r) >= 0;
-        default:
-          return null;
-      }
-    }),
+    rightVals.map((r) => applyBinaryValue(l, op, r, ctx)),
   );
+}
+
+function describeQueryValue(value: QueryValue): string {
+  if (value === null || value === undefined) return "null (null)";
+  if (Array.isArray(value)) return `array (${value.length ? "[...]" : "[]"})`;
+  if (typeof value === "object") return "object ({...})";
+  if (typeof value === "string") {
+    const text =
+      value.length > 10 ? `"${value.slice(0, 10)}...` : JSON.stringify(value);
+    return `string (${text})`;
+  }
+  return `${typeof value} (${String(value)})`;
+}
+
+function arithmeticTypeError(
+  l: QueryValue,
+  r: QueryValue,
+  action: string,
+): never {
+  throw new Error(
+    `${describeQueryValue(l)} and ${describeQueryValue(r)} cannot be ${action}`,
+  );
+}
+
+function applyBinaryValue(
+  l: QueryValue,
+  op: string,
+  r: QueryValue,
+  ctx: EvalContext,
+): QueryValue {
+  switch (op) {
+    case "+":
+      // jq: null + x = x, x + null = x
+      if (l === null) return r;
+      if (r === null) return l;
+      if (typeof l === "number" && typeof r === "number") return l + r;
+      if (typeof l === "string" && typeof r === "string") {
+        const maxStringLength = ctx.limits.maxStringLength;
+        const combinedBytes = utf8ByteLength(l) + utf8ByteLength(r);
+        if (combinedBytes > maxStringLength) {
+          throw new ExecutionLimitError(
+            `string size limit exceeded (${maxStringLength} bytes)`,
+            "string_length",
+          );
+        }
+        return l + r;
+      }
+      if (Array.isArray(l) && Array.isArray(r)) {
+        assertQueryResultCapacity(ctx, l.length, r.length);
+        chargeQueryWork(ctx, l.length + r.length);
+        return [...l, ...r];
+      }
+      if (
+        l &&
+        r &&
+        typeof l === "object" &&
+        typeof r === "object" &&
+        !Array.isArray(l) &&
+        !Array.isArray(r)
+      ) {
+        chargeQueryWork(ctx, Object.keys(l).length + Object.keys(r).length);
+        return nullPrototypeMerge(l, r);
+      }
+      return arithmeticTypeError(l, r, "added");
+    case "-":
+      if (typeof l === "number" && typeof r === "number") return l - r;
+      if (Array.isArray(l) && Array.isArray(r)) {
+        chargeQueryWork(ctx, l.length + 2 * r.length);
+        const rSet = new Set(r.map((x) => JSON.stringify(x)));
+        return l.filter((x) => !rSet.has(JSON.stringify(x)));
+      }
+      if (typeof l === "string" && typeof r === "string") {
+        // jq: strings cannot be subtracted - format truncates long strings
+        // jq format: "string (\"truncated...) - no closing quote when truncated
+        const formatStr = (s: string) =>
+          s.length > 10 ? `"${s.slice(0, 10)}...` : JSON.stringify(s);
+        throw new Error(
+          `string (${formatStr(l)}) and string (${formatStr(r)}) cannot be subtracted`,
+        );
+      }
+      return arithmeticTypeError(l, r, "subtracted");
+    case "*":
+      if (typeof l === "number" && typeof r === "number") return l * r;
+      if (
+        (typeof l === "string" && typeof r === "number") ||
+        (typeof l === "number" && typeof r === "string")
+      ) {
+        const text = typeof l === "string" ? l : (r as string);
+        const count = typeof r === "number" ? r : (l as number);
+        if (!Number.isFinite(count)) {
+          throw new Error(`invalid string repetition count: ${count}`);
+        }
+        const repeatCount = Math.trunc(count);
+        if (repeatCount < 0) return null;
+        const inputBytes = utf8ByteLength(text);
+        const maxStringLength = ctx.limits.maxStringLength;
+        if (
+          inputBytes > 0 &&
+          repeatCount > Math.floor(maxStringLength / inputBytes)
+        ) {
+          throw new ExecutionLimitError(
+            `string size limit exceeded (${maxStringLength} bytes)`,
+            "string_length",
+          );
+        }
+        return text.repeat(repeatCount);
+      }
+      {
+        const lObj = asQueryRecord(l);
+        const rObj = asQueryRecord(r);
+        if (lObj && rObj) {
+          return deepMerge(lObj, rObj, {
+            maxDepth: ctx.limits.maxDepth,
+            visit: () => chargeQueryWork(ctx),
+            beforeCopy: (count) => chargeQueryWork(ctx, count),
+          });
+        }
+      }
+      return arithmeticTypeError(l, r, "multiplied");
+    case "/":
+      if (typeof l === "number" && typeof r === "number") {
+        if (r === 0) {
+          throw new Error(
+            `number (${l}) and number (${r}) cannot be divided because the divisor is zero`,
+          );
+        }
+        return l / r;
+      }
+      if (typeof l === "string" && typeof r === "string") {
+        if (l === "") return [];
+        // Count the pieces before allocating. An empty separator splits by
+        // Unicode code point rather than UTF-16 code unit.
+        if (r === "") {
+          let pieces = 0;
+          for (const _ of l) {
+            chargeQueryWork(ctx);
+            assertQueryResultCapacity(ctx, pieces++);
+          }
+          chargeQueryWork(ctx, pieces);
+          return Array.from(l);
+        }
+        let pieces = 1;
+        let from = 0;
+        assertQueryResultCapacity(ctx, 0, pieces);
+        while (true) {
+          chargeQueryWork(ctx);
+          const index = l.indexOf(r, from);
+          if (index < 0) break;
+          assertQueryResultCapacity(ctx, pieces);
+          pieces++;
+          from = index + r.length;
+        }
+        chargeQueryWork(ctx, pieces);
+        return l.split(r);
+      }
+      return arithmeticTypeError(l, r, "divided");
+    case "%":
+      if (typeof l === "number" && typeof r === "number") {
+        const divisor = Math.trunc(r);
+        if (divisor === 0) {
+          throw new Error(
+            `number (${l}) and number (${r}) cannot be divided (remainder) because the divisor is zero`,
+          );
+        }
+        // jq: special handling for infinity modulo (but not NaN)
+        if (!Number.isFinite(l) && !Number.isNaN(l)) {
+          if (!Number.isFinite(r) && !Number.isNaN(r)) {
+            // -infinity % infinity = -1, others = 0
+            return l < 0 && r > 0 ? -1 : 0;
+          }
+          // infinity % finite = 0
+          return 0;
+        }
+        return Math.trunc(l) % divisor;
+      }
+      return arithmeticTypeError(l, r, "divided (remainder)");
+    case "==":
+      return deepEqual(l, r);
+    case "!=":
+      return !deepEqual(l, r);
+    case "<":
+      return compare(l, r) < 0;
+    case "<=":
+      return compare(l, r) <= 0;
+    case ">":
+      return compare(l, r) > 0;
+    case ">=":
+      return compare(l, r) >= 0;
+    default:
+      return null;
+  }
 }
 
 // ============================================================================
