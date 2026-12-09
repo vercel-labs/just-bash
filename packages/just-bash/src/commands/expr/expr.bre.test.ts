@@ -30,6 +30,17 @@ describe("expr uses POSIX basic regular expressions", () => {
     expect(alt).toMatchObject({ stdout: "3\n", exitCode: 0 });
   });
 
+  it("keeps ^ an anchor after \\| and \\(", async () => {
+    const alt = await new Bash().exec(String.raw`expr 'cat' : 'dog\|^cat'`);
+    expect(alt).toMatchObject({ stdout: "3\n", exitCode: 0 });
+    const group = await new Bash().exec(
+      String.raw`expr 'cat' : 'dog\|\(^cat\)'`,
+    );
+    expect(group).toMatchObject({ stdout: "cat\n", exitCode: 0 });
+    const literal = await new Bash().exec(String.raw`expr 'a^b' : 'a^b'`);
+    expect(literal).toMatchObject({ stdout: "3\n", exitCode: 0 });
+  });
+
   it("still returns the match length without a group", async () => {
     const result = await new Bash().exec(`expr 'hello' : 'hel*'`);
     expect(result).toMatchObject({ stdout: "4\n", exitCode: 0 });

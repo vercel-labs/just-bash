@@ -1,12 +1,12 @@
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { createUserRegex } from "../../regex/index.js";
-import { breToEre } from "../sed/sed-regex.js";
 import type {
   ExecResult,
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
+import { breToEre } from "../sed/sed-regex.js";
 
 /**
  * expr - evaluate expressions
