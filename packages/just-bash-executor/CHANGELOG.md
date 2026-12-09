@@ -1,5 +1,12 @@
 # @just-bash/executor
 
+## 7.0.3
+
+### Patch Changes
+
+- Updated dependencies [[`140aad6`](https://github.com/vercel-labs/just-bash/commit/140aad6b17ccc6b4b7815691ea4e46cb1eb5ecbc)]:
+  - just-bash@3.6.3
+
 ## 7.0.2
 
 ### Patch Changes

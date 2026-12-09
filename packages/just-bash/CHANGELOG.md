@@ -1,5 +1,11 @@
 # just-bash
 
+## 3.6.3
+
+### Patch Changes
+
+- [#795](https://github.com/vercel-labs/just-bash/pull/795) [`140aad6`](https://github.com/vercel-labs/just-bash/commit/140aad6b17ccc6b4b7815691ea4e46cb1eb5ecbc) Thanks [@cramforce](https://github.com/cramforce)! - Upgrade `re2js` to `^2.10.0` and `fast-xml-parser` to `^5.12.1`, cap compiled regex pattern length at 16 KiB by default, switch `UserRegex` to the public `resetMatcherInput` API and targeted escape translation, make glob-to-regex bracket/extglob scanning linear, and propagate `ExecutionLimitError` across regex callers.
+
 ## 3.6.2
 
 ### Patch Changes
