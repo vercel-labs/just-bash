@@ -103,26 +103,44 @@ export function resolvePathComponentsWithinRoot(
   if (!fsRoot) return null;
 
   const sepRe = nodePath.sep === "\\" ? /[/\\]+/ : /\/+/;
-  const hasTrailingSep = (p: string, minLen: number): boolean =>
-    p.length > minLen &&
-    (p.endsWith("/") || (nodePath.sep === "\\" && p.endsWith("\\")));
   const stack: string[] = [];
-  if (hasTrailingSep(absolutePath, fsRoot.length)) {
-    stack.push(".");
-  }
-  const initialParts = absolutePath
-    .slice(fsRoot.length)
-    .split(sepRe)
-    .filter(Boolean);
-  for (let i = initialParts.length - 1; i >= 0; i--) {
-    stack.push(initialParts[i]);
-  }
+  const pushParts = (p: string, rootLen: number): void => {
+    if (
+      p.length > rootLen &&
+      (p.endsWith("/") || (nodePath.sep === "\\" && p.endsWith("\\")))
+    ) {
+      stack.push(".");
+    }
+    const parts = p.slice(rootLen).split(sepRe).filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      stack.push(parts[i]);
+    }
+  };
+  pushParts(absolutePath, fsRoot.length);
 
   let current = fsRoot;
   let currentIsNonDir = false;
   let missingDepth = 0;
   let symlinkCount = 0;
   let steps = 0;
+
+  const canonicalizeUnmappedCurrent = (): boolean => {
+    const currentLookup = mapLookupPath ? mapLookupPath(current) : current;
+    if (currentLookup !== current) return true;
+    const canonicalCurrent = canonicalizeExistingPrefix(current);
+    if (canonicalCurrent === null) return false;
+    current = canonicalCurrent;
+    return true;
+  };
+
+  const advanceMissing = (seg: string): boolean => {
+    if (missingDepth === 0 && !canonicalizeUnmappedCurrent()) {
+      return false;
+    }
+    current = nodePath.join(current, seg);
+    missingDepth++;
+    return true;
+  };
 
   while (stack.length > 0) {
     if (++steps > MAX_PATH_RESOLUTION_STEPS) {
@@ -155,15 +173,7 @@ export function resolvePathComponentsWithinRoot(
       continue;
     }
     if (lookupPath === null) {
-      // Projected path no longer exists on disk (e.g. moved source tree).
-      const currentLookup = mapLookupPath ? mapLookupPath(current) : current;
-      if (missingDepth === 0 && currentLookup === current) {
-        const canonicalCurrent = canonicalizeExistingPrefix(current);
-        if (canonicalCurrent === null) return null;
-        current = canonicalCurrent;
-      }
-      current = nodePath.join(current, seg);
-      missingDepth++;
+      if (!advanceMissing(seg)) return null;
       continue;
     }
 
@@ -172,14 +182,7 @@ export function resolvePathComponentsWithinRoot(
       stat = fs.lstatSync(lookupPath);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-        const currentLookup = mapLookupPath ? mapLookupPath(current) : current;
-        if (missingDepth === 0 && currentLookup === current) {
-          const canonicalCurrent = canonicalizeExistingPrefix(current);
-          if (canonicalCurrent === null) return null;
-          current = canonicalCurrent;
-        }
-        current = nodePath.join(current, seg);
-        missingDepth++;
+        if (!advanceMissing(seg)) return null;
         continue;
       }
       return null;
@@ -202,24 +205,9 @@ export function resolvePathComponentsWithinRoot(
         current = targetRoot;
         currentIsNonDir = false;
         missingDepth = 0;
-        if (hasTrailingSep(target, targetRoot.length)) {
-          stack.push(".");
-        }
-        const targetParts = target
-          .slice(targetRoot.length)
-          .split(sepRe)
-          .filter(Boolean);
-        for (let i = targetParts.length - 1; i >= 0; i--) {
-          stack.push(targetParts[i]);
-        }
+        pushParts(target, targetRoot.length);
       } else {
-        if (hasTrailingSep(target, 0)) {
-          stack.push(".");
-        }
-        const targetParts = target.split(sepRe).filter(Boolean);
-        for (let i = targetParts.length - 1; i >= 0; i--) {
-          stack.push(targetParts[i]);
-        }
+        pushParts(target, 0);
       }
       continue;
     }
@@ -228,13 +216,8 @@ export function resolvePathComponentsWithinRoot(
     currentIsNonDir = !stat.isDirectory();
   }
 
-  if (missingDepth === 0) {
-    const finalLookup = mapLookupPath ? mapLookupPath(current) : current;
-    if (finalLookup === current) {
-      const canonicalCurrent = canonicalizeExistingPrefix(current);
-      if (canonicalCurrent === null) return null;
-      current = canonicalCurrent;
-    }
+  if (missingDepth === 0 && !canonicalizeUnmappedCurrent()) {
+    return null;
   }
 
   return isPathWithinRoot(current, canonicalRoot) ? current : null;

@@ -1401,14 +1401,7 @@ export class ReadWriteFs implements IFileSystem {
           );
         }
       } else if (sourceStat.isDirectory()) {
-        if (
-          this.hasProjectedEscapingSymlinks(
-            srcCanonical,
-            destCanonical,
-            srcCanonical,
-            destCanonical,
-          )
-        ) {
+        if (this.hasProjectedEscapingSymlinks(srcCanonical, destCanonical)) {
           throw new Error(
             `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlinks escaping sandbox`,
           );
@@ -1641,8 +1634,6 @@ export class ReadWriteFs implements IFileSystem {
    * post-move destination, including multi-hop `symlink/..` chains.
    */
   private hasProjectedEscapingSymlinks(
-    currentDir: string,
-    projectedDir: string,
     srcRoot: string,
     destRoot: string,
   ): boolean {
@@ -1657,8 +1648,8 @@ export class ReadWriteFs implements IFileSystem {
       }
       return projectedPath;
     };
-    return this.hasEscapingSymlinks(currentDir, {
-      projectedDir,
+    return this.hasEscapingSymlinks(srcRoot, {
+      projectedDir: destRoot,
       mapLookupPath,
     });
   }
