@@ -1,6 +1,6 @@
 {
   "name": "@just-bash/executor",
-  "version": "7.0.0",
+  "version": "7.0.3",
   "description": "Experimental tool-invocation companion for just-bash. Wires @executor-js/sdk into js-exec via the invokeTool hook.",
   "repository": {
     "type": "git",
@@ -69,6 +69,6 @@
   "devDependencies": {
     "@types/node": "^25.9.5",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.12"
   }
 }

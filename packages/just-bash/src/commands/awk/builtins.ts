@@ -372,7 +372,8 @@ async function awkMatch(
       ctx.RLENGTH = match[0].length;
       return ctx.RSTART;
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Invalid regex
   }
 

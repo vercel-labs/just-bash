@@ -11,9 +11,13 @@
  */
 
 import type { ConditionalExpressionNode } from "../ast/types.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
-import { createUserRegex } from "../regex/index.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+} from "../regex/index.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import { ExecutionLimitError } from "./errors.js";
@@ -128,7 +132,8 @@ export async function evaluateConditional(
               }
             }
             return match !== null;
-          } catch {
+          } catch (error) {
+            rethrowFatalExecutionError(error);
             // Invalid regex pattern is a syntax error (exit code 2)
             throw new Error("syntax error in regular expression");
           }
@@ -521,6 +526,12 @@ export function matchPattern(
   extglob = false,
   maxDepth = 256,
 ): boolean {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
   if (extglob) assertExtglobDepth(pattern, maxDepth);
   const regex = `^${patternToRegexStr(pattern, extglob)}$`;
   // Use 's' flag (dotAll) so that * matches newlines in the value
@@ -553,13 +564,33 @@ function assertExtglobDepth(pattern: string, maximum: number): void {
   }
 }
 
+interface CondPatternScanState {
+  parenMap: Map<number, number> | null;
+  noCloseBracketFrom: number;
+}
+
 /**
  * Convert a glob pattern to a regex string (without anchors).
  * Supports extglob patterns: @(...), *(...), +(...), ?(...), !(...)
  */
 function patternToRegexStr(pattern: string, extglob: boolean): string {
+  const state: CondPatternScanState = {
+    parenMap: null,
+    noCloseBracketFrom: Number.POSITIVE_INFINITY,
+  };
+  return patternToRegexStrRange(pattern, 0, pattern.length, extglob, state);
+}
+
+function patternToRegexStrRange(
+  pattern: string,
+  start: number,
+  end: number,
+  extglob: boolean,
+  state: CondPatternScanState,
+): string {
   let regex = "";
-  for (let i = 0; i < pattern.length; i++) {
+  let noCloseBracketInRange = false;
+  for (let i = start; i < end; i++) {
     const char = pattern[i];
 
     // Check for extglob patterns: @(...), *(...), +(...), ?(...), !(...)
@@ -570,18 +601,24 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
         char === "+" ||
         char === "?" ||
         char === "!") &&
-      i + 1 < pattern.length &&
+      i + 1 < end &&
       pattern[i + 1] === "("
     ) {
-      // Find the matching closing paren (handle nesting)
-      const closeIdx = findMatchingParen(pattern, i + 1);
-      if (closeIdx !== -1) {
-        const content = pattern.slice(i + 2, closeIdx);
-        // Split on | but handle nested extglob patterns
-        const alternatives = splitExtglobAlternatives(content);
-        // Convert each alternative recursively
-        const altRegexes = alternatives.map((alt) =>
-          patternToRegexStr(alt, extglob),
+      // Find the matching closing paren (handle nesting) in O(1) via shared O(n) map
+      if (state.parenMap === null) {
+        state.parenMap = buildMatchingParenMap(pattern);
+      }
+      const closeIdx = state.parenMap.get(i + 1) ?? -1;
+      if (closeIdx !== -1 && closeIdx < end) {
+        // Split on | within (i + 2, closeIdx) without copying substrings
+        const alternatives = splitExtglobAlternativeRanges(
+          pattern,
+          i + 2,
+          closeIdx,
+        );
+        // Convert each alternative recursively, reusing the shared paren map
+        const altRegexes = alternatives.map(([altStart, altEnd]) =>
+          patternToRegexStrRange(pattern, altStart, altEnd, extglob, state),
         );
         const altGroup = altRegexes.length > 0 ? altRegexes.join("|") : "(?:)";
 
@@ -600,11 +637,17 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
         } else if (char === "!") {
           // !(...) - match anything except the patterns
           // When !(pattern) is followed by more pattern content, we need special handling
-          const hasMorePattern = closeIdx < pattern.length - 1;
+          const hasMorePattern = closeIdx < end - 1;
           if (hasMorePattern) {
             // Try to compute fixed lengths for the alternatives
-            const lengths = alternatives.map((alt) =>
-              computePatternLength(alt, extglob),
+            const lengths = alternatives.map(([altStart, altEnd]) =>
+              computePatternLengthRange(
+                pattern,
+                altStart,
+                altEnd,
+                extglob,
+                state,
+              ),
             );
             const allSameLength =
               lengths.every((l) => l !== null) &&
@@ -641,7 +684,7 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
 
     // Handle backslash escapes - next char is literal
     if (char === "\\") {
-      if (i + 1 < pattern.length) {
+      if (i + 1 < end) {
         const next = pattern[i + 1];
         // Escape regex special chars
         if (/[\\^$.|+(){}[\]*?]/.test(next)) {
@@ -658,11 +701,18 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
     } else if (char === "?") {
       regex += ".";
     } else if (char === "[") {
-      const closeIdx = pattern.indexOf("]", i + 1);
-      if (closeIdx !== -1) {
+      let closeIdx = -1;
+      if (!noCloseBracketInRange && i + 1 < state.noCloseBracketFrom) {
+        closeIdx = pattern.indexOf("]", i + 1);
+        if (closeIdx === -1) {
+          state.noCloseBracketFrom = Math.min(state.noCloseBracketFrom, i + 1);
+        }
+      }
+      if (closeIdx !== -1 && closeIdx < end) {
         regex += pattern.slice(i, closeIdx + 1);
         i = closeIdx;
       } else {
+        noCloseBracketInRange = true;
         regex += "\\[";
       }
     } else if (/[\\^$.|+(){}]/.test(char)) {
@@ -675,99 +725,105 @@ function patternToRegexStr(pattern: string, extglob: boolean): string {
 }
 
 /**
- * Find the matching closing parenthesis, handling nesting
+ * Build a map from opening '(' index to matching closing ')' index in O(n).
  */
-function findMatchingParen(pattern: string, openIdx: number): number {
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < pattern.length && depth > 0) {
+function buildMatchingParenMap(pattern: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
     if (c === "\\") {
-      i += 2; // Skip escaped char
+      i++;
       continue;
     }
     if (c === "(") {
-      depth++;
-    } else if (c === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
+      stack.push(i);
+    } else if (c === ")" && stack.length > 0) {
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        map.set(openIdx, i);
       }
     }
-    i++;
   }
-  return -1;
+  return map;
 }
 
 /**
- * Split extglob pattern content on | handling nested patterns
+ * Split extglob pattern content on top-level | as [start, end] index ranges.
  */
-function splitExtglobAlternatives(content: string): string[] {
-  const alternatives: string[] = [];
-  let current = "";
+function splitExtglobAlternativeRanges(
+  pattern: string,
+  start: number,
+  end: number,
+): [number, number][] {
+  const alternatives: [number, number][] = [];
+  let altStart = start;
   let depth = 0;
-  let i = 0;
+  let i = start;
 
-  while (i < content.length) {
-    const c = content[i];
+  while (i < end) {
+    const c = pattern[i];
     if (c === "\\") {
-      // Escaped character
-      current += c;
-      if (i + 1 < content.length) {
-        current += content[i + 1];
-        i += 2;
-      } else {
-        i++;
-      }
+      i += i + 1 < end ? 2 : 1;
       continue;
     }
     if (c === "(") {
       depth++;
-      current += c;
     } else if (c === ")") {
       depth--;
-      current += c;
     } else if (c === "|" && depth === 0) {
-      alternatives.push(current);
-      current = "";
-    } else {
-      current += c;
+      alternatives.push([altStart, i]);
+      altStart = i + 1;
     }
     i++;
   }
-  alternatives.push(current);
+  alternatives.push([altStart, end]);
   return alternatives;
 }
 
 /**
- * Compute the fixed length of a pattern, if it has one.
+ * Compute the fixed length of a pattern range, if it has one.
  * Returns null if the pattern has variable length (contains *, +, etc.).
  * Used to optimize !() extglob patterns.
  */
-function computePatternLength(
+function computePatternLengthRange(
   pattern: string,
+  start: number,
+  end: number,
   extglob: boolean,
+  state: CondPatternScanState,
 ): number | null {
   let length = 0;
-  let i = 0;
+  let i = start;
+  let noCloseBracketInRange = false;
 
-  while (i < pattern.length) {
+  while (i < end) {
     const c = pattern[i];
 
     // Check for extglob patterns
     if (
       extglob &&
       (c === "@" || c === "*" || c === "+" || c === "?" || c === "!") &&
-      i + 1 < pattern.length &&
+      i + 1 < end &&
       pattern[i + 1] === "("
     ) {
-      const closeIdx = findMatchingParen(pattern, i + 1);
-      if (closeIdx !== -1) {
+      if (state.parenMap === null) {
+        state.parenMap = buildMatchingParenMap(pattern);
+      }
+      const closeIdx = state.parenMap.get(i + 1) ?? -1;
+      if (closeIdx !== -1 && closeIdx < end) {
         if (c === "@") {
           // @() matches exactly one occurrence - get length of alternatives
-          const content = pattern.slice(i + 2, closeIdx);
-          const alts = splitExtglobAlternatives(content);
-          const altLengths = alts.map((a) => computePatternLength(a, extglob));
+          const alts = splitExtglobAlternativeRanges(pattern, i + 2, closeIdx);
+          const altLengths = alts.map(([altStart, altEnd]) =>
+            computePatternLengthRange(
+              pattern,
+              altStart,
+              altEnd,
+              extglob,
+              state,
+            ),
+          );
           // All alternatives must have same length for fixed length
           if (
             altLengths.every((l) => l !== null) &&
@@ -794,13 +850,20 @@ function computePatternLength(
     }
     if (c === "[") {
       // Character class matches exactly 1 char
-      const closeIdx = pattern.indexOf("]", i + 1);
-      if (closeIdx !== -1) {
+      let closeIdx = -1;
+      if (!noCloseBracketInRange && i + 1 < state.noCloseBracketFrom) {
+        closeIdx = pattern.indexOf("]", i + 1);
+        if (closeIdx === -1) {
+          state.noCloseBracketFrom = Math.min(state.noCloseBracketFrom, i + 1);
+        }
+      }
+      if (closeIdx !== -1 && closeIdx < end) {
         length += 1;
         i = closeIdx + 1;
         continue;
       }
       // No closing bracket - treat as literal
+      noCloseBracketInRange = true;
       length += 1;
       i++;
       continue;
@@ -808,7 +871,7 @@ function computePatternLength(
     if (c === "\\") {
       // Escaped char
       length += 1;
-      i += 2;
+      i += i + 1 < end ? 2 : 1;
       continue;
     }
     // Regular character
