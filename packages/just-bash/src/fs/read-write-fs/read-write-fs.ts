@@ -1381,12 +1381,9 @@ export class ReadWriteFs implements IFileSystem {
     // existing destinations are not overwritten before rejection.
     try {
       if (sourceStat.isSymbolicLink()) {
-        const target = await fs.promises.readlink(srcCanonical);
-        // Preserve `symlink/..` segments without lexical collapse so chained
-        // symlinks at the destination parent are resolved component-by-component.
-        const candidateTarget = nodePath.isAbsolute(target)
-          ? target
-          : `${nodePath.dirname(destCanonical)}${nodePath.sep}${target}`;
+        // Validate the complete projected symlink at destCanonical so its own
+        // hop is counted against MAX_SYMLINK_RESOLUTIONS and `symlink/..`
+        // chains are resolved component-by-component.
         const mapSingleLink = (projectedPath: string): string | null => {
           if (projectedPath === destCanonical) return srcCanonical;
           if (projectedPath === srcCanonical) return null;
@@ -1394,7 +1391,7 @@ export class ReadWriteFs implements IFileSystem {
         };
         if (
           resolvePathComponentsWithinRoot(
-            candidateTarget,
+            destCanonical,
             this.canonicalRoot,
             mapSingleLink,
           ) === null
@@ -1404,13 +1401,14 @@ export class ReadWriteFs implements IFileSystem {
           );
         }
       } else if (sourceStat.isDirectory()) {
-        const escaping = this.findProjectedEscapingSymlinks(
-          srcCanonical,
-          destCanonical,
-          srcCanonical,
-          destCanonical,
-        );
-        if (escaping.length > 0) {
+        if (
+          this.hasProjectedEscapingSymlinks(
+            srcCanonical,
+            destCanonical,
+            srcCanonical,
+            destCanonical,
+          )
+        ) {
           throw new Error(
             `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlinks escaping sandbox`,
           );
@@ -1464,8 +1462,7 @@ export class ReadWriteFs implements IFileSystem {
           );
         }
       } else if (destStat.isDirectory()) {
-        const escaping = this.findEscapingSymlinks(finalDestCanonical);
-        if (escaping.length > 0) {
+        if (this.hasEscapingSymlinks(finalDestCanonical)) {
           // Undo the move
           await fs.promises.rename(finalDestCanonical, srcCanonical);
           rolledBack = true;
@@ -1582,7 +1579,7 @@ export class ReadWriteFs implements IFileSystem {
         }
       } else if (
         stagedStat.isDirectory() &&
-        this.findEscapingSymlinks(stageReal).length > 0
+        this.hasEscapingSymlinks(stageReal)
       ) {
         throw new Error(
           `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlinks escaping sandbox`,
@@ -1621,6 +1618,8 @@ export class ReadWriteFs implements IFileSystem {
     return resolveVPath(base, path);
   }
 
+  // Synchronous per IFileSystem, so this runs outside the async RW lock and
+  // may observe in-flight mutations from concurrent async operations.
   getAllPaths(): string[] {
     // Recursively scan the filesystem
     const paths: string[] = [];
@@ -1641,13 +1640,12 @@ export class ReadWriteFs implements IFileSystem {
    * whose targets would resolve outside the sandbox at their projected
    * post-move destination, including multi-hop `symlink/..` chains.
    */
-  private findProjectedEscapingSymlinks(
+  private hasProjectedEscapingSymlinks(
     currentDir: string,
     projectedDir: string,
     srcRoot: string,
     destRoot: string,
-  ): string[] {
-    const escaping: string[] = [];
+  ): boolean {
     const mapLookupPath = (projectedPath: string): string | null => {
       if (isPathWithinRoot(projectedPath, destRoot)) {
         const rel = nodePath.relative(destRoot, projectedPath);
@@ -1659,55 +1657,59 @@ export class ReadWriteFs implements IFileSystem {
       }
       return projectedPath;
     };
-
-    const entries = fs.readdirSync(currentDir);
-    for (const entry of entries) {
-      const entryPath = nodePath.join(currentDir, entry);
-      const projectedEntryPath = nodePath.join(projectedDir, entry);
-      const stat = fs.lstatSync(entryPath);
-      if (stat.isSymbolicLink()) {
-        if (
-          resolvePathComponentsWithinRoot(
-            projectedEntryPath,
-            this.canonicalRoot,
-            mapLookupPath,
-          ) === null
-        ) {
-          escaping.push(entryPath);
-        }
-      } else if (stat.isDirectory()) {
-        escaping.push(
-          ...this.findProjectedEscapingSymlinks(
-            entryPath,
-            projectedEntryPath,
-            srcRoot,
-            destRoot,
-          ),
-        );
-      }
-    }
-    return escaping;
+    return this.hasEscapingSymlinks(currentDir, {
+      projectedDir,
+      mapLookupPath,
+    });
   }
 
   /**
-   * Recursively scan a directory for symlinks whose targets escape the sandbox.
-   * Returns an array of paths (real OS paths) for any escaping symlinks found.
+   * Recursively scan a directory for any symlink whose target escapes the
+   * sandbox, returning `true` on the first violation. When `projection` is
+   * provided, evaluates each symlink at its projected post-move path.
    */
-  private findEscapingSymlinks(dir: string): string[] {
-    const escaping: string[] = [];
-    const entries = fs.readdirSync(dir);
+  private hasEscapingSymlinks(
+    currentDir: string,
+    projection?: {
+      projectedDir: string;
+      mapLookupPath: (projectedPath: string) => string | null;
+    },
+  ): boolean {
+    const entries = fs.readdirSync(currentDir);
     for (const entry of entries) {
-      const entryPath = nodePath.join(dir, entry);
+      const entryPath = nodePath.join(currentDir, entry);
+      const projectedEntryPath = projection
+        ? nodePath.join(projection.projectedDir, entry)
+        : entryPath;
       const stat = fs.lstatSync(entryPath);
       if (stat.isSymbolicLink()) {
-        if (resolveCanonicalPath(entryPath, this.canonicalRoot) === null) {
-          escaping.push(entryPath);
+        const resolved = projection
+          ? resolvePathComponentsWithinRoot(
+              projectedEntryPath,
+              this.canonicalRoot,
+              projection.mapLookupPath,
+            )
+          : resolveCanonicalPath(entryPath, this.canonicalRoot);
+        if (resolved === null) {
+          return true;
         }
       } else if (stat.isDirectory()) {
-        escaping.push(...this.findEscapingSymlinks(entryPath));
+        if (
+          this.hasEscapingSymlinks(
+            entryPath,
+            projection
+              ? {
+                  projectedDir: projectedEntryPath,
+                  mapLookupPath: projection.mapLookupPath,
+                }
+              : undefined,
+          )
+        ) {
+          return true;
+        }
       }
     }
-    return escaping;
+    return false;
   }
 
   private scanDir(virtualDir: string, paths: string[]): void {

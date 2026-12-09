@@ -113,6 +113,7 @@ export function resolvePathComponentsWithinRoot(
   }
 
   let current = fsRoot;
+  let currentIsNonDir = false;
   let missingDepth = 0;
   let symlinkCount = 0;
   let steps = 0;
@@ -122,7 +123,15 @@ export function resolvePathComponentsWithinRoot(
       return null;
     }
     const seg = stack.pop();
-    if (!seg || seg === ".") {
+    if (!seg) {
+      continue;
+    }
+    // Traversing past a regular file or other non-directory (including `.` or `..`)
+    // fails with ENOTDIR on the OS; fail closed here so preflight matches realpath.
+    if (currentIsNonDir) {
+      return null;
+    }
+    if (seg === ".") {
       continue;
     }
     if (seg === "..") {
@@ -185,6 +194,7 @@ export function resolvePathComponentsWithinRoot(
         const targetRoot = nodePath.parse(target).root;
         if (!targetRoot) return null;
         current = targetRoot;
+        currentIsNonDir = false;
         missingDepth = 0;
         const targetParts = target
           .slice(targetRoot.length)
@@ -203,6 +213,7 @@ export function resolvePathComponentsWithinRoot(
     }
 
     current = next;
+    currentIsNonDir = !stat.isDirectory();
   }
 
   if (missingDepth === 0) {
