@@ -171,6 +171,29 @@ describe("read/mapfile from user file descriptors", () => {
   });
 });
 
+describe("read/mapfile from persistent file descriptors", () => {
+  it("decodes a file opened with exec once", async () => {
+    const env = new Bash({
+      files: { "/u.txt": "héllo\nwörld\nÃ©\n" },
+      cwd: "/",
+    });
+    const result = await env.exec(
+      [
+        "exec 3<u.txt",
+        "read -u 3 a",
+        "read b <&3",
+        "mapfile -t c <&3",
+        "exec 3<&-",
+        'echo "${#a} ${#b} ${#c[0]}"',
+        'printf "%s" "$a$b${c[0]}" | wc -c',
+        "exec 4<u.txt",
+        'while read -u 4 l; do printf "%s," "${#l}"; done; echo',
+      ].join("\n"),
+    );
+    expect(result.stdout.replace(/ +/g, " ")).toBe("5 5 2\n16\n5,5,2,\n");
+  });
+});
+
 describe("read -u with a saved stdin", () => {
   const savedFiles = { "/in.txt": "L1\nL2\n" };
 

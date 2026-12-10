@@ -20,6 +20,13 @@ export function encodeInputText(text: string): string {
   return latin1FromBytes(encodeUtf8ToBytes(text));
 }
 
+export function delimiterUnit(delimiter: string, textInput: boolean): string {
+  const firstCodePoint = delimiter.codePointAt(0);
+  if (firstCodePoint === undefined) return "\0";
+  const firstChar = String.fromCodePoint(firstCodePoint);
+  return textInput ? firstChar : encodeInputText(firstChar)[0];
+}
+
 export function isTextInputFd(fd: number | undefined): boolean {
   return fd !== undefined && fd >= FIRST_USER_FD;
 }

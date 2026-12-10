@@ -9,7 +9,7 @@ import { advanceFd, getFdEntry, readFd } from "../fd-table.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
 import {
   decodeInputBytes,
-  encodeInputText,
+  delimiterUnit,
   isTextInputFd,
 } from "../helpers/decode-input.js";
 import {
@@ -291,12 +291,7 @@ export function handleRead(
 
   // Handle -d '' (empty delimiter) - reads until NUL byte
   // Empty string delimiter means read until NUL byte (\0)
-  const effectiveDelimiter =
-    delimiter === ""
-      ? "\0"
-      : textInput
-        ? (Array.from(delimiter)[0] ?? "\0")
-        : encodeInputText(delimiter)[0];
+  const effectiveDelimiter = delimiterUnit(delimiter, textInput);
 
   // Get input
   let line = "";

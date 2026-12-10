@@ -19,7 +19,7 @@ import { ExecutionLimitError } from "../errors.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
 import {
   decodeInputBytes,
-  encodeInputText,
+  delimiterUnit,
   isTextInputFd,
 } from "../helpers/decode-input.js";
 import { checkReadonlyError } from "../helpers/readonly.js";
@@ -88,9 +88,7 @@ export function handleMapfile(
   const textInput = isTextInputFd(
     readsGroupStdin ? ctx.state.groupStdinSourceFd : stdinSourceFd,
   );
-  const lineDelimiter = textInput
-    ? (Array.from(delimiter)[0] ?? "\n")
-    : encodeInputText(delimiter)[0];
+  const lineDelimiter = delimiterUnit(delimiter, textInput);
 
   // Split input by delimiter
   const lines: string[] = [];
