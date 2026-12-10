@@ -6,6 +6,7 @@ import type {
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
+import { breToEre } from "../sed/sed-regex.js";
 
 /**
  * expr - evaluate expressions
@@ -182,7 +183,7 @@ function evaluateExpr(
       i++;
       const pattern = parsePrimary();
       // Match from beginning of string
-      const regex = createUserRegex(`^${pattern}`);
+      const regex = createUserRegex(`^(?:${breToEre(pattern)})`);
       const match = regex.match(left);
       if (match) {
         // If pattern has capturing group, return the captured string
@@ -207,7 +208,7 @@ function evaluateExpr(
       i++;
       const str = parsePrimary();
       const pattern = parsePrimary();
-      const regex = createUserRegex(pattern);
+      const regex = createUserRegex(`^(?:${breToEre(pattern)})`);
       const match = regex.match(str);
       if (match) {
         return match[1] !== undefined ? match[1] : String(match[0].length);
