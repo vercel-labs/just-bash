@@ -9,6 +9,7 @@
 
 import type { SimpleCommandNode, WordNode } from "../ast/types.js";
 import { boundedJoin } from "../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import type { ExecResult } from "../types.js";
@@ -523,7 +524,8 @@ async function processIndexedArrayWithKeysAssignment(
         const parser = new Parser();
         const arithAst = parseArithmeticExpression(parser, pending.indexExpr);
         index = await evaluateArithmetic(ctx, arithAst.expression, false);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         if (/^-?\d+$/.test(pending.indexExpr)) {
           index = Number.parseInt(pending.indexExpr, 10);
         } else {
@@ -746,6 +748,7 @@ export async function computeIndexedArrayIndex(
       const arithAst = parseArithmeticExpression(parser, evalExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression, false);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       if (e instanceof ExitError) throw e;
       if (e instanceof ArithmeticError) {
         const lineNum = ctx.state.currentLine;
@@ -872,7 +875,8 @@ async function processScalarAssignment(
         const arithAst = parseArithmeticExpression(parser, value);
         finalValue = String(await evaluateArithmetic(ctx, arithAst.expression));
       }
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       finalValue = "0";
     }
   } else {
@@ -942,7 +946,8 @@ async function computeNamerefArrayKey(
       const parser = new Parser();
       const arithAst = parseArithmeticExpression(parser, subscriptExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression, false);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       const varValue = ctx.state.env.get(subscriptExpr);
       index = varValue ? Number.parseInt(varValue, 10) : 0;
     }

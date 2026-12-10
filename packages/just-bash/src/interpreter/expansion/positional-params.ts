@@ -33,6 +33,7 @@ export type PositionalExpansionResult = {
 } | null;
 
 import type { ArithExpr } from "../../ast/types.js";
+import { positionalCount } from "../helpers/positional-count.js";
 
 /**
  * Type for evaluateArithmetic function
@@ -63,7 +64,7 @@ export type ExpandWordPartsAsyncFn = (
  * Get positional parameters from context
  */
 function getPositionalParams(ctx: InterpreterContext): string[] {
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   if (numParams > ctx.limits.maxArrayElements) {
     throw new ExecutionLimitError(
       `positional parameter element limit exceeded (${ctx.limits.maxArrayElements})`,
@@ -172,7 +173,7 @@ export async function handlePositionalSlicing(
     : undefined;
 
   // Get positional parameters
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   const allParams: string[] = [];
   for (let i = 1; i <= numParams; i++) {
     allParams.push(ctx.state.env.get(String(i)) || "");
@@ -665,7 +666,7 @@ export async function handleSimplePositionalExpansion(
   }
 
   // Get positional parameters
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
 
   // Expand prefix (parts before $@/$*)
   let prefix = "";

@@ -20,6 +20,7 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { createUserRegex } from "../../regex/index.js";
@@ -33,6 +34,7 @@ import {
 import { getArrayElement, setArrayElement } from "../helpers/array.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
 import { getNamerefTarget, isNameref } from "../helpers/nameref.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import { escapeRegex } from "../helpers/regex.js";
 import type { InterpreterContext } from "../types.js";
 import { patternToRegex } from "./pattern.js";
@@ -157,7 +159,8 @@ export async function handleAssignDefault(
           const parser = new Parser();
           const arithAst = parseArithmeticExpression(parser, subscriptExpr);
           index = await evaluateArithmetic(ctx, arithAst.expression);
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           const varValue = ctx.state.env.get(subscriptExpr);
           index = varValue ? Number.parseInt(varValue, 10) : 0;
         }
@@ -387,7 +390,7 @@ export async function handleSubstring(
 
   // Handle special case for ${@:offset} and ${*:offset}
   if (parameter === "@" || parameter === "*") {
-    const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+    const numParams = positionalCount(ctx);
     const params: string[] = [];
     for (let i = 1; i <= numParams; i++) {
       params.push(ctx.state.env.get(String(i)) || "");
@@ -728,18 +731,17 @@ export function computeIsEmpty(
   value: string,
   inDoubleQuotes: boolean,
 ): { isEmpty: boolean; effectiveValue: string } {
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
-
   // Check if this is an array expansion: varname[*] or varname[@]
   const arrayExpMatch = parameter.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/);
 
   if (parameter === "*") {
     // $* is only "empty" if no positional params exist
-    return { isEmpty: numParams === 0, effectiveValue: value };
+    return { isEmpty: positionalCount(ctx) === 0, effectiveValue: value };
   }
 
   if (parameter === "@") {
     // $@ is "empty" if no params OR exactly one empty param
+    const numParams = positionalCount(ctx);
     return {
       isEmpty:
         numParams === 0 || (numParams === 1 && ctx.state.env.get("1") === ""),

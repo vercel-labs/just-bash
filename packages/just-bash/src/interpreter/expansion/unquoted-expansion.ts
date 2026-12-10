@@ -31,6 +31,7 @@ import {
   isIfsWhitespaceOnly,
   splitByIfsForExpansion,
 } from "../helpers/ifs.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import { escapeRegex } from "../helpers/regex.js";
 import type { InterpreterContext } from "../types.js";
 import { hasGlobPattern } from "./glob-escape.js";
@@ -543,7 +544,7 @@ export async function handleUnquotedPositionalPatternRemoval(
   };
 
   // Get positional parameters
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   const params: string[] = [];
   for (let i = 1; i <= numParams; i++) {
     params.push(ctx.state.env.get(String(i)) || "");
@@ -685,7 +686,7 @@ export async function handleUnquotedPositionalSlicing(
     : undefined;
 
   // Get positional parameters
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   const allParams: string[] = [];
   for (let i = 1; i <= numParams; i++) {
     allParams.push(ctx.state.env.get(String(i)) || "");
@@ -838,7 +839,7 @@ export async function handleUnquotedSimplePositional(
   }
 
   const isStar = wordParts[0].parameter === "*";
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   if (numParams === 0) {
     return { values: [], quoted: false };
   }
@@ -1210,7 +1211,7 @@ export async function handleUnquotedPositionalWithPrefixSuffix(
   }
 
   // Get positional parameters
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const numParams = positionalCount(ctx);
   const params: string[] = [];
   for (let i = 1; i <= numParams; i++) {
     params.push(ctx.state.env.get(String(i)) || "");

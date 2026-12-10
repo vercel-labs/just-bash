@@ -2,6 +2,7 @@
  * Variable assignment helpers for declare, readonly, local, export builtins.
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
@@ -93,7 +94,8 @@ async function evaluateArrayIndex(
     const parser = new Parser();
     const arithAst = parseArithmeticExpression(parser, indexExpr);
     return await evaluateArithmetic(ctx, arithAst.expression);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // If parsing fails, try to parse as simple number
     const num = parseInt(indexExpr, 10);
     return Number.isNaN(num) ? 0 : num;

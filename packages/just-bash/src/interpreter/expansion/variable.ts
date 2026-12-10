@@ -10,6 +10,7 @@
  */
 
 import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { BASH_VERSION } from "../../shell-metadata.js";
@@ -29,6 +30,7 @@ import {
 } from "../helpers/array.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
 import { isNameref, resolveNameref } from "../helpers/nameref.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import type { InterpreterContext } from "../types.js";
 
 /**
@@ -133,8 +135,10 @@ export async function getVariable(
     case "$":
       return String(ctx.state.virtualPid);
     case "#":
+      positionalCount(ctx);
       return ctx.state.env.get("#") || "0";
     case "@":
+      positionalCount(ctx);
       return ctx.state.env.get("@") || "";
     case "_":
       // $_ is the last argument of the previous command
@@ -163,7 +167,7 @@ export async function getVariable(
       // $* uses first character of IFS as separator when inside double quotes
       // When IFS is empty string, no separator is used
       // When IFS is unset, space is used (default behavior)
-      const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+      const numParams = positionalCount(ctx);
       if (numParams === 0) return "";
       const params: string[] = [];
       for (let i = 1; i <= numParams; i++) {
@@ -350,7 +354,8 @@ export async function getVariable(
         const parser = new Parser();
         const arithAst = parseArithmeticExpression(parser, subscript);
         index = await evaluateArithmetic(ctx, arithAst.expression);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Fall back to simple variable lookup for backwards compatibility
         const evalValue = ctx.state.env.get(subscript);
         index = evalValue ? Number.parseInt(evalValue, 10) : 0;
@@ -512,7 +517,7 @@ export async function isVariableSet(
 
   // $@ and $* are considered "set" only if there are positional parameters
   if (name === "@" || name === "*") {
-    const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+    const numParams = positionalCount(ctx);
     return numParams > 0;
   }
 
@@ -568,7 +573,8 @@ export async function isVariableSet(
         const parser = new Parser();
         const arithAst = parseArithmeticExpression(parser, subscript);
         index = await evaluateArithmetic(ctx, arithAst.expression);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         const evalValue = ctx.state.env.get(subscript);
         index = evalValue ? Number.parseInt(evalValue, 10) : 0;
         if (Number.isNaN(index)) index = 0;

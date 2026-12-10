@@ -1214,6 +1214,7 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          rethrowFatalExecutionError(error);
           return failure(
             `bash: arithmetic expression: ${(error as Error).message}\n`,
           );
