@@ -233,6 +233,7 @@ export interface CallStackState {
   callDepth: number;
   /** Current source script nesting depth (for return in sourced scripts) */
   sourceDepth: number;
+  positionalSetBySet?: boolean;
   /** Stack of call line numbers for BASH_LINENO */
   callLineStack?: number[];
   /** Stack of function names for FUNCNAME */

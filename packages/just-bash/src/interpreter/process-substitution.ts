@@ -268,6 +268,7 @@ async function runBody(
   const savedDepth = ctx.substitutionDepth;
   const savedEnv = new Map(ctx.state.env);
   const savedArrays = cloneArrays(ctx.state.arrays);
+  const savedPositionalSetBySet = ctx.state.positionalSetBySet;
   const savedCwd = ctx.state.cwd;
   const savedBashPid = ctx.state.bashPid;
   const savedSuppressVerbose = ctx.state.suppressVerbose;
@@ -301,6 +302,7 @@ async function runBody(
     ctx.substitutionDepth = savedDepth;
     ctx.state.env = savedEnv;
     ctx.state.arrays = savedArrays;
+    ctx.state.positionalSetBySet = savedPositionalSetBySet;
     ctx.state.cwd = savedCwd;
     ctx.state.bashPid = savedBashPid;
     ctx.state.suppressVerbose = savedSuppressVerbose;
