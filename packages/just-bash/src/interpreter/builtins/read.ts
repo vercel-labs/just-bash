@@ -2,15 +2,12 @@
  * read - Read a line of input builtin
  */
 
-import {
-  decodeBytesToUtf8,
-  unsafeBytesFromLatin1,
-  utf8ByteLength,
-} from "../../encoding.js";
+import { utf8ByteLength } from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { advanceFd, getFdEntry, readFd } from "../fd-table.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
+import { decodeInputBytes } from "../helpers/decode-input.js";
 import {
   getIfs,
   splitByIfsForRead,
@@ -19,10 +16,6 @@ import {
 import { checkReadonlyError } from "../helpers/readonly.js";
 import { result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
-
-function decodeInput(bytes: string): string {
-  return decodeBytesToUtf8(unsafeBytesFromLatin1(bytes));
-}
 
 export function handleRead(
   ctx: InterpreterContext,
@@ -337,7 +330,7 @@ export function handleRead(
     const toRead = Math.min(ncharsExact, effectiveStdin.length);
     line = effectiveStdin.substring(0, toRead);
     assertLineLimit(line);
-    line = decodeInput(line);
+    line = decodeInputBytes(line);
     consumed = toRead;
     foundDelimiter = toRead >= ncharsExact;
 
@@ -469,7 +462,7 @@ export function handleRead(
     consumeInput(consumed);
   }
 
-  line = decodeInput(line);
+  line = decodeInputBytes(line);
 
   // Remove trailing newline if present and delimiter is newline
   if (effectiveDelimiter === "\n" && line.endsWith("\n")) {

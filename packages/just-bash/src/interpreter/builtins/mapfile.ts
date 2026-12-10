@@ -13,14 +13,11 @@
  *   array      Array name (default: MAPFILE)
  */
 
-import {
-  decodeBytesToUtf8,
-  unsafeBytesFromLatin1,
-  utf8ByteLength,
-} from "../../encoding.js";
+import { utf8ByteLength } from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
+import { decodeInputBytes } from "../helpers/decode-input.js";
 import { checkReadonlyError } from "../helpers/readonly.js";
 import { result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
@@ -98,7 +95,7 @@ export function handleMapfile(
         "string_length",
       );
     }
-    lines.push(decodeBytesToUtf8(unsafeBytesFromLatin1(line)));
+    lines.push(decodeInputBytes(line));
   };
 
   while (cursor < effectiveStdin.length) {

@@ -89,6 +89,25 @@ describe("read/mapfile decode UTF-8 input", () => {
     expect(result.stdout.trim()).toBe("6");
   });
 
+  it("keeps a leading UTF-8 BOM", async () => {
+    const env = new Bash({
+      files: {
+        "/bom.txt": new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0x62, 0x0a]),
+      },
+      cwd: "/",
+    });
+    const result = await env.exec(
+      [
+        "read x < bom.txt",
+        "mapfile -t m < bom.txt",
+        "cat bom.txt | { read p; printf '%s' \"$p\" > p.txt; }",
+        'printf "%s" "$x" > x.txt; printf "%s" "${m[0]}" > m.txt',
+        'echo "${#x} ${#m[0]} $(wc -c < x.txt) $(wc -c < m.txt) $(wc -c < p.txt)"',
+      ].join("\n"),
+    );
+    expect(result.stdout).toBe("3 3 5 5 5\n");
+  });
+
   it("keeps invalid UTF-8 as raw bytes, like command substitution", async () => {
     const env = new Bash({ files, cwd: "/" });
     const result = await env.exec(
