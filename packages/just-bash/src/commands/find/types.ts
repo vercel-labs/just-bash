@@ -9,6 +9,7 @@ export type Expression =
   | { type: "empty" }
   | { type: "mtime"; days: number; comparison: "exact" | "more" | "less" }
   | { type: "newer"; refPath: string }
+  | { type: "samefile"; refPath: string }
   | {
       type: "size";
       value: number;
@@ -47,6 +48,8 @@ export interface EvalContext {
   size: number; // file size in bytes
   mode: number; // file permission mode
   newerRefTimes: Map<string, number>; // reference file mtimes for -newer
+  identity?: string; // stable filesystem identity (dev+ino) for -samefile
+  samefileRefIdentities: Map<string, string>; // reference file identities for -samefile
   depth?: number; // depth in directory tree (for -printf %d)
   startingPoint?: string; // starting search path (for -printf %P)
 }

@@ -1,7 +1,8 @@
 import { utf8ByteLength } from "../../encoding.js";
 import { ExecutionOutputAccumulator } from "../../execution-output.js";
 import type { ExecutionScope } from "../../execution-scope.js";
-import type { DirentEntry } from "../../fs/interface.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import type { DirentEntry, FsStat } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
@@ -84,6 +85,7 @@ import {
 } from "../printf/escapes.js";
 import {
   collectNewerRefs,
+  collectSamefileRefs,
   evaluateExpressionWithPrune,
   evaluateForEarlyPrune,
   evaluateSimpleExpression,
@@ -115,6 +117,7 @@ const findHelp = {
     "-empty           file is empty or directory is empty",
     "-mtime N         file's data was modified N*24 hours ago",
     "-newer FILE      file was modified more recently than FILE",
+    "-samefile FILE   file is the same inode as FILE",
     "-size N[ckMGb]   file uses N units of space (c=bytes, k=KB, M=MB, G=GB, b=512B blocks)",
     "-perm MODE       file's permission bits are exactly MODE (octal)",
     "-perm -MODE      all permission bits MODE are set",
@@ -303,6 +306,32 @@ export const findCommand: RuntimeCommand = {
         newerRefTimes.set(refPath, refStat.mtime?.getTime() ?? Date.now());
       } catch {
         // Reference file doesn't exist, -newer will always be false
+      }
+    }
+
+    // Collect and resolve -samefile reference file identities. stat() follows
+    // symlinks on the reference argument, matching GNU find. A reference
+    // that cannot be stat'ed is a hard error, as in GNU find, so resolve
+    // it before any traversal rather than silently matching nothing.
+    const samefileRefPaths = collectSamefileRefs(expr);
+    const samefileRefIdentities = new Map<string, string>();
+
+    for (const refPath of samefileRefPaths) {
+      const refFullPath = ctx.fs.resolvePath(ctx.cwd, refPath);
+      try {
+        const refStat = await ctx.fs.stat(refFullPath);
+        const identity = statIdentity(refStat);
+        if (identity !== undefined) {
+          samefileRefIdentities.set(refPath, identity);
+        }
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        const reason = describeUnreadableDirectory(error);
+        return {
+          stdout: "",
+          stderr: `find: '${refPath}': ${reason ?? "No such file or directory"}\n`,
+          exitCode: 1,
+        };
       }
     }
 
@@ -550,6 +579,8 @@ export const findCommand: RuntimeCommand = {
             size: stat?.size ?? 0,
             mode: stat?.mode ?? 0o644,
             newerRefTimes,
+            identity: stat ? statIdentity(stat) : undefined,
+            samefileRefIdentities,
           };
           const evalResult = evaluateExpressionWithPrune(expr, evalCtx);
           pruned = evalResult.pruned;
@@ -636,6 +667,8 @@ export const findCommand: RuntimeCommand = {
               size: node.stat?.size ?? 0,
               mode: node.stat?.mode ?? 0o644,
               newerRefTimes,
+              identity: node.stat ? statIdentity(node.stat) : undefined,
+              samefileRefIdentities,
             };
             evalResult = evaluateExpressionWithPrune(expr, evalCtx);
           }
@@ -1178,6 +1211,21 @@ function formatCtimeDate(date: Date): string {
   const year = date.getFullYear();
 
   return `${day} ${month} ${dayNum} ${hours}:${mins}:${secs} ${year}`;
+}
+
+/**
+ * The stable filesystem identity of a stat result, for -samefile comparison.
+ * Backends expose it as `identity` when they can (InMemoryFs `memfs:N`,
+ * shared across hard links; ReadWriteFs/OverlayFs `real:dev:ino`); otherwise
+ * fall back to dev+ino. Undefined when the backend exposes neither, in
+ * which case -samefile never matches (fail-closed).
+ */
+function statIdentity(stat: FsStat): string | undefined {
+  if (stat.identity !== undefined) return stat.identity;
+  if (stat.dev !== undefined && stat.ino !== undefined) {
+    return `${String(stat.dev)}:${String(stat.ino)}`;
+  }
+  return undefined;
 }
 
 /**
