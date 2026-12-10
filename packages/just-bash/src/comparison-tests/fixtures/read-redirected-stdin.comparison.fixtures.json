@@ -1,0 +1,81 @@
+{
+  "127fb66854d79d1f": {
+    "command": "while read l; do read -N 2 x < empty.txt; echo \"l=$l x=$x rc=$?\"; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\n",
+      "empty.txt": ""
+    },
+    "stdout": "l=a x= rc=1\nl=b x= rc=1\n",
+    "stderr": "",
+    "exitCode": 0,
+    "locked": true
+  },
+  "1abf8077dc162fc9": {
+    "command": "while read l; do read x <&0; echo \"l=$l x=$x\"; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\nc\n"
+    },
+    "stdout": "l=a x=b\nl=c x=\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "1c9d5bbd9fcdeaf1": {
+    "command": "while read l; do read x < empty.txt; echo \"l=$l x=$x rc=$?\"; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\n",
+      "empty.txt": ""
+    },
+    "stdout": "l=a x= rc=1\nl=b x= rc=1\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "5f75b6b25d817087": {
+    "command": "while read l; do readarray a < empty.txt; echo \"l=$l n=${#a[@]}\"; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\n",
+      "empty.txt": ""
+    },
+    "stdout": "l=a n=0\nl=b n=0\n",
+    "stderr": "",
+    "exitCode": 0,
+    "locked": true
+  },
+  "8a44b539a1781960": {
+    "command": "while read l; do read -n 2 x < empty.txt; echo \"l=$l x=$x rc=$?\"; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\n",
+      "empty.txt": ""
+    },
+    "stdout": "l=a x= rc=1\nl=b x= rc=1\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "b5a0f35202570a39": {
+    "command": "while read l; do mapfile -t a < <(find . -name nomatch); echo \"l=$l n=${#a[@]}\"; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\n",
+      "empty.txt": ""
+    },
+    "stdout": "l=a n=0\nl=b n=0\n",
+    "stderr": "",
+    "exitCode": 0,
+    "locked": true
+  },
+  "d34acb9f740bc59a": {
+    "command": "while read l; do printf '' | { read x; echo \"l=$l x=$x rc=$?\"; }; done < list.txt",
+    "files": {
+      "list.txt": "a\nb\n",
+      "empty.txt": ""
+    },
+    "stdout": "l=a x= rc=1\nl=b x= rc=1\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "dabcaf18a6034a7e": {
+    "command": "printf 'a\\nb\\nc\\n' | while read l; do read x <&0; echo \"l=$l x=$x\"; done",
+    "files": {},
+    "stdout": "l=a x=b\nl=c x=\n",
+    "stderr": "",
+    "exitCode": 0
+  }
+}

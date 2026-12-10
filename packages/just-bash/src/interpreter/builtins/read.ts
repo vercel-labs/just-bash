@@ -2,7 +2,11 @@
  * read - Read a line of input builtin
  */
 
-import { utf8ByteLength } from "../../encoding.js";
+import {
+  decodeBytesToUtf8,
+  unsafeBytesFromLatin1,
+  utf8ByteLength,
+} from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { advanceFd, getFdEntry, readFd } from "../fd-table.js";
@@ -16,11 +20,16 @@ import { checkReadonlyError } from "../helpers/readonly.js";
 import { result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
+function decodeInput(bytes: string): string {
+  return decodeBytesToUtf8(unsafeBytesFromLatin1(bytes));
+}
+
 export function handleRead(
   ctx: InterpreterContext,
   args: string[],
   stdin: string,
   stdinSourceFd = -1,
+  stdinProvided = false,
 ): ExecResult {
   // Parse options
   let raw = false;
@@ -267,8 +276,14 @@ export function handleRead(
       return result("", message, 1);
     }
     effectiveStdin = readable.content;
-  } else if (!effectiveStdin && ctx.state.groupStdin !== undefined) {
-    effectiveStdin = ctx.state.groupStdin;
+  }
+  const readsGroupStdin =
+    !readsFromFd &&
+    !stdin &&
+    !stdinProvided &&
+    ctx.state.groupStdin !== undefined;
+  if (readsGroupStdin) {
+    effectiveStdin = ctx.state.groupStdin ?? "";
   }
 
   // Handle -d '' (empty delimiter) - reads until NUL byte
@@ -309,7 +324,7 @@ export function handleRead(
     } else if (stdinSourceFd >= 0) {
       // stdin came from `<&N`; move N forward by exactly what was read.
       advanceFd(ctx, stdinSourceFd, bytesConsumed);
-    } else if (ctx.state.groupStdin !== undefined && !stdin) {
+    } else if (readsGroupStdin) {
       ctx.state.groupStdin = effectiveStdin.substring(bytesConsumed);
       if (ctx.state.groupStdinSourceFd !== undefined) {
         advanceFd(ctx, ctx.state.groupStdinSourceFd, bytesConsumed);
@@ -322,6 +337,7 @@ export function handleRead(
     const toRead = Math.min(ncharsExact, effectiveStdin.length);
     line = effectiveStdin.substring(0, toRead);
     assertLineLimit(line);
+    line = decodeInput(line);
     consumed = toRead;
     foundDelimiter = toRead >= ncharsExact;
 
@@ -452,6 +468,8 @@ export function handleRead(
     // Consume from appropriate source
     consumeInput(consumed);
   }
+
+  line = decodeInput(line);
 
   // Remove trailing newline if present and delimiter is newline
   if (effectiveDelimiter === "\n" && line.endsWith("\n")) {

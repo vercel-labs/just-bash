@@ -13,7 +13,11 @@
  *   array      Array name (default: MAPFILE)
  */
 
-import { utf8ByteLength } from "../../encoding.js";
+import {
+  decodeBytesToUtf8,
+  unsafeBytesFromLatin1,
+  utf8ByteLength,
+} from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
@@ -25,6 +29,7 @@ export function handleMapfile(
   ctx: InterpreterContext,
   args: string[],
   stdin: string,
+  stdinProvided = false,
 ): ExecResult {
   // Parse options
   let delimiter = "\n";
@@ -75,10 +80,9 @@ export function handleMapfile(
   checkReadonlyError(ctx, arrayName, "mapfile");
 
   // Use stdin from parameter, or fall back to groupStdin
-  let effectiveStdin = stdin;
-  if (!effectiveStdin && ctx.state.groupStdin !== undefined) {
-    effectiveStdin = ctx.state.groupStdin;
-  }
+  const readsGroupStdin =
+    !stdin && !stdinProvided && ctx.state.groupStdin !== undefined;
+  const effectiveStdin = readsGroupStdin ? (ctx.state.groupStdin ?? "") : stdin;
 
   // Split input by delimiter
   const lines: string[] = [];
@@ -94,7 +98,7 @@ export function handleMapfile(
         "string_length",
       );
     }
-    lines.push(line);
+    lines.push(decodeBytesToUtf8(unsafeBytesFromLatin1(line)));
   };
 
   while (cursor < effectiveStdin.length) {
@@ -190,7 +194,7 @@ export function handleMapfile(
   }
 
   // Consume from groupStdin if we used it
-  if (ctx.state.groupStdin !== undefined && !stdin) {
+  if (readsGroupStdin) {
     ctx.state.groupStdin = "";
   }
 
