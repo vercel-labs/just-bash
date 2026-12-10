@@ -123,3 +123,70 @@ describe("read/mapfile decode UTF-8 input", () => {
     expect(result.exitCode).toBe(0);
   });
 });
+
+describe("read/mapfile delimiters with UTF-8 input", () => {
+  it("read -d uses the first character, including a multibyte one", async () => {
+    const env = new Bash({ files, cwd: "/" });
+    const result = await env.exec(
+      [
+        "read -d é x <<< 'aéb'; echo \"rc=$? x=$x\"",
+        "read -r -d é x <<< 'a\\éb'; echo \"rc=$? x=$x\"",
+        "read -d é x <<< 'a\\éb'; echo \"rc=$? x=$x\"",
+        'read -d ab x <<< "xaybz"; echo "rc=$? x=$x"',
+      ].join("\n"),
+    );
+    expect(result.stdout).toBe("rc=0 x=a\nrc=0 x=a\\\nrc=1 x=aéb\nrc=0 x=x\n");
+  });
+
+  it("mapfile -d uses the first byte of the delimiter", async () => {
+    const env = new Bash({ files, cwd: "/" });
+    const result = await env.exec(
+      [
+        'printf "xaybz" | { mapfile -d ab -t m; echo "${#m[@]} ${m[0]} ${m[1]}"; }',
+        'printf "aébéc" | { mapfile -d é -t m; echo "${#m[@]} ${m[0]}"; }',
+      ].join("\n"),
+    );
+    expect(result.stdout).toBe("2 x ybz\n3 a\n");
+  });
+});
+
+describe("read/mapfile from user file descriptors", () => {
+  it("keeps descriptor text as it is", async () => {
+    const env = new Bash({ files, cwd: "/" });
+    const result = await env.exec(
+      [
+        "read -u3 a 3<<<'Ã©'",
+        "read b 3<<<'Ã©' <&3",
+        "mapfile -t c 3<<<'Ã©' <&3",
+        "while read l; do e=$l; done 3<<<'Ã©' <&3",
+        'echo "${#a} ${#b} ${#c[0]} ${#e}"',
+        'printf "%s" "$a$b${c[0]}$e" | wc -c',
+      ].join("\n"),
+    );
+    expect(result.stdout.replace(/ +/g, " ")).toBe("2 2 2 2\n16\n");
+  });
+});
+
+describe("read -u with a saved stdin", () => {
+  const savedFiles = { "/in.txt": "L1\nL2\n" };
+
+  it("reads the saved stdin, not the command's own redirect", async () => {
+    const env = new Bash({ files: savedFiles, cwd: "/" });
+    const result = await env.exec(
+      [
+        '{ exec 3<&0; read -u 3 x </dev/null; echo "rc=$? x=$x"; } < in.txt',
+        '{ exec 3<&0; read -u 3 x <<< other; echo "rc=$? x=$x"; } < in.txt',
+        'while read l; do exec 3<&0; read -u 3 x </dev/null; echo "l=$l x=$x"; done < in.txt',
+      ].join("\n"),
+    );
+    expect(result.stdout).toBe("rc=0 x=L1\nrc=0 x=L1\nl=L1 x=L2\n");
+  });
+
+  it("read -u 0 reads the command's own redirect", async () => {
+    const env = new Bash({ files: savedFiles, cwd: "/" });
+    const result = await env.exec(
+      '{ read -u 0 x </dev/null; echo "rc=$? x=$x"; } < in.txt',
+    );
+    expect(result.stdout).toBe("rc=1 x=\n");
+  });
+});

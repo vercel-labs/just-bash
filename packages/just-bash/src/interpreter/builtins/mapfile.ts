@@ -17,7 +17,11 @@ import { utf8ByteLength } from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
-import { decodeInputBytes } from "../helpers/decode-input.js";
+import {
+  decodeInputBytes,
+  encodeInputText,
+  isTextInputFd,
+} from "../helpers/decode-input.js";
 import { checkReadonlyError } from "../helpers/readonly.js";
 import { result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
@@ -27,6 +31,7 @@ export function handleMapfile(
   args: string[],
   stdin: string,
   stdinProvided = false,
+  stdinSourceFd = -1,
 ): ExecResult {
   // Parse options
   let delimiter = "\n";
@@ -80,6 +85,12 @@ export function handleMapfile(
   const readsGroupStdin =
     !stdin && !stdinProvided && ctx.state.groupStdin !== undefined;
   const effectiveStdin = readsGroupStdin ? (ctx.state.groupStdin ?? "") : stdin;
+  const textInput = isTextInputFd(
+    readsGroupStdin ? ctx.state.groupStdinSourceFd : stdinSourceFd,
+  );
+  const lineDelimiter = textInput
+    ? (Array.from(delimiter)[0] ?? "\n")
+    : encodeInputText(delimiter)[0];
 
   // Split input by delimiter
   const lines: string[] = [];
@@ -95,12 +106,12 @@ export function handleMapfile(
         "string_length",
       );
     }
-    lines.push(decodeInputBytes(line));
+    lines.push(textInput ? line : decodeInputBytes(line));
   };
 
   while (cursor < effectiveStdin.length) {
     ctx.executionScope.consumeWork(1, "mapfile input");
-    const delimIndex = effectiveStdin.indexOf(delimiter, cursor);
+    const delimIndex = effectiveStdin.indexOf(lineDelimiter, cursor);
 
     if (delimIndex === -1) {
       // No more delimiters, add remaining content as last line (if not empty)
@@ -137,11 +148,11 @@ export function handleMapfile(
       line = line.substring(0, nulIndex);
     }
     // For other delimiters, include unless -t flag is set
-    if (!trimDelimiter && delimiter !== "\0") {
-      line += delimiter;
+    if (!trimDelimiter && lineDelimiter !== "\0") {
+      line += lineDelimiter;
     }
 
-    cursor = delimIndex + delimiter.length;
+    cursor = delimIndex + lineDelimiter.length;
 
     if (skipped < skipCount) {
       skipped++;
