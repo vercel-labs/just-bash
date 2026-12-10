@@ -291,13 +291,12 @@ export function handleRead(
 
   // Handle -d '' (empty delimiter) - reads until NUL byte
   // Empty string delimiter means read until NUL byte (\0)
-  const delimiterChar =
-    delimiter === "" ? "\0" : (Array.from(delimiter)[0] ?? "\0");
-  const effectiveDelimiter = textInput
-    ? delimiterChar
-    : encodeInputText(delimiterChar);
-  const delimiterAt = (pos: number): boolean =>
-    effectiveStdin.startsWith(effectiveDelimiter, pos);
+  const effectiveDelimiter =
+    delimiter === ""
+      ? "\0"
+      : textInput
+        ? (Array.from(delimiter)[0] ?? "\0")
+        : encodeInputText(delimiter)[0];
 
   // Get input
   let line = "";
@@ -369,8 +368,8 @@ export function handleRead(
     let hitDelimiter = false;
     while (inputPos < effectiveStdin.length && charCount < nchars) {
       const char = effectiveStdin[inputPos];
-      if (delimiterAt(inputPos)) {
-        consumed = inputPos + effectiveDelimiter.length;
+      if (char === effectiveDelimiter) {
+        consumed = inputPos + 1;
         hitDelimiter = true;
         break;
       }
@@ -378,18 +377,18 @@ export function handleRead(
         // Backslash escape: consume both chars, but only count as 1 char
         // The escaped character is kept, backslash is removed
         const nextChar = effectiveStdin[inputPos + 1];
-        if (nextChar === "\n" && effectiveDelimiter === "\n") {
+        if (nextChar === effectiveDelimiter && effectiveDelimiter === "\n") {
           // Backslash-newline is a line continuation: consume both, don't count as a char
           // Continue reading from the next line
           inputPos += 2;
           consumed = inputPos;
           continue;
         }
-        if (delimiterAt(inputPos + 1)) {
+        if (nextChar === effectiveDelimiter) {
           // Backslash-delimiter (non-newline): counts as one char (the escaped delimiter)
-          inputPos += 1 + effectiveDelimiter.length;
+          inputPos += 2;
           charCount++;
-          appendLine(effectiveDelimiter);
+          appendLine(nextChar);
           consumed = inputPos;
           continue;
         }
@@ -420,7 +419,7 @@ export function handleRead(
       const char = effectiveStdin[inputPos];
 
       // Check for delimiter
-      if (delimiterAt(inputPos)) {
+      if (char === effectiveDelimiter) {
         consumed = inputPos + effectiveDelimiter.length;
         foundDelimiter = true;
         break;
@@ -436,10 +435,10 @@ export function handleRead(
           continue;
         }
 
-        if (delimiterAt(inputPos + 1)) {
+        if (nextChar === effectiveDelimiter) {
           // Backslash-delimiter: escape the delimiter, include it literally
-          appendLine(effectiveDelimiter);
-          inputPos += 1 + effectiveDelimiter.length;
+          appendLine(nextChar);
+          inputPos += 2;
           continue;
         }
 

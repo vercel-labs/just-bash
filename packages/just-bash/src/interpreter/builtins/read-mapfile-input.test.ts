@@ -125,7 +125,7 @@ describe("read/mapfile decode UTF-8 input", () => {
 });
 
 describe("read/mapfile delimiters with UTF-8 input", () => {
-  it("read -d uses the first character, including a multibyte one", async () => {
+  it("read -d uses the first byte of the delimiter", async () => {
     const env = new Bash({ files, cwd: "/" });
     const result = await env.exec(
       [
@@ -133,9 +133,13 @@ describe("read/mapfile delimiters with UTF-8 input", () => {
         "read -r -d é x <<< 'a\\éb'; echo \"rc=$? x=$x\"",
         "read -d é x <<< 'a\\éb'; echo \"rc=$? x=$x\"",
         'read -d ab x <<< "xaybz"; echo "rc=$? x=$x"',
+        '{ read -d é x; read -r y; case "$y" in bc) r=whole;; *bc) r=rest;; esac; echo "x=$x $r"; } <<< \'aébc\'',
+        '{ read -d é x; read -r y; case "$y" in bc) r=whole;; *bc) r=rest;; esac; echo "x=$x $r"; } <<< \'aÃ©bc\'',
       ].join("\n"),
     );
-    expect(result.stdout).toBe("rc=0 x=a\nrc=0 x=a\\\nrc=1 x=aéb\nrc=0 x=x\n");
+    expect(result.stdout).toBe(
+      "rc=0 x=a\nrc=0 x=a\\\nrc=1 x=aéb\nrc=0 x=x\nx=a rest\nx=a rest\n",
+    );
   });
 
   it("mapfile -d uses the first byte of the delimiter", async () => {
