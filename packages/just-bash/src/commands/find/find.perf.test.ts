@@ -410,6 +410,7 @@ describe("find performance tracing", () => {
     let regularPathTotal = 0;
     let regularPathMatches = 0;
     const newerRefTimes = new Map<string, number>();
+    const samefileRefIdentities = new Map<string, string>();
 
     for (let iter = 0; iter < iterations; iter++) {
       const start = performance.now();
@@ -424,6 +425,7 @@ describe("find performance tracing", () => {
           size: 1024,
           mode: 0o644,
           newerRefTimes,
+          samefileRefIdentities,
         };
         const result = evaluateExpressionWithPrune(expr, evalCtx);
         if (result.matches) regularPathMatches++;
