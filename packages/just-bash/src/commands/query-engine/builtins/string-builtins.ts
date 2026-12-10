@@ -135,7 +135,7 @@ export function evalStringBuiltin(
         assertResultCount(ctx, split.length);
         return split;
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         return [];
       }
     }
@@ -167,7 +167,7 @@ export function evalStringBuiltin(
         }
         return results;
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         return [];
       }
     }
