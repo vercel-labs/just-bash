@@ -535,45 +535,7 @@ export class InMemoryFs implements IFileSystem {
    * Used by lstat which should not follow the final symlink.
    */
   private resolveIntermediateSymlinks(path: string): string {
-    const normalized = normalizePath(path);
-    if (normalized === "/") return "/";
-
-    const parts = normalized.slice(1).split("/");
-    if (parts.length <= 1) return normalized; // No intermediate components
-
-    let resolvedPath = "";
-    const seen = new Set<string>();
-
-    // Process all but the last component
-    for (let i = 0; i < parts.length - 1; i++) {
-      const part = parts[i];
-      resolvedPath = `${resolvedPath}/${part}`;
-
-      let entry = this.data.get(resolvedPath);
-      let loopCount = 0;
-      const maxLoops = MAX_SYMLINK_DEPTH;
-
-      while (entry && entry.type === "symlink" && loopCount < maxLoops) {
-        if (seen.has(resolvedPath)) {
-          throw new Error(
-            `ELOOP: too many levels of symbolic links, lstat '${path}'`,
-          );
-        }
-        seen.add(resolvedPath);
-        resolvedPath = resolveSymlinkTarget(resolvedPath, entry.target);
-        entry = this.data.get(resolvedPath);
-        loopCount++;
-      }
-
-      if (loopCount >= maxLoops) {
-        throw new Error(
-          `ELOOP: too many levels of symbolic links, lstat '${path}'`,
-        );
-      }
-    }
-
-    // Append the final component without resolving
-    return `${resolvedPath}/${parts[parts.length - 1]}`;
+    return this.resolveSymlinksInPath(path, false, "lstat");
   }
 
   /**
@@ -582,43 +544,64 @@ export class InMemoryFs implements IFileSystem {
    * would resolve to /home/user/subdir/file.txt
    */
   private resolvePathWithSymlinks(path: string): string {
+    return this.resolveSymlinksInPath(path, true, "open");
+  }
+
+  /**
+   * Walk a path component by component, expanding symlinks as they are met.
+   * Expanding a symlink restarts the walk over the expanded path (target
+   * plus the not-yet-walked suffix): the target may itself traverse
+   * symlinks — e.g. a link to /linkdir/file where /linkdir is itself a
+   * symlink — so looking the full expanded path up once is not enough.
+   *
+   * @param resolveFinal - When false, the final component is left
+   *   unresolved (lstat semantics); otherwise all components resolve.
+   */
+  private resolveSymlinksInPath(
+    path: string,
+    resolveFinal: boolean,
+    operation: string,
+  ): string {
     const normalized = normalizePath(path);
     if (normalized === "/") return "/";
-
     const parts = normalized.slice(1).split("/");
-    let resolvedPath = "";
+    const lastIndex = resolveFinal ? parts.length : parts.length - 1;
+    if (lastIndex <= 0) return normalized;
+
+    let pending = parts.slice(0, lastIndex);
+    const suffix = parts.slice(lastIndex);
+    let resolved = "";
     const seen = new Set<string>();
+    let expansions = 0;
 
-    for (const part of parts) {
-      resolvedPath = `${resolvedPath}/${part}`;
-
-      // Check if this path component is a symlink
-      let entry = this.data.get(resolvedPath);
-      let loopCount = 0;
-      const maxLoops = MAX_SYMLINK_DEPTH; // Prevent infinite loops
-
-      while (entry && entry.type === "symlink" && loopCount < maxLoops) {
-        if (seen.has(resolvedPath)) {
-          throw new Error(
-            `ELOOP: too many levels of symbolic links, open '${path}'`,
-          );
-        }
-        seen.add(resolvedPath);
-
-        // Resolve the symlink
-        resolvedPath = resolveSymlinkTarget(resolvedPath, entry.target);
-        entry = this.data.get(resolvedPath);
-        loopCount++;
-      }
-
-      if (loopCount >= maxLoops) {
+    while (pending.length > 0) {
+      const part = pending[0];
+      pending = pending.slice(1);
+      resolved = `${resolved}/${part}`;
+      const entry = this.data.get(resolved);
+      if (entry?.type !== "symlink") continue;
+      if (seen.has(resolved)) {
         throw new Error(
-          `ELOOP: too many levels of symbolic links, open '${path}'`,
+          `ELOOP: too many levels of symbolic links, ${operation} '${path}'`,
         );
       }
+      seen.add(resolved);
+      if (++expansions > MAX_SYMLINK_DEPTH) {
+        throw new Error(
+          `ELOOP: too many levels of symbolic links, ${operation} '${path}'`,
+        );
+      }
+      const expanded = resolveSymlinkTarget(resolved, entry.target);
+      pending = [
+        ...(expanded === "/" ? [] : expanded.slice(1).split("/")),
+        ...pending,
+      ];
+      resolved = "";
     }
 
-    return resolvedPath;
+    return suffix.length > 0
+      ? `${resolved}/${suffix.join("/")}`
+      : resolved || "/";
   }
 
   async mkdir(path: string, options?: MkdirOptions): Promise<void> {
