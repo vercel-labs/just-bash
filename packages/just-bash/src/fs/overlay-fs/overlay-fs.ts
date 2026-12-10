@@ -44,6 +44,7 @@ import {
 import {
   isPathWithinRoot,
   isSameOrDescendantPath,
+  nativeRealpathSync,
   normalizePath,
   resolveCanonicalPath,
   resolveCanonicalPathNoSymlinks,
@@ -209,8 +210,10 @@ export class OverlayFs implements IFileSystem {
     // Verify root exists and is a directory
     validateRootDirectory(this.root, "OverlayFs");
 
-    // Compute canonical root (resolves symlinks like /var -> /private/var on macOS)
-    this.canonicalRoot = fs.realpathSync(this.root);
+    // Compute canonical root using OS-native realpath so casing (macOS APFS),
+    // 8.3 short paths (Windows), and root symlinks (/var -> /private/var)
+    // match resolveCanonicalPath().
+    this.canonicalRoot = nativeRealpathSync(this.root);
 
     // Create mount point directory structure in memory layer
     this.createMountPointDirs();
@@ -1418,17 +1421,7 @@ export class OverlayFs implements IFileSystem {
       // without resolving them, so a target like "../../../etc/passwd" would
       // be returned as-is, leaking sandbox structure information.
       if (!nodePath.isAbsolute(rawTarget)) {
-        const resolvedReal = nodePath.resolve(
-          nodePath.dirname(canonical),
-          rawTarget,
-        );
-        let canonicalTarget: string;
-        try {
-          canonicalTarget = fs.realpathSync(resolvedReal);
-        } catch {
-          canonicalTarget = resolvedReal;
-        }
-        if (!isPathWithinRoot(canonicalTarget, this.canonicalRoot)) {
+        if (resolveCanonicalPath(canonical, this.canonicalRoot) === null) {
           return nodePath.basename(rawTarget);
         }
       }
