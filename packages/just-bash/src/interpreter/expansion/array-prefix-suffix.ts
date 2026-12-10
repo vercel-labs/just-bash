@@ -14,6 +14,7 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { createUserRegex } from "../../regex/index.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
 import { escapeRegex } from "../helpers/regex.js";
@@ -360,7 +361,8 @@ export async function handleArrayPatternWithPrefixSuffix(
     try {
       const re = createUserRegex(regexPattern, op.all ? "g" : "");
       values = values.map((value) => re.replace(value, replacement));
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // Invalid regex - leave values unchanged
     }
   }

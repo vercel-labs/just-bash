@@ -35,7 +35,7 @@ The following components are **trusted** and outside the scope of just-bash's ru
 - **Host-provided `fs`, `fetch`, `customCommands`, and transform plugins**: These are supplied by the embedding application. A compromised or malicious host hook can bypass all sandboxing by design — just-bash protects untrusted *scripts*, not untrusted *hosts*.
 - **The Node.js runtime and underlying OS**: just-bash assumes the Node.js binary, V8, and OS kernel are not compromised. Exploits targeting V8 internals or kernel vulnerabilities are out of scope.
 - **Dependencies**: Supply-chain attacks via npm dependencies are a deployment-level concern (addressed by lockfiles, audits, etc.), not a runtime defense.
-- **Direct host filesystem access**: The embedding application and other host processes are trusted not to mutate a `ReadWriteFs` root concurrently with sandbox operations. Node.js does not expose portable descriptor-relative filesystem APIs, so `ReadWriteFs` cannot make pathname validation, private-file metadata changes, and entry replacement atomic against an external host actor. Mutations submitted through overlapping `ReadWriteFs` roots are serialized within the process; unrelated roots are independent. This process-global queue is unbounded and not integrated with script cancellation, so a long mutation can delay later operations on overlapping roots after its requester is aborted. Content writes to special files are rejected to prevent blocking opens from holding an overlapping-root mutation slot indefinitely.
+- **Direct host filesystem access**: The embedding application and other host processes are trusted not to mutate a `ReadWriteFs` root concurrently with sandbox operations. Node.js does not expose portable descriptor-relative filesystem APIs, so `ReadWriteFs` cannot make pathname validation, private-file metadata changes, and entry replacement atomic against an external host actor. Reads and mutations submitted through overlapping `ReadWriteFs` roots are synchronized within the process with a fair readers-writer queue (concurrent reads share overlapping roots while mutations execute exclusively); unrelated roots are independent. This process-global queue is unbounded and not integrated with script cancellation, so a long operation can delay later operations on overlapping roots after its requester is aborted. Content reads and writes to special files are rejected to prevent blocking opens from holding an overlapping-root lock slot indefinitely.
 
 ---
 
@@ -189,7 +189,7 @@ The following components are **trusted** and outside the scope of just-bash's ru
 | Fork bomb | Recursive function calls | maxCallDepth (100) | `src/limits.ts` |
 | Command flood | Thousands of commands | maxCommandCount (10K) | `src/limits.ts` |
 | Memory exhaustion | String/array growth | maxStringLength (10MB), maxArrayElements (100K) | `src/limits.ts` |
-| Regex DoS (ReDoS) | Catastrophic backtracking | re2js (linear-time regex engine) | `src/regex/user-regex.ts` |
+| Regex DoS (ReDoS) | Catastrophic backtracking or oversized pattern compilation | re2js 2.x (linear-time parser and matching) + `DEFAULT_MAX_REGEX_PATTERN_LENGTH` (16 KiB) | `src/regex/user-regex.ts` |
 | process.exit() | Terminate host process | Blocked by defense-in-depth | `src/security/blocked-globals.ts` |
 | process.abort() | Crash host process | Blocked by defense-in-depth | `src/security/blocked-globals.ts` |
 | process.kill() | Signal host/other procs | Blocked by defense-in-depth | `src/security/blocked-globals.ts` |

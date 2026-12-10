@@ -1055,6 +1055,7 @@ describeDefense("Defense-in-Depth Hardening", () => {
   describe("Category H: Glob pattern depth limit", () => {
     it("should reject patterns with too many ** segments", async () => {
       const bash = new Bash();
+
       // Create a pattern with 6 ** segments (exceeds limit of 5)
       const result = await bash.exec(
         "shopt -s globstar; echo **/**/**/**/**/**/foo",
@@ -1065,10 +1066,11 @@ describeDefense("Defense-in-Depth Hardening", () => {
 
     it("should allow patterns with 5 or fewer ** segments", async () => {
       const bash = new Bash();
-      await bash.exec("shopt -s globstar");
 
       // Pattern with 1 ** segment - should work
-      const result = await bash.exec("echo **/foo 2>/dev/null || echo ok");
+      const result = await bash.exec(
+        "shopt -s globstar; echo **/foo 2>/dev/null || echo ok",
+      );
       expect(result.exitCode).toBe(0);
     });
   });

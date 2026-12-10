@@ -9,6 +9,7 @@
  * - Double-star patterns (for matching across directories)
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { IFileSystem } from "../../fs/interface.js";
 import { createUserRegex, type RegexLike } from "../../regex/index.js";
 
@@ -291,7 +292,8 @@ export class GitignoreManager {
           const parser = new GitignoreParser(dir);
           parser.parse(content);
           this.parsers.push(parser);
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // No ignore file in this directory
         }
       }
@@ -321,7 +323,8 @@ export class GitignoreManager {
         const parser = new GitignoreParser(dir);
         parser.parse(content);
         this.parsers.push(parser);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // No ignore file in this directory
       }
     }
