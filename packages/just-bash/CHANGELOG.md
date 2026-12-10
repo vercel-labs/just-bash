@@ -1,5 +1,11 @@
 # just-bash
 
+## 3.6.4
+
+### Patch Changes
+
+- [#798](https://github.com/vercel-labs/just-bash/pull/798) [`14a53c4`](https://github.com/vercel-labs/just-bash/commit/14a53c45f868cf3df1d339c9166eb8fd959e1f93) Thanks [@cramforce](https://github.com/cramforce)! - Synchronize `ReadWriteFs` reads with overlapping-root mutations via a fair readers-writer lock, validate `mv` symlink targets before renaming, reject non-regular special-file reads without blocking, and use native `realpathSync` with component-by-component path resolution in `ReadWriteFs` and `OverlayFs`.
+
 ## 3.6.3
 
 ### Patch Changes
