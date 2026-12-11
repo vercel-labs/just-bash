@@ -1,0 +1,52 @@
+{
+  "7edd31687dae09d4": {
+    "command": "printf '日本\\n語\\n' | { mapfile -t a; echo \"${#a[@]} [${a[0]}] [${a[1]}]\"; }",
+    "files": {},
+    "stdout": "2 [日本] [語]\n",
+    "stderr": "",
+    "exitCode": 0,
+    "locked": true
+  },
+  "883ccc9a6eb8c5a3": {
+    "command": "read a b < in.txt; echo \"a=[$a] b=[$b]\"",
+    "files": {
+      "in.txt": "ünï cödé ☃\n"
+    },
+    "stdout": "a=[ünï] b=[cödé ☃]\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "8efee2763aa3fca4": {
+    "command": "read x <<< \"héllo wörld\"\necho \"[$x]\"\nprintf \"%s\" \"$x\" > out.txt\n[ \"$(cat out.txt)\" = \"héllo wörld\" ] && echo same",
+    "files": {},
+    "stdout": "[héllo wörld]\nsame\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "9b73ca8ac6dffd71": {
+    "command": "printf 'naïve\\ncafé\\n' | while read l; do echo \"[$l]\"; [ \"$l\" = café ] && echo match; done",
+    "files": {},
+    "stdout": "[naïve]\n[café]\nmatch\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "a9e7c6e0fd6c873e": {
+    "command": "read -d : x < in.txt; echo \"[$x]\"",
+    "files": {
+      "in.txt": "αβ:γδ"
+    },
+    "stdout": "[αβ]\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "b0508aad749092c1": {
+    "command": "mapfile -t a < in.txt; echo \"[${a[0]}] [${a[1]}]\"; [ \"${a[1]}\" = wörld ] && echo match",
+    "files": {
+      "in.txt": "héllo\nwörld\n"
+    },
+    "stdout": "[héllo] [wörld]\nmatch\n",
+    "stderr": "",
+    "exitCode": 0,
+    "locked": true
+  }
+}

@@ -8,6 +8,11 @@ import { ExecutionLimitError } from "../errors.js";
 import { advanceFd, getFdEntry, readFd } from "../fd-table.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
 import {
+  decodeInputBytes,
+  delimiterUnit,
+  isTextInputFd,
+} from "../helpers/decode-input.js";
+import {
   getIfs,
   splitByIfsForRead,
   stripTrailingIfsWhitespace,
@@ -21,6 +26,7 @@ export function handleRead(
   args: string[],
   stdin: string,
   stdinSourceFd = -1,
+  stdinProvided = false,
 ): ExecResult {
   // Parse options
   let raw = false;
@@ -267,13 +273,25 @@ export function handleRead(
       return result("", message, 1);
     }
     effectiveStdin = readable.content;
-  } else if (!effectiveStdin && ctx.state.groupStdin !== undefined) {
-    effectiveStdin = ctx.state.groupStdin;
   }
+  const readsSavedStdin = fileDescriptor > 0 && !readsFromFd;
+  const readsGroupStdin =
+    !readsFromFd &&
+    ctx.state.groupStdin !== undefined &&
+    (readsSavedStdin ? stdinProvided || !stdin : !stdin && !stdinProvided);
+  if (readsGroupStdin) {
+    effectiveStdin = ctx.state.groupStdin ?? "";
+  }
+  const textInput =
+    readsFromFd ||
+    isTextInputFd(
+      readsGroupStdin ? ctx.state.groupStdinSourceFd : stdinSourceFd,
+    );
+  const decodeLine = textInput ? (value: string) => value : decodeInputBytes;
 
   // Handle -d '' (empty delimiter) - reads until NUL byte
   // Empty string delimiter means read until NUL byte (\0)
-  const effectiveDelimiter = delimiter === "" ? "\0" : delimiter;
+  const effectiveDelimiter = delimiterUnit(delimiter, textInput);
 
   // Get input
   let line = "";
@@ -306,14 +324,14 @@ export function handleRead(
   const consumeInput = (bytesConsumed: number) => {
     if (readsFromFd) {
       advanceFd(ctx, fileDescriptor, bytesConsumed);
-    } else if (stdinSourceFd >= 0) {
-      // stdin came from `<&N`; move N forward by exactly what was read.
-      advanceFd(ctx, stdinSourceFd, bytesConsumed);
-    } else if (ctx.state.groupStdin !== undefined && !stdin) {
+    } else if (readsGroupStdin) {
       ctx.state.groupStdin = effectiveStdin.substring(bytesConsumed);
       if (ctx.state.groupStdinSourceFd !== undefined) {
         advanceFd(ctx, ctx.state.groupStdinSourceFd, bytesConsumed);
       }
+    } else if (stdinSourceFd >= 0) {
+      // stdin came from `<&N`; move N forward by exactly what was read.
+      advanceFd(ctx, stdinSourceFd, bytesConsumed);
     }
   };
 
@@ -322,6 +340,7 @@ export function handleRead(
     const toRead = Math.min(ncharsExact, effectiveStdin.length);
     line = effectiveStdin.substring(0, toRead);
     assertLineLimit(line);
+    line = decodeLine(line);
     consumed = toRead;
     foundDelimiter = toRead >= ncharsExact;
 
@@ -452,6 +471,8 @@ export function handleRead(
     // Consume from appropriate source
     consumeInput(consumed);
   }
+
+  line = decodeLine(line);
 
   // Remove trailing newline if present and delimiter is newline
   if (effectiveDelimiter === "\n" && line.endsWith("\n")) {
