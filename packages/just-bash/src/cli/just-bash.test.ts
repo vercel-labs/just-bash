@@ -131,7 +131,9 @@ describe("just-bash CLI", () => {
       fs.writeFileSync(path.join(tempDir, "file.txt"), "content");
       const result = runCli(["-c", "'rm file.txt'", "--root", tempDir]);
       expect(result.exitCode).not.toBe(0);
-      expect(result.stderr).toContain("EROFS");
+      expect(result.stderr).toBe(
+        "rm: cannot remove 'file.txt': Read-only file system\n",
+      );
     });
 
     it("should allow reads in readOnly mode", () => {
