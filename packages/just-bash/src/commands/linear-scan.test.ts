@@ -290,6 +290,13 @@ describe("command linear-time scanning and bounds", () => {
       expect(result.stdout.split("\n")[0]).toBe("XYZyyz".repeat(10));
     });
 
+    it("transliterates multi-code-unit Unicode characters without corrupting other surrogate pairs", async () => {
+      const env = new Bash();
+      const result = await env.exec("printf '😀😎' | sed 'y/😀/🚀/'");
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe("🚀😎");
+    });
+
     it("uses the first occurrence when source repeats a character", async () => {
       const env = new Bash({
         files: { "/input.txt": "abca\n" },

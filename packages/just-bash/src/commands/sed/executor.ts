@@ -872,10 +872,13 @@ function getTransliterateMap(cmd: TransliterateCommand): Map<string, string> {
   if (map) return map;
 
   map = new Map<string, string>();
-  for (let i = 0; i < cmd.source.length; i++) {
-    const ch = cmd.source[i];
+  const sourceChars = Array.from(cmd.source);
+  const destChars = Array.from(cmd.dest);
+  const pairCount = Math.min(sourceChars.length, destChars.length);
+  for (let i = 0; i < pairCount; i++) {
+    const ch = sourceChars[i];
     if (!map.has(ch)) {
-      map.set(ch, cmd.dest[i]);
+      map.set(ch, destChars[i]);
     }
   }
   transliterateMaps.set(cmd, map);
@@ -888,8 +891,7 @@ function executeTransliterate(
 ): string {
   const map = getTransliterateMap(cmd);
   let result = "";
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
+  for (const ch of input) {
     result += map.get(ch) ?? ch;
   }
   return result;

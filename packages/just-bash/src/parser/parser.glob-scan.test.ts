@@ -29,6 +29,14 @@ describe("linear-time word and lexer scanning for unterminated delimiters", () =
       "deeply nested braces around range (16 KB)",
       `echo ${"{".repeat(8192)}1..2${"}".repeat(8192)}`,
     ],
+    [
+      "unclosed [a inside comma brace expansion (65 KB)",
+      `echo {a,${"[a".repeat(32_768)}}`,
+    ],
+    [
+      "unclosed [[: inside comma brace expansion (98 KB)",
+      `echo {a,${"[[:".repeat(32_768)}}`,
+    ],
     ["repeated unclosed $[ arithmetic (64 KB)", `echo ${"$[".repeat(32_000)}`],
     [
       "double-quoted repeated unclosed $[ arithmetic (64 KB)",

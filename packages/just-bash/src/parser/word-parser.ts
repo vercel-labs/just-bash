@@ -315,6 +315,7 @@ const BRACE_FLAG_NESTED_BRACE = 4;
 export interface WordScanState {
   rootValue: string;
   charClassBodyMemo?: Int32Array;
+  charClassMemoRangeEnd?: Int32Array;
   charClassScannedSteps?: number;
   delimiterPositions?: Partial<Record<DelimiterKey, number[]>>;
   extglobCloseIdx?: Int32Array;
@@ -327,6 +328,7 @@ export function createWordScanState(rootValue: string): WordScanState {
   return {
     rootValue,
     charClassBodyMemo: undefined,
+    charClassMemoRangeEnd: undefined,
     charClassScannedSteps: 0,
     delimiterPositions: undefined,
     extglobCloseIdx: undefined,
@@ -603,35 +605,45 @@ function findCharacterClassEnd(
     i++;
   }
 
-  // Share the body memo across the full top-level word (subranges created by
-  // recursive brace expansion are bounded by total input length and still share
-  // the top-level delimiterPositions index).
-  const isFullWord =
-    baseOffset === 0 && value.length === scanState.rootValue.length;
-  let memo = isFullWord ? scanState.charClassBodyMemo : undefined;
-  if (memo && i < memo.length) {
-    const direct = memo[i];
-    if (direct !== CHAR_CLASS_UNVISITED) {
-      return direct;
+  // Share the body memo across the full top-level word AND all recursive
+  // brace-item subranges by storing root-relative indices tagged with `rangeEnd`.
+  // This keeps total memory O(rootValue.length) across all nesting depths while
+  // preserving linear-time character-class scanning inside brace items.
+  const rangeEnd = baseOffset + value.length;
+  let memo = scanState.charClassBodyMemo;
+  let memoRangeEnd = scanState.charClassMemoRangeEnd;
+  if (memo && memoRangeEnd && baseOffset + i < memo.length) {
+    const globalStart = baseOffset + i;
+    if (memoRangeEnd[globalStart] === rangeEnd) {
+      const direct = memo[globalStart];
+      if (direct !== CHAR_CLASS_UNVISITED) {
+        return direct === -1 ? -1 : direct - baseOffset;
+      }
     }
   }
 
-  let visited: number[] | undefined = memo ? [] : undefined;
-  let steps = isFullWord ? (scanState.charClassScannedSteps ?? 0) : 0;
+  let visited: number[] | undefined = memo && memoRangeEnd ? [] : undefined;
+  let steps = scanState.charClassScannedSteps ?? 0;
   let result = -1;
 
   while (i < value.length) {
-    if (memo) {
-      const cached = memo[i];
-      if (cached !== CHAR_CLASS_UNVISITED) {
-        result = cached;
-        break;
+    const globalIdx = baseOffset + i;
+    if (memo && memoRangeEnd) {
+      if (memoRangeEnd[globalIdx] === rangeEnd) {
+        const cached = memo[globalIdx];
+        if (cached !== CHAR_CLASS_UNVISITED) {
+          result = cached === -1 ? -1 : cached - baseOffset;
+          break;
+        }
       }
-      visited?.push(i);
-    } else if (isFullWord && ++steps > CHAR_CLASS_MEMO_THRESHOLD) {
-      memo = new Int32Array(value.length).fill(CHAR_CLASS_UNVISITED);
+      visited?.push(globalIdx);
+    } else if (++steps > CHAR_CLASS_MEMO_THRESHOLD) {
+      const rootLen = scanState.rootValue.length;
+      memo = new Int32Array(rootLen).fill(CHAR_CLASS_UNVISITED);
+      memoRangeEnd = new Int32Array(rootLen).fill(-1);
       scanState.charClassBodyMemo = memo;
-      visited = [i];
+      scanState.charClassMemoRangeEnd = memoRangeEnd;
+      visited = [globalIdx];
     }
 
     const char = value[i];
@@ -719,12 +731,12 @@ function findCharacterClassEnd(
     i++;
   }
 
-  if (isFullWord) {
-    scanState.charClassScannedSteps = steps;
-  }
-  if (memo && visited) {
+  scanState.charClassScannedSteps = steps;
+  if (memo && memoRangeEnd && visited) {
+    const storedResult = result === -1 ? -1 : baseOffset + result;
     for (const pos of visited) {
-      memo[pos] = result;
+      memo[pos] = storedResult;
+      memoRangeEnd[pos] = rangeEnd;
     }
   }
 
