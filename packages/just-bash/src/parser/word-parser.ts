@@ -296,29 +296,222 @@ export function findPatternEnd(
   return i;
 }
 
+type DelimiterKey = "'" | ":]" | ".]" | "=]";
+
+interface BraceMatchInfo {
+  closeIdx: number;
+  hasAnyComma: boolean;
+  hasDotDot: boolean;
+  hasNestedBrace: boolean;
+}
+
+const CHAR_CLASS_UNVISITED = -2;
+const CHAR_CLASS_MEMO_THRESHOLD = 32;
+
+/**
+ * Per-word lazy caches shared across a single `parseWordParts` pass so
+ * unterminated character classes (`[[:`, `[.`, `[=`, `[a`), extglobs (`*(`),
+ * and braces (`{{{`, `{{{a}}}`) never rescan suffixes quadratically/cubically.
+ */
+export interface WordScanState {
+  charClassBodyMemo?: Int32Array;
+  charClassScannedSteps?: number;
+  delimiterPositions?: Partial<Record<DelimiterKey, number[]>>;
+  extglobCloseMap?: Map<number, number>;
+  braceCloseMap?: Map<number, BraceMatchInfo>;
+}
+
+export function createWordScanState(): WordScanState {
+  return {
+    charClassBodyMemo: undefined,
+    charClassScannedSteps: 0,
+    delimiterPositions: undefined,
+    extglobCloseMap: undefined,
+    braceCloseMap: undefined,
+  };
+}
+
+function findNextDelimiter(
+  value: string,
+  seq: DelimiterKey,
+  from: number,
+  scanState: WordScanState,
+): number {
+  let table = scanState.delimiterPositions;
+  if (!table) {
+    table = Object.create(null) as Partial<Record<DelimiterKey, number[]>>;
+    scanState.delimiterPositions = table;
+  }
+  let positions = table[seq];
+  if (positions === undefined) {
+    positions = [];
+    let idx = value.indexOf(seq);
+    while (idx !== -1) {
+      positions.push(idx);
+      idx = value.indexOf(seq, idx + 1);
+    }
+    table[seq] = positions;
+  }
+  if (positions.length === 0) return -1;
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid] < from) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < positions.length ? positions[lo] : -1;
+}
+
+export function findExtglobClose(
+  value: string,
+  openIdx: number,
+  scanState?: WordScanState,
+): number {
+  if (scanState) {
+    let map = scanState.extglobCloseMap;
+    if (!map) {
+      map = new Map<number, number>();
+      const stack: number[] = [];
+      let i = 0;
+      while (i < value.length) {
+        const c = value[i];
+        if (c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (
+          "@*+?!".includes(c) &&
+          i + 1 < value.length &&
+          value[i + 1] === "("
+        ) {
+          stack.push(i + 1);
+          i += 2;
+          continue;
+        }
+        if (c === "(") {
+          stack.push(i);
+        } else if (c === ")" && stack.length > 0) {
+          const open = stack.pop();
+          if (open !== undefined) {
+            map.set(open, i);
+          }
+        }
+        i++;
+      }
+      scanState.extglobCloseMap = map;
+    }
+    return map.get(openIdx) ?? -1;
+  }
+
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < value.length && depth > 0) {
+    const c = value[i];
+    if (c === "\\") {
+      i += 2;
+      continue;
+    }
+    if ("@*+?!".includes(c) && i + 1 < value.length && value[i + 1] === "(") {
+      i += 2;
+      depth++;
+      continue;
+    }
+    if (c === "(") {
+      depth++;
+    } else if (c === ")") {
+      depth--;
+      if (depth === 0) {
+        return i;
+      }
+    }
+    i++;
+  }
+  return -1;
+}
+
+function getBraceCloseMap(
+  value: string,
+  scanState: WordScanState,
+): Map<number, BraceMatchInfo> {
+  let map = scanState.braceCloseMap;
+  if (map) return map;
+
+  map = new Map<number, BraceMatchInfo>();
+  const stack: Array<{
+    openIdx: number;
+    hasAnyComma: boolean;
+    hasDotDot: boolean;
+    hasNestedBrace: boolean;
+  }> = [];
+
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
+    if (c === "{") {
+      if (stack.length > 0) {
+        stack[stack.length - 1].hasNestedBrace = true;
+      }
+      stack.push({
+        openIdx: i,
+        hasAnyComma: false,
+        hasDotDot: false,
+        hasNestedBrace: false,
+      });
+    } else if (c === "}") {
+      const frame = stack.pop();
+      if (frame) {
+        map.set(frame.openIdx, {
+          closeIdx: i,
+          hasAnyComma: frame.hasAnyComma,
+          hasDotDot: frame.hasDotDot,
+          hasNestedBrace: frame.hasNestedBrace,
+        });
+        if (stack.length > 0) {
+          const parent = stack[stack.length - 1];
+          if (frame.hasAnyComma) parent.hasAnyComma = true;
+          if (frame.hasDotDot) parent.hasDotDot = true;
+        }
+      }
+    } else if (c === "," && stack.length > 0) {
+      stack[stack.length - 1].hasAnyComma = true;
+    } else if (
+      c === "." &&
+      i + 1 < value.length &&
+      value[i + 1] === "." &&
+      stack.length > 0
+    ) {
+      stack[stack.length - 1].hasDotDot = true;
+    }
+  }
+
+  scanState.braceCloseMap = map;
+  return map;
+}
+
 export function parseGlobPattern(
   _p: Parser,
   value: string,
   start: number,
+  scanState?: WordScanState,
 ): { pattern: string; endIndex: number } {
   let i = start;
-  let pattern = "";
+  const state = scanState ?? createWordScanState();
 
   while (i < value.length) {
     const char = value[i];
 
     if (char === "*" || char === "?") {
-      pattern += char;
       i++;
     } else if (char === "[") {
       // Character class - need to properly find closing ]
       // Handle POSIX character classes like [[:alpha:]], [^[:alpha:]], etc.
-      const closeIdx = findCharacterClassEnd(value, i);
+      const closeIdx = findCharacterClassEnd(value, i, state);
       if (closeIdx === -1) {
-        pattern += char;
         i++;
       } else {
-        pattern += value.slice(i, closeIdx + 1);
         i = closeIdx + 1;
       }
     } else {
@@ -326,7 +519,7 @@ export function parseGlobPattern(
     }
   }
 
-  return { pattern, endIndex: i };
+  return { pattern: value.slice(start, i), endIndex: i };
 }
 
 /**
@@ -335,8 +528,16 @@ export function parseGlobPattern(
  * - Negation [^...]
  * - Literal ] at the start []] or [^]]
  * - Single quotes inside class (bash extension): [^'abc]'] contains literal ]
+ *
+ * Uses per-word memoization (`scanState.charClassBodyMemo`) and indexed
+ * delimiter lookups so repeated unterminated `[` / `[[:` / `[.` / `[=`
+ * sequences run in O(n) / O(n log n) instead of O(n²)/O(n³).
  */
-function findCharacterClassEnd(value: string, start: number): number {
+function findCharacterClassEnd(
+  value: string,
+  start: number,
+  scanState: WordScanState,
+): number {
   let i = start + 1; // Skip opening [
 
   // Handle negation
@@ -349,7 +550,32 @@ function findCharacterClassEnd(value: string, start: number): number {
     i++;
   }
 
+  let memo = scanState.charClassBodyMemo;
+  if (memo && i < memo.length) {
+    const direct = memo[i];
+    if (direct !== CHAR_CLASS_UNVISITED) {
+      return direct;
+    }
+  }
+
+  let visited: number[] | undefined = memo ? [] : undefined;
+  let steps = scanState.charClassScannedSteps ?? 0;
+  let result = -1;
+
   while (i < value.length) {
+    if (memo) {
+      const cached = memo[i];
+      if (cached !== CHAR_CLASS_UNVISITED) {
+        result = cached;
+        break;
+      }
+      visited?.push(i);
+    } else if (++steps > CHAR_CLASS_MEMO_THRESHOLD) {
+      memo = new Int32Array(value.length).fill(CHAR_CLASS_UNVISITED);
+      scanState.charClassBodyMemo = memo;
+      visited = [i];
+    }
+
     const char = value[i];
 
     // Handle escape sequences
@@ -361,26 +587,29 @@ function findCharacterClassEnd(value: string, start: number): number {
       const next = value[i + 1];
       // If it's an escaped quote or shell special char, this is not a valid character class
       if (next === '"' || next === "'") {
-        return -1;
+        result = -1;
+        break;
       }
       i += 2; // Skip both the backslash and the escaped character
       continue;
     }
 
     if (char === "]") {
-      return i;
+      result = i;
+      break;
     }
 
     // If we encounter expansion or quote characters, this is NOT a valid glob
     // character class. In bash, ["$x"] is [ + "$x" + ], not a character class.
     if (char === '"' || char === "$" || char === "`") {
-      return -1;
+      result = -1;
+      break;
     }
 
     // Handle single quotes inside character class (bash extension)
     // [^'abc]'] - the ] inside quotes is literal, class ends at second ]
     if (char === "'") {
-      const closeQuote = value.indexOf("'", i + 1);
+      const closeQuote = findNextDelimiter(value, "'", i + 1, scanState);
       if (closeQuote !== -1) {
         i = closeQuote + 1;
         continue;
@@ -390,7 +619,7 @@ function findCharacterClassEnd(value: string, start: number): number {
     // Handle POSIX character classes [:name:]
     if (char === "[" && i + 1 < value.length && value[i + 1] === ":") {
       // Find closing :]
-      const closePos = value.indexOf(":]", i + 2);
+      const closePos = findNextDelimiter(value, ":]", i + 2, scanState);
       if (closePos !== -1) {
         i = closePos + 2;
         continue;
@@ -403,9 +632,8 @@ function findCharacterClassEnd(value: string, start: number): number {
       i + 1 < value.length &&
       (value[i + 1] === "." || value[i + 1] === "=")
     ) {
-      const closeChar = value[i + 1];
-      const closeSeq = `${closeChar}]`;
-      const closePos = value.indexOf(closeSeq, i + 2);
+      const closeSeq: ".]" | "=]" = value[i + 1] === "." ? ".]" : "=]";
+      const closePos = findNextDelimiter(value, closeSeq, i + 2, scanState);
       if (closePos !== -1) {
         i = closePos + 2;
         continue;
@@ -415,7 +643,14 @@ function findCharacterClassEnd(value: string, start: number): number {
     i++;
   }
 
-  return -1; // No closing ] found
+  scanState.charClassScannedSteps = steps;
+  if (memo && visited) {
+    for (const pos of visited) {
+      memo[pos] = result;
+    }
+  }
+
+  return result;
 }
 
 export function parseAnsiCQuoted(
@@ -638,10 +873,21 @@ export function tryParseBraceExpansion(
   value: string,
   start: number,
   parseWordPartsFn?: WordPartsParser,
+  scanState?: WordScanState,
 ): { part: WordPart; endIndex: number } | null {
-  // Find matching }
-  const closeIdx = findMatchingBracket(p, value, start, "{", "}");
-  if (closeIdx === -1) return null;
+  // Find matching } (O(1) via shared braceCloseMap when scanState is provided)
+  let closeIdx: number;
+  if (scanState) {
+    const info = getBraceCloseMap(value, scanState).get(start);
+    if (!info) return null;
+    if (!info.hasAnyComma && (info.hasNestedBrace || !info.hasDotDot)) {
+      return null;
+    }
+    closeIdx = info.closeIdx;
+  } else {
+    closeIdx = findMatchingBracket(p, value, start, "{", "}");
+    if (closeIdx === -1) return null;
+  }
 
   const inner = value.slice(start + 1, closeIdx);
 

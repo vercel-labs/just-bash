@@ -39,39 +39,6 @@ function ensureNonEmpty(parts: WordPart[]): WordPart[] {
   return parts.length > 0 ? parts : [AST.literal("")];
 }
 
-/**
- * Find the closing parenthesis for an extglob pattern starting at openIdx.
- * Handles nested extglob patterns and escaped characters.
- */
-function findExtglobClose(value: string, openIdx: number): number {
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < value.length && depth > 0) {
-    const c = value[i];
-    if (c === "\\") {
-      i += 2; // Skip escaped char
-      continue;
-    }
-    // Handle nested extglob patterns
-    if ("@*+?!".includes(c) && i + 1 < value.length && value[i + 1] === "(") {
-      i++; // Skip the extglob operator
-      depth++;
-      i++; // Skip the (
-      continue;
-    }
-    if (c === "(") {
-      depth++;
-    } else if (c === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
-      }
-    }
-    i++;
-  }
-  return -1;
-}
-
 function parseSimpleParameter(
   _p: Parser,
   value: string,
@@ -895,6 +862,13 @@ export function parseWordParts(
   const parts: WordPart[] = [];
   let i = 0;
   let literal = "";
+  let scanState: WordParser.WordScanState | undefined;
+  const getScanState = (): WordParser.WordScanState => {
+    if (!scanState) {
+      scanState = WordParser.createWordScanState();
+    }
+    return scanState;
+  };
 
   const flushLiteral = () => {
     if (literal) {
@@ -1065,7 +1039,11 @@ export function parseWordParts(
       value[i + 1] === "("
     ) {
       // Find the matching closing paren
-      const closeIdx = findExtglobClose(value, i + 1);
+      const closeIdx = WordParser.findExtglobClose(
+        value,
+        i + 1,
+        getScanState(),
+      );
       if (closeIdx !== -1) {
         flushLiteral();
         // Include the entire extglob pattern including the operator and parens
@@ -1079,7 +1057,12 @@ export function parseWordParts(
     // Handle glob patterns
     if (char === "*" || char === "?" || char === "[") {
       flushLiteral();
-      const { pattern, endIndex } = WordParser.parseGlobPattern(p, value, i);
+      const { pattern, endIndex } = WordParser.parseGlobPattern(
+        p,
+        value,
+        i,
+        getScanState(),
+      );
       parts.push({
         type: "Glob",
         pattern: regexPattern ? normalizeRegexBracketEscapes(pattern) : pattern,
@@ -1096,6 +1079,7 @@ export function parseWordParts(
         value,
         i,
         parseWordParts,
+        getScanState(),
       );
       if (braceResult) {
         flushLiteral();

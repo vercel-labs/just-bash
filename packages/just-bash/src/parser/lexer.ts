@@ -299,6 +299,16 @@ export class Lexer {
   private line = 1;
   private column = 1;
   private tokens: Token[] = [];
+  // Cached span scans so repeated unclosed `{` or `*(` never rescan O(n²).
+  private braceSpanStart = -1;
+  private braceSpanEnd = -1;
+  private braceSpanMatches = new Map<
+    number,
+    { end: number; hasComma: boolean; hasRange: boolean }
+  >();
+  private extglobSpanStart = -1;
+  private extglobSpanEnd = -1;
+  private extglobSpanMatches = new Map<number, number>();
   private pendingHeredocs: {
     delimiter: string;
     stripTabs: boolean;
@@ -1050,6 +1060,9 @@ export class Lexer {
     // Track bracket depth for array subscripts (e.g., a[1 * 2]=x)
     // When inside brackets, spaces should NOT be treated as word boundaries
     let bracketDepth = 0;
+    // Once a `[` has been seen at depth 0, `value` can never again match
+    // /^[a-zA-Z_][a-zA-Z0-9_]*$/, so avoid re-testing (and flattening) `value`.
+    let checkedArraySubscript = false;
 
     while (pos < len) {
       const char = input[pos];
@@ -1061,7 +1074,8 @@ export class Lexer {
         if (
           char === "(" &&
           value.length > 0 &&
-          "@*+?!".includes(value[value.length - 1])
+          pos > this.pos &&
+          "@*+?!".includes(input[pos - 1])
         ) {
           // Extglob pattern - consume the parenthesized content
           const extglobResult = this.scanExtglobPattern(pos);
@@ -1077,31 +1091,34 @@ export class Lexer {
         // We need to distinguish between array subscripts (a[idx]) and glob character classes (_[abc])
         // For globs, [ inside the class is literal and shouldn't increase depth
         if (char === "[" && bracketDepth === 0) {
-          // Check if this looks like an array subscript (variable name followed by [)
-          // A valid variable name pattern: starts with letter/underscore, followed by alphanumeric/underscore
-          if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(value)) {
-            // Check if this is likely a glob character class (starts with ^ or !)
-            // Glob: _[^abc], _[!abc] - negated character class
-            // Array: arr[idx], arr[a[0]]
-            const afterBracket = pos + 1 < len ? input[pos + 1] : "";
-            if (afterBracket === "^" || afterBracket === "!") {
-              // Likely a glob negated character class, don't track nested brackets
-              // Just add the [ and let glob expansion handle it
+          if (!checkedArraySubscript) {
+            checkedArraySubscript = true;
+            // Check if this looks like an array subscript (variable name followed by [)
+            // A valid variable name pattern: starts with letter/underscore, followed by alphanumeric/underscore
+            if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(value)) {
+              // Check if this is likely a glob character class (starts with ^ or !)
+              // Glob: _[^abc], _[!abc] - negated character class
+              // Array: arr[idx], arr[a[0]]
+              const afterBracket = pos + 1 < len ? input[pos + 1] : "";
+              if (afterBracket === "^" || afterBracket === "!") {
+                // Likely a glob negated character class, don't track nested brackets
+                // Just add the [ and let glob expansion handle it
+                value += char;
+                pos++;
+                col++;
+                continue;
+              }
+              bracketDepth = 1;
               value += char;
               pos++;
               col++;
               continue;
             }
-            bracketDepth = 1;
-            value += char;
-            pos++;
-            col++;
-            continue;
           }
         } else if (char === "[" && bracketDepth > 0) {
           // Nested bracket (e.g., a[a[0]]=x)
           // But skip if this [ is escaped (preceded by \)
-          if (value.length > 0 && value[value.length - 1] !== "\\") {
+          if (pos > this.pos && input[pos - 1] !== "\\") {
             bracketDepth++;
           }
           value += char;
@@ -1110,7 +1127,7 @@ export class Lexer {
           continue;
         } else if (char === "]" && bracketDepth > 0) {
           // But skip if this ] is escaped (preceded by \)
-          if (value.length > 0 && value[value.length - 1] !== "\\") {
+          if (pos > this.pos && input[pos - 1] !== "\\") {
             bracketDepth--;
           }
           value += char;
@@ -2280,30 +2297,27 @@ export class Lexer {
    * - A comma (e.g., {a,b,c})
    * - A range with .. (e.g., {1..10})
    */
-  private scanBraceExpansion(startPos: number): string | null {
+  /**
+   * Populate the brace-span cache from `startPos` up to the next word boundary
+   * so repeated unclosed `{` in the same word run in O(1) instead of O(n²).
+   */
+  private ensureBraceSpanScanned(startPos: number): void {
+    if (startPos >= this.braceSpanStart && startPos < this.braceSpanEnd) {
+      return;
+    }
     const input = this.input;
     const len = input.length;
-    let pos = startPos + 1; // Skip the opening {
-    let depth = 1;
-    let hasComma = false;
-    let hasRange = false;
+    this.braceSpanMatches.clear();
+    const stack: Array<{
+      openIdx: number;
+      hasComma: boolean;
+      hasRange: boolean;
+    }> = [];
+    let pos = startPos;
 
-    while (pos < len && depth > 0) {
+    while (pos < len) {
       const c = input[pos];
-
-      if (c === "{") {
-        depth++;
-        pos++;
-      } else if (c === "}") {
-        depth--;
-        pos++;
-      } else if (c === "," && depth === 1) {
-        hasComma = true;
-        pos++;
-      } else if (c === "." && pos + 1 < len && input[pos + 1] === ".") {
-        hasRange = true;
-        pos += 2;
-      } else if (
+      if (
         c === " " ||
         c === "\t" ||
         c === "\n" ||
@@ -2311,18 +2325,49 @@ export class Lexer {
         c === "&" ||
         c === "|"
       ) {
-        // Hit a word boundary before closing brace - not a valid brace expansion
-        return null;
+        break;
+      }
+      if (c === "{") {
+        stack.push({ openIdx: pos, hasComma: false, hasRange: false });
+        pos++;
+      } else if (c === "}") {
+        const frame = stack.pop();
+        if (frame) {
+          this.braceSpanMatches.set(frame.openIdx, {
+            end: pos + 1,
+            hasComma: frame.hasComma,
+            hasRange: frame.hasRange,
+          });
+          if (frame.hasRange && stack.length > 0) {
+            stack[stack.length - 1].hasRange = true;
+          }
+        }
+        pos++;
+      } else if (c === ",") {
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasComma = true;
+        }
+        pos++;
+      } else if (c === "." && pos + 1 < len && input[pos + 1] === ".") {
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasRange = true;
+        }
+        pos += 2;
       } else {
         pos++;
       }
     }
 
-    // Must have closing brace and either comma or range
-    if (depth === 0 && (hasComma || hasRange)) {
-      return input.slice(startPos, pos);
-    }
+    this.braceSpanStart = startPos;
+    this.braceSpanEnd = pos;
+  }
 
+  private scanBraceExpansion(startPos: number): string | null {
+    this.ensureBraceSpanScanned(startPos);
+    const match = this.braceSpanMatches.get(startPos);
+    if (match && (match.hasComma || match.hasRange)) {
+      return this.input.slice(startPos, match.end);
+    }
     return null;
   }
 
@@ -2332,39 +2377,11 @@ export class Lexer {
    * This is used when {} contains something but it's not a valid brace expansion.
    */
   private scanLiteralBraceWord(startPos: number): string | null {
-    const input = this.input;
-    const len = input.length;
-    let pos = startPos + 1; // Skip the opening {
-    let depth = 1;
-
-    while (pos < len && depth > 0) {
-      const c = input[pos];
-
-      if (c === "{") {
-        depth++;
-        pos++;
-      } else if (c === "}") {
-        depth--;
-        if (depth === 0) {
-          // Found the closing brace - return the entire {content}
-          return input.slice(startPos, pos + 1);
-        }
-        pos++;
-      } else if (
-        c === " " ||
-        c === "\t" ||
-        c === "\n" ||
-        c === ";" ||
-        c === "&" ||
-        c === "|"
-      ) {
-        // Hit a word boundary before closing brace
-        return null;
-      } else {
-        pos++;
-      }
+    this.ensureBraceSpanScanned(startPos);
+    const match = this.braceSpanMatches.get(startPos);
+    if (match) {
+      return this.input.slice(startPos, match.end);
     }
-
     return null;
   }
 
@@ -2377,47 +2394,50 @@ export class Lexer {
   private scanExtglobPattern(
     startPos: number,
   ): { content: string; end: number } | null {
-    const input = this.input;
-    const len = input.length;
-    let pos = startPos + 1; // Skip the opening (
-    let depth = 1;
+    if (startPos < this.extglobSpanStart || startPos >= this.extglobSpanEnd) {
+      const input = this.input;
+      const len = input.length;
+      this.extglobSpanMatches.clear();
+      const stack: number[] = [];
+      let pos = startPos;
 
-    while (pos < len && depth > 0) {
-      const c = input[pos];
-
-      // Handle escapes
-      if (c === "\\" && pos + 1 < len) {
-        pos += 2;
-        continue;
+      while (pos < len) {
+        const c = input[pos];
+        if (c === "\\" && pos + 1 < len) {
+          pos += 2;
+          continue;
+        }
+        if (c === "\n") {
+          break;
+        }
+        if ("@*+?!".includes(c) && pos + 1 < len && input[pos + 1] === "(") {
+          stack.push(pos + 1);
+          pos += 2;
+          continue;
+        }
+        if (c === "(") {
+          stack.push(pos);
+          pos++;
+        } else if (c === ")") {
+          const openIdx = stack.pop();
+          if (openIdx !== undefined) {
+            this.extglobSpanMatches.set(openIdx, pos + 1);
+          }
+          pos++;
+        } else {
+          pos++;
+        }
       }
 
-      // Handle nested extglob patterns
-      if ("@*+?!".includes(c) && pos + 1 < len && input[pos + 1] === "(") {
-        pos++; // Skip the extglob operator
-        depth++;
-        pos++; // Skip the (
-        continue;
-      }
-
-      if (c === "(") {
-        depth++;
-        pos++;
-      } else if (c === ")") {
-        depth--;
-        pos++;
-      } else if (c === "\n") {
-        // Newline inside extglob is not allowed (bash behavior)
-        return null;
-      } else {
-        pos++;
-      }
+      this.extglobSpanStart = startPos;
+      this.extglobSpanEnd = pos;
     }
 
-    // Must have balanced parentheses
-    if (depth === 0) {
+    const end = this.extglobSpanMatches.get(startPos);
+    if (end !== undefined) {
       return {
-        content: input.slice(startPos, pos),
-        end: pos,
+        content: this.input.slice(startPos, end),
+        end,
       };
     }
 
