@@ -29,6 +29,15 @@ describe("linear-time word and lexer scanning for unterminated delimiters", () =
       "deeply nested braces around range (16 KB)",
       `echo ${"{".repeat(8192)}1..2${"}".repeat(8192)}`,
     ],
+    ["repeated unclosed $[ arithmetic (64 KB)", `echo ${"$[".repeat(32_000)}`],
+    [
+      "double-quoted repeated unclosed $[ arithmetic (64 KB)",
+      `echo "${"$[".repeat(32_000)}"`,
+    ],
+    [
+      "deep nested subshells with spaced parens (50 KB)",
+      `${"(".repeat(3500)}a${" ".repeat(40_000)}${" )".repeat(3500)}`,
+    ],
   ];
 
   it.each(linearPayloads)("parses %s in linear time", (_name, script) => {
@@ -41,6 +50,47 @@ describe("linear-time word and lexer scanning for unterminated delimiters", () =
     }
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(2000);
+  });
+
+  it("does not overflow the call stack on deep leading parentheses", () => {
+    const script = `${"(".repeat(5000)}a b)`;
+    const start = performance.now();
+    try {
+      parse(script);
+    } catch (error) {
+      expect(error).not.toBeInstanceOf(RangeError);
+    }
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  it("shares brace scan state across nested comma expansions wrapping large quoted brace literals", () => {
+    const innerQuotedBraces = `'${"{}".repeat(50_000)}'`;
+    const nested = `${"{a,".repeat(150)}${innerQuotedBraces}${"}".repeat(150)}`;
+    const start = performance.now();
+    const ast = parse(`echo ${nested}`);
+    expect(ast.statements.length).toBe(1);
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  it("handles unclosed parameter array subscript ${a[} without rewinding", () => {
+    const start = performance.now();
+    expect(() => parse("echo ${a[}")).not.toThrow(RangeError);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
+  it("recognizes extglob operator separated from ( by backslash-newline", async () => {
+    const bash = new Bash({
+      files: {
+        "/dir/foo": "",
+        "/dir/bar": "",
+        "/dir/baz": "",
+      },
+      cwd: "/dir",
+    });
+
+    const result = await bash.exec("shopt -s extglob\necho @\\\n(foo|bar)");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("bar foo\n");
   });
 
   it("executes repeated unclosed [[: quickly and preserves literal output", async () => {

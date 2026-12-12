@@ -150,54 +150,111 @@ export class UserRegex implements RegexLike {
     }
   }
 
-  private expandReplacement(
-    matcher: ReturnType<RE2JS["matcher"]>,
-    replacement: string,
-  ): string {
-    const output = new BoundedStringBuilder(
-      this.maxOutputBytes,
-      "regular expression replacement",
-    );
+  private parseReplacement(replacement: string): (string | number)[] {
+    const parts: (string | number)[] = [];
     const groupCount = this._re2.groupCount();
     const namedGroups = this._re2.namedGroups();
+    let namedGroupMap: Map<string, number> | null = null;
+    let maxNamedGroupLen = 0;
+    let allWordNames = true;
+    if (namedGroups) {
+      for (const [name, idx] of Object.entries(namedGroups)) {
+        if (namedGroupMap === null) {
+          namedGroupMap = new Map<string, number>();
+        }
+        namedGroupMap.set(name, idx as number);
+        if (name.length > maxNamedGroupLen) {
+          maxNamedGroupLen = name.length;
+        }
+        if (allWordNames && !/^[A-Za-z0-9_]+$/.test(name)) {
+          allWordNames = false;
+        }
+      }
+    }
+
+    let literal = "";
+    let nextCloseBrace = -2;
+    let nextNonWord = -2;
     for (let index = 0; index < replacement.length; index++) {
       const char = replacement[index];
       if (char === "\\" && index + 1 < replacement.length) {
-        output.append(replacement[++index]);
+        literal += replacement[++index];
         continue;
       }
       if (char !== "$" || index + 1 >= replacement.length) {
-        output.append(char);
+        literal += char;
         continue;
       }
-      if (replacement[index + 1] === "{") {
-        const end = replacement.indexOf("}", index + 2);
-        if (end !== -1) {
-          const name = replacement.slice(index + 2, end);
-          const groupIndex = namedGroups?.[name];
-          if (groupIndex !== undefined) {
-            output.append(matcher.group(groupIndex) ?? "");
-            index = end;
-            continue;
+      if (namedGroupMap !== null && replacement[index + 1] === "{") {
+        const nameStart = index + 2;
+        if (nextCloseBrace !== -1 && nextCloseBrace < nameStart) {
+          nextCloseBrace = replacement.indexOf("}", nameStart);
+        }
+        if (nextCloseBrace !== -1) {
+          const nameLen = nextCloseBrace - nameStart;
+          if (nameLen <= maxNamedGroupLen) {
+            let canMatch = true;
+            if (allWordNames) {
+              if (nextNonWord < nameStart) {
+                let p = nameStart;
+                while (p < replacement.length) {
+                  const code = replacement.charCodeAt(p);
+                  const isWord =
+                    (code >= 48 && code <= 57) ||
+                    (code >= 65 && code <= 90) ||
+                    (code >= 97 && code <= 122) ||
+                    code === 95;
+                  if (!isWord) break;
+                  p++;
+                }
+                nextNonWord = p;
+              }
+              if (nextNonWord < nextCloseBrace) {
+                canMatch = false;
+              }
+            }
+            if (canMatch) {
+              const name = replacement.slice(nameStart, nextCloseBrace);
+              const groupIndex = namedGroupMap.get(name);
+              if (groupIndex !== undefined) {
+                if (literal.length > 0) {
+                  parts.push(literal);
+                  literal = "";
+                }
+                parts.push(groupIndex);
+                index = nextCloseBrace;
+                continue;
+              }
+            }
           }
         }
       }
-      if (/\d/.test(replacement[index + 1])) {
+      const nextCode = replacement.charCodeAt(index + 1);
+      if (nextCode >= 48 && nextCode <= 57) {
         let end = index + 1;
         let group = 0;
-        while (end < replacement.length && /\d/.test(replacement[end])) {
-          const candidate = group * 10 + Number(replacement[end]);
+        while (end < replacement.length) {
+          const d = replacement.charCodeAt(end);
+          if (d < 48 || d > 57) break;
+          const candidate = group * 10 + (d - 48);
           if (candidate > groupCount) break;
           group = candidate;
           end++;
         }
-        output.append(matcher.group(group) ?? "");
+        if (literal.length > 0) {
+          parts.push(literal);
+          literal = "";
+        }
+        parts.push(group);
         index = end - 1;
         continue;
       }
-      output.append(char);
+      literal += char;
     }
-    return output.build();
+    if (literal.length > 0) {
+      parts.push(literal);
+    }
+    return parts;
   }
 
   private acquireMatcher(input: string): ReturnType<RE2JS["matcher"]> {
@@ -404,12 +461,22 @@ export class UserRegex implements RegexLike {
       let lastEnd = 0;
       let position = 0;
       let count = 0;
+      let parsedReplacement: (string | number)[] | null = null;
       while (matcher.find(position)) {
         this.assertResultCount(++count);
         const start = matcher.start(0);
         const end = matcher.end(0);
         output.append(input.slice(lastEnd, start));
-        output.append(this.expandReplacement(matcher, replacement));
+        if (parsedReplacement === null) {
+          parsedReplacement = this.parseReplacement(replacement);
+        }
+        for (const part of parsedReplacement) {
+          if (typeof part === "string") {
+            output.append(part);
+          } else {
+            output.append(matcher.group(part) ?? "");
+          }
+        }
         lastEnd = end;
         position = end > start ? end : end + 1;
         if (!this._global || position > input.length) break;

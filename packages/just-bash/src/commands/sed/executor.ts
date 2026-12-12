@@ -862,18 +862,35 @@ function executeCommand(
   }
 }
 
+const transliterateMaps = new WeakMap<
+  TransliterateCommand,
+  Map<string, string>
+>();
+
+function getTransliterateMap(cmd: TransliterateCommand): Map<string, string> {
+  let map = transliterateMaps.get(cmd);
+  if (map) return map;
+
+  map = new Map<string, string>();
+  for (let i = 0; i < cmd.source.length; i++) {
+    const ch = cmd.source[i];
+    if (!map.has(ch)) {
+      map.set(ch, cmd.dest[i]);
+    }
+  }
+  transliterateMaps.set(cmd, map);
+  return map;
+}
+
 function executeTransliterate(
   input: string,
   cmd: TransliterateCommand,
 ): string {
+  const map = getTransliterateMap(cmd);
   let result = "";
-  for (const char of input) {
-    const idx = cmd.source.indexOf(char);
-    if (idx !== -1) {
-      result += cmd.dest[idx];
-    } else {
-      result += char;
-    }
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    result += map.get(ch) ?? ch;
   }
   return result;
 }

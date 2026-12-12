@@ -24,6 +24,15 @@ const NO_NEWLINE = "\\ No newline at end of file\n";
 /** Number of context lines GNU shows around a change for -u and -c. */
 export const DEFAULT_CONTEXT = 3;
 
+/**
+ * Maximum Myers edit distance before falling back to a linear-time
+ * delete+insert block for the differing middle region.
+ * Keeps worst-case disjoint diffs fast while preserving exact minimal diffs
+ * for normal edits of any file size.
+ */
+// @banned-pattern-ignore: internal Myers-to-linear-block algorithm cutoff; does not reject or truncate output
+const MAX_DIFF_EDIT_LENGTH = 1024;
+
 export interface FileLines {
   /** Lines with their trailing newline stripped. */
   lines: string[];
@@ -71,14 +80,76 @@ export function computeChanges(
   newFile: FileLines,
   ignoreCase: boolean,
 ): Change[] {
-  const parts = Diff.diffArrays(
-    tokenize(oldFile, ignoreCase),
-    tokenize(newFile, ignoreCase),
-  );
+  const oldTokens = tokenize(oldFile, ignoreCase);
+  const newTokens = tokenize(newFile, ignoreCase);
+  const oldLen = oldTokens.length;
+  const newLen = newTokens.length;
+
+  // Trim identical prefix and suffix in O(min(N, M)) before running Myers.
+  // Preserves minimal edit distance and handles pure insertions/deletions of
+  // any size in linear time.
+  let prefixLen = 0;
+  const minLen = Math.min(oldLen, newLen);
+  while (prefixLen < minLen && oldTokens[prefixLen] === newTokens[prefixLen]) {
+    prefixLen++;
+  }
+
+  if (prefixLen === oldLen && prefixLen === newLen) {
+    return [];
+  }
+
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    oldTokens[oldLen - 1 - suffixLen] === newTokens[newLen - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const oldMidLen = oldLen - prefixLen - suffixLen;
+  const newMidLen = newLen - prefixLen - suffixLen;
+
+  if (oldMidLen === 0 || newMidLen === 0) {
+    return [
+      {
+        oldStart: prefixLen,
+        oldCount: oldMidLen,
+        newStart: prefixLen,
+        newCount: newMidLen,
+      },
+    ];
+  }
+
+  const oldMid =
+    prefixLen === 0 && suffixLen === 0
+      ? oldTokens
+      : oldTokens.slice(prefixLen, oldLen - suffixLen);
+  const newMid =
+    prefixLen === 0 && suffixLen === 0
+      ? newTokens
+      : newTokens.slice(prefixLen, newLen - suffixLen);
+
+  const parts = Diff.diffArrays(oldMid, newMid, {
+    maxEditLength: MAX_DIFF_EDIT_LENGTH,
+  });
+
+  if (parts === undefined) {
+    // Edit distance exceeded the Myers budget: emit the differing middle region
+    // as a single linear-time replacement block.
+    return [
+      {
+        oldStart: prefixLen,
+        oldCount: oldMidLen,
+        newStart: prefixLen,
+        newCount: newMidLen,
+      },
+    ];
+  }
 
   const changes: Change[] = [];
-  let oldIdx = 0;
-  let newIdx = 0;
+  let oldIdx = prefixLen;
+  let newIdx = prefixLen;
   let i = 0;
   while (i < parts.length) {
     const part = parts[i];

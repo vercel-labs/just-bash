@@ -309,6 +309,14 @@ export class Lexer {
   private extglobSpanStart = -1;
   private extglobSpanEnd = -1;
   private extglobSpanMatches = new Map<number, number>();
+  // Cached `((` disambiguation state so long runs of `(` never overflow the
+  // call stack or rescan O(n²).
+  private nestedSubshellCacheStart = -1;
+  private nestedSubshellCacheEnd = -1;
+  private nestedSubshellCacheResult = false;
+  private dparenSpanStart = -1;
+  private dparenSpanEnd = -1;
+  private dparenSpacedResults = new Map<number, boolean>();
   private pendingHeredocs: {
     delimiter: string;
     stripTabs: boolean;
@@ -753,23 +761,45 @@ export class Lexer {
    * Returns true if it looks like nested subshells (command invocation).
    */
   private looksLikeNestedSubshells(startPos: number): boolean {
+    if (
+      startPos >= this.nestedSubshellCacheStart &&
+      startPos <= this.nestedSubshellCacheEnd
+    ) {
+      return this.nestedSubshellCacheResult;
+    }
+
     const input = this.input;
     const len = input.length;
     let pos = startPos;
 
-    // Skip optional whitespace (but not newlines)
-    while (pos < len && (input[pos] === " " || input[pos] === "\t")) {
-      pos++;
+    // Iteratively skip leading whitespace and nested `(` (avoids O(n) call-stack
+    // recursion on deep `((((...` runs and caches the entire prefix span).
+    while (pos < len) {
+      while (pos < len && (input[pos] === " " || input[pos] === "\t")) {
+        pos++;
+      }
+      if (pos < len && input[pos] === "(") {
+        pos++;
+        continue;
+      }
+      break;
     }
+
+    const prefixEnd = pos;
+    const result = this.looksLikeNestedSubshellsAt(pos);
+    this.nestedSubshellCacheStart = startPos;
+    this.nestedSubshellCacheEnd = prefixEnd;
+    this.nestedSubshellCacheResult = result;
+    return result;
+  }
+
+  private looksLikeNestedSubshellsAt(pos: number): boolean {
+    const input = this.input;
+    const len = input.length;
 
     if (pos >= len) return false;
 
     const c = input[pos];
-
-    // If we see another ( immediately, recursively check what's inside
-    if (c === "(") {
-      return this.looksLikeNestedSubshells(pos + 1);
-    }
 
     // Check if this looks like the start of a command name
     const isLetter = /[a-zA-Z_]/.test(c);
@@ -1070,20 +1100,27 @@ export class Lexer {
       // Check for word boundaries
       if (!inSingleQuote && !inDoubleQuote) {
         // Check for extglob pattern: @(...), *(...), +(...), ?(...), !(...)
-        // If the last character is an extglob operator and we hit (, consume the extglob group
-        if (
-          char === "(" &&
-          value.length > 0 &&
-          pos > this.pos &&
-          "@*+?!".includes(input[pos - 1])
-        ) {
-          // Extglob pattern - consume the parenthesized content
-          const extglobResult = this.scanExtglobPattern(pos);
-          if (extglobResult !== null) {
-            value += extglobResult.content;
-            pos = extglobResult.end;
-            col += extglobResult.content.length;
-            continue;
+        // If the last character is an extglob operator and we hit (, consume the extglob group.
+        // Skip any immediately preceding `\\\n` line continuations in `input` so
+        // `*\\\n(` still recognizes the extglob operator without flattening `value`.
+        if (char === "(" && value.length > 0 && pos > this.pos) {
+          let prevPos = pos - 1;
+          while (
+            prevPos >= this.pos + 1 &&
+            input[prevPos] === "\n" &&
+            input[prevPos - 1] === "\\"
+          ) {
+            prevPos -= 2;
+          }
+          if (prevPos >= this.pos && "@*+?!".includes(input[prevPos])) {
+            // Extglob pattern - consume the parenthesized content
+            const extglobResult = this.scanExtglobPattern(pos);
+            if (extglobResult !== null) {
+              value += extglobResult.content;
+              pos = extglobResult.end;
+              col += extglobResult.content.length;
+              continue;
+            }
           }
         }
         // Handle array subscript brackets - track depth for assignments like a[1 * 2]=x
@@ -2655,14 +2692,34 @@ export class Lexer {
    * @returns true if it closes with ) ) (space between parens), false otherwise
    */
   private dparenClosesWithSpacedParens(startPos: number): boolean {
+    const openPos = startPos - 2;
+    if (openPos < this.dparenSpanStart || openPos >= this.dparenSpanEnd) {
+      this.scanDparenSpan(openPos);
+    }
+    return this.dparenSpacedResults.get(openPos) ?? false;
+  }
+
+  /**
+   * Scan from a `((` starting at `openPos` until its outermost `(` closes (or
+   * EOF) in a single O(n) quote- and escape-aware stack pass, recording the
+   * `dparenClosesWithSpacedParens` result for every nested `((` in that span.
+   */
+  private scanDparenSpan(openPos: number): void {
     const input = this.input;
     const len = input.length;
-    let pos = startPos;
-    let depth = 2; // We've seen ((, so we start at depth 2
+    this.dparenSpacedResults.clear();
+    // decision: 0 = undecided, 1 = true (nested subshells), -1 = false (arithmetic)
+    const stack: Array<{
+      pos: number;
+      isDparen: boolean;
+      childClosed: boolean;
+      decision: -1 | 0 | 1;
+    }> = [];
+    let pos = openPos;
     let inSingleQuote = false;
     let inDoubleQuote = false;
 
-    while (pos < len && depth > 0) {
+    while (pos < len) {
       const c = input[pos];
 
       if (inSingleQuote) {
@@ -2675,7 +2732,6 @@ export class Lexer {
 
       if (inDoubleQuote) {
         if (c === "\\") {
-          // Skip escaped char
           pos += 2;
           continue;
         }
@@ -2686,7 +2742,6 @@ export class Lexer {
         continue;
       }
 
-      // Not in quotes
       if (c === "'") {
         inSingleQuote = true;
         pos++;
@@ -2700,79 +2755,80 @@ export class Lexer {
       }
 
       if (c === "\\") {
-        // Skip escaped char
         pos += 2;
         continue;
       }
 
       if (c === "(") {
-        depth++;
+        stack.push({
+          pos,
+          isDparen: pos + 1 < len && input[pos + 1] === "(",
+          childClosed: false,
+          decision: 0,
+        });
         pos++;
         continue;
       }
 
       if (c === ")") {
-        depth--;
-        if (depth === 1) {
-          // Check if next char is another ) with whitespace between them
-          // For ) ), there MUST be whitespace between them to be nested subshells
-          // If they are adjacent ))  it's arithmetic
+        const closed = stack.pop();
+        if (closed?.isDparen && closed.decision === 1) {
+          this.dparenSpacedResults.set(closed.pos, true);
+        }
+        const parent = stack.length > 0 ? stack[stack.length - 1] : undefined;
+        if (parent?.isDparen && parent.decision === 0) {
+          parent.childClosed = true;
           const nextPos = pos + 1;
           if (nextPos < len && input[nextPos] === ")") {
-            // )) - adjacent parens = arithmetic, not nested subshells
-            return false;
+            // Adjacent `))` — arithmetic, not nested subshells.
+            parent.decision = -1;
+          } else {
+            let scanPos = nextPos;
+            let hasWhitespace = false;
+            while (
+              scanPos < len &&
+              (input[scanPos] === " " ||
+                input[scanPos] === "\t" ||
+                input[scanPos] === "\n")
+            ) {
+              hasWhitespace = true;
+              scanPos++;
+            }
+            if (hasWhitespace && scanPos < len && input[scanPos] === ")") {
+              parent.decision = 1;
+            }
           }
-          // Check if there's whitespace followed by )
-          let scanPos = nextPos;
-          let hasWhitespace = false;
-          while (
-            scanPos < len &&
-            (input[scanPos] === " " ||
-              input[scanPos] === "\t" ||
-              input[scanPos] === "\n")
-          ) {
-            hasWhitespace = true;
-            scanPos++;
-          }
-          if (hasWhitespace && scanPos < len && input[scanPos] === ")") {
-            // This is ) ) with whitespace - nested subshells
-            return true;
-          }
-          // The ) is followed by something else
-          // Continue scanning - this could still be valid
-        }
-        if (depth === 0) {
-          // We closed all parens without finding a ) ) pattern
-          return false;
         }
         pos++;
+        if (stack.length === 0) {
+          break;
+        }
         continue;
       }
 
-      // Check for || or && or | at depth 1 (between inner subshells)
-      // At depth 1, we're inside the outer (( but outside any inner parens.
-      // If we see || or && or | here, it's connecting commands, not arithmetic.
-      // Example: ((cmd1) || (cmd2)) - after (cmd1), depth is 1, then || appears
-      // Example: ((cmd1) | cmd2) - pipeline between subshell and command
-      // Note: At depth 2, || and && and | could be arithmetic operators, so we don't check there.
-      if (depth === 1) {
-        if (c === "|" && pos + 1 < len && input[pos + 1] === "|") {
-          return true;
+      // Check for ||, &&, or | at depth 1 (inside outer `((`, after inner `(...)` closed).
+      const top = stack.length > 0 ? stack[stack.length - 1] : undefined;
+      if (top?.isDparen && top.childClosed && top.decision === 0) {
+        if (
+          (c === "|" && pos + 1 < len && input[pos + 1] === "|") ||
+          (c === "&" && pos + 1 < len && input[pos + 1] === "&") ||
+          (c === "|" && (pos + 1 >= len || input[pos + 1] !== "|"))
+        ) {
+          top.decision = 1;
         }
-        if (c === "&" && pos + 1 < len && input[pos + 1] === "&") {
-          return true;
-        }
-        if (c === "|" && pos + 1 < len && input[pos + 1] !== "|") {
-          // Single | - pipeline operator
-          return true;
-        }
-        // Don't check for ; at depth 1 - it could be after a command in nested subshell
       }
 
       pos++;
     }
 
-    // Didn't find a definitive answer - default to arithmetic behavior
-    return false;
+    // Flush any unclosed frames that already saw a depth-1 `||`/`&&`/`|` trigger.
+    for (const frame of stack) {
+      if (frame.isDparen && frame.decision === 1) {
+        this.dparenSpacedResults.set(frame.pos, true);
+      }
+    }
+
+    this.dparenSpanStart = openPos;
+    this.dparenSpanEnd = pos;
   }
 }

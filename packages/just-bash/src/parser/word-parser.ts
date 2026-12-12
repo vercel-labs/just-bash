@@ -298,36 +298,41 @@ export function findPatternEnd(
 
 type DelimiterKey = "'" | ":]" | ".]" | "=]";
 
-interface BraceMatchInfo {
-  closeIdx: number;
-  hasAnyComma: boolean;
-  hasDotDot: boolean;
-  hasNestedBrace: boolean;
-}
-
 const CHAR_CLASS_UNVISITED = -2;
 const CHAR_CLASS_MEMO_THRESHOLD = 32;
 
+const BRACE_FLAG_ANY_COMMA = 1;
+const BRACE_FLAG_DOT_DOT = 2;
+const BRACE_FLAG_NESTED_BRACE = 4;
+
 /**
- * Per-word lazy caches shared across a single `parseWordParts` pass so
+ * Per-word lazy caches shared across a single top-level `parseWordParts` pass
+ * (and reused by recursive brace-expansion items via `baseOffset`) so
  * unterminated character classes (`[[:`, `[.`, `[=`, `[a`), extglobs (`*(`),
- * and braces (`{{{`, `{{{a}}}`) never rescan suffixes quadratically/cubically.
+ * old-style arithmetic (`$[`), and braces (`{{{`, `{{{a}}}`) never rescan
+ * suffixes quadratically/cubically or duplicate caches across recursion levels.
  */
 export interface WordScanState {
+  rootValue: string;
   charClassBodyMemo?: Int32Array;
   charClassScannedSteps?: number;
   delimiterPositions?: Partial<Record<DelimiterKey, number[]>>;
-  extglobCloseMap?: Map<number, number>;
-  braceCloseMap?: Map<number, BraceMatchInfo>;
+  extglobCloseIdx?: Int32Array;
+  braceCloseIdx?: Int32Array;
+  braceFlags?: Uint8Array;
+  squareBracketCloseIdx?: Int32Array;
 }
 
-export function createWordScanState(): WordScanState {
+export function createWordScanState(rootValue: string): WordScanState {
   return {
+    rootValue,
     charClassBodyMemo: undefined,
     charClassScannedSteps: 0,
     delimiterPositions: undefined,
-    extglobCloseMap: undefined,
-    braceCloseMap: undefined,
+    extglobCloseIdx: undefined,
+    braceCloseIdx: undefined,
+    braceFlags: undefined,
+    squareBracketCloseIdx: undefined,
   };
 }
 
@@ -336,7 +341,10 @@ function findNextDelimiter(
   seq: DelimiterKey,
   from: number,
   scanState: WordScanState,
+  baseOffset = 0,
 ): number {
+  const root = scanState.rootValue;
+  const rangeEnd = baseOffset + value.length;
   let table = scanState.delimiterPositions;
   if (!table) {
     table = Object.create(null) as Partial<Record<DelimiterKey, number[]>>;
@@ -345,49 +353,51 @@ function findNextDelimiter(
   let positions = table[seq];
   if (positions === undefined) {
     positions = [];
-    let idx = value.indexOf(seq);
+    let idx = root.indexOf(seq);
     while (idx !== -1) {
       positions.push(idx);
-      idx = value.indexOf(seq, idx + 1);
+      idx = root.indexOf(seq, idx + 1);
     }
     table[seq] = positions;
   }
   if (positions.length === 0) return -1;
+  const target = baseOffset + from;
   let lo = 0;
   let hi = positions.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (positions[mid] < from) {
+    if (positions[mid] < target) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
-  return lo < positions.length ? positions[lo] : -1;
+  if (lo >= positions.length) return -1;
+  const found = positions[lo];
+  // The full delimiter must fit within [baseOffset, rangeEnd).
+  return found + seq.length <= rangeEnd ? found - baseOffset : -1;
 }
 
 export function findExtglobClose(
   value: string,
   openIdx: number,
   scanState?: WordScanState,
+  baseOffset = 0,
 ): number {
   if (scanState) {
-    let map = scanState.extglobCloseMap;
-    if (!map) {
-      map = new Map<number, number>();
+    let closeArr = scanState.extglobCloseIdx;
+    if (!closeArr) {
+      const root = scanState.rootValue;
+      closeArr = new Int32Array(root.length).fill(-1);
       const stack: number[] = [];
       let i = 0;
-      while (i < value.length) {
-        const c = value[i];
+      while (i < root.length) {
+        const c = root[i];
         if (c === "\\") {
           i += 2;
           continue;
         }
-        if (
-          "@*+?!".includes(c) &&
-          i + 1 < value.length &&
-          value[i + 1] === "("
-        ) {
+        if ("@*+?!".includes(c) && i + 1 < root.length && root[i + 1] === "(") {
           stack.push(i + 1);
           i += 2;
           continue;
@@ -397,14 +407,19 @@ export function findExtglobClose(
         } else if (c === ")" && stack.length > 0) {
           const open = stack.pop();
           if (open !== undefined) {
-            map.set(open, i);
+            closeArr[open] = i;
           }
         }
         i++;
       }
-      scanState.extglobCloseMap = map;
+      scanState.extglobCloseIdx = closeArr;
     }
-    return map.get(openIdx) ?? -1;
+    const globalOpen = baseOffset + openIdx;
+    const globalClose = closeArr[globalOpen];
+    const rangeEnd = baseOffset + value.length;
+    return globalClose !== -1 && globalClose < rangeEnd
+      ? globalClose - baseOffset
+      : -1;
   }
 
   let depth = 1;
@@ -433,62 +448,97 @@ export function findExtglobClose(
   return -1;
 }
 
-function getBraceCloseMap(
+export function findSquareBracketClose(
   value: string,
-  scanState: WordScanState,
-): Map<number, BraceMatchInfo> {
-  let map = scanState.braceCloseMap;
-  if (map) return map;
+  openIdx: number,
+  scanState?: WordScanState,
+  baseOffset = 0,
+): number {
+  if (scanState) {
+    let closeArr = scanState.squareBracketCloseIdx;
+    if (!closeArr) {
+      const root = scanState.rootValue;
+      closeArr = new Int32Array(root.length).fill(-1);
+      const stack: number[] = [];
+      for (let i = 0; i < root.length; i++) {
+        const c = root[i];
+        if (c === "[") {
+          stack.push(i);
+        } else if (c === "]" && stack.length > 0) {
+          const open = stack.pop();
+          if (open !== undefined) {
+            closeArr[open] = i;
+          }
+        }
+      }
+      scanState.squareBracketCloseIdx = closeArr;
+    }
+    const globalOpen = baseOffset + openIdx;
+    const globalClose = closeArr[globalOpen];
+    const rangeEnd = baseOffset + value.length;
+    return globalClose !== -1 && globalClose < rangeEnd
+      ? globalClose - baseOffset
+      : -1;
+  }
 
-  map = new Map<number, BraceMatchInfo>();
-  const stack: Array<{
-    openIdx: number;
-    hasAnyComma: boolean;
-    hasDotDot: boolean;
-    hasNestedBrace: boolean;
-  }> = [];
+  let depth = 1;
+  let j = openIdx + 1;
+  while (j < value.length && depth > 0) {
+    if (value[j] === "[") depth++;
+    else if (value[j] === "]") depth--;
+    if (depth > 0) j++;
+  }
+  return depth === 0 ? j : -1;
+}
 
-  for (let i = 0; i < value.length; i++) {
-    const c = value[i];
+function ensureBraceIndexBuilt(scanState: WordScanState): {
+  closeIdx: Int32Array;
+  flags: Uint8Array;
+} {
+  if (scanState.braceCloseIdx && scanState.braceFlags) {
+    return {
+      closeIdx: scanState.braceCloseIdx,
+      flags: scanState.braceFlags,
+    };
+  }
+
+  const root = scanState.rootValue;
+  const closeIdx = new Int32Array(root.length).fill(-1);
+  const flags = new Uint8Array(root.length);
+  const stack: number[] = [];
+
+  for (let i = 0; i < root.length; i++) {
+    const c = root[i];
     if (c === "{") {
       if (stack.length > 0) {
-        stack[stack.length - 1].hasNestedBrace = true;
+        flags[stack[stack.length - 1]] |= BRACE_FLAG_NESTED_BRACE;
       }
-      stack.push({
-        openIdx: i,
-        hasAnyComma: false,
-        hasDotDot: false,
-        hasNestedBrace: false,
-      });
+      stack.push(i);
     } else if (c === "}") {
-      const frame = stack.pop();
-      if (frame) {
-        map.set(frame.openIdx, {
-          closeIdx: i,
-          hasAnyComma: frame.hasAnyComma,
-          hasDotDot: frame.hasDotDot,
-          hasNestedBrace: frame.hasNestedBrace,
-        });
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        closeIdx[openIdx] = i;
         if (stack.length > 0) {
-          const parent = stack[stack.length - 1];
-          if (frame.hasAnyComma) parent.hasAnyComma = true;
-          if (frame.hasDotDot) parent.hasDotDot = true;
+          const parentIdx = stack[stack.length - 1];
+          flags[parentIdx] |=
+            flags[openIdx] & (BRACE_FLAG_ANY_COMMA | BRACE_FLAG_DOT_DOT);
         }
       }
     } else if (c === "," && stack.length > 0) {
-      stack[stack.length - 1].hasAnyComma = true;
+      flags[stack[stack.length - 1]] |= BRACE_FLAG_ANY_COMMA;
     } else if (
       c === "." &&
-      i + 1 < value.length &&
-      value[i + 1] === "." &&
+      i + 1 < root.length &&
+      root[i + 1] === "." &&
       stack.length > 0
     ) {
-      stack[stack.length - 1].hasDotDot = true;
+      flags[stack[stack.length - 1]] |= BRACE_FLAG_DOT_DOT;
     }
   }
 
-  scanState.braceCloseMap = map;
-  return map;
+  scanState.braceCloseIdx = closeIdx;
+  scanState.braceFlags = flags;
+  return { closeIdx, flags };
 }
 
 export function parseGlobPattern(
@@ -496,9 +546,11 @@ export function parseGlobPattern(
   value: string,
   start: number,
   scanState?: WordScanState,
+  baseOffset = 0,
 ): { pattern: string; endIndex: number } {
   let i = start;
-  const state = scanState ?? createWordScanState();
+  const state = scanState ?? createWordScanState(value);
+  const effectiveOffset = scanState ? baseOffset : 0;
 
   while (i < value.length) {
     const char = value[i];
@@ -508,7 +560,7 @@ export function parseGlobPattern(
     } else if (char === "[") {
       // Character class - need to properly find closing ]
       // Handle POSIX character classes like [[:alpha:]], [^[:alpha:]], etc.
-      const closeIdx = findCharacterClassEnd(value, i, state);
+      const closeIdx = findCharacterClassEnd(value, i, state, effectiveOffset);
       if (closeIdx === -1) {
         i++;
       } else {
@@ -537,6 +589,7 @@ function findCharacterClassEnd(
   value: string,
   start: number,
   scanState: WordScanState,
+  baseOffset = 0,
 ): number {
   let i = start + 1; // Skip opening [
 
@@ -550,7 +603,12 @@ function findCharacterClassEnd(
     i++;
   }
 
-  let memo = scanState.charClassBodyMemo;
+  // Share the body memo across the full top-level word (subranges created by
+  // recursive brace expansion are bounded by total input length and still share
+  // the top-level delimiterPositions index).
+  const isFullWord =
+    baseOffset === 0 && value.length === scanState.rootValue.length;
+  let memo = isFullWord ? scanState.charClassBodyMemo : undefined;
   if (memo && i < memo.length) {
     const direct = memo[i];
     if (direct !== CHAR_CLASS_UNVISITED) {
@@ -559,7 +617,7 @@ function findCharacterClassEnd(
   }
 
   let visited: number[] | undefined = memo ? [] : undefined;
-  let steps = scanState.charClassScannedSteps ?? 0;
+  let steps = isFullWord ? (scanState.charClassScannedSteps ?? 0) : 0;
   let result = -1;
 
   while (i < value.length) {
@@ -570,7 +628,7 @@ function findCharacterClassEnd(
         break;
       }
       visited?.push(i);
-    } else if (++steps > CHAR_CLASS_MEMO_THRESHOLD) {
+    } else if (isFullWord && ++steps > CHAR_CLASS_MEMO_THRESHOLD) {
       memo = new Int32Array(value.length).fill(CHAR_CLASS_UNVISITED);
       scanState.charClassBodyMemo = memo;
       visited = [i];
@@ -609,7 +667,13 @@ function findCharacterClassEnd(
     // Handle single quotes inside character class (bash extension)
     // [^'abc]'] - the ] inside quotes is literal, class ends at second ]
     if (char === "'") {
-      const closeQuote = findNextDelimiter(value, "'", i + 1, scanState);
+      const closeQuote = findNextDelimiter(
+        value,
+        "'",
+        i + 1,
+        scanState,
+        baseOffset,
+      );
       if (closeQuote !== -1) {
         i = closeQuote + 1;
         continue;
@@ -619,7 +683,13 @@ function findCharacterClassEnd(
     // Handle POSIX character classes [:name:]
     if (char === "[" && i + 1 < value.length && value[i + 1] === ":") {
       // Find closing :]
-      const closePos = findNextDelimiter(value, ":]", i + 2, scanState);
+      const closePos = findNextDelimiter(
+        value,
+        ":]",
+        i + 2,
+        scanState,
+        baseOffset,
+      );
       if (closePos !== -1) {
         i = closePos + 2;
         continue;
@@ -633,7 +703,13 @@ function findCharacterClassEnd(
       (value[i + 1] === "." || value[i + 1] === "=")
     ) {
       const closeSeq: ".]" | "=]" = value[i + 1] === "." ? ".]" : "=]";
-      const closePos = findNextDelimiter(value, closeSeq, i + 2, scanState);
+      const closePos = findNextDelimiter(
+        value,
+        closeSeq,
+        i + 2,
+        scanState,
+        baseOffset,
+      );
       if (closePos !== -1) {
         i = closePos + 2;
         continue;
@@ -643,7 +719,9 @@ function findCharacterClassEnd(
     i++;
   }
 
-  scanState.charClassScannedSteps = steps;
+  if (isFullWord) {
+    scanState.charClassScannedSteps = steps;
+  }
   if (memo && visited) {
     for (const pos of visited) {
       memo[pos] = result;
@@ -833,30 +911,29 @@ export function parseArithExprFromString(
 }
 
 /**
- * Split a brace expansion inner content by commas at the top level.
+ * Split a brace expansion inner content by commas at the top level, returning
+ * each item's text and its starting offset within `inner`.
  * Handles nested braces like {a,{b,c},d} correctly.
  */
-function splitBraceItems(inner: string): string[] {
-  const items: string[] = [];
-  let current = "";
+function splitBraceItemsWithOffsets(
+  inner: string,
+): Array<{ text: string; offset: number }> {
+  const items: Array<{ text: string; offset: number }> = [];
+  let itemStart = 0;
   let depth = 0;
 
   for (let i = 0; i < inner.length; i++) {
     const c = inner[i];
     if (c === "{") {
       depth++;
-      current += c;
     } else if (c === "}") {
       depth--;
-      current += c;
     } else if (c === "," && depth === 0) {
-      items.push(current);
-      current = "";
-    } else {
-      current += c;
+      items.push({ text: inner.slice(itemStart, i), offset: itemStart });
+      itemStart = i + 1;
     }
   }
-  items.push(current);
+  items.push({ text: inner.slice(itemStart), offset: itemStart });
   return items;
 }
 
@@ -866,6 +943,8 @@ export type WordPartsParser = (
   quoted?: boolean,
   singleQuoted?: boolean,
   isAssignment?: boolean,
+  sharedScanState?: WordScanState,
+  baseOffset?: number,
 ) => WordPart[];
 
 export function tryParseBraceExpansion(
@@ -874,16 +953,25 @@ export function tryParseBraceExpansion(
   start: number,
   parseWordPartsFn?: WordPartsParser,
   scanState?: WordScanState,
+  baseOffset = 0,
 ): { part: WordPart; endIndex: number } | null {
-  // Find matching } (O(1) via shared braceCloseMap when scanState is provided)
+  // Find matching } (O(1) via shared Int32Array/Uint8Array index when scanState is provided)
   let closeIdx: number;
   if (scanState) {
-    const info = getBraceCloseMap(value, scanState).get(start);
-    if (!info) return null;
-    if (!info.hasAnyComma && (info.hasNestedBrace || !info.hasDotDot)) {
+    const { closeIdx: closeArr, flags: flagsArr } =
+      ensureBraceIndexBuilt(scanState);
+    const globalStart = baseOffset + start;
+    const globalClose = closeArr[globalStart];
+    const rangeEnd = baseOffset + value.length;
+    if (globalClose === -1 || globalClose >= rangeEnd) return null;
+    const flags = flagsArr[globalStart];
+    const hasAnyComma = (flags & BRACE_FLAG_ANY_COMMA) !== 0;
+    const hasDotDot = (flags & BRACE_FLAG_DOT_DOT) !== 0;
+    const hasNestedBrace = (flags & BRACE_FLAG_NESTED_BRACE) !== 0;
+    if (!hasAnyComma && (hasNestedBrace || !hasDotDot)) {
       return null;
     }
-    closeIdx = info.closeIdx;
+    closeIdx = globalClose - baseOffset;
   } else {
     closeIdx = findMatchingBracket(p, value, start, "{", "}");
     if (closeIdx === -1) return null;
@@ -941,12 +1029,24 @@ export function tryParseBraceExpansion(
   // Check for comma-separated list: {a,b,c}
   if (inner.includes(",") && parseWordPartsFn) {
     // Split by comma at top level (handling nested braces)
-    const rawItems = splitBraceItems(inner);
-    // Parse each item as a word with full expansion support
-    const items = rawItems.map((s) =>
+    const rawItems = splitBraceItemsWithOffsets(inner);
+    const innerBase = baseOffset + start + 1;
+    // Parse each item as a word with full expansion support, reusing the
+    // parent scanState via offset instead of allocating a new cache per level.
+    const items = rawItems.map((item) =>
       p.withDepth(() => ({
         type: "Word" as const,
-        word: AST.word(parseWordPartsFn(p, s, false, false, false)),
+        word: AST.word(
+          parseWordPartsFn(
+            p,
+            item.text,
+            false,
+            false,
+            false,
+            scanState,
+            innerBase + item.offset,
+          ),
+        ),
       })),
     );
     return {
@@ -957,10 +1057,10 @@ export function tryParseBraceExpansion(
 
   // Legacy fallback: treat items as literals if no parser provided
   if (inner.includes(",")) {
-    const rawItems = splitBraceItems(inner);
-    const items = rawItems.map((s) => ({
+    const rawItems = splitBraceItemsWithOffsets(inner);
+    const items = rawItems.map((item) => ({
       type: "Word" as const,
-      word: AST.word([AST.literal(s)]),
+      word: AST.word([AST.literal(item.text)]),
     }));
     return {
       part: { type: "BraceExpansion", items },

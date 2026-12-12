@@ -111,6 +111,23 @@ function parseParameterExpansion(
   // Handle array subscript
   if (value[i] === "[") {
     const closeIdx = WordParser.findMatchingBracket(p, value, i, "[", "]");
+    if (closeIdx === -1) {
+      let depth = 1;
+      let j = i;
+      while (j < value.length && depth > 0) {
+        if (value[j] === "{") depth++;
+        else if (value[j] === "}") depth--;
+        if (depth > 0) j++;
+      }
+      const badText = value.slice(start + 2, j);
+      return {
+        part: AST.parameterExpansion("", {
+          type: "BadSubstitution",
+          text: badText,
+        }),
+        endIndex: j + 1,
+      };
+    }
     name += `[${WordParser.quoteRemoveEscapes(value.slice(i + 1, closeIdx))}]`;
     i = closeIdx + 1;
 
@@ -615,6 +632,8 @@ function parseExpansion(
   value: string,
   start: number,
   quoted = false,
+  scanState?: WordParser.WordScanState,
+  baseOffset = 0,
 ): { part: WordPart | null; endIndex: number } {
   // $ at start
   const i = start + 1;
@@ -638,19 +657,20 @@ function parseExpansion(
 
   // $[expr] - old-style arithmetic expansion (synonym for $((expr)))
   if (char === "[") {
-    // Find matching ]
-    let depth = 1;
-    let j = i + 1;
-    while (j < value.length && depth > 0) {
-      if (value[j] === "[") depth++;
-      else if (value[j] === "]") depth--;
-      if (depth > 0) j++;
-    }
-    if (depth === 0) {
-      const expr = value.slice(i + 1, j);
+    const closeIdx = WordParser.findSquareBracketClose(
+      value,
+      i,
+      scanState,
+      baseOffset,
+    );
+    if (closeIdx !== -1) {
+      const expr = value.slice(i + 1, closeIdx);
       // Create ArithmeticExpansion node (wraps the expression)
       const arithExpr = parseArithmeticExpression(p, expr);
-      return { part: AST.arithmeticExpansion(arithExpr), endIndex: j + 1 };
+      return {
+        part: AST.arithmeticExpansion(arithExpr),
+        endIndex: closeIdx + 1,
+      };
     }
   }
 
@@ -677,6 +697,13 @@ function parseDoubleQuotedContent(p: Parser, value: string): WordPart[] {
   const parts: WordPart[] = [];
   let i = 0;
   let literal = "";
+  let scanState: WordParser.WordScanState | undefined;
+  const getScanState = (): WordParser.WordScanState => {
+    if (!scanState) {
+      scanState = WordParser.createWordScanState(value);
+    }
+    return scanState;
+  };
 
   const flushLiteral = () => {
     if (literal) {
@@ -709,7 +736,13 @@ function parseDoubleQuotedContent(p: Parser, value: string): WordPart[] {
     if (char === "$") {
       flushLiteral();
       // Pass quoted=true since we're inside double quotes
-      const { part, endIndex } = parseExpansion(p, value, i, true);
+      const { part, endIndex } = parseExpansion(
+        p,
+        value,
+        i,
+        true,
+        value[i + 1] === "[" ? getScanState() : undefined,
+      );
       if (part) {
         parts.push(part);
       }
@@ -819,6 +852,10 @@ export function parseWordParts(
   inParameterExpansion = false,
   /** Whether this token starts the complete shell word. */
   atWordStart = true,
+  /** Optional parent WordScanState reused across recursive brace-expansion items. */
+  sharedScanState?: WordParser.WordScanState,
+  /** Byte/code-unit offset of `value` inside `sharedScanState.rootValue`. */
+  baseOffset = 0,
 ): WordPart[] {
   if (singleQuoted) {
     // Single quotes: no expansion
@@ -862,10 +899,11 @@ export function parseWordParts(
   const parts: WordPart[] = [];
   let i = 0;
   let literal = "";
-  let scanState: WordParser.WordScanState | undefined;
+  let scanState: WordParser.WordScanState | undefined = sharedScanState;
+  const effectiveOffset = sharedScanState ? baseOffset : 0;
   const getScanState = (): WordParser.WordScanState => {
     if (!scanState) {
-      scanState = WordParser.createWordScanState();
+      scanState = WordParser.createWordScanState(value);
     }
     return scanState;
   };
@@ -977,7 +1015,14 @@ export function parseWordParts(
     // Handle $ expansions
     if (char === "$") {
       flushLiteral();
-      const { part, endIndex } = parseExpansion(p, value, i);
+      const { part, endIndex } = parseExpansion(
+        p,
+        value,
+        i,
+        false,
+        value[i + 1] === "[" ? getScanState() : undefined,
+        effectiveOffset,
+      );
       if (part) {
         parts.push(part);
       }
@@ -1043,6 +1088,7 @@ export function parseWordParts(
         value,
         i + 1,
         getScanState(),
+        effectiveOffset,
       );
       if (closeIdx !== -1) {
         flushLiteral();
@@ -1062,6 +1108,7 @@ export function parseWordParts(
         value,
         i,
         getScanState(),
+        effectiveOffset,
       );
       parts.push({
         type: "Glob",
@@ -1078,8 +1125,32 @@ export function parseWordParts(
         p,
         value,
         i,
-        parseWordParts,
+        (
+          parserArg,
+          itemValue,
+          itemQuoted,
+          itemSingleQuoted,
+          itemIsAssignment,
+          itemScanState,
+          itemOffset,
+        ) =>
+          parseWordParts(
+            parserArg,
+            itemValue,
+            itemQuoted,
+            itemSingleQuoted,
+            itemIsAssignment,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            itemScanState,
+            itemOffset,
+          ),
         getScanState(),
+        effectiveOffset,
       );
       if (braceResult) {
         flushLiteral();
