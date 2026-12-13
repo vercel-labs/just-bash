@@ -485,6 +485,16 @@ describe("structured parser and lexer fuzz suite", () => {
         const cmd = ast.statements[0]?.pipelines[0]?.commands[0];
         expect(cmd?.type, script).toBe("ArithmeticCommand");
       }
+
+      // Nested `((...))` inside `$(...)` inside `$((...))` must track LIFO nesting
+      for (const nested of [
+        `echo $(( 1 + $(for ((i=0;i<3;i++)); do echo 1; done | wc -l) ))`,
+        `echo $(( 1 + $( ((x=2)); echo $x ) ))`,
+        `echo $(( 1 + $(echo "))" | wc -c) ))`,
+      ]) {
+        const ast = parse(nested);
+        expect(ast.statements.length, nested).toBe(1);
+      }
     });
 
     it("handles binary, control-character, lone UTF-16 surrogate, and Unicode parser/lexer mutations safely", () => {
