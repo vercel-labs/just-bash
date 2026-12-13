@@ -175,6 +175,15 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         { cmd: "sed -n ':a; N; $!ba' /lines.txt" },
         { cmd: "sed -n ':a; p; ba' /long.txt" },
         { cmd: "sed -n 'w /out.txt' /lines.txt" },
+        { cmd: "sed -n 'W /out.txt' /lines.txt" },
+        {
+          cmd: `sed -n ':a; r /lines.txt; s/^/x/; /^x\\{5\\}/q; ba'`,
+          stdin: "a\n",
+        },
+        {
+          cmd: `sed '${"{".repeat(400)}p${"}".repeat(400)}'`,
+          stdin: "a\n",
+        },
       ];
 
       const t0 = performance.now();
@@ -183,10 +192,33 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
           tc.cmd,
           tc.stdin !== undefined ? { stdin: tc.stdin } : undefined,
         );
-        expect(res.exitCode).toBe(126);
+        expect(res.exitCode, tc.cmd).toBe(126);
         assertSafeResult(res.stdout, res.stderr, 16_384);
       }
       expect(performance.now() - t0).toBeLessThan(1500);
+
+      // sed w/W must unlink pre-existing symlinks rather than clobbering targets.
+      const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jb-fuzz-sed-w-"));
+      try {
+        const root = path.join(tmpBase, "root");
+        const work = path.join(root, "work");
+        fs.mkdirSync(work, { recursive: true });
+        fs.writeFileSync(path.join(root, "secret.txt"), "ORIGINAL");
+        fs.symlinkSync("../secret.txt", path.join(work, "out.txt"));
+        const rwBash = new Bash({
+          fs: new ReadWriteFs({ root, allowSymlinks: true }),
+          cwd: "/work",
+        });
+        const wRes = await rwBash.exec("sed -n 'w out.txt'", {
+          stdin: "PWNED\n",
+        });
+        expect(wRes.exitCode).toBe(0);
+        expect(fs.readFileSync(path.join(root, "secret.txt"), "utf8")).toBe(
+          "ORIGINAL",
+        );
+      } finally {
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+      }
     });
 
     it("bounds awk sprintf/gsub/file-redirection amplification and guards prototype keys", async () => {
@@ -209,6 +241,9 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         `awk 'function f(n) { return f(n + 1) } BEGIN { f(1) }'`,
         `awk 'BEGIN { print ${"(".repeat(600)}1${")".repeat(600)} }'`,
         `awk 'BEGIN { ${"if (1) ".repeat(600)} print 1 }'`,
+        `awk 'BEGIN { ${"while (0) ".repeat(600)} print 1 }'`,
+        `awk 'BEGIN { ${"{".repeat(600)} print 1 ${"}".repeat(600)} }'`,
+        `awk 'BEGIN { $999999999 = 1; print NF }'`,
         `awk 'BEGIN { for (i = 0; i < 60; i++) print "${"x".repeat(500)}" > "/out.txt" }'`,
       ];
       for (const cmd of limitCases) {
@@ -342,6 +377,51 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
           name: "truncated",
           data: new Uint8Array(200).fill(0x41),
           cmd: "tar -xf archive.tar",
+        },
+        {
+          name: "ustar-prefix-traversal",
+          data: makeRawTar([
+            {
+              header: buildRawTarHeader({
+                name: "escaped.txt",
+                prefix: "../..",
+                size: payload.length,
+              }),
+              data: payload,
+            },
+          ]),
+          cmd: "tar -xf archive.tar",
+        },
+        {
+          name: "pax-dup-path-traversal",
+          data: (() => {
+            const dupPax = Buffer.from(
+              "14 path=ok.txt\n26 path=../../escaped.txt\n",
+            );
+            return makeRawTar([
+              {
+                header: buildRawTarHeader({
+                  name: "PaxHeaders/f",
+                  typeflag: "x",
+                  size: dupPax.length,
+                }),
+                data: dupPax,
+              },
+              {
+                header: buildRawTarHeader({
+                  name: "safe.txt",
+                  size: payload.length,
+                }),
+                data: payload,
+              },
+            ]);
+          })(),
+          cmd: "tar -xf archive.tar",
+        },
+        {
+          name: "corrupt-bzip2",
+          data: new Uint8Array([0x42, 0x5a, 0x68, 0x39, 0x31, 0xff, 0xff]),
+          cmd: "tar -xjf archive.tar",
         },
         {
           name: "gzip-bomb",
