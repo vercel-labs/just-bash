@@ -246,6 +246,7 @@ export class Interpreter {
     );
 
     for (const statement of node.statements) {
+      this.ctx.executionScope.throwIfAborted("script");
       try {
         const result = await this.executeStatement(statement);
         // Decode each statement's stdout to text via its explicit `stdoutKind`
@@ -432,6 +433,7 @@ export class Interpreter {
 
   private async executeStatement(node: StatementNode): Promise<ExecResult> {
     this.assertDefenseContext("statement");
+    this.ctx.executionScope.throwIfAborted("statement");
 
     // Check for abort signal (cooperative cancellation by timeout command)
     if (this.ctx.state.signal?.aborted) {
@@ -578,6 +580,7 @@ export class Interpreter {
     stdinOwned: boolean,
   ): Promise<ExecResult> {
     this.assertDefenseContext("command");
+    this.ctx.executionScope.throwIfAborted("command");
 
     this.ctx.coverage?.hit(`bash:cmd:${node.type}`);
     switch (node.type) {
@@ -977,6 +980,7 @@ export class Interpreter {
         preparedRedirections.stdinUnavailable,
       );
     } catch (error) {
+      rethrowFatalExecutionError(error);
       // For break/continue, we still need to apply redirections before propagating
       // This handles cases like "break > file" where the file should be created
       if (error instanceof BreakError || error instanceof ContinueError) {

@@ -208,6 +208,7 @@ async function writeBackingFile(
     await ctx.fs.writeFile(path, bytes, "binary");
     return;
   } catch (error) {
+    rethrowFatalExecutionError(error);
     // Already on the private mount: the failure is real, not a policy refusal.
     if (ctx.state.processSubstitutionFsMounted) throw error;
     mountBackingFs(ctx);
@@ -222,7 +223,8 @@ async function dropBackingFile(
 ): Promise<void> {
   try {
     await ctx.fs.rm(path, { force: true });
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Nothing to drop: an outer command may have removed the path itself.
   }
 }
@@ -403,7 +405,8 @@ export async function releaseProcessSubstitutions(
     if (entry.direction === "output") {
       try {
         written = latin1FromBytes(await readBytesFrom(ctx.fs, entry.path));
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Backing file already gone - nothing was written.
       }
     }

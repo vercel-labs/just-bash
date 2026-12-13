@@ -2,6 +2,7 @@
  * cd - Change directory builtin
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { ExecResult } from "../../types.js";
 import { isReadonly } from "../helpers/readonly.js";
 import { failure, success } from "../helpers/result.js";
@@ -92,7 +93,8 @@ export async function handleCd(
             }
             break;
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // Directory doesn't exist in this CDPATH entry, continue
         }
       }
@@ -117,7 +119,8 @@ export async function handleCd(
         if (!stat.isDirectory) {
           return failure(`bash: cd: ${target}: Not a directory\n`);
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return failure(`bash: cd: ${target}: No such file or directory\n`);
       }
     }
@@ -129,7 +132,8 @@ export async function handleCd(
   if (physical) {
     try {
       newDir = await ctx.fs.realpath(newDir);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // If realpath fails, use the logical path (matches bash behavior)
     }
   }

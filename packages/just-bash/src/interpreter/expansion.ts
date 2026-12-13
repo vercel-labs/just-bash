@@ -761,10 +761,7 @@ async function expandPart(
           );
           return result;
         } catch (error) {
-          // ExecutionLimitError must propagate
-          if (error instanceof ExecutionLimitError) {
-            throw error;
-          }
+          rethrowFatalExecutionError(error);
           // File not found or read error - return empty string, set exit code
           recordSubstitutionExit(ctx.state, 1);
           return "";

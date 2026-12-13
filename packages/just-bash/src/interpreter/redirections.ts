@@ -17,6 +17,7 @@ import {
   readBytesFrom,
   utf8ByteLength,
 } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { ExecResult } from "../types.js";
 import {
   ControlFlowError,
@@ -80,7 +81,8 @@ async function checkOutputRedirectTarget(
     ) {
       return `bash: ${target}: cannot overwrite existing file\n`;
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return `bash: ${target}: cannot open redirect target\n`;
   }
   return null;
@@ -300,6 +302,7 @@ async function openOutputEntry(
     if (append) await ctx.fs.appendFile(filePath, "", "binary");
     else await ctx.fs.writeFile(filePath, "", "binary");
   } catch (error) {
+    rethrowFatalExecutionError(error);
     const code = getErrorCode(error);
     const reason = code && PATH_ERROR_REASONS.get(code);
     if (reason)
@@ -342,7 +345,8 @@ async function readInputEntry(
             device: CHARACTER_DEVICES.has(filePath),
           },
         };
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     if (!readwrite) {
       return {
         error: makeResult(
@@ -363,7 +367,8 @@ async function readInputEntry(
           device: CHARACTER_DEVICES.has(filePath),
         },
       };
-    } catch {
+    } catch (writeError) {
+      rethrowFatalExecutionError(writeError);
       return {
         error: makeResult(
           "",
@@ -1096,7 +1101,8 @@ async function prepareRedirectionsWithState(
           stdinReplaced = true;
           stdinUnavailable = device;
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return fail(
           makeResult("", `bash: ${target}: No such file or directory\n`, 1),
           index,

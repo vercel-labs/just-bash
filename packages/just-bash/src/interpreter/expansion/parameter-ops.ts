@@ -29,7 +29,6 @@ import {
   ArithmeticError,
   BadSubstitutionError,
   ControlFlowError,
-  ExecutionLimitError,
   ExitError,
 } from "../errors.js";
 import { getArrayElement, setArrayElement } from "../helpers/array.js";
@@ -366,9 +365,7 @@ export async function handlePatternReplacement(
       operation.all,
     );
   } catch (e) {
-    if (e instanceof ExecutionLimitError) {
-      throw e;
-    }
+    rethrowFatalExecutionError(e);
     return value;
   }
 }
