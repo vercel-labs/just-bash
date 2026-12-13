@@ -14,7 +14,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import type { Worker } from "node:worker_threads";
 import initSqlJs from "sql.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
 import type { ResourceLease } from "../../execution-scope.js";
@@ -32,6 +32,7 @@ import type {
   RuntimeCommandContext,
 } from "../../types.js";
 import { hasHelpFlag, showHelp } from "../help.js";
+import { createIsolatedWorker } from "../worker-bridge/isolated-worker.js";
 import { WorkerRequestController } from "../worker-request-controller.js";
 
 import {
@@ -414,13 +415,11 @@ export const _internals: {
   ): Promise<() => void>;
 } = {
   createWorker(workerPath: string, input: WorkerInput): Worker {
-    const workerEnv: Record<string, string> = Object.create(null);
-    workerEnv.TZ = "UTC";
-    // @banned-pattern-ignore: factory result is immediately owned by the per-request WorkerRequestController
-    return new Worker(workerPath, {
+    // createIsolatedWorker always passes a stripped null-prototype env ({ TZ })
+    // so host process.env secrets are never inherited by the sqlite3 worker.
+    return createIsolatedWorker(workerPath, {
       workerData: input,
-      // Strip host process.env secrets from the worker thread.
-      env: workerEnv,
+      tz: "UTC",
       // This bounds V8-managed allocations in addition to the explicit
       // result/database bridge budgets. WASM linear memory still requires the
       // application-level checks enforced inside the worker.
