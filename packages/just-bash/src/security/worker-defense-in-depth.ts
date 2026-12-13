@@ -768,6 +768,18 @@ export class WorkerDefenseInDepth {
       Boolean.prototype,
       Symbol.prototype,
       Date.prototype,
+      ArrayBuffer.prototype,
+      Array,
+      Map,
+      Set,
+      Promise,
+      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+      RegExp,
+      String,
+      Number,
+      Boolean,
+      Symbol,
+      Date,
       globalThis.Function,
       globalThis.Error,
     ]);
@@ -835,7 +847,12 @@ export class WorkerDefenseInDepth {
         }
         return false;
       }
-      if (prop === "setPrototypeOf") {
+      if (
+        prop === "setPrototypeOf" ||
+        prop === "freeze" ||
+        prop === "seal" ||
+        prop === "preventExtensions"
+      ) {
         return true;
       }
       return false;
