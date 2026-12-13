@@ -526,6 +526,7 @@ function createHOSTFS(
             content = backend.readFile(path);
           }
         } catch (_e) {
+          // leaf-catch: isolated worker thread SharedArrayBuffer bridge; main-thread fatal errors are handled on the host side
           if (isCreate && isWrite) {
             content = new Uint8Array(0);
           } else {
@@ -1064,6 +1065,7 @@ function createHTTPFS(backend: SyncBackend, FS: EmscriptenFS) {
             });
             lastResponse = encoder.encode(JSON.stringify(result));
           } catch (e) {
+            // leaf-catch: isolated worker thread HTTP bridge returns sanitized JSON error to guest
             const message = sanitizeHostErrorMessage((e as Error).message);
             lastResponse = encoder.encode(JSON.stringify({ error: message }));
           }
@@ -1348,6 +1350,7 @@ async function runPython(input: WorkerInput): Promise<WorkerOutput> {
       printErr: onPrintErr,
     });
   } catch (e) {
+    // leaf-catch: isolated worker thread bootstrap returns structured error to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,
@@ -1373,6 +1376,7 @@ async function runPython(input: WorkerInput): Promise<WorkerOutput> {
     Module.FS.mkdir("/host");
     Module.FS.mount(HOSTFS, { root: "/" }, "/host");
   } catch (e) {
+    // leaf-catch: isolated worker thread Emscripten MEMFS mount error returned to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,
@@ -1386,6 +1390,7 @@ async function runPython(input: WorkerInput): Promise<WorkerOutput> {
     Module.FS.mkdir("/_jb_http");
     Module.FS.mount(HTTPFS, { root: "/" }, "/_jb_http");
   } catch (e) {
+    // leaf-catch: isolated worker thread Emscripten HTTPFS mount error returned to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,
@@ -1425,7 +1430,7 @@ sys.exit(_jb_exit_code)
   try {
     Module.FS.mkdir("/tmp");
   } catch (_e) {
-    // Already exists
+    // leaf-catch: isolated worker thread Emscripten MEMFS /tmp may already exist
   }
 
   const encoder = new TextEncoder();

@@ -512,6 +512,7 @@ export class MountableFs implements IFileSystem {
         entries.add(entry);
       }
     } catch (err) {
+      rethrowFatalExecutionError(err);
       // Path might not exist in base FS if only mount points are there
       const code = (err as { code?: string }).code;
       const message = (err as { message?: string }).message || "";

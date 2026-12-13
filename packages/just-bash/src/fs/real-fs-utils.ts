@@ -12,6 +12,7 @@
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "./sanitize-error.js";
 
 // Re-export path utilities used by callers that import from real-fs-utils.
@@ -415,6 +416,7 @@ export function sanitizeFsError(
   operation: string,
   passthroughPatterns: readonly string[],
 ): never {
+  rethrowFatalExecutionError(e);
   // Only pass through plain Error instances constructed by our own FS gates
   // (never Node.js ErrnoExceptions, Error subclasses such as TypeError, or
   // non-Error values), and sanitize any real OS paths defensively.

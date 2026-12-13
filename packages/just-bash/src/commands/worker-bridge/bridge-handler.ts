@@ -6,6 +6,10 @@
  */
 
 import { utf8ByteLength } from "../../encoding.js";
+import {
+  isFatalExecutionError,
+  rethrowFatalExecutionError,
+} from "../../fatal-execution-error.js";
 import { fromBuffer } from "../../fs/encoding.js";
 import type { IFileSystem } from "../../fs/interface.js";
 import {
@@ -13,15 +17,8 @@ import {
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
 import type { SecureFetch } from "../../network/fetch.js";
-import {
-  DefenseInDepthBox,
-  SecurityViolationError,
-} from "../../security/defense-in-depth-box.js";
+import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../../timers.js";
 import type { CommandExecOptions, ExecResult } from "../../types.js";
 import {
@@ -33,14 +30,6 @@ import {
   ProtocolBuffer,
   Status,
 } from "./protocol.js";
-
-function isFatalBridgeError(error: unknown): boolean {
-  return (
-    error instanceof SecurityViolationError ||
-    error instanceof ExecutionLimitError ||
-    error instanceof ExecutionAbortedError
-  );
-}
 
 /**
  * Truncate a string to at most `maxBytes` UTF-8 bytes without splitting a
@@ -123,6 +112,7 @@ export class BridgeHandler {
         try {
           resolve(await promise);
         } catch (error) {
+          // leaf-catch: forwards every error to the outer Promise via reject(error)
           reject(error);
         } finally {
           _clearFiniteTimeout(timer);
@@ -246,12 +236,12 @@ export class BridgeHandler {
           this.protocol.setStatus(Status.ERROR);
       }
     } catch (e) {
-      if (isFatalBridgeError(e)) {
+      if (isFatalExecutionError(e)) {
         this.running = false;
         this.protocol.setErrorCode(ErrorCode.IO_ERROR);
         this.protocol.setStatus(Status.ERROR);
         this.protocol.notify();
-        throw e;
+        rethrowFatalExecutionError(e);
       }
       this.setErrorFromException(e);
     }
@@ -268,6 +258,7 @@ export class BridgeHandler {
       this.protocol.setResult(content);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -279,6 +270,7 @@ export class BridgeHandler {
       await this.fs.writeFile(path, data);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -290,6 +282,7 @@ export class BridgeHandler {
       this.protocol.encodeStat(stat);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -301,6 +294,7 @@ export class BridgeHandler {
       this.protocol.encodeStat(stat);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -312,6 +306,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(JSON.stringify(entries));
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -324,6 +319,7 @@ export class BridgeHandler {
       await this.fs.mkdir(path, { recursive });
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -337,6 +333,7 @@ export class BridgeHandler {
       await this.fs.rm(path, { recursive, force });
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -348,6 +345,7 @@ export class BridgeHandler {
       this.protocol.setResult(new Uint8Array([exists ? 1 : 0]));
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -359,6 +357,7 @@ export class BridgeHandler {
       await this.fs.appendFile(path, data);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -371,6 +370,7 @@ export class BridgeHandler {
       await this.fs.symlink(data, linkPath);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -382,6 +382,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(target);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -393,6 +394,7 @@ export class BridgeHandler {
       await this.fs.chmod(path, mode);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -404,6 +406,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(realpath);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -415,6 +418,7 @@ export class BridgeHandler {
       await this.fs.mv(oldPath, newPath);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -426,6 +430,7 @@ export class BridgeHandler {
       await this.fs.cp(src, dest);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       this.setErrorFromException(e);
     }
   }
@@ -611,7 +616,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(response);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
-      if (isFatalBridgeError(e)) throw e;
+      rethrowFatalExecutionError(e);
       const message = sanitizeErrorMessage(
         e instanceof Error ? e.message : String(e),
       );
@@ -671,7 +676,7 @@ export class BridgeHandler {
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
       controller.abort();
-      if (isFatalBridgeError(e)) throw e;
+      rethrowFatalExecutionError(e);
       const message = sanitizeErrorMessage(
         e instanceof Error ? e.message : String(e),
       );
@@ -702,7 +707,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(resultJson);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
-      if (isFatalBridgeError(e)) throw e;
+      rethrowFatalExecutionError(e);
       const message = sanitizeHostErrorMessage(
         e instanceof Error ? e.message : String(e),
       );
@@ -723,9 +728,7 @@ export class BridgeHandler {
   }
 
   private setErrorFromException(e: unknown): void {
-    if (isFatalBridgeError(e)) {
-      throw e;
-    }
+    rethrowFatalExecutionError(e);
     const rawMessage = e instanceof Error ? e.message : String(e);
     const message = sanitizeErrorMessage(rawMessage);
 

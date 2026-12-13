@@ -10,6 +10,7 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parse } from "../../parser/parser.js";
 import type {
   TransformContext,
@@ -200,7 +201,8 @@ export class CommandCollectorPlugin
       case "ArithCommandSubst":
         try {
           this.walkScript(parse(expr.command), commands);
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // Ignore malformed nested command text
         }
         break;
@@ -214,7 +216,8 @@ export class CommandCollectorPlugin
               this.walkWordParts(arg.parts, commands);
             }
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // Ignore malformed parameter expansion text
         }
         break;

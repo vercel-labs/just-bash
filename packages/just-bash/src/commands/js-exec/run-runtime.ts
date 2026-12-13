@@ -10,6 +10,7 @@ import {
   RunTimeoutError,
 } from "run";
 import { combineAbortSignals } from "../../abort-signals.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   sanitizeErrorMessage,
   sanitizeHostErrorMessage,
@@ -641,6 +642,7 @@ const enqueue = <T>(
           try {
             resolve(await boundOperation());
           } catch (error) {
+            // leaf-catch: forwards every error to the outer Promise via reject(error)
             reject(error);
           } finally {
             executionActive = false;
@@ -1377,6 +1379,7 @@ export async function executeWithRun(
       combinedAbort.signal,
     );
   } catch (error) {
+    rethrowFatalExecutionError(error);
     if (!(error instanceof JsExecQueueCanceledError)) throw error;
     const timedOut = timeoutController.signal.aborted;
     return diagnosticResult(

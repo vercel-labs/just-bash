@@ -927,7 +927,8 @@ async function extractTarArchive(
     if (isAborted(ctx)) return abortedResult();
     try {
       await ctx.fs.mkdir(workDir, { recursive: true });
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // Ignore - directory may already exist
     }
   }
@@ -1112,7 +1113,7 @@ async function extractTarArchive(
         }
       }
     } catch (e) {
-      if (e instanceof ExecutionLimitError) throw e;
+      rethrowFatalExecutionError(e);
       if (isAborted(ctx)) return abortedResult();
       const msg = e instanceof Error ? e.message : "unknown error";
       errors.push(`tar: ${safeName}: ${msg}`);

@@ -14,6 +14,7 @@
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { type ByteString, unsafeBytesFromLatin1 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   type FileContent,
   fromBuffer,
@@ -505,7 +506,8 @@ export class OverlayFs implements IFileSystem {
     try {
       await fs.promises.lstat(canonical);
       return true;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       return false;
     }
   }
@@ -662,7 +664,8 @@ export class OverlayFs implements IFileSystem {
     if (!canonical || this.isDeletedRealPath(canonical)) return false;
     try {
       return (await fs.promises.lstat(canonical)).isDirectory();
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       return false;
     }
   }
@@ -734,6 +737,7 @@ export class OverlayFs implements IFileSystem {
     try {
       existingBuffer = await this.readFileBuffer(normalized);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       const msg = e instanceof Error ? e.message : String(e);
       if (
         msg.includes("EISDIR") ||
@@ -1093,6 +1097,7 @@ export class OverlayFs implements IFileSystem {
           }
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         // If it's ENOENT or ENOTDIR and we don't have a directory in memory, throw
         if ((e as NodeJS.ErrnoException).code === "ENOENT") {
           if (!this.memory.has(normalized)) {
@@ -1182,7 +1187,8 @@ export class OverlayFs implements IFileSystem {
       }
       // Path exists on real filesystem
       return { normalized, outsideOverlay: false };
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Path doesn't exist on real fs
       if (didFollowSymlink) {
         // Followed a symlink but target doesn't exist - broken symlink, return []
@@ -1332,6 +1338,7 @@ export class OverlayFs implements IFileSystem {
         }
       }
     } catch (e) {
+      rethrowFatalExecutionError(e);
       // Re-throw ENOTEMPTY and other intentional errors.
       // Only swallow errors from lstat/readdir failing (e.g., ENOENT on real-fs).
       if (
@@ -1511,7 +1518,8 @@ export class OverlayFs implements IFileSystem {
           this.scanRealFs(virtualPath, paths);
         }
       }
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Ignore errors
     }
   }
