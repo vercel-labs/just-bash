@@ -143,11 +143,30 @@ function parseCsv(
   delimiter: string,
   hasHeader: boolean,
 ): unknown[] {
+  // Deduplicate headers via transformHeader so PapaParse does not emit
+  // console.warn("Duplicate headers found and renamed.") to host stderr.
+  const seenHeaders = new Map<string, number>();
   const result = Papa.parse(input, {
     delimiter: delimiter || undefined, // undefined triggers auto-detection
     header: hasHeader,
     dynamicTyping: true,
     skipEmptyLines: true,
+    transformHeader: hasHeader
+      ? (header: string, index: number): string => {
+          if (index === 0) seenHeaders.clear();
+          const count = seenHeaders.get(header) ?? 0;
+          seenHeaders.set(header, count + 1);
+          if (count === 0) return header;
+          let suffix = count;
+          let candidate = `${header}_${suffix}`;
+          while (seenHeaders.has(candidate)) {
+            suffix++;
+            candidate = `${header}_${suffix}`;
+          }
+          seenHeaders.set(candidate, 1);
+          return candidate;
+        }
+      : undefined,
   });
   return result.data;
 }

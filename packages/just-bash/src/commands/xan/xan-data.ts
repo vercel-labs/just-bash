@@ -299,9 +299,15 @@ export async function cmdSplit(
     );
   }
 
-  // In sandbox, we can't write multiple files, so output as concatenated CSV with markers
-  // or write to virtual filesystem
-  const baseName = fileArgs[0]?.replace(/\.csv$/, "") || "part";
+  // Always derive a safe basename so absolute or relative input paths
+  // (e.g. /data/in.csv or ../../in.csv) cannot bypass -o/--output.
+  const rawInputName = fileArgs[0]?.split("/").pop() || "part";
+  const baseName = sanitizeForFilename(rawInputName.replace(/\.csv$/i, ""));
+  const maxOutputBytes = Math.min(
+    ctx.limits.maxOutputSize,
+    ctx.limits.maxStringLength,
+  );
+  let totalWrittenBytes = 0;
 
   try {
     const outPath = ctx.fs.resolvePath(ctx.cwd, outputDir);
@@ -311,10 +317,16 @@ export async function cmdSplit(
       ctx.executionScope?.consumeWork(end - start, "xan split rows");
       const fileName = `${baseName}_${String(i + 1).padStart(3, "0")}.csv`;
       const filePath = ctx.fs.resolvePath(outPath, fileName);
-      await ctx.fs.writeFile(
-        filePath,
-        formatCsv(headers, data.slice(start, end), ctx),
-      );
+      const csvContent = formatCsv(headers, data.slice(start, end), ctx);
+      const csvBytes = utf8ByteLength(csvContent);
+      if (csvBytes > maxOutputBytes - totalWrittenBytes) {
+        throw new ExecutionLimitError(
+          `xan split: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      totalWrittenBytes += csvBytes;
+      await writeOutputFileSafely(ctx, filePath, csvContent);
     }
     // xan emits text; the pipeline handles encoding.
     return {
@@ -341,6 +353,24 @@ export async function cmdSplit(
       exitCode: 0,
     };
   }
+}
+
+async function writeOutputFileSafely(
+  ctx: RuntimeCommandContext,
+  filePath: string,
+  content: string,
+): Promise<void> {
+  // Unlink any pre-existing symlink at filePath so writeFile cannot follow it
+  // and overwrite a target outside the output directory.
+  try {
+    const existing = await ctx.fs.lstat(filePath);
+    if (existing.isSymbolicLink) {
+      await ctx.fs.rm(filePath);
+    }
+  } catch {
+    // Does not exist yet
+  }
+  await ctx.fs.writeFile(filePath, content);
 }
 
 function sanitizeForFilename(val: string): string {
@@ -446,13 +476,28 @@ export async function cmdPartition(
     finalName.set(val, candidate);
   }
 
+  const maxOutputBytes = Math.min(
+    ctx.limits.maxOutputSize,
+    ctx.limits.maxStringLength,
+  );
+  let totalWrittenBytes = 0;
+
   try {
     const outPath = ctx.fs.resolvePath(ctx.cwd, outputDir);
     for (const [val, rows] of groups) {
       const fileName = finalName.get(val);
       if (!fileName) continue;
       const filePath = ctx.fs.resolvePath(outPath, fileName);
-      await ctx.fs.writeFile(filePath, formatCsv(headers, rows, ctx));
+      const csvContent = formatCsv(headers, rows, ctx);
+      const csvBytes = utf8ByteLength(csvContent);
+      if (csvBytes > maxOutputBytes - totalWrittenBytes) {
+        throw new ExecutionLimitError(
+          `xan partition: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      totalWrittenBytes += csvBytes;
+      await writeOutputFileSafely(ctx, filePath, csvContent);
     }
     // xan emits text; the pipeline handles encoding.
     return {

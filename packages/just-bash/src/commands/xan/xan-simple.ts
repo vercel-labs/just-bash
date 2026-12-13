@@ -10,7 +10,8 @@ import { createUserRegex, type RegexLike } from "../../regex/index.js";
 import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import { readFiles } from "../../utils/file-reader.js";
-import { type EvaluateOptions, evaluate } from "../query-engine/index.js";
+import { evaluate } from "../query-engine/index.js";
+import { createXanEvalOptions } from "./column-selection.js";
 import {
   type CsvData,
   type CsvRow,
@@ -358,14 +359,7 @@ export async function cmdFlatmap(
     ast: moonbladeToJq(e, true, moonbladeLimits),
   }));
 
-  const evalOptions: EvaluateOptions = {
-    limits: ctx.limits
-      ? {
-          maxIterations: ctx.limits.maxJqIterations,
-          maxStringLength: ctx.limits.maxStringLength,
-        }
-      : undefined,
-  };
+  const evalOptions = createXanEvalOptions(ctx);
 
   // New headers include mapped columns
   if (
