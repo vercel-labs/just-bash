@@ -4,10 +4,15 @@
  * Handles array manipulation functions like sort, sort_by, group_by, max, min, add, etc.
  */
 
+import { BoundedStringBuilder } from "../../../bounded-builder.js";
 import { mergeToNullPrototype } from "../../../helpers/env.js";
 import { ExecutionLimitError as QueryExecutionLimitError } from "../../../interpreter/errors.js";
-import type { EvalContext } from "../evaluator.js";
-import { formatJsonValue } from "../json-output.js";
+import {
+  assertQueryResultCapacity,
+  chargeQueryWork,
+  type EvalContext,
+} from "../evaluator.js";
+import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
 import type { QueryValue } from "../value-operations.js";
@@ -86,7 +91,7 @@ export function evalArrayBuiltin(
               ? "object"
               : typeof value;
         throw new Error(
-          `${typeName} (${JSON.stringify(value)}) cannot be searched from`,
+          `${typeName} (${formatValueForError(value)}) cannot be searched from`,
         );
       }
       if (args.length === 0) return [null];
@@ -201,14 +206,46 @@ export function evalArrayBuiltin(
           return filtered.reduce((a, b) => (a as number) + (b as number), 0);
         }
         if (filtered.every((x) => typeof x === "string")) {
-          return filtered.join("");
+          const maxBytes = Math.min(
+            ctx.limits.maxStringLength,
+            ctx.limits.maxOutputSize,
+          );
+          const builder = new BoundedStringBuilder(
+            maxBytes,
+            "query add",
+            () =>
+              new QueryExecutionLimitError(
+                `query string length limit exceeded (${maxBytes} bytes)`,
+                "string_length",
+              ),
+          );
+          for (const part of filtered) {
+            chargeQueryWork(ctx);
+            builder.append(part as string);
+          }
+          return builder.build();
         }
         if (filtered.every((x) => Array.isArray(x))) {
-          return filtered.flat();
+          const merged: QueryValue[] = [];
+          for (const part of filtered as QueryValue[][]) {
+            assertQueryResultCapacity(ctx, merged.length, part.length);
+            for (const item of part) {
+              chargeQueryWork(ctx);
+              merged.push(item);
+            }
+          }
+          return merged;
         }
         if (
           filtered.every((x) => x && typeof x === "object" && !Array.isArray(x))
         ) {
+          let totalKeys = 0;
+          for (const part of filtered as object[]) {
+            const keyCount = Object.keys(part).length;
+            assertQueryResultCapacity(ctx, totalKeys, keyCount);
+            chargeQueryWork(ctx, Math.max(1, keyCount));
+            totalKeys += keyCount;
+          }
           // Use null-prototype to prevent prototype pollution from user-controlled JSON
           return mergeToNullPrototype(...(filtered as object[]));
         }

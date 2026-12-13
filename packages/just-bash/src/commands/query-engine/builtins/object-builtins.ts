@@ -6,8 +6,12 @@
 
 import { utf8ByteLength } from "../../../encoding.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
-import type { EvalContext } from "../evaluator.js";
-import { formatJsonValue } from "../json-output.js";
+import {
+  assertQueryResultCapacity,
+  chargeQueryWork,
+  type EvalContext,
+} from "../evaluator.js";
+import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import {
   asQueryRecord,
@@ -118,10 +122,7 @@ export function evalObjectBuiltin(
       // jq: throws error for non-strings with type info
       const typeName =
         value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-      const valueStr =
-        typeName === "array" || typeName === "object"
-          ? JSON.stringify(value)
-          : String(value);
+      const valueStr = formatValueForError(value);
       throw new Error(
         `${typeName} (${valueStr}) only strings have UTF-8 byte length`,
       );
@@ -230,12 +231,41 @@ export function evalObjectBuiltin(
           ? evaluate(value, args[0], ctx)
           : [Number.POSITIVE_INFINITY];
       // Handle generator args - each depth produces its own output
+      const maxTraversalDepth = ctx.limits.maxDepth ?? DEFAULT_MAX_JQ_DEPTH;
       return depths.map((d) => {
         const depth = d as number;
-        if (depth < 0) {
+        if (typeof depth !== "number" || Number.isNaN(depth) || depth < 0) {
           throw new Error("flatten depth must not be negative");
         }
-        return value.flat(depth);
+        const result: QueryValue[] = [];
+        const stack: Array<{
+          arr: QueryValue[];
+          index: number;
+          level: number;
+        }> = [{ arr: value, index: 0, level: 0 }];
+        while (stack.length > 0) {
+          const top = stack[stack.length - 1];
+          if (top.index >= top.arr.length) {
+            stack.pop();
+            continue;
+          }
+          const item = top.arr[top.index++];
+          chargeQueryWork(ctx);
+          if (Array.isArray(item) && top.level < depth) {
+            const nextLevel = top.level + 1;
+            if (nextLevel > maxTraversalDepth) {
+              throw new ExecutionLimitError(
+                `query depth limit exceeded (${maxTraversalDepth})`,
+                "recursion",
+              );
+            }
+            stack.push({ arr: item, index: 0, level: nextLevel });
+          } else {
+            assertQueryResultCapacity(ctx, result.length);
+            result.push(item);
+          }
+        }
+        return result;
       });
     }
 
@@ -347,10 +377,7 @@ export function evalObjectBuiltin(
       }
       const typeName =
         value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-      const valueStr =
-        typeName === "array" || typeName === "object"
-          ? JSON.stringify(value)
-          : String(value);
+      const valueStr = formatValueForError(value);
       throw new Error(
         `${typeName} (${valueStr}) cannot be parsed as a boolean`,
       );

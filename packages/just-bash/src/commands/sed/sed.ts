@@ -180,8 +180,9 @@ async function processContent(
       // Execute commands - lines consumed are tracked in state.linesConsumedInCycle
       executeCommands(commands, state, ctx, sedLimits);
 
-      // Process pending file reads
+      // Process pending file reads within output size budget
       if (fs && cwd) {
+        let pendingReadChars = 0;
         for (const read of state.pendingFileReads) {
           const filePath = fs.resolvePath(cwd, read.filename);
           try {
@@ -191,7 +192,18 @@ async function processContent(
                 "read command file",
                 () => fs.readFile(filePath),
               );
-              state.appendBuffer.push(fileContent.replace(/\n$/, ""));
+              const trimmed = fileContent.replace(/\n$/, "");
+              if (
+                maxOutputSize > 0 &&
+                trimmed.length + 1 > maxOutputSize - pendingReadChars
+              ) {
+                throw new ExecutionLimitError(
+                  `sed: output size limit exceeded (${maxOutputSize} bytes)`,
+                  "string_length",
+                );
+              }
+              pendingReadChars += trimmed.length + 1;
+              state.appendBuffer.push(trimmed);
             } else {
               // R command - read one line from file
               if (!fileLineCache.has(filePath)) {
@@ -205,12 +217,26 @@ async function processContent(
               const fileLines = fileLineCache.get(filePath);
               const pos = fileLinePositions.get(filePath);
               if (fileLines && pos !== undefined && pos < fileLines.length) {
-                state.appendBuffer.push(fileLines[pos]);
+                const lineText = fileLines[pos];
+                if (
+                  maxOutputSize > 0 &&
+                  lineText.length + 1 > maxOutputSize - pendingReadChars
+                ) {
+                  throw new ExecutionLimitError(
+                    `sed: output size limit exceeded (${maxOutputSize} bytes)`,
+                    "string_length",
+                  );
+                }
+                pendingReadChars += lineText.length + 1;
+                state.appendBuffer.push(lineText);
                 fileLinePositions.set(filePath, pos + 1);
               }
             }
           } catch (e) {
-            if (e instanceof SecurityViolationError) {
+            if (
+              e instanceof SecurityViolationError ||
+              e instanceof ExecutionLimitError
+            ) {
               throw e;
             }
             // File not found - silently ignore (matches GNU sed behavior)
@@ -328,6 +354,23 @@ async function processContent(
   if (fs && cwd) {
     for (const [filePath, fileContent] of fileWrites) {
       try {
+        // Unlink any pre-existing symlink at filePath so w/W cannot follow it
+        // and overwrite a target outside the working directory.
+        try {
+          const existing = await withDefenseContext(
+            "check pending file write target",
+            () => fs.lstat(filePath),
+          );
+          if (existing.isSymbolicLink) {
+            await withDefenseContext("unlink symlink before file write", () =>
+              fs.rm(filePath),
+            );
+          }
+        } catch (lstatErr) {
+          if (lstatErr instanceof SecurityViolationError) {
+            throw lstatErr;
+          }
+        }
         await withDefenseContext("flush pending file writes", () =>
           fs.writeFile(filePath, fileContent),
         );

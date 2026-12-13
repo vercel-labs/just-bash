@@ -25,7 +25,7 @@ import {
   evalStringBuiltin,
   evalTypeBuiltin,
 } from "./builtins/index.js";
-import { formatJsonValue } from "./json-output.js";
+import { formatJsonValue, formatValueForError } from "./json-output.js";
 import type { AstNode, DestructurePattern } from "./parser.js";
 import { deletePath, setPath } from "./path-operations.js";
 import {
@@ -645,7 +645,9 @@ function evaluateNode(
         // null can be sliced and returns null
         if (v === null) return [null];
         if (!Array.isArray(v) && typeof v !== "string") {
-          throw new Error(`Cannot slice ${typeof v} (${JSON.stringify(v)})`);
+          throw new Error(
+            `Cannot slice ${typeof v} (${formatValueForError(v)})`,
+          );
         }
         const len = v.length;
         const starts = ast.start ? evaluate(value, ast.start, ctx) : [0];
@@ -783,7 +785,7 @@ function evaluateNode(
               const typeName =
                 k === null ? "null" : Array.isArray(k) ? "array" : typeof k;
               throw new Error(
-                `Cannot use ${typeName} (${JSON.stringify(k)}) as object key`,
+                `Cannot use ${typeName} (${formatValueForError(k)}) as object key`,
               );
             }
             // Defense against prototype pollution: skip dangerous keys

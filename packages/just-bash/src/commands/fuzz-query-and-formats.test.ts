@@ -144,6 +144,48 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
         {
           cmd: `jq '[range(200)] | map("${'\\"'.repeat(100)}") | @csv | length'`,
         },
+        {
+          cmd: `jq -n '0 | strftime("${"%A".repeat(2500)}") | length'`,
+        },
+        {
+          cmd: `jq -n 'reduce range(22) as $i ([1]; [., .]) | flatten | length'`,
+        },
+        {
+          cmd: `jq -n '[range(30) | "${"a".repeat(500)}"] | add | length'`,
+        },
+        {
+          cmd: `jq -n '[range(30) | [range(100)]] | add | length'`,
+        },
+        {
+          cmd: `jq -n 'setpath([2000000]; 1) | length'`,
+        },
+        {
+          cmd: `jq -n '.[2000000] = 1 | length'`,
+        },
+        {
+          cmd: `jq -n '[range(25) | [1, 2]] | [combinations] | length'`,
+        },
+        {
+          cmd: `jq -n '[1, 2] | [combinations(20)] | length'`,
+        },
+        {
+          cmd: `jq -n '[range(3000) | 128512] | implode | length'`,
+        },
+        {
+          cmd: `jq -n '"a" | split(reduce range(22) as $i ([1]; [., .]))'`,
+        },
+        {
+          cmd: `jq -n '["a", "b"] | join(reduce range(22) as $i ([1]; [., .]))'`,
+        },
+        {
+          cmd: `jq -n '"a" | sub(reduce range(22) as $i ([1]; [., .]); "x")'`,
+        },
+        {
+          cmd: `jq -n '"a" | ltrimstr(reduce range(22) as $i ([1]; [., .]))'`,
+        },
+        {
+          cmd: `jq -n 'reduce range(22) as $i ([1]; [., .]) | @text'`,
+        },
       ];
 
       for (const tc of ampCases) {
@@ -151,6 +193,44 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
         expect(res.exitCode, tc.cmd).toBe(126);
         assertCleanOutput(res.stdout, res.stderr, 8192);
       }
+
+      // Error-message value formatting must not expand object/array DAGs.
+      const dagErrCases = [
+        `jq -n 'reduce range(20) as $i ({a:1}; {a:., b:.}) | bsearch(1)'`,
+        `jq -n 'reduce range(20) as $i ({a:1}; {a:., b:.}) | utf8bytelength'`,
+        `jq -n 'reduce range(20) as $i ({a:1}; {a:., b:.}) | toboolean'`,
+        `jq -n 'reduce range(20) as $i ({a:1}; {a:., b:.}) | .[0:1]'`,
+        `jq -n 'reduce range(20) as $i ({a:1}; {a:., b:.}) | { (.): 1 }'`,
+      ];
+      for (const cmd of dagErrCases) {
+        const res = await bash.exec(cmd);
+        expect(res.exitCode, cmd).not.toBe(0);
+        expect(res.stderr.length, cmd).toBeLessThan(256);
+        assertCleanOutput(res.stdout, res.stderr, 8192);
+      }
+
+      // capture() must strip prototype-polluting named capture groups, and
+      // coercing null-prototype objects in string builtins must not throw TypeError.
+      const capRes = await bash.exec(
+        `jq -n '"pwn" | capture("(?<__proto__>.*)")'`,
+      );
+      expect(capRes.exitCode).toBe(0);
+      expect(capRes.stdout.trim()).toBe("{}");
+
+      const nullProtoCoerce = await bash.exec(`jq -n '"a" | split({a: 1})'`);
+      assertCleanOutput(nullProtoCoerce.stdout, nullProtoCoerce.stderr, 8192);
+
+      // indices("") must return [] in O(1) rather than looping until V8 OOM.
+      const emptyIdx = await bash.exec(`jq -n '"abc" | indices("")'`);
+      expect(emptyIdx.exitCode).toBe(0);
+      expect(emptyIdx.stdout.trim()).toBe("[]");
+
+      // Date formatting defaults to UTC and never leaks host timezone.
+      const utcRes = await bash.exec(
+        `jq -n '0 | strftime("%Y-%m-%d %H:%M:%S %Z")'`,
+      );
+      expect(utcRes.exitCode).toBe(0);
+      expect(utcRes.stdout.trim()).toBe('"1970-01-01 00:00:00 UTC"');
     });
 
     it("rejects deep syntax nesting and infinite recursive def without stack overflow", async () => {
