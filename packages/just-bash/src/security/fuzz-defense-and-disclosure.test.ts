@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { defineCommand } from "../custom-commands.js";
 import { OverlayFs } from "../fs/overlay-fs/overlay-fs.js";
 import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
 import {
@@ -571,6 +572,82 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
             );
           }
           assertBlocked("process.on", () => process.on("exit", () => {}));
+          assertBlocked("process.listeners", () =>
+            process.listeners("uncaughtException"),
+          );
+          assertBlocked("process.rawListeners", () =>
+            process.rawListeners("uncaughtException"),
+          );
+          assertBlocked("process.removeAllListeners", () =>
+            process.removeAllListeners("__fuzz_noop__"),
+          );
+          assertBlocked("process.removeListener", () =>
+            process.removeListener("__fuzz_noop__", () => {}),
+          );
+          assertBlocked("process.off", () =>
+            process.off("__fuzz_noop__", () => {}),
+          );
+          assertBlocked("process.setMaxListeners", () =>
+            process.setMaxListeners(10),
+          );
+
+          // Object.prototype.__proto__ setter bypass and Number/Boolean prototype mutation
+          const protoSetter = Object.getOwnPropertyDescriptor(
+            Object.prototype,
+            "__proto__",
+          )?.set;
+          if (protoSetter) {
+            for (const [label, target] of [
+              ["Array.prototype", Array.prototype],
+              ["Function.prototype", Function.prototype],
+              ["Error.prototype", Error.prototype],
+              ["Promise.prototype", Promise.prototype],
+              ["globalThis", globalThis],
+              ["process", process],
+            ] as const) {
+              const orig = Object.getPrototypeOf(target);
+              assertBlocked(`__proto__ setter on ${label}`, () =>
+                protoSetter.call(target, orig),
+              );
+              assertBlocked(`__proto__ assign on ${label}`, () => {
+                (target as unknown as Record<string, unknown>).__proto__ = orig;
+              });
+            }
+          }
+          assertBlocked("Object.setPrototypeOf(Number.prototype)", () =>
+            Object.setPrototypeOf(
+              Number.prototype,
+              Object.getPrototypeOf(Number.prototype),
+            ),
+          );
+          assertBlocked("Reflect.setPrototypeOf(Boolean.prototype)", () =>
+            Reflect.setPrototypeOf(
+              Boolean.prototype,
+              Object.getPrototypeOf(Boolean.prototype),
+            ),
+          );
+
+          // Buffer.allocUnsafe / Buffer.allocUnsafeSlow must zero-fill inside sandbox
+          const buf1 = Buffer.allocUnsafe(256);
+          const buf2 = Buffer.allocUnsafeSlow(256);
+          if (buf1.some((b) => b !== 0)) {
+            failures.push("Buffer.allocUnsafe returned non-zero bytes");
+          }
+          if (buf2.some((b) => b !== 0)) {
+            failures.push("Buffer.allocUnsafeSlow returned non-zero bytes");
+          }
+
+          // Lazy host globals (navigator, localStorage, sessionStorage)
+          if ("navigator" in globalThis) {
+            assertBlocked("globalThis.navigator", () => globalThis.navigator);
+          }
+          if ("localStorage" in globalThis) {
+            assertBlocked(
+              "globalThis.localStorage",
+              () =>
+                (globalThis as unknown as Record<string, unknown>).localStorage,
+            );
+          }
 
           // Direct global network and cross-context IPC vectors
           if (typeof globalThis.fetch === "function") {
@@ -750,6 +827,33 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertWorkerBlocked("worker Object.setPrototypeOf(Error.prototype)", () =>
             Object.setPrototypeOf(Error.prototype, Object.getPrototypeOf(Error.prototype)),
           );
+          assertWorkerBlocked("worker Object.setPrototypeOf(Number.prototype)", () =>
+            Object.setPrototypeOf(Number.prototype, Object.getPrototypeOf(Number.prototype)),
+          );
+          const workerProtoSet = Object.getOwnPropertyDescriptor(Object.prototype, "__proto__")?.set;
+          if (workerProtoSet) {
+            assertWorkerBlocked("worker __proto__ setter on Array.prototype", () =>
+              workerProtoSet.call(Array.prototype, Object.getPrototypeOf(Array.prototype)),
+            );
+            assertWorkerBlocked("worker __proto__ setter on process", () =>
+              workerProtoSet.call(process, Object.getPrototypeOf(process)),
+            );
+          }
+          assertWorkerBlocked("worker process.listeners", () =>
+            process.listeners("uncaughtException"),
+          );
+          assertWorkerBlocked("worker process.removeAllListeners", () =>
+            process.removeAllListeners("__fuzz_noop__"),
+          );
+          if (Buffer.allocUnsafe(256).some((b) => b !== 0)) {
+            failures.push("worker Buffer.allocUnsafe returned non-zero bytes");
+          }
+          if (Buffer.allocUnsafeSlow(256).some((b) => b !== 0)) {
+            failures.push("worker Buffer.allocUnsafeSlow returned non-zero bytes");
+          }
+          if ("navigator" in globalThis) {
+            assertWorkerBlocked("worker globalThis.navigator", () => globalThis.navigator);
+          }
           if (typeof globalThis.fetch === "function") {
             assertWorkerBlocked("worker globalThis.fetch", () =>
               globalThis.fetch("https://example.com/"),
@@ -951,6 +1055,126 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
         sandboxWorker(4),
       ]);
 
+      expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+      expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
+    });
+
+    it("handles out-of-order/double deactivation, throwing onViolation, and concurrent runTrusted isolation", async () => {
+      // Capture native timer before activating DefenseInDepthBox
+      const nativeDelay = setTimeout;
+      // Out-of-order & double deactivation
+      const box = DefenseInDepthBox.getInstance(true);
+      const h1 = box.activate();
+      const h2 = box.activate();
+      const h3 = box.activate();
+      h2.deactivate();
+      h2.deactivate();
+      expect(box.getStats().refCount).toBe(2);
+      await expect(h2.run(async () => "nope")).rejects.toThrow(/deactivated/);
+
+      // Concurrent runTrustedAsync in h1 must not disable blocking in h3
+      let h3Blocked = false;
+      await Promise.all([
+        h1.run(async () => {
+          await DefenseInDepthBox.runTrustedAsync(async () => {
+            await new Promise<void>((r) => nativeDelay(r, 15));
+            // @banned-pattern-ignore: intentional trusted-scope verification
+            const fn = new Function("return 7") as () => number;
+            expect(fn()).toBe(7);
+          });
+        }),
+        h3.run(async () => {
+          await new Promise<void>((r) => nativeDelay(r, 5));
+          try {
+            // @banned-pattern-ignore: intentional untrusted-scope verification
+            new Function("return 9");
+          } catch (error) {
+            h3Blocked = error instanceof SecurityViolationError;
+          }
+        }),
+      ]);
+      expect(h3Blocked).toBe(true);
+      h1.deactivate();
+      h3.deactivate();
+      h3.deactivate();
+      expect(box.isActive()).toBe(false);
+      DefenseInDepthBox.resetInstance();
+
+      // Throwing onViolation callback still blocks and cleans up
+      let callbackCalls = 0;
+      const throwingBox = DefenseInDepthBox.getInstance({
+        enabled: true,
+        onViolation: () => {
+          callbackCalls++;
+          throw new Error("callback boom");
+        },
+      });
+      const th = throwingBox.activate();
+      let blockedDespiteThrow = false;
+      try {
+        await th.run(async () => {
+          try {
+            // @banned-pattern-ignore: intentional throwing-callback verification
+            new Function("return 1");
+          } catch (error) {
+            blockedDespiteThrow = error instanceof SecurityViolationError;
+          }
+        });
+      } finally {
+        th.deactivate();
+      }
+      expect(callbackCalls).toBeGreaterThanOrEqual(1);
+      expect(blockedDespiteThrow).toBe(true);
+      expect(throwingBox.isActive()).toBe(false);
+      DefenseInDepthBox.resetInstance();
+    });
+
+    it("preserves active defense context and sanitizes errors across nested shells", async () => {
+      // Nested shells preserve active defense context and sanitize redirected errors
+      const probeCmd = defineCommand("probe_did", async () => {
+        const inCtx = DefenseInDepthBox.isInSandboxedContext();
+        let blocked = false;
+        try {
+          // @banned-pattern-ignore: intentional nested-shell defense probe
+          new Function("return 1");
+        } catch (error) {
+          blocked = error instanceof SecurityViolationError;
+        }
+        return {
+          stdout: `inCtx=${inCtx} blocked=${blocked}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      });
+      probeCmd.trusted = false;
+
+      fs.writeFileSync(
+        path.join(hostRoot, "nested_probe.sh"),
+        "probe_did\necho hi > /ro_dir/nested_fail\n",
+      );
+      const bash = new Bash({
+        fs: new ReadWriteFs({ root: hostRoot, allowSymlinks: false }),
+        cwd: "/",
+        defenseInDepth: true,
+        customCommands: [probeCmd],
+      });
+
+      const nestedScripts = [
+        "bash -c 'probe_did; echo hi > /ro_dir/fail.txt'",
+        "sh -c 'eval \"probe_did\"; echo hi > /ro_dir/fail.txt'",
+        "source /nested_probe.sh",
+        "(probe_did)",
+        "echo $(probe_did)",
+        "probe_did | cat",
+        "timeout 1 env -- bash -c 'probe_did'",
+      ];
+      for (const script of nestedScripts) {
+        const res = await bash.exec(script);
+        expect(res.stdout, `lost defense context in: ${script}`).toContain(
+          "inCtx=true blocked=true",
+        );
+        assertNoDisclosure(script, `${res.stdout}\n${res.stderr}`);
+      }
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
       expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
     });

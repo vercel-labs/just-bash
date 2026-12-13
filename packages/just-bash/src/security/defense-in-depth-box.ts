@@ -105,6 +105,7 @@ let AsyncLocalStorageClass: (new <T>() => AsyncLocalStorageType<T>) | null =
   null;
 let nodeModuleApi: NodeModuleApi | null = null;
 let nodeModuleClass: NodeModuleClass | null = null;
+let nodeBufferApi: Record<string, unknown> | null = null;
 
 // Capture host builtins before any defense patches are active. Static imports
 // work in both ESM and CommonJS entrypoints on every supported Node version;
@@ -118,6 +119,16 @@ if (!IS_BROWSER) {
       | null;
     nodeModuleApi = nodeModule as unknown as NodeModuleApi;
     nodeModuleClass = nodeModuleApi.Module ?? nodeModuleApi.default ?? null;
+    const getBuiltin = (
+      process as typeof process & {
+        getBuiltinModule?: (id: string) => unknown;
+      }
+    ).getBuiltinModule;
+    if (typeof getBuiltin === "function") {
+      nodeBufferApi =
+        (getBuiltin("node:buffer") as Record<string, unknown> | undefined) ??
+        null;
+    }
   } catch {
     // Not available (edge runtimes, restricted environments)
   }
@@ -853,17 +864,22 @@ export class DefenseInDepthBox {
       this.violations.push(violation);
     }
 
-    // Invoke callback if configured
+    // Invoke host callback in trusted context so telemetry/logging inside
+    // onViolation (and the catch console.debug) cannot self-trigger security
+    // blocks or attach host promises to an untrusted sandbox handle.
     if (this.config.onViolation) {
-      try {
-        this.config.onViolation(violation);
-      } catch (e) {
-        // Ignore callback errors but log for debugging
-        console.debug(
-          "[DefenseInDepthBox] onViolation callback threw:",
-          e instanceof Error ? e.message : e,
-        );
-      }
+      const onViolation = this.config.onViolation;
+      DefenseInDepthBox.runTrusted(() => {
+        try {
+          onViolation(violation);
+        } catch (e) {
+          // Ignore callback errors but log for debugging
+          console.debug(
+            "[DefenseInDepthBox] onViolation callback threw:",
+            e instanceof Error ? e.message : e,
+          );
+        }
+      });
     }
 
     return violation;
@@ -1174,6 +1190,15 @@ export class DefenseInDepthBox {
     // to the original Proxy constructor, so we can patch revocable in place.
     this.protectProxyRevocable();
 
+    // Zero-fill Buffer.allocUnsafe / Buffer.allocUnsafeSlow / SlowBuffer inside
+    // untrusted contexts to prevent uninitialized host heap memory disclosure
+    // without breaking Node internals (zlib, Buffer.from, Buffer.concat).
+    this.protectBufferAllocUnsafe();
+
+    // Guard lazy host globals (localStorage, sessionStorage, navigator) via
+    // descriptor wrapping so lazy getters are never eagerly initialized.
+    this.protectLazyHostGlobals(excludedViolationTypes);
+
     // Note: process.connected is NOT blocked in the main thread — it is a
     // boolean primitive used by Node.js IPC internals and blocking it
     // interferes with test runners and process managers. It IS blocked in
@@ -1238,9 +1263,27 @@ export class DefenseInDepthBox {
       props.add(prop);
     };
 
-    // Guard Error.prototype against setPrototypeOf/defineProperty mutations in
-    // both reversible and process-lifetime modes.
-    protectedTargets.add(Error.prototype);
+    // Guard core built-in prototypes against setPrototypeOf, defineProperty,
+    // and Object.prototype.__proto__ setter mutations in both reversible and
+    // process-lifetime modes.
+    for (const proto of [
+      Object.prototype,
+      Function.prototype,
+      Array.prototype,
+      Error.prototype,
+      Promise.prototype,
+      Map.prototype,
+      Set.prototype,
+      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+      RegExp.prototype,
+      String.prototype,
+      Number.prototype,
+      Boolean.prototype,
+      Symbol.prototype,
+      Date.prototype,
+    ]) {
+      protectedTargets.add(proto);
+    }
 
     // Guard every patched (target, prop) descriptor (Error.prepareStackTrace,
     // Function.prototype.constructor, globalThis.Function, process.*, Module.*,
@@ -1437,6 +1480,48 @@ export class DefenseInDepthBox {
       // descriptors cannot be restored on deactivate; the wrapper still
       // becomes a transparent pass-through once refCount drops to 0.
       wrapMutationMethod(Reflect, prop, "Reflect", !processLifetimeMode);
+    }
+
+    // Wrap Object.prototype.__proto__ setter so `target.__proto__ = ...` and
+    // extracted `Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").set.call(...)`
+    // cannot bypass Object.setPrototypeOf / Reflect.setPrototypeOf protection.
+    const protoDescriptor = nativeGetOwnPropertyDescriptor(
+      Object.prototype,
+      "__proto__",
+    );
+    if (
+      protoDescriptor?.configurable &&
+      typeof protoDescriptor.set === "function"
+    ) {
+      const originalProtoSet = protoDescriptor.set;
+      const box = this;
+      addProtectedProperty(Object.prototype, "__proto__");
+      this.temporaryIntrinsicDescriptors.push({
+        target: Object.prototype,
+        prop: "__proto__",
+        descriptor: protoDescriptor,
+      });
+      nativeDefineProperty(Object.prototype, "__proto__", {
+        ...protoDescriptor,
+        set(value: unknown) {
+          if (
+            box.isActive() &&
+            box.shouldBlock() &&
+            isObjectLike(this) &&
+            (protectedTargets.has(this) || protectedProperties.has(this))
+          ) {
+            const path = "Object.prototype.__proto__";
+            const message = `${path} modification is blocked for protected intrinsics during script execution`;
+            const violation = box.recordViolation(
+              "prototype_mutation",
+              path,
+              message,
+            );
+            throw new SecurityViolationError(message, violation);
+          }
+          return Reflect.apply(originalProtoSet, this, [value]);
+        },
+      });
     }
   }
 
@@ -2295,6 +2380,131 @@ export class DefenseInDepthBox {
         "[DefenseInDepthBox] Could not protect Proxy.revocable:",
         e instanceof Error ? e.message : e,
       );
+    }
+  }
+
+  /**
+   * Zero-fill Buffer.allocUnsafe, Buffer.allocUnsafeSlow, and node:buffer's
+   * SlowBuffer while executing in an untrusted context.
+   *
+   * Node internals (zlib, Buffer.from, Buffer.concat) invoke these during
+   * normal command execution, so zero-filling prevents uninitialized host heap
+   * memory disclosure without causing false positives.
+   */
+  private protectBufferAllocUnsafe(): void {
+    if (typeof Buffer === "undefined") return;
+    const box = this;
+    const originalAlloc = Buffer.alloc.bind(Buffer);
+
+    const wrapAlloc = (
+      target: object,
+      prop: string,
+      unpooled: boolean,
+    ): void => {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(target, prop);
+        if (
+          !descriptor?.configurable ||
+          typeof descriptor.value !== "function"
+        ) {
+          return;
+        }
+        const original = descriptor.value as (size: number) => Buffer;
+        this.originalDescriptors.push({ target, prop, descriptor });
+        const safeWrapper = function (this: unknown, size: number): Buffer {
+          if (box.shouldBlock()) {
+            return unpooled
+              ? Reflect.apply(original, this, [size]).fill(0)
+              : originalAlloc(size);
+          }
+          return Reflect.apply(original, this, [size]);
+        };
+        nativeDefineProperty(target, prop, {
+          ...descriptor,
+          value: safeWrapper,
+        });
+      } catch {
+        // Best-effort
+      }
+    };
+
+    wrapAlloc(Buffer, "allocUnsafe", false);
+    wrapAlloc(Buffer, "allocUnsafeSlow", true);
+    if (nodeBufferApi) {
+      wrapAlloc(nodeBufferApi, "SlowBuffer", true);
+    }
+  }
+
+  /**
+   * Protect lazy host globals on globalThis (localStorage, sessionStorage,
+   * navigator) without invoking their getters during activation.
+   */
+  private protectLazyHostGlobals(
+    excludedViolationTypes: Set<SecurityViolationType>,
+  ): void {
+    const box = this;
+    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
+      ["localStorage", "storage_global"],
+      ["sessionStorage", "storage_global"],
+      ["navigator", "process_report"],
+    ];
+
+    for (const [prop, violationType] of targets) {
+      if (excludedViolationTypes.has(violationType)) continue;
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(globalThis, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: globalThis,
+          prop,
+          descriptor,
+        });
+        const path = `globalThis.${prop}`;
+        let currentValue = descriptor.value;
+        nativeDefineProperty(globalThis, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            if (box.shouldBlock()) {
+              const message = `${path} access is blocked during script execution`;
+              const violation = box.recordViolation(
+                violationType,
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (box.shouldAudit()) {
+              box.recordViolation(
+                violationType,
+                path,
+                `${path} accessed (audit mode)`,
+              );
+            }
+            return descriptor.get
+              ? descriptor.get.call(globalThis)
+              : currentValue;
+          },
+          set(value: unknown) {
+            if (box.shouldBlock()) {
+              const message = `${path} modification is blocked during script execution`;
+              const violation = box.recordViolation(
+                violationType,
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(globalThis, value);
+            } else {
+              currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
     }
   }
 
