@@ -238,6 +238,46 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       expect(tagRes.exitCode).toBe(0);
       assertCleanOutput(tagRes.stdout, tagRes.stderr, 32_768);
     });
+
+    it("handles hostile XML, TOML, INI, and CSV nesting, entities, and prototype keys safely", async () => {
+      const bash = createFuzzBash({
+        "/deep.xml": `${"<a>".repeat(4000)}x${"</a>".repeat(4000)}`,
+        "/entity.xml":
+          '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]><root>&b;</root>',
+        "/proto.xml":
+          '<root __proto__="1" constructor="2"><__proto__><polluted><![CDATA[yes]]></polluted></__proto__></root>',
+        "/deep-table.toml": `a = ${"{a = ".repeat(3000)}1${"}".repeat(3000)}`,
+        "/deep-arr.toml": `a = ${"[".repeat(3000)}1${"]".repeat(3000)}`,
+        "/deep-dot.toml": `a${".b".repeat(3000)} = 1\n`,
+        "/proto.toml":
+          "[__proto__]\npolluted = true\n[constructor.prototype]\npolluted = true\n",
+        "/proto.ini":
+          "[__proto__]\npolluted=1\n[constructor.prototype]\npolluted=2\n__proto__.polluted=3\n",
+        "/deep.ini": `[a${".b".repeat(4000)}]\nk=1\n`,
+        "/quotes.csv": `a,b\n"${'""'.repeat(4000)}","x"\n`,
+      });
+
+      const formatCases: Array<{ cmd: string; expectNonZero?: boolean }> = [
+        { cmd: "yq -p xml -o json '.' /deep.xml", expectNonZero: true },
+        { cmd: "yq -p xml -o json '.' /entity.xml" },
+        { cmd: "yq -p xml -o json '.' /proto.xml" },
+        { cmd: "yq -p toml -o json '.' /deep-table.toml", expectNonZero: true },
+        { cmd: "yq -p toml -o json '.' /deep-arr.toml", expectNonZero: true },
+        { cmd: "yq -p toml -o json '.' /deep-dot.toml", expectNonZero: true },
+        { cmd: "yq -p toml -o json '.' /proto.toml" },
+        { cmd: "yq -p ini -o json '.' /proto.ini" },
+        { cmd: "yq -p ini -o json '.' /deep.ini", expectNonZero: true },
+        { cmd: "yq -p csv -o json '.' /quotes.csv" },
+      ];
+
+      for (const tc of formatCases) {
+        const res = await bash.exec(tc.cmd);
+        if (tc.expectNonZero) {
+          expect(res.exitCode, tc.cmd).not.toBe(0);
+        }
+        assertCleanOutput(res.stdout, res.stderr, 32_768);
+      }
+    });
   });
 
   describe("seeded randomized jq and xan Moonblade grammar fuzzing", () => {
@@ -326,6 +366,20 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       );
       expect(ampRes.exitCode).toBe(126);
       assertCleanOutput(ampRes.stdout, ampRes.stderr, 8192);
+
+      // Moonblade deep nesting & amplification bounds
+      const xanHostile = [
+        `xan map '${"(".repeat(1200)}1${")".repeat(1200)} as x'`,
+        `xan map '${"[".repeat(600)}1${"]".repeat(600)} as x'`,
+        `xan map '${"! ".repeat(600)}true as x'`,
+        `xan map 'repeat("a", 50000) as x'`,
+        `xan map '"${"a".repeat(5000)}" ++ "${"b".repeat(5000)}" as x'`,
+      ];
+      for (const cmd of xanHostile) {
+        const res = await bash.exec(cmd, { stdin: "a\n1\n" });
+        expect(res.exitCode, cmd).not.toBe(0);
+        assertCleanOutput(res.stdout, res.stderr, 8192);
+      }
     });
   });
 });

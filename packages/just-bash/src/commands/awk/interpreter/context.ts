@@ -65,6 +65,7 @@ export interface AwkRuntimeContext {
   arrayElementCount: number;
   recordsProcessed: number;
   currentRecursionDepth: number;
+  exprDepth: number;
 
   // Control flow
   exitCode: number;
@@ -173,6 +174,7 @@ export function createRuntimeContext(
     arrayElementCount: 0,
     recordsProcessed: 0,
     currentRecursionDepth: 0,
+    exprDepth: 0,
 
     exitCode: 0,
     shouldExit: false,

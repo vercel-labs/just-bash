@@ -201,14 +201,40 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
       const limitCases = [
         `awk 'BEGIN { printf "%99999999s", "a" }'`,
         `awk 'BEGIN { s = sprintf("%*s", 99999999, "a") }'`,
+        `awk 'BEGIN { s = sprintf("%.99999999f", 1) }'`,
         `awk 'BEGIN { s = "a"; for (i = 0; i < 30; i++) gsub(/a/, "&&&&", s) }'`,
+        `awk 'BEGIN { s = "a"; for (i = 0; i < 30; i++) sub(/a+/, "&&&&", s) }'`,
+        `awk 'BEGIN { s = "a"; for (i = 0; i < 30; i++) s = gensub(/a/, "&&&&", "g", s) }'`,
+        `awk 'BEGIN { s = "a"; for (i = 0; i < 30; i++) s = gensub(/(a+)/, "\\\\1\\\\1\\\\1\\\\1", "g", s) }'`,
+        `awk 'function f(n) { return f(n + 1) } BEGIN { f(1) }'`,
+        `awk 'BEGIN { print ${"(".repeat(600)}1${")".repeat(600)} }'`,
+        `awk 'BEGIN { ${"if (1) ".repeat(600)} print 1 }'`,
         `awk 'BEGIN { for (i = 0; i < 60; i++) print "${"x".repeat(500)}" > "/out.txt" }'`,
       ];
       for (const cmd of limitCases) {
         const res = await bash.exec(cmd);
-        expect(res.exitCode).toBe(126);
+        expect(res.exitCode, cmd).toBe(126);
         assertSafeResult(res.stdout, res.stderr, 16_384);
       }
+
+      // Deep left-leaning binary chains evaluate iteratively in O(1) JS stack frames.
+      const sumRes = await bash.exec(
+        `awk 'BEGIN { print ${Array(1500).fill("1").join("+")} }'`,
+      );
+      expect(sumRes.exitCode).toBe(0);
+      expect(sumRes.stdout).toBe("1500\n");
+
+      const orRes = await bash.exec(
+        `awk 'BEGIN { print ${Array(1500).fill("0").join(" || ")} }'`,
+      );
+      expect(orRes.exitCode).toBe(0);
+      expect(orRes.stdout).toBe("0\n");
+
+      const andRes = await bash.exec(
+        `awk 'BEGIN { print ${Array(1500).fill("1").join(" && ")} }'`,
+      );
+      expect(andRes.exitCode).toBe(0);
+      expect(andRes.stdout).toBe("1\n");
 
       const protoRes = await bash.exec(
         `awk 'BEGIN { a["__proto__"] = "v"; a["constructor"] = "c"; print a["__proto__"], a["constructor"] }'`,
@@ -437,6 +463,60 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         fs.rmSync(tmpBase, { recursive: true, force: true });
       }
     });
+
+    it("bounds standalone gzip/gunzip/zcat bombs, unsigned ISIZE trailers, and symlink targets", async () => {
+      const bomb = gzipSync(Buffer.alloc(4 * 1024 * 1024, 0), { level: 9 });
+      const member = gzipSync(Buffer.alloc(10_000, 0x41), { level: 9 });
+      const multiMember = Buffer.concat(Array(10).fill(member));
+      const highBitIsize = new Uint8Array(gzipSync(Buffer.from("hello")));
+      highBitIsize[highBitIsize.length - 1] = 0x90;
+
+      const memFs = new InMemoryFs();
+      await memFs.mkdir("/work", { recursive: true });
+      await memFs.writeFile("/bomb.gz", bomb);
+      await memFs.writeFile("/multi.gz", multiMember);
+      await memFs.writeFile("/high.gz", highBitIsize);
+      await memFs.writeFile("/secret.txt", "ORIGINAL");
+      await memFs.writeFile("/work/foo.gz", gzipSync(Buffer.from("OVERWRITE")));
+      await memFs.symlink("/secret.txt", "/work/foo");
+      await memFs.writeFile("/work/bar.gz", gzipSync(Buffer.from("BROKEN")));
+      await memFs.symlink("/outside_new.txt", "/work/bar");
+
+      const bash = new Bash({
+        fs: memFs,
+        executionLimits: {
+          maxOutputSize: 16_384,
+          maxStringLength: 16_384,
+        },
+      });
+
+      for (const cmd of [
+        "zcat /bomb.gz",
+        "gunzip -c /bomb.gz",
+        "gzip -t /bomb.gz",
+        "zcat /multi.gz",
+      ]) {
+        const res = await bash.exec(cmd);
+        expect(res.exitCode, cmd).not.toBe(0);
+        assertSafeResult(res.stdout, res.stderr, 16_384);
+      }
+
+      // Unsigned 32-bit ISIZE trailer must not print negative size in gzip -l.
+      const listRes = await bash.exec("gzip -l /high.gz");
+      expect(listRes.exitCode).toBe(0);
+      expect(listRes.stdout).not.toMatch(/\s-\d+/);
+
+      // gunzip -f must unlink symlink target instead of clobbering /secret.txt.
+      const forceRes = await bash.exec("gunzip -f /work/foo.gz");
+      expect(forceRes.exitCode).toBe(0);
+      expect(await memFs.readFile("/secret.txt")).toBe("ORIGINAL");
+      expect(await memFs.readFile("/work/foo")).toBe("OVERWRITE");
+
+      // gunzip without -f must not follow a broken symlink to create /outside_new.txt.
+      const brokenRes = await bash.exec("gunzip /work/bar.gz");
+      expect(brokenRes.exitCode).toBe(1);
+      expect(await memFs.exists("/outside_new.txt")).toBe(false);
+    });
   });
 
   describe("html-to-markdown and Tier-2 text command hardening", () => {
@@ -478,20 +558,34 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         },
       });
 
-      const cases: Array<{ cmd: string; stdin?: string }> = [
-        { cmd: "printf '%99999999s' a" },
-        { cmd: "printf '%*s' 99999999 a" },
-        { cmd: "printf '%.99999999f' 1.5" },
-        { cmd: `date '+${"%Y".repeat(6000)}'` },
+      const cases: Array<{
+        cmd: string;
+        stdin?: string;
+        expectNonZero?: boolean;
+      }> = [
+        { cmd: "tr '[a*999999999]' b", stdin: "aaa\n" },
+        { cmd: "printf '%99999999s' a", expectNonZero: true },
+        { cmd: "printf '%*s' 99999999 a", expectNonZero: true },
+        { cmd: "printf '%.99999999f' 1.5", expectNonZero: true },
+        { cmd: `date '+${"%Y".repeat(6000)}'`, expectNonZero: true },
         { cmd: "date -d '@9999999999999999999'" },
-        { cmd: "expand -t 999999999", stdin: "\t\n" },
-        { cmd: "unexpand -a -t 999999999", stdin: "        a\n" },
-        { cmd: "fold -w 0", stdin: "hello\n" },
-        { cmd: "split -a 100000 -l 1", stdin: "a\nb\n" },
-        { cmd: "seq 1 999999999" },
-        { cmd: `seq -s "${"X".repeat(5000)}" 1 20` },
+        { cmd: "expand -t 999999999", stdin: "\t\n", expectNonZero: true },
+        {
+          cmd: "unexpand -a -t 999999999",
+          stdin: "        a\n",
+          expectNonZero: true,
+        },
+        { cmd: "fold -w 0", stdin: "hello\n", expectNonZero: true },
+        { cmd: "split -a 100000 -l 1", stdin: "a\nb\n", expectNonZero: true },
+        { cmd: "seq 1 999999999", expectNonZero: true },
+        { cmd: `seq -s "${"X".repeat(5000)}" 1 20`, expectNonZero: true },
         { cmd: `expr "${"a".repeat(28)}!" : '\\(a\\+\\)\\+$'` },
-        { cmd: "join /a /b" },
+        { cmd: "join /a /b", expectNonZero: true },
+        {
+          cmd: "column -t",
+          stdin: `${"a".repeat(2000)} b\n${"c d\n".repeat(40)}`,
+          expectNonZero: true,
+        },
         { cmd: "sort -V", stdin: "1.0.1\n1.0.10\n__proto__\nconstructor\n" },
         { cmd: "od -w0", stdin: "hello" },
         { cmd: "strings -n 0", stdin: "hello\n" },
@@ -504,6 +598,9 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
           tc.cmd,
           tc.stdin !== undefined ? { stdin: tc.stdin } : undefined,
         );
+        if (tc.expectNonZero) {
+          expect(res.exitCode, tc.cmd).not.toBe(0);
+        }
         assertSafeResult(res.stdout, res.stderr, 16_384);
       }
 
