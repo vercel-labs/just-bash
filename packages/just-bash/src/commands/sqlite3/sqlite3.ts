@@ -414,9 +414,13 @@ export const _internals: {
   ): Promise<() => void>;
 } = {
   createWorker(workerPath: string, input: WorkerInput): Worker {
+    const workerEnv: Record<string, string> = Object.create(null);
+    workerEnv.TZ = "UTC";
     // @banned-pattern-ignore: factory result is immediately owned by the per-request WorkerRequestController
     return new Worker(workerPath, {
       workerData: input,
+      // Strip host process.env secrets from the worker thread.
+      env: workerEnv,
       // This bounds V8-managed allocations in addition to the explicit
       // result/database bridge budgets. WASM linear memory still requires the
       // application-level checks enforced inside the worker.
