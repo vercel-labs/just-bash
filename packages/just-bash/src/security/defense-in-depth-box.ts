@@ -2338,7 +2338,12 @@ export class DefenseInDepthBox {
             const trimmed = normalizeUrlSpecifier(specifier);
             const scheme = getNormalizedScheme(trimmed);
 
-            if (scheme === "data" || scheme === "blob") {
+            if (
+              scheme === "data" ||
+              scheme === "blob" ||
+              scheme === "http" ||
+              scheme === "https"
+            ) {
               const path = `import(${scheme}:)`;
               // @banned-pattern-ignore: authorization uses the exact loader specifier and ALS capability, not a diagnostic
               const message = `dynamic import of ${scheme}: URLs is blocked by defense-in-depth`;
@@ -2402,6 +2407,8 @@ export class DefenseInDepthBox {
               if (
                 resolvedScheme === "data" ||
                 resolvedScheme === "blob" ||
+                resolvedScheme === "http" ||
+                resolvedScheme === "https" ||
                 resolvedScheme === "node" ||
                 resolvedScheme === "file"
               ) {

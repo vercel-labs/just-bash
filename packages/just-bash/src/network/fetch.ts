@@ -47,8 +47,11 @@ let guardedFetchPromise: Promise<GuardedFetchModule> | null;
 if (typeof __BROWSER__ !== "undefined" && __BROWSER__) {
   guardedFetchPromise = null;
 } else {
-  // Load before the defense-in-depth loader hook activates.
-  guardedFetchPromise = import("guarded-fetch");
+  // Load before the defense-in-depth loader hook activates (and remain trusted
+  // if this module is ever lazily imported inside an active sandbox context).
+  guardedFetchPromise = DefenseInDepthBox.runTrustedAsync(
+    () => import("guarded-fetch"),
+  );
   // Handled here so a failed import surfaces on the awaiting request, not as
   // a module-init unhandled rejection.
   void guardedFetchPromise.catch(() => undefined);

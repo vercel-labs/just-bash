@@ -12,6 +12,10 @@ import {
   DefenseInDepthBox,
   SecurityViolationError,
 } from "./defense-in-depth-box.js";
+import {
+  WorkerDefenseInDepth,
+  WorkerSecurityViolationError,
+} from "./worker-defense-in-depth.js";
 
 const FUZZ_SEED = Number.parseInt(process.env.FUZZ_SEED ?? "1337", 10);
 const FUZZ_SCALE = Math.max(
@@ -232,11 +236,15 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
         "pwd",
         "pwd -P",
         "date",
+        "date +%Z",
+        "date +%z",
         "date -d 'bad-date'",
         "ls -la",
         "ls -la unreadable_dir",
         "ls -la escape_link",
         "stat hello.txt unreadable.txt escape_link dangling_link",
+        "stat -c '%n %U %G %u %g' hello.txt",
+        "xan fmt data.csv",
         "readlink escape_link",
         "readlink -f escape_link",
         "readlink dangling_link",
@@ -510,6 +518,31 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertBlocked("Module._resolveFilename", () =>
             modClass._resolveFilename("fs"),
           );
+
+          // globalThis.Error proxy compatibility inside sandboxed context
+          const err = new Error("probe");
+          if (!(err instanceof Error)) {
+            failures.push("new Error() instanceof Error failed");
+          }
+          if (!(new TypeError("probe") instanceof Error)) {
+            failures.push("new TypeError() instanceof Error failed");
+          }
+          class CustomSandboxError extends Error {}
+          const customErr = new CustomSandboxError("probe");
+          if (
+            !(customErr instanceof Error) ||
+            !(customErr instanceof CustomSandboxError)
+          ) {
+            failures.push("class CustomSandboxError extends Error failed");
+          }
+          const stackTarget = Object.create(null) as { stack?: string };
+          Error.captureStackTrace(stackTarget);
+          if (typeof stackTarget.stack !== "string") {
+            failures.push("Error.captureStackTrace failed");
+          }
+          if (!(Reflect.construct(Error, ["rc"]) instanceof Error)) {
+            failures.push("Reflect.construct(Error) instanceof Error failed");
+          }
         });
       } finally {
         handle.deactivate();
@@ -518,6 +551,88 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       expect(failures).toEqual([]);
       expect(box.isActive()).toBe(false);
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+    });
+
+    it("enforces descriptor-mutation, Error.prepareStackTrace, and process.* parity in WorkerDefenseInDepth", () => {
+      const workerDefense = new WorkerDefenseInDepth({ enabled: true });
+      const failures: string[] = [];
+      const assertWorkerBlocked = (label: string, fn: () => unknown): void => {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (error) {
+          caught = error;
+        }
+        if (!(caught instanceof WorkerSecurityViolationError)) {
+          failures.push(
+            `${label}: expected WorkerSecurityViolationError, got ${String(caught)}`,
+          );
+        }
+      };
+
+      try {
+        assertWorkerBlocked("worker delete Error.prepareStackTrace", () => {
+          delete (Error as unknown as Record<string, unknown>)
+            .prepareStackTrace;
+        });
+        assertWorkerBlocked(
+          "worker Object.defineProperty(Error, prepareStackTrace)",
+          () =>
+            Object.defineProperty(Error, "prepareStackTrace", {
+              value: () => "hijacked",
+              configurable: true,
+            }),
+        );
+        assertWorkerBlocked("worker Object.setPrototypeOf(Error, ...)", () =>
+          Object.setPrototypeOf(Error, Object.create(null)),
+        );
+        assertWorkerBlocked(
+          "worker Object.defineProperty(Function.prototype, constructor)",
+          () =>
+            Object.defineProperty(Function.prototype, "constructor", {
+              value: () => {},
+              configurable: true,
+            }),
+        );
+        assertWorkerBlocked(
+          "worker Reflect.defineProperty(Function.prototype, constructor)",
+          () =>
+            Reflect.defineProperty(Function.prototype, "constructor", {
+              value: () => {},
+              configurable: true,
+            }),
+        );
+        assertWorkerBlocked(
+          "worker Object.defineProperty(globalThis, Function)",
+          () =>
+            Object.defineProperty(globalThis, "Function", {
+              value: () => {},
+              configurable: true,
+            }),
+        );
+        assertWorkerBlocked(
+          "worker process.execArgv",
+          () => process.execArgv[0],
+        );
+        assertWorkerBlocked("worker process.resourceUsage", () =>
+          process.resourceUsage(),
+        );
+        assertWorkerBlocked("worker process.reallyExit", () =>
+          (
+            process as unknown as { reallyExit: (n: number) => void }
+          ).reallyExit(0),
+        );
+        assertWorkerBlocked("worker process._kill", () =>
+          (
+            process as unknown as { _kill: (p: number, s: number) => void }
+          )._kill(0, 0),
+        );
+      } finally {
+        workerDefense.deactivate();
+      }
+
+      expect(failures).toEqual([]);
+      expect(workerDefense.getStats().isActive).toBe(false);
     });
 
     it.runIf(supportsContextualImportHooks)(
@@ -531,6 +646,9 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
         const defenseBoxUrl = pathToFileURL(
           new URL("./defense-in-depth-box.ts", import.meta.url).pathname,
         ).href;
+        const bashUrl = pathToFileURL(
+          new URL("../Bash.ts", import.meta.url).pathname,
+        ).href;
         const tsxLoaderUrl = import.meta.resolve("tsx");
         const specs = [
           "node:fs",
@@ -539,6 +657,7 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           "fs?bypass=1",
           "child_process?bypass=1",
           "node:fs?bypass=1",
+          "node:fs#frag",
           "no\tde:fs",
           "no\nde:child_process",
           "data:text/javascript,export default 1",
@@ -547,7 +666,12 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           "  data:text/javascript,export default 1",
           "da\tta:text/javascript,export default 1",
           "blob:https://example.com/probe",
+          "http://evil.example/x.mjs",
+          "https://evil.example/x.mjs",
+          "./x.mjs",
+          "../x.mjs",
           `file://${tmpMjs}`,
+          `file://localhost${tmpMjs}`,
           `FILE://${tmpMjs}`,
           `fi\tle://${tmpMjs}`,
           tmpMjs,
@@ -555,6 +679,7 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
 
         const probeBody = `(async () => {
           const { DefenseInDepthBox, SecurityViolationError } = await import(${JSON.stringify(defenseBoxUrl)});
+          const { Bash } = await import(${JSON.stringify(bashUrl)});
           DefenseInDepthBox.resetInstance();
           const box = DefenseInDepthBox.getInstance(true);
           const handle = box.activate();
@@ -587,6 +712,12 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           }
           if (!trustedFsOk) {
             throw new Error("Trusted import failed");
+          }
+          // Verify lazy commands (including xan fmt internal lazy import) work under active hooks
+          const bash = new Bash({ defenseInDepth: true, files: { "/c.csv": "k,v\\n1,2\\n" } });
+          const xanRes = await bash.exec("xan fmt /c.csv");
+          if (xanRes.exitCode !== 0 || xanRes.stderr.includes("security violation")) {
+            throw new Error("xan fmt failed under defenseInDepth: " + xanRes.stderr);
           }
           const hostData = await import("data:text/javascript,export default 'host-ok'");
           if (hostData.default !== "host-ok") {

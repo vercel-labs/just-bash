@@ -104,6 +104,11 @@ export interface WorkerDefenseStats {
 // Maximum number of violations to store (prevent memory issues)
 const MAX_STORED_VIOLATIONS = 1000;
 
+// Capture native descriptor APIs before worker patches wrap Object/Reflect
+// so patch installation and teardown never self-block.
+const nativeDefineProperty = Object.defineProperty;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+
 type NodeModuleClass = Record<string, unknown>;
 type WorkerNodeModuleApi = {
   Module?: NodeModuleClass;
@@ -665,9 +670,10 @@ export class WorkerDefenseInDepth {
       this.protectProcessMainModule();
     }
 
-    // Protect process.execPath (string primitive, needs defineProperty)
+    // Protect process.execPath and process.argv0 (string primitives, need defineProperty)
     if (!excludeTypes.has("process_exec_path")) {
       this.protectProcessExecPath();
+      this.protectProcessArgv0();
     }
 
     // Protect process.connected (boolean primitive, needs defineProperty)
@@ -695,6 +701,10 @@ export class WorkerDefenseInDepth {
       );
     }
 
+    // Guard patched (target, prop) descriptors against Object/Reflect
+    // redefinition before Reflect is frozen below.
+    this.protectPatchedDescriptors();
+
     // Apply worker-realm lifetime locks only after reversible critical
     // protection has succeeded, so bootstrap failure cannot leave half-active
     // loader/global proxies behind.
@@ -702,6 +712,155 @@ export class WorkerDefenseInDepth {
       this.applyPatch(blocked);
     }
     this.lockWellKnownSymbols();
+  }
+
+  /**
+   * Wrap Object/Reflect mutation entry points so guest code in the worker
+   * cannot redefine or delete patched security descriptors (e.g.
+   * Function.prototype.constructor, globalThis.Function, process.*, Module.*,
+   * Error.prepareStackTrace, Proxy.revocable).
+   */
+  private protectPatchedDescriptors(): void {
+    const protectedProperties = new Map<object, Set<PropertyKey>>();
+    const addProtectedProperty = (target: object, prop: PropertyKey): void => {
+      let props = protectedProperties.get(target);
+      if (!props) {
+        props = new Set<PropertyKey>();
+        protectedProperties.set(target, props);
+      }
+      props.add(prop);
+    };
+
+    for (const entry of this.originalDescriptors) {
+      addProtectedProperty(entry.target, entry.prop);
+    }
+
+    const isObjectLike = (value: unknown): value is object =>
+      (typeof value === "object" || typeof value === "function") &&
+      value !== null;
+
+    const mutatesProtectedProperty = (
+      prop: string,
+      target: object,
+      args: unknown[],
+    ): boolean => {
+      const props = protectedProperties.get(target);
+      if (!props) return false;
+      if (
+        prop === "defineProperty" ||
+        prop === "deleteProperty" ||
+        prop === "set"
+      ) {
+        return props.has(args[1] as PropertyKey);
+      }
+      if (prop === "defineProperties") {
+        const descriptors = args[1];
+        return (
+          isObjectLike(descriptors) &&
+          Reflect.ownKeys(descriptors).some((key) => props.has(key))
+        );
+      }
+      if (prop === "assign") {
+        for (let i = 1; i < args.length; i++) {
+          const source = args[i];
+          if (
+            isObjectLike(source) &&
+            Reflect.ownKeys(source).some((key) => props.has(key))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (prop === "setPrototypeOf") {
+        return true;
+      }
+      return false;
+    };
+
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    const wrapMutationMethod = (
+      owner: object,
+      prop: string,
+      operation: string,
+      recordForRestore: boolean,
+    ): void => {
+      const descriptor = nativeGetOwnPropertyDescriptor(owner, prop);
+      if (
+        !descriptor ||
+        !("value" in descriptor) ||
+        typeof descriptor.value !== "function" ||
+        descriptor.configurable !== true
+      ) {
+        return;
+      }
+      addProtectedProperty(owner, prop);
+      const original = descriptor.value as (...args: unknown[]) => unknown;
+      const guarded = function (this: unknown, ...args: unknown[]): unknown {
+        const target = args[0];
+        if (
+          self.isActivated &&
+          !self.inTrap &&
+          isObjectLike(target) &&
+          mutatesProtectedProperty(prop, target, args)
+        ) {
+          self.inTrap = true;
+          try {
+            const path = `${operation}.${prop}`;
+            const message = `${path} is blocked for protected intrinsics in worker context`;
+            const violation = self.recordViolation(
+              "prototype_mutation",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+          } finally {
+            self.inTrap = false;
+          }
+        }
+        return Reflect.apply(original, this, args);
+      };
+      if (recordForRestore) {
+        this.originalDescriptors.push({
+          target: owner,
+          prop,
+          descriptor,
+        });
+      }
+      nativeDefineProperty(owner, prop, {
+        ...descriptor,
+        value: guarded,
+        writable: false,
+      });
+    };
+
+    for (const prop of [
+      "assign",
+      "defineProperties",
+      "defineProperty",
+      "freeze",
+      "preventExtensions",
+      "seal",
+      "setPrototypeOf",
+    ]) {
+      wrapMutationMethod(Object, prop, "Object", true);
+    }
+    for (const prop of [
+      "defineProperty",
+      "deleteProperty",
+      "preventExtensions",
+      "set",
+      "setPrototypeOf",
+    ]) {
+      // Reflect is frozen right after this in worker realms, so these wrappers
+      // cannot be restored on deactivate; they become transparent pass-throughs
+      // once isActivated is cleared.
+      wrapMutationMethod(Reflect, prop, "Reflect", false);
+    }
   }
 
   /**
@@ -993,6 +1152,18 @@ export class WorkerDefenseInDepth {
             }
             return Reflect.defineProperty(target, prop, descriptor);
           },
+          setPrototypeOf(target, proto) {
+            const message = "Error setPrototypeOf is blocked in worker context";
+            const violation = self.recordViolation(
+              "prototype_mutation",
+              "Error",
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return Reflect.setPrototypeOf(target, proto);
+          },
         });
         Object.defineProperty(globalThis, "Error", {
           ...errorGlobalDescriptor,
@@ -1249,6 +1420,68 @@ export class WorkerDefenseInDepth {
       });
     } catch {
       // Could not protect process.execPath
+    }
+  }
+
+  /**
+   * Protect process.argv0 from being read or set in worker context when configurable.
+   */
+  private protectProcessArgv0(): void {
+    if (typeof process === "undefined") return;
+
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    try {
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
+        process,
+        "argv0",
+      );
+      if (!originalDescriptor?.configurable) return;
+      this.originalDescriptors.push({
+        target: process,
+        prop: "argv0",
+        descriptor: originalDescriptor,
+      });
+
+      const currentValue = originalDescriptor.value ?? process.argv0;
+
+      nativeDefineProperty(process, "argv0", {
+        get() {
+          const message = "process.argv0 access is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.argv0",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          return currentValue;
+        },
+        set(value) {
+          const message =
+            "process.argv0 modification is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.argv0",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          nativeDefineProperty(process, "argv0", {
+            value,
+            writable: true,
+            configurable: true,
+          });
+        },
+        configurable: true,
+      });
+    } catch {
+      // Could not protect process.argv0
     }
   }
 
@@ -1555,7 +1788,7 @@ export class WorkerDefenseInDepth {
 
       try {
         if (descriptor) {
-          Object.defineProperty(target, prop, descriptor);
+          nativeDefineProperty(target, prop, descriptor);
         } else {
           delete (target as Record<string, unknown>)[prop];
         }
