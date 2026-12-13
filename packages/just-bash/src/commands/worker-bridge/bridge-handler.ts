@@ -513,17 +513,57 @@ export class BridgeHandler {
     const requestJson = this.protocol.getDataAsString();
 
     try {
-      // @banned-pattern-ignore: fallback default for HTTP options, accessed only by known keys below
-      const request = requestJson ? JSON.parse(requestJson) : {};
+      let request: {
+        method?: unknown;
+        headers?: unknown;
+        body?: unknown;
+      };
+      if (requestJson) {
+        const parsed: unknown = JSON.parse(requestJson);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new TypeError("Invalid HTTP request payload");
+        }
+        request = parsed as {
+          method?: unknown;
+          headers?: unknown;
+          body?: unknown;
+        };
+      } else {
+        request = Object.create(null) as {
+          method?: unknown;
+          headers?: unknown;
+          body?: unknown;
+        };
+      }
+      const safeHeaders =
+        request.headers === undefined
+          ? undefined
+          : (() => {
+              if (
+                !request.headers ||
+                typeof request.headers !== "object" ||
+                Array.isArray(request.headers)
+              ) {
+                throw new TypeError("Invalid HTTP request headers");
+              }
+              const out = Object.create(null) as Record<string, string>;
+              for (const [k, v] of Object.entries(
+                request.headers as Record<string, unknown>,
+              )) {
+                out[k] = String(v);
+              }
+              return out;
+            })();
       // Cap fetch to the remaining execution deadline via raceDeadline
       // (secureFetch uses AbortController internally for its timeoutMs,
       // but raceDeadline guarantees we don't hang if it never settles).
       const remaining = this.remainingMs();
       const result = await this.raceDeadline(() =>
         fetchFn(url, {
-          method: request.method,
-          headers: request.headers,
-          body: request.body,
+          method:
+            request.method === undefined ? undefined : String(request.method),
+          headers: safeHeaders,
+          body: request.body === undefined ? undefined : String(request.body),
           timeoutMs: remaining,
         }),
       );
@@ -543,7 +583,7 @@ export class BridgeHandler {
         e instanceof Error ? e.message : String(e),
       );
       this.protocol.setErrorCode(ErrorCode.NETWORK_ERROR);
-      this.protocol.setResultFromString(message);
+      this.setTruncatedErrorResult(message);
       this.protocol.setStatus(Status.ERROR);
     }
   }
@@ -572,13 +612,17 @@ export class BridgeHandler {
         signal: controller.signal,
       };
       if (dataStr) {
-        const parsed = JSON.parse(dataStr);
-        if (parsed.stdin) {
-          options.stdin = parsed.stdin;
+        const parsed: unknown = JSON.parse(dataStr);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new TypeError("Invalid exec payload");
+        }
+        const execPayload = parsed as { stdin?: unknown; args?: unknown };
+        if (execPayload.stdin) {
+          options.stdin = String(execPayload.stdin);
         }
         // Structured args: pass directly via args option (no shell escaping needed)
-        if (parsed.args && Array.isArray(parsed.args)) {
-          options.args = parsed.args.map((a: unknown) => String(a));
+        if (execPayload.args && Array.isArray(execPayload.args)) {
+          options.args = execPayload.args.map((a: unknown) => String(a));
           command = shellJoinArgs([command]);
         }
       }
@@ -594,9 +638,11 @@ export class BridgeHandler {
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
       controller.abort();
-      const message = e instanceof Error ? e.message : String(e);
+      const message = sanitizeErrorMessage(
+        e instanceof Error ? e.message : String(e),
+      );
       this.protocol.setErrorCode(ErrorCode.IO_ERROR);
-      this.protocol.setResultFromString(message);
+      this.setTruncatedErrorResult(message);
       this.protocol.setStatus(Status.ERROR);
     }
   }
@@ -626,9 +672,19 @@ export class BridgeHandler {
         e instanceof Error ? e.message : String(e),
       );
       this.protocol.setErrorCode(ErrorCode.IO_ERROR);
-      this.protocol.setResultFromString(message);
+      this.setTruncatedErrorResult(message);
       this.protocol.setStatus(Status.ERROR);
     }
+  }
+
+  private setTruncatedErrorResult(message: string): void {
+    const maxErrorBytes = 65536;
+    const encoded = new TextEncoder().encode(message);
+    this.protocol.setResult(
+      encoded.byteLength > maxErrorBytes
+        ? encoded.subarray(0, maxErrorBytes)
+        : encoded,
+    );
   }
 
   private setErrorFromException(e: unknown): void {
@@ -667,7 +723,7 @@ export class BridgeHandler {
     }
 
     this.protocol.setErrorCode(errorCode);
-    this.protocol.setResultFromString(message);
+    this.setTruncatedErrorResult(message);
     this.protocol.setStatus(Status.ERROR);
   }
 }

@@ -495,6 +495,63 @@ function normalizeWorkerResult(
       error: "Malformed worker response: missing results array",
     };
   }
+  const validatedResults: StatementResult[] = [];
+  for (const entry of raw.results) {
+    if (!entry || typeof entry !== "object") {
+      return {
+        success: false,
+        error: "Malformed worker response: invalid statement result",
+      };
+    }
+    const stmt = entry as {
+      type?: unknown;
+      columns?: unknown;
+      rows?: unknown;
+      error?: unknown;
+    };
+    if (stmt.type === "error") {
+      if (stmt.error !== undefined && typeof stmt.error !== "string") {
+        return {
+          success: false,
+          error: "Malformed worker response: invalid statement error",
+        };
+      }
+      validatedResults.push({
+        type: "error",
+        error: stmt.error,
+      });
+    } else if (stmt.type === "data") {
+      if (
+        stmt.columns !== undefined &&
+        (!Array.isArray(stmt.columns) ||
+          !stmt.columns.every((c) => typeof c === "string"))
+      ) {
+        return {
+          success: false,
+          error: "Malformed worker response: invalid statement columns",
+        };
+      }
+      if (
+        stmt.rows !== undefined &&
+        (!Array.isArray(stmt.rows) || !stmt.rows.every((r) => Array.isArray(r)))
+      ) {
+        return {
+          success: false,
+          error: "Malformed worker response: invalid statement rows",
+        };
+      }
+      validatedResults.push({
+        type: "data",
+        columns: stmt.columns as string[] | undefined,
+        rows: stmt.rows as unknown[][] | undefined,
+      });
+    } else {
+      return {
+        success: false,
+        error: "Malformed worker response: unknown statement result type",
+      };
+    }
+  }
   if (typeof raw.hasModifications !== "boolean") {
     return {
       success: false,
@@ -513,7 +570,7 @@ function normalizeWorkerResult(
 
   return {
     success: true,
-    results: raw.results as StatementResult[],
+    results: validatedResults,
     hasModifications: raw.hasModifications,
     dbBuffer:
       (raw.dbBuffer as Uint8Array | null | undefined) === undefined
