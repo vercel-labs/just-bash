@@ -1209,6 +1209,13 @@ export class DefenseInDepthBox {
       this.protectUndiciGlobalDispatcher();
     }
 
+    // Block deprecated V8 process-global static RegExp properties (RegExp.input,
+    // RegExp.$1..$9, RegExp.lastMatch, etc.) which otherwise leak host/cross-tenant
+    // regex matches into untrusted contexts.
+    if (!excludedViolationTypes.has("regexp_static")) {
+      this.protectLegacyRegExpStatics();
+    }
+
     // Note: process.connected is NOT blocked in the main thread — it is a
     // boolean primitive used by Node.js IPC internals and blocking it
     // interferes with test runners and process managers. It IS blocked in
@@ -2634,6 +2641,92 @@ export class DefenseInDepthBox {
       });
     } catch {
       // Best-effort
+    }
+  }
+
+  /**
+   * Block deprecated process-global static RegExp properties (input, $_,
+   * lastMatch, $&, lastParen, $+, leftContext, $`, rightContext, $', $1..$9)
+   * so host/cross-tenant regex matches cannot leak into sandboxed execution.
+   */
+  private protectLegacyRegExpStatics(): void {
+    const box = this;
+    const legacyProps = [
+      "input",
+      "$_",
+      "lastMatch",
+      "$&",
+      "lastParen",
+      "$+",
+      "leftContext",
+      "$`",
+      "rightContext",
+      "$'",
+      "$1",
+      "$2",
+      "$3",
+      "$4",
+      "$5",
+      "$6",
+      "$7",
+      "$8",
+      "$9",
+    ];
+    // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+    const RegExpCtor = RegExp;
+
+    for (const prop of legacyProps) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(RegExpCtor, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: RegExpCtor,
+          prop,
+          descriptor,
+        });
+        const path = `RegExp.${prop}`;
+        nativeDefineProperty(RegExpCtor, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            if (box.shouldBlock()) {
+              const message = `${path} access is blocked during script execution`;
+              const violation = box.recordViolation(
+                "regexp_static",
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (box.shouldAudit()) {
+              box.recordViolation(
+                "regexp_static",
+                path,
+                `${path} accessed (audit mode)`,
+              );
+            }
+            return descriptor.get
+              ? descriptor.get.call(RegExpCtor)
+              : descriptor.value;
+          },
+          set(value: unknown) {
+            if (box.shouldBlock()) {
+              const message = `${path} modification is blocked during script execution`;
+              const violation = box.recordViolation(
+                "regexp_static",
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(RegExpCtor, value);
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
     }
   }
 

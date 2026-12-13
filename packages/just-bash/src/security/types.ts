@@ -131,7 +131,8 @@ export type SecurityViolationType =
   | "network_global"
   | "ipc_global"
   | "shadow_realm"
-  | "storage_global";
+  | "storage_global"
+  | "regexp_static";
 
 /**
  * Information about a detected security violation.

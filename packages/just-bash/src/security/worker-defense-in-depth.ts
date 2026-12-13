@@ -713,6 +713,11 @@ export class WorkerDefenseInDepth {
       this.protectUndiciGlobalDispatcher();
     }
 
+    // Block deprecated V8 process-global static RegExp properties.
+    if (!excludeTypes.has("regexp_static")) {
+      this.protectLegacyRegExpStatics();
+    }
+
     const criticalPaths = [
       "Function.prototype.constructor",
       "Module._load",
@@ -1299,6 +1304,84 @@ export class WorkerDefenseInDepth {
       });
     } catch {
       // Best-effort
+    }
+  }
+
+  /**
+   * Block deprecated V8 static RegExp properties in worker contexts.
+   */
+  private protectLegacyRegExpStatics(): void {
+    const self = this;
+    const auditMode = this.config.auditMode;
+    const legacyProps = [
+      "input",
+      "$_",
+      "lastMatch",
+      "$&",
+      "lastParen",
+      "$+",
+      "leftContext",
+      "$`",
+      "rightContext",
+      "$'",
+      "$1",
+      "$2",
+      "$3",
+      "$4",
+      "$5",
+      "$6",
+      "$7",
+      "$8",
+      "$9",
+    ];
+    // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+    const RegExpCtor = RegExp;
+
+    for (const prop of legacyProps) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(RegExpCtor, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: RegExpCtor,
+          prop,
+          descriptor,
+        });
+        const path = `RegExp.${prop}`;
+        nativeDefineProperty(RegExpCtor, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              "regexp_static",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get
+              ? descriptor.get.call(RegExpCtor)
+              : descriptor.value;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              "regexp_static",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(RegExpCtor, value);
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
     }
   }
 

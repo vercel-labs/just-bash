@@ -716,6 +716,33 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
               }),
           );
 
+          // Deprecated process-global static RegExp properties must not leak host matches
+          await DefenseInDepthBox.runTrustedAsync(async () => {
+            /SECRET_TOKEN=([a-z0-9]+)/.exec("SECRET_TOKEN=hostregex999");
+          });
+          for (const legacyProp of [
+            "input",
+            "$_",
+            "lastMatch",
+            "$&",
+            "lastParen",
+            "$+",
+            "leftContext",
+            "$`",
+            "rightContext",
+            "$'",
+            "$1",
+            "$9",
+          ]) {
+            assertBlocked(
+              `RegExp[${legacyProp}]`,
+              () => (RegExp as unknown as Record<string, unknown>)[legacyProp],
+            );
+          }
+          assertBlocked("Object.defineProperty(RegExp, '$1')", () =>
+            Object.defineProperty(RegExp, "$1", { value: "override" }),
+          );
+
           // Object.prototype.__proto__ setter bypass and Number/Boolean prototype mutation
           const protoSetter = Object.getOwnPropertyDescriptor(
             Object.prototype,
@@ -884,8 +911,12 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       }
 
       expect(failures).toEqual([]);
+      expect(box.getPatchFailures()).toEqual([]);
       expect(box.isActive()).toBe(false);
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+      // Host RegExp static getter works normally after deactivate()
+      /HOST_OK=([a-z]+)/.exec("HOST_OK=restored");
+      expect(RegExp.$1).toBe("restored");
     });
 
     it("enforces descriptor-mutation, Error.prepareStackTrace, and process.* parity in WorkerDefenseInDepth", () => {
@@ -996,6 +1027,9 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertWorkerBlocked("worker Object.defineProperty(Error, Symbol.hasInstance)", () =>
             Object.defineProperty(Error, Symbol.hasInstance, { value: () => true }),
           );
+          assertWorkerBlocked("worker RegExp.input", () => RegExp.input);
+          assertWorkerBlocked("worker RegExp.$1", () => RegExp.$1);
+          assertWorkerBlocked("worker RegExp.lastMatch", () => RegExp.lastMatch);
           if (typeof globalThis.fetch === "function") {
             assertWorkerBlocked("worker globalThis.fetch", () =>
               globalThis.fetch("https://example.com/"),

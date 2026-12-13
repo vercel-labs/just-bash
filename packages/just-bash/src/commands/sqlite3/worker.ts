@@ -13,6 +13,7 @@
  * 3. Execute phase: User SQL runs with all dangerous globals blocked
  */
 
+import * as nodeModule from "node:module";
 import { parentPort, workerData } from "node:worker_threads";
 import initSqlJs, {
   type Database,
@@ -25,6 +26,84 @@ import {
   type WorkerDefenseStats,
 } from "../../security/index.js";
 import { sanitizeUnknownError } from "../../security/wasm-callback.js";
+
+// Pre-defense Module._load guard: block dangerous builtins during sql.js WASM
+// bootstrap before WorkerDefenseInDepth activates.
+try {
+  type WorkerNodeModule = {
+    _load?: (request: string, ...args: unknown[]) => unknown;
+    _resolveFilename?: (request: string, ...args: unknown[]) => unknown;
+  };
+  const moduleApi = nodeModule as unknown as {
+    Module?: WorkerNodeModule;
+    default?: WorkerNodeModule;
+  };
+  const NodeModule = moduleApi.Module ?? moduleApi.default;
+  if (
+    NodeModule &&
+    typeof NodeModule._load === "function" &&
+    typeof NodeModule._resolveFilename === "function"
+  ) {
+    const originalLoad = NodeModule._load;
+    const originalResolveFilename = NodeModule._resolveFilename;
+    const blockedModules = new Set([
+      "async_hooks",
+      "child_process",
+      "cluster",
+      "dgram",
+      "diagnostics_channel",
+      "dns",
+      "http",
+      "http2",
+      "https",
+      "inspector",
+      "module",
+      "net",
+      "perf_hooks",
+      "readline",
+      "repl",
+      "tls",
+      "trace_events",
+      "v8",
+      "vm",
+      "worker_threads",
+    ]);
+    const isBlockedWorkerRequest = (request: unknown): boolean => {
+      if (typeof request !== "string") return false;
+      const cleaned = request
+        .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+        .replace(/[\t\r\n]/g, "")
+        .toLowerCase();
+      const withoutPrefix = cleaned.startsWith("node:")
+        ? cleaned.slice(5)
+        : cleaned;
+      const withoutQuery = withoutPrefix.split(/[?#]/, 1)[0] ?? "";
+      const base = withoutQuery.split("/", 1)[0] ?? "";
+      return blockedModules.has(withoutQuery) || blockedModules.has(base);
+    };
+    NodeModule._load = function (request: string, ...rest: unknown[]) {
+      if (isBlockedWorkerRequest(request)) {
+        throw new Error(
+          `[Defense-in-depth] require('${request}') is blocked in worker context`,
+        );
+      }
+      return originalLoad.apply(this, [request, ...rest]);
+    };
+    NodeModule._resolveFilename = function (
+      request: string,
+      ...rest: unknown[]
+    ) {
+      if (isBlockedWorkerRequest(request)) {
+        throw new Error(
+          `[Defense-in-depth] resolving '${request}' is blocked in worker context`,
+        );
+      }
+      return originalResolveFilename.apply(this, [request, ...rest]);
+    };
+  }
+} catch {
+  // Best-effort
+}
 
 const MIN_SQLITE_HEAP_LIMIT = 32 * 1024 * 1024;
 const MAX_SQLITE_HEAP_LIMIT = 128 * 1024 * 1024;
