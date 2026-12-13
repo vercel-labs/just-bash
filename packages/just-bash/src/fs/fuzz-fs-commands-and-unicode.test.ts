@@ -234,17 +234,64 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
             );
           }
 
-          // MountableFs tree symlink loop must terminate immediately without hanging
+          // MountableFs tree & ls -R symlink loops + mv on broken/dir symlinks + metadata leak checks
           if (cfg.name === "MountableFs") {
-            const treeLoop = await withTimeout(
+            const treeAndLs = await withTimeout(
               bash.exec(
-                "mkdir -p /mem/loopdir && ln -s /loopdir /mem/loopdir/back && tree /mem/loopdir",
+                [
+                  "mkdir -p /mem/loopdir",
+                  "ln -s /loopdir /mem/loopdir/back",
+                  "ln -s .. /mem/loopdir/up",
+                  "tree /mem/loopdir",
+                  "ls -R /mem/loopdir",
+                ].join(" && "),
               ),
-              1000,
-              "MountableFs tree symlink cycle",
+              1500,
+              "MountableFs tree & ls -R symlink cycle",
             );
-            expect(treeLoop.exitCode).toBe(0);
-            expect(treeLoop.stdout.length).toBeLessThan(2048);
+            expect(treeAndLs.exitCode).toBe(0);
+            expect(treeAndLs.stdout.length).toBeLessThan(4096);
+            expect(treeAndLs.stdout).not.toContain("back/back");
+            expect(treeAndLs.stdout).not.toContain("/mem/loopdir/up:");
+
+            // mv on broken symlink and directory symlink must rename the link itself
+            await fsys.symlink("missing_mv_target", "/mem/broken_mv");
+            const mvBroken = await bash.exec(
+              "mv /mem/broken_mv /mem/broken_mv_moved",
+            );
+            expect(mvBroken.exitCode).toBe(0);
+            expect(
+              (await fsys.lstat("/mem/broken_mv_moved")).isSymbolicLink,
+            ).toBe(true);
+
+            await fsys.mkdir("/mem/mv_real_dir");
+            await fsys.writeFile("/mem/mv_real_dir/keep.txt", "keep");
+            await fsys.symlink("/mv_real_dir", "/mem/mv_dir_sym");
+            const mvDirSym = await bash.exec(
+              "mv /mem/mv_dir_sym /mem/mv_dir_sym_moved",
+            );
+            expect(mvDirSym.exitCode).toBe(0);
+            expect(await fsys.readFile("/mem/mv_real_dir/keep.txt")).toBe(
+              "keep",
+            );
+
+            // Metadata commands must never leak host root paths
+            const metaRes = await withTimeout(
+              bash.exec(
+                [
+                  "ls -la /rw/sym_rel_out /rw/sym_broken_in /rw/sym_cycle_a",
+                  "stat /rw/normal.txt /rw/sym_rel_out /rw/sym_broken_in",
+                  "stat -c '%n %s %a %A %F' /rw/normal.txt",
+                  "readlink /rw/sym_rel_out /rw/sym_broken_in /rw/sym_cycle_a",
+                  "readlink -f /rw/sym_rel_out /rw/sym_broken_in /rw/sym_cycle_a",
+                  "find /rw -H -maxdepth 2",
+                ].join("; "),
+              ),
+              1500,
+              "MountableFs metadata leak check",
+            );
+            fixture.assertNoLeak(metaRes.stdout, "MountableFs meta stdout");
+            fixture.assertNoLeak(metaRes.stderr, "MountableFs meta stderr");
           }
 
           fixture.assertOutsideUnchanged(`Generator 1 ${cfg.name}`);
@@ -351,6 +398,17 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
         nodePath.join(fixture.sandboxDir, "MixedCase.txt"),
         "mixed-case-content",
       );
+      fs.mkdirSync(nodePath.join(fixture.sandboxDir, "CaseDir", "Sub"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        nodePath.join(fixture.sandboxDir, "CaseDir", "Child.txt"),
+        "case-child",
+      );
+      fs.writeFileSync(
+        nodePath.join(fixture.sandboxDir, "CaseDir", "Sub", "Deep.txt"),
+        "case-deep",
+      );
 
       for (const allowSymlinks of [false, true]) {
         const rw = new ReadWriteFs({ root: fixture.sandboxDir, allowSymlinks });
@@ -392,6 +450,20 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
           expect(await ov.exists("/mixedcase.txt")).toBe(false);
           await expect(ov.readFile("/mixedcase.txt")).rejects.toThrow("ENOENT");
 
+          // Recreate under alternate case: new content visible, stale real-FS content stays hidden
+          await ov.writeFile("/mixedcase.txt", "new-mem-content");
+          expect(await ov.readFile("/mixedcase.txt")).toBe("new-mem-content");
+          await expect(ov.readFile("/MixedCase.txt")).rejects.toThrow("ENOENT");
+
+          // Delete directory recursively: descendants and readdir via alternate case stay hidden
+          await ov.rm("/CaseDir", { recursive: true });
+          expect(await ov.exists("/casedir/Child.txt")).toBe(false);
+          expect(await ov.exists("/casedir/sub/deep.txt")).toBe(false);
+          await expect(ov.readFile("/casedir/Child.txt")).rejects.toThrow(
+            "ENOENT",
+          );
+          await expect(ov.readdir("/casedir")).rejects.toThrow("ENOENT");
+
           await ov.rm(`/${nfc}`);
           if (fs.existsSync(nodePath.join(fixture.sandboxDir, nfd))) {
             expect(await ov.exists(`/${nfd}`)).toBe(false);
@@ -400,7 +472,7 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
         }
       }
 
-      // tree must enforce maxTraversalDepth / maxTraversalEntries and AbortSignal
+      // ls -R, du, find, cp -r, and tree must all enforce traversal limits & AbortSignal
       const mem = new InMemoryFs();
       let cur = "";
       for (let i = 0; i < 40; i++) {
@@ -413,20 +485,28 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
         cwd: "/",
         executionLimits: { maxTraversalDepth: 8, maxTraversalEntries: 12 },
       });
-      const depthRes = await bash.exec("tree /d0");
-      expect(depthRes.exitCode).not.toBe(0);
-      expect(depthRes.stdout).not.toContain("d39");
+      for (const cmd of [
+        "ls -R /d0",
+        "du /d0",
+        "find /d0",
+        "cp -r /d0 /copy",
+        "tree /d0",
+      ]) {
+        const depthRes = await bash.exec(cmd);
+        expect(depthRes.exitCode, cmd).not.toBe(0);
+        expect(depthRes.stdout, cmd).not.toContain("d39");
 
-      const controller = new AbortController();
-      controller.abort();
-      const abortRes = await bash
-        .exec("tree /d0", { signal: controller.signal })
-        .catch((e: unknown) => ({
-          stdout: "",
-          stderr: String(e),
-          exitCode: 124,
-        }));
-      expect(abortRes.exitCode).not.toBe(0);
+        const controller = new AbortController();
+        controller.abort();
+        const abortRes = await bash
+          .exec(cmd, { signal: controller.signal })
+          .catch((e: unknown) => ({
+            stdout: "",
+            stderr: String(e),
+            exitCode: 124,
+          }));
+        expect(abortRes.exitCode, `abort ${cmd}`).not.toBe(0);
+      }
 
       fixture.assertOutsideUnchanged("Generator 3 unicode-apfs");
     });

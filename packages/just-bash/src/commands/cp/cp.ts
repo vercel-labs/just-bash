@@ -1,4 +1,5 @@
 import { isSameOrDescendantPath } from "../../fs/path-utils.js";
+import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import {
   compareCanonicalContainment,
   compareFileIdentity,
@@ -200,7 +201,7 @@ export const cpCommand: RuntimeCommand = {
         if (message.includes("ENOENT") || message.includes("no such file")) {
           stderr += `cp: cannot stat '${src}': No such file or directory\n`;
         } else {
-          stderr += `cp: cannot copy '${src}': ${message}\n`;
+          stderr += `cp: cannot copy '${src}': ${sanitizeErrorMessage(message)}\n`;
         }
         exitCode = 1;
       }

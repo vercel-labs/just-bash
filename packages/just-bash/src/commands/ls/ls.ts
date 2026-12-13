@@ -677,10 +677,13 @@ async function listPath(
         // fresh allocation without reserving the same children twice.
         checkEntryCount(ctx, entriesWithTypes.length);
         dirEntries = entriesWithTypes
-          .filter((e) => e.isDirectory && listedEntries.has(e.name))
+          .filter(
+            (e) =>
+              e.isDirectory && !e.isSymbolicLink && listedEntries.has(e.name),
+          )
           .map((e) => ({ name: e.name, isDirectory: true }));
       } else {
-        // Fall back to stat calls - parallelize them
+        // Fall back to lstat calls (never follow symlinks during ls -R)
         for (let i = 0; i < filteredEntries.length; i += DEFAULT_BATCH_SIZE) {
           const batch = filteredEntries.slice(i, i + DEFAULT_BATCH_SIZE);
           const results = await Promise.all(
@@ -688,8 +691,12 @@ async function listPath(
               const entryPath =
                 fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
               try {
-                const entryStat = await ctx.fs.stat(entryPath);
-                return { name: entry, isDirectory: entryStat.isDirectory };
+                const entryStat = await ctx.fs.lstat(entryPath);
+                return {
+                  name: entry,
+                  isDirectory:
+                    entryStat.isDirectory && !entryStat.isSymbolicLink,
+                };
               } catch {
                 return { name: entry, isDirectory: false };
               }

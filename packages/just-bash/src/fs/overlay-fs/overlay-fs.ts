@@ -155,7 +155,16 @@ export class OverlayFs implements IFileSystem {
   }
 
   private isDeletedRealPath(canonical: string): boolean {
-    return this.deletedRealPaths.has(this.canonicalRealKey(canonical));
+    if (this.deletedRealPaths.size === 0) return false;
+    const key = this.canonicalRealKey(canonical);
+    if (this.deletedRealPaths.has(key)) return true;
+    const rootKey = this.canonicalRealKey(this.canonicalRoot);
+    let cur = nodePath.dirname(key);
+    while (cur.length > rootKey.length && cur !== nodePath.dirname(cur)) {
+      if (this.deletedRealPaths.has(cur)) return true;
+      cur = nodePath.dirname(cur);
+    }
+    return false;
   }
 
   private memoryEntryBytes(entry: MemoryEntry | undefined): number {
@@ -1020,7 +1029,13 @@ export class OverlayFs implements IFileSystem {
     // Add entries from real filesystem with file types.
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
-    if (canonical && !this.isDeletedRealPath(canonical)) {
+    if (canonical && this.isDeletedRealPath(canonical)) {
+      if (!this.memory.has(normalized)) {
+        throw new Error(`ENOENT: no such file or directory, scandir '${path}'`);
+      }
+      return entriesMap;
+    }
+    if (canonical) {
       try {
         // Defense-in-depth lstat check: if the directory at `canonical` was
         // replaced with a symlink between resolveRealPath_() and readdir,
@@ -1118,6 +1133,9 @@ export class OverlayFs implements IFileSystem {
     if (!canonical) {
       // Path doesn't map to real filesystem (security check failed)
       return { normalized, outsideOverlay: true };
+    }
+    if (this.isDeletedRealPath(canonical)) {
+      return { normalized, outsideOverlay: didFollowSymlink };
     }
 
     try {
