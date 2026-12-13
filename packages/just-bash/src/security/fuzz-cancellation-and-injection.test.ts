@@ -491,5 +491,50 @@ describe("Structured Fuzzing: Nested-Exec Injection & Cancellation Boundaries", 
       expect(leaked.stderr).not.toContain("node:internal/");
       expect(leaked.stderr).not.toContain("at Object.exec");
     });
+
+    it("fails closed via strict SecurityViolationError dispatch latch even when a command swallows the exception", async () => {
+      const swallowViolationCmd = defineCommand(
+        "swallow_violation",
+        async () => {
+          try {
+            void process.env.PATH;
+          } catch {
+            // Simulates a third-party dependency catching and swallowing SecurityViolationError
+          }
+          return { stdout: "swallowed\n", stderr: "", exitCode: 0 };
+        },
+      );
+      swallowViolationCmd.trusted = false;
+
+      // Strict mode: dispatch latch MUST rethrow and fail closed
+      const strictBash = new Bash({
+        defenseInDepth: true,
+        customCommands: [swallowViolationCmd],
+      });
+      const strictRes = await strictBash.exec("swallow_violation");
+      expect(strictRes.exitCode).toBe(1);
+      expect(strictRes.stdout).toBe("");
+      expect(strictRes.stderr).toContain("security violation");
+
+      // Reset singleton before switching to auditMode
+      DefenseInDepthBox.resetInstance();
+
+      // Audit mode: must NOT latch or block execution
+      let auditViolations = 0;
+      const auditBash = new Bash({
+        defenseInDepth: {
+          enabled: true,
+          auditMode: true,
+          onViolation: () => {
+            auditViolations++;
+          },
+        },
+        customCommands: [swallowViolationCmd],
+      });
+      const auditRes = await auditBash.exec("swallow_violation");
+      expect(auditRes.exitCode).toBe(0);
+      expect(auditRes.stdout).toBe("swallowed\n");
+      expect(auditViolations).toBeGreaterThanOrEqual(1);
+    });
   });
 });

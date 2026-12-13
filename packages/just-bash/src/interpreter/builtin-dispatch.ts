@@ -1025,6 +1025,9 @@ export async function executeExternalCommand(
         await DefenseInDepthBox.runTrustedAsync(runBoundedCommand)
       : await runBoundedCommand();
     if (!cmd.trusted) {
+      // Fail-closed security violation latch: ensure swallowed strict-mode
+      // SecurityViolationErrors still abort the command.
+      DefenseInDepthBox.throwIfStrictViolation();
       // Enforce post-command abort and stderr host-leak scrubbing across both
       // built-in commands and untrusted customCommands.
       ctx.executionScope?.throwIfAborted(commandName);

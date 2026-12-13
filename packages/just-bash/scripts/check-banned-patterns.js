@@ -313,6 +313,19 @@ const BANNED_PATTERNS = [
     ],
   },
   {
+    name: "Direct new Worker() construction outside isolated-worker.ts",
+    // Skip comment lines
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bnew\s+Worker\s*\(/,
+    filePattern:
+      /src\/(?!commands\/worker-bridge\/isolated-worker\.ts$).*\.ts$/,
+    scanSecurity: true,
+    message:
+      "Direct new Worker() calls bypass host process.env stripping and resource-limit defaults.",
+    solutions: [
+      "Use createIsolatedWorker() from src/commands/worker-bridge/isolated-worker.ts",
+    ],
+  },
+  {
     name: "Module._load/_resolveFilename access outside approved worker module",
     // Skip comment lines
     pattern: /^(?!\s*(?:\/\/|\/?\*)).*\._(?:load|resolveFilename)\s*\(/,

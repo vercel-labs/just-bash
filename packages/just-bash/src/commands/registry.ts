@@ -603,6 +603,11 @@ function createLazyCommand(def: LazyCommandDef): RuntimeCommand {
 
       const result = await cmd.execute(args, ctx);
 
+      // Fail-closed security violation latch: a command or dependency that
+      // caught and swallowed a strict-mode SecurityViolationError must not
+      // return a normal ExecResult.
+      DefenseInDepthBox.throwIfStrictViolation();
+
       // Post-command abort guard: a command that swallowed cancellation must
       // not silently return a normal ExecResult.
       ctx.executionScope?.throwIfAborted(def.name);

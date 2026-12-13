@@ -160,6 +160,7 @@ export class SecurityViolationError extends Error {
       ),
     );
     this.name = "SecurityViolationError";
+    DefenseInDepthBox.latchStrictViolation(this);
   }
 }
 
@@ -297,6 +298,13 @@ function configsEqual(
 export class DefenseInDepthBox {
   private static instance: DefenseInDepthBox | null = null;
   private static errorPrepareStackTraceLocked = false;
+  /**
+   * Fail-closed latch recording the first strict-mode SecurityViolationError
+   * thrown within each active executionId, so a command or library that
+   * catches and swallows the error cannot return a normal ExecResult.
+   */
+  private static strictViolations: Map<string, SecurityViolationError> =
+    new Map();
   private static importHooksRegistered = false;
   /**
    * Tracks active trusted scopes per executionId.
@@ -377,6 +385,42 @@ export class DefenseInDepthBox {
       DefenseInDepthBox.instance = null;
     }
     DefenseInDepthBox.trustedExecutionDepth.clear();
+    DefenseInDepthBox.strictViolations.clear();
+  }
+
+  /**
+   * Record a strict-mode SecurityViolationError on the active untrusted
+   * executionId so dispatch boundaries can fail closed even if guest or
+   * third-party library code catches and swallows the exception.
+   */
+  static latchStrictViolation(error: SecurityViolationError): void {
+    const store = executionContext?.getStore();
+    if (
+      store?.sandboxActive === true &&
+      !DefenseInDepthBox.isTrustedContext(store) &&
+      !DefenseInDepthBox.strictViolations.has(store.executionId)
+    ) {
+      DefenseInDepthBox.strictViolations.set(store.executionId, error);
+    }
+  }
+
+  /**
+   * Rethrow any strict-mode SecurityViolationError latched for the current
+   * untrusted execution context. No-op outside untrusted contexts or in audit
+   * mode (where SecurityViolationError is never constructed).
+   */
+  static throwIfStrictViolation(): void {
+    const store = executionContext?.getStore();
+    if (
+      store?.sandboxActive !== true ||
+      DefenseInDepthBox.isTrustedContext(store)
+    ) {
+      return;
+    }
+    const latched = DefenseInDepthBox.strictViolations.get(store.executionId);
+    if (latched) {
+      throw latched;
+    }
   }
 
   /**
@@ -660,6 +704,7 @@ export class DefenseInDepthBox {
         // here keeps a scope that was opened for abandoned work from outliving
         // the execution and leaking the entry.
         DefenseInDepthBox.trustedExecutionDepth.delete(executionId);
+        DefenseInDepthBox.strictViolations.delete(executionId);
 
         this.refCount--;
         if (this.refCount === 0) {
@@ -686,6 +731,7 @@ export class DefenseInDepthBox {
     }
     this.activeExecutionIds.clear();
     this.contextCache.clear();
+    DefenseInDepthBox.strictViolations.clear();
     this.refCount = 0;
   }
 
