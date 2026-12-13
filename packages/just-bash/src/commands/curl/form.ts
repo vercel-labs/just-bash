@@ -4,8 +4,39 @@
 
 import type { FormField } from "./types.js";
 
+/**
+ * Replace any unpaired UTF-16 surrogate code units with U+FFFD so
+ * `encodeURIComponent` never throws `URIError: URI malformed`.
+ */
+function toWellFormedUtf16(value: string): string {
+  let out = "";
+  let chunkStart = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      if (i > chunkStart) out += value.slice(chunkStart, i);
+      out += "\ufffd";
+      chunkStart = i + 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      if (i > chunkStart) out += value.slice(chunkStart, i);
+      out += "\ufffd";
+      chunkStart = i + 1;
+    }
+  }
+  if (chunkStart === 0) return value;
+  if (chunkStart < value.length) out += value.slice(chunkStart);
+  return out;
+}
+
 export function encodeCurlData(value: string): string {
-  return encodeURIComponent(value)
+  return encodeURIComponent(toWellFormedUtf16(value))
     .replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16)}`)
     .replace(/%20/g, "+")
     .replace(/%[0-9A-F]{2}/g, (percentEscape) => percentEscape.toLowerCase());
@@ -66,32 +97,75 @@ export function parseFormField(spec: string): FormField | null {
 }
 
 /**
+ * Escape a multipart Content-Disposition parameter value (`name` / `filename`)
+ * per the WHATWG HTML multipart/form-data encoding algorithm so quotes and
+ * line breaks cannot inject headers or break parameter quoting.
+ */
+function escapeMultipartParam(value: string): string {
+  return value
+    .replace(/\x00/g, "")
+    .replace(/\r/g, "%0D")
+    .replace(/\n/g, "%0A")
+    .replace(/"/g, "%22");
+}
+
+/**
+ * Strip CR, LF, and NUL from a multipart part Content-Type value to prevent
+ * header injection.
+ */
+function sanitizeMultipartContentType(value: string): string {
+  return value.replace(/[\r\n\x00]/g, "");
+}
+
+function randomBoundaryHex(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+/**
  * Generate multipart form data body and boundary
  */
 export function generateMultipartBody(
   fields: FormField[],
   fileContents: Map<string, string>,
 ): { body: string; boundary: string } {
-  const boundary = `----CurlFormBoundary${Date.now().toString(36)}`;
-  const parts: string[] = [];
-
+  const resolvedValues: string[] = [];
   for (const field of fields) {
     let value = field.value;
-
-    // Replace file references with content
     if (value.startsWith("@") || value.startsWith("<")) {
       const filePath = value.slice(1);
       value = fileContents.get(filePath) ?? "";
     }
+    resolvedValues.push(value);
+  }
+
+  // Pick a random boundary that does not collide with any field payload.
+  let boundary = `----CurlFormBoundary${randomBoundaryHex()}`;
+  while (resolvedValues.some((v) => v.includes(`--${boundary}`))) {
+    boundary = `----CurlFormBoundary${randomBoundaryHex()}`;
+  }
+
+  const parts: string[] = [];
+
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    const value = resolvedValues[i];
+    const safeName = escapeMultipartParam(field.name);
 
     let part = `--${boundary}\r\n`;
     if (field.filename) {
-      part += `Content-Disposition: form-data; name="${field.name}"; filename="${field.filename}"\r\n`;
+      const safeFilename = escapeMultipartParam(field.filename);
+      part += `Content-Disposition: form-data; name="${safeName}"; filename="${safeFilename}"\r\n`;
       if (field.contentType) {
-        part += `Content-Type: ${field.contentType}\r\n`;
+        part += `Content-Type: ${sanitizeMultipartContentType(field.contentType)}\r\n`;
       }
     } else {
-      part += `Content-Disposition: form-data; name="${field.name}"\r\n`;
+      part += `Content-Disposition: form-data; name="${safeName}"\r\n`;
     }
     part += `\r\n${value}\r\n`;
     parts.push(part);
