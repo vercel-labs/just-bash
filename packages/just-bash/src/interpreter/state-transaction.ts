@@ -172,7 +172,7 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
     (vars) => new Set(vars),
   );
   state.declaredVars = new Set(state.declaredVars);
-  state.localScopes = state.localScopes.map((scope) => new Map(scope));
+  state.localScopes = (state.localScopes ?? []).map((scope) => new Map(scope));
   state.localArrayScopes = cloneLocalArrayScopes(state.localArrayScopes);
   state.localVarDepth = state.localVarDepth
     ? new Map(state.localVarDepth)

@@ -428,25 +428,40 @@ async function evaluateTestNot(
   args: string[],
   pos: number,
 ): Promise<{ value: boolean; pos: number }> {
-  // Cap recursion below V8's async call-stack ceiling even when maxCallDepth is high.
+  // Cap recursion below V8's async call-stack ceiling even when maxCallDepth is high,
+  // while still charging one depth unit per leading `!` so `test ! ! ! ...` enforces maxCallDepth.
   const maxDepth = Math.min(ctx.limits.maxCallDepth, MAX_TEST_EXPR_DEPTH);
+  const leases: Array<{ release(): void }> = [];
   let negated = false;
   let cur = pos;
-  while (args[cur] === "!") {
-    ctx.executionScope.consumeWork(1, "test expression");
-    negated = !negated;
-    cur++;
-  }
-  const depth = ctx.executionScope.enterDepth(
-    "test_expression",
-    maxDepth,
-    "test expression",
-  );
   try {
+    while (args[cur] === "!") {
+      ctx.executionScope.consumeWork(1, "test expression");
+      leases.push(
+        ctx.executionScope.enterDepth(
+          "test_expression",
+          maxDepth,
+          "test expression",
+        ),
+      );
+      negated = !negated;
+      cur++;
+    }
+    if (leases.length === 0) {
+      leases.push(
+        ctx.executionScope.enterDepth(
+          "test_expression",
+          maxDepth,
+          "test expression",
+        ),
+      );
+    }
     const { value, pos: newPos } = await evaluateTestPrimary(ctx, args, cur);
     return { value: negated ? !value : value, pos: newPos };
   } finally {
-    depth.release();
+    for (let i = leases.length - 1; i >= 0; i--) {
+      leases[i].release();
+    }
   }
 }
 

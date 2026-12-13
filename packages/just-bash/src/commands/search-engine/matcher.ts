@@ -97,6 +97,8 @@ export interface SearchOptions {
   filename?: string;
   /** Show only the matching parts of lines */
   onlyMatching?: boolean;
+  /** Skip printing zero-length full matches in -o mode (GNU/BusyBox grep behavior) */
+  skipEmptyOnlyMatching?: boolean;
   /** Print NUM lines of leading context */
   beforeContext?: number;
   /** Print NUM lines of trailing context */
@@ -168,6 +170,7 @@ export function searchContent(
     countMatches = false,
     filename = "",
     onlyMatching = false,
+    skipEmptyOnlyMatching = false,
     beforeContext = 0,
     afterContext = 0,
     maxCount = 0,
@@ -358,12 +361,22 @@ export function searchContent(
               replace !== null
                 ? applyReplacement(replace, match, remainingBytes)
                 : rawMatch;
-            let prefix = filename ? `${filename}:` : "";
-            if (showByteOffset) prefix += `${byteOffset + match.index}:`;
-            if (showLineNumbers) prefix += `${i + 1}:`;
-            if (showColumn) prefix += `${match.index + 1}:`;
-            pushOutput(outputLines, prefix + matchText);
-            if (match[0].length === 0) regex.lastIndex++;
+            if (
+              !(
+                skipEmptyOnlyMatching &&
+                match[0].length === 0 &&
+                replace === null
+              )
+            ) {
+              let prefix = filename ? `${filename}:` : "";
+              if (showByteOffset) prefix += `${byteOffset + match.index}:`;
+              if (showLineNumbers) prefix += `${i + 1}:`;
+              if (showColumn) prefix += `${match.index + 1}:`;
+              pushOutput(outputLines, prefix + matchText);
+            }
+            if (match[0].length === 0 && regex.lastIndex <= match.index) {
+              regex.lastIndex = match.index + 1;
+            }
           }
         } else if (vimgrep) {
           // Vimgrep mode: output each match separately with full line

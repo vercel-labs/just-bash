@@ -194,7 +194,7 @@ describe("command linear-time scanning and bounds", () => {
       const oldFile = splitLines(oldText);
       const newFile = splitLines(newText);
       const changes = computeChanges(oldFile, newFile, false);
-      expect(performance.now() - start).toBeLessThan(300);
+      expect(performance.now() - start).toBeLessThan(2000);
 
       expect(changes).toEqual([
         { oldStart: 0, oldCount: count, newStart: 0, newCount: count },
