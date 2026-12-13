@@ -729,7 +729,65 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         `v=$'a\\x00b\ud800\udfff😀'; echo "\${#v}" "\${v@Q}"`,
       );
       expect(surrogateExec.exitCode).toBe(0);
+
+      // nested ((...)) inside $(...) inside $((...)) and unclosed [^] glob literal
+      const nestedArithAndGlob = await execBounded(
+        [
+          `echo $(( 1 + $(for ((i=0;i<3;i++)); do echo 1; done | wc -l) ))`,
+          `echo $(( 1 + $( ((x=2)); echo $x ) ))`,
+          `touch /tmp/g_a; echo /tmp/[^] /tmp/[!]`,
+        ].join("\n"),
+      );
+      expect(nestedArithAndGlob.exitCode).toBe(0);
+      expect(nestedArithAndGlob.stdout).toBe("4\n3\n/tmp/[^] /tmp/[!]\n");
     });
+
+    it(
+      "runs chained compound-feature scripts with defenseInDepth enabled without crashes or prototype mutations",
+      { timeout: 15_000 * FUZZ_SCALE },
+      async () => {
+        const rng = createRng(FUZZ_SEED ^ 0x7c4a1a01);
+        const preambles = [
+          "set -e",
+          "set -u",
+          "set -o pipefail",
+          "set -x; PS4='+$(echo T): '",
+          "shopt -s extglob patsub_replacement",
+          "shopt -s nullglob dotglob nocasematch",
+        ] as const;
+        const fragments = [
+          `declare -A m=([k]=1 [constructor]=2 [__proto__]=3); echo "\${m[k]}" "\${m[constructor]}"`,
+          `declare -a a=(10 20 30); (( a[-1]++, a[0] -= 2, a[1] <<= 1 )); echo "\${a[*]}"`,
+          `f() { local x=1; local -n r=$1 2>/dev/null || true; echo "$x|$r"; }; v=hi; f v`,
+          `exec {fd}>/tmp/cf; echo hi >&$fd; exec {fd}>&-; exec {rd}</tmp/cf; read -u "$rd" l1; exec {rd}>&-; echo "$l1"`,
+          `mapfile -t ls < <(printf 'a\\nb\\n'); echo "\${#ls[@]}:\${ls[1]}"`,
+          `if [[ $(( 1 + $( ((x=2)); echo $x ) )) -eq 3 ]]; then echo ok; fi`,
+          `x=$(cat <<'EOF'\nhello $world\nEOF\n); echo "$x"`,
+          `eval 'y=$(( 10 / 2 )); echo "$y"'`,
+          `case "a*b" in a\\*b) echo lit;; *) echo other;; esac`,
+          `v="hello"; echo "\${v^^[z-a]}" "\${v#[z-a]}" "\${v//l/&&}"`,
+        ] as const;
+
+        const count = Math.round(45 * FUZZ_SCALE);
+        for (let i = 0; i < count; i++) {
+          const lines = [
+            rng.pick(preambles),
+            rng.pick(fragments),
+            rng.pick(fragments),
+          ];
+          const bash = new Bash({
+            executionLimits: TIGHT_LIMITS,
+            defenseInDepth: true,
+          });
+          const res = await bash.exec(lines.join("\n"));
+          expect(res.stdout).not.toContain("[native code]");
+          expect(res.stderr).not.toContain("[native code]");
+          expect(res.stdout).not.toContain("[object Object]");
+          expect(res.stderr).not.toContain("[object Object]");
+        }
+        assertPrototypesClean("chained-compound-defense-in-depth");
+      },
+    );
 
     it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {
       const rng = createRng(FUZZ_SEED ^ 0xbadc0de);

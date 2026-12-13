@@ -1093,6 +1093,12 @@ export class GlobExpander {
           classEnd++;
         }
 
+        // If there is no closing ']', treat '[' as a literal character (matches bash)
+        if (classEnd >= end) {
+          regex += "\\[";
+          continue;
+        }
+
         // Track position in class content (for determining if dash is at start/end)
         const classStartPos = j;
 
