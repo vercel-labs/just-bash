@@ -710,5 +710,132 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
       }
       expect(performance.now() - t0).toBeLessThan(2000 * SCALE);
     });
+
+    it(
+      "fuzzes multi-stage chained data pipelines under defenseInDepth and bounds fold/comm eagerly",
+      { timeout: 10_000 },
+      async () => {
+        const rng = createRng(SEED ^ 0x8888cafe);
+        const memFs = new InMemoryFs();
+        await memFs.writeFile(
+          "/proto.yaml",
+          "__proto__:\n  polluted: true\nconstructor:\n  prototype: 1\nitems:\n  - a: 1\n    b: 'hi\\r\\nlo'\n  - a: 2\n    b: 'foo'\n",
+        );
+        await memFs.writeFile(
+          "/proto.json",
+          '[{"__proto__":1,"constructor":2,"a":10,"b":"x\\uD800y"},{"a":20,"b":"z\\u0000w"}]',
+        );
+        await memFs.writeFile(
+          "/dup.csv",
+          "constructor,__proto__,a,a,b\n1,2,10,20,hello\n3,4,30,40,world\n",
+        );
+        await memFs.writeFile(
+          "/bin.dat",
+          new Uint8Array([0x00, 0xff, 0x41, 0x0a, 0x42, 0x00, 0x0d, 0x0a]),
+        );
+        await memFs.writeFile("/a.txt", "a 1\nb 2\nc 3\n");
+        await memFs.writeFile("/b.txt", "a X\nb Y\nd Z\n");
+        await memFs.writeFile("/l.txt", `${"a".repeat(100)}\n`.repeat(100));
+        await memFs.writeFile(
+          "/ca.txt",
+          `${Array.from({ length: 500 }, (_, i) => `a${String(i).padStart(4, "0")}_${"x".repeat(20)}`).join("\n")}\n`,
+        );
+        await memFs.writeFile(
+          "/cb.txt",
+          `${Array.from({ length: 500 }, (_, i) => `b${String(i).padStart(4, "0")}_${"y".repeat(20)}`).join("\n")}\n`,
+        );
+
+        const bash = new Bash({
+          fs: memFs,
+          defenseInDepth: true,
+          executionLimits: {
+            maxOutputSize: 16_384,
+            maxStringLength: 65_536,
+            maxArrayElements: 1000,
+            maxQueryElements: 1000,
+            maxLoopIterations: 500,
+            maxCommandCount: 100,
+            maxJqIterations: 2000,
+          },
+        });
+
+        // fold and comm must fail eagerly on maxOutputSize inside the command.
+        const foldRes = await bash.exec("cat /l.txt | fold -w 1");
+        expect(foldRes.exitCode).toBe(126);
+        expect(foldRes.stderr).toContain("fold:");
+        assertSafeResult(foldRes.stdout, foldRes.stderr, 16_384);
+
+        const commRes = await bash.exec("comm /ca.txt /cb.txt");
+        expect(commRes.exitCode).toBe(126);
+        expect(commRes.stderr).toContain("comm:");
+        assertSafeResult(commRes.stdout, commRes.stderr, 16_384);
+
+        // Mid-pipeline ExecutionLimitError with pipefail propagates exit 126.
+        const pipeFailRes = await bash.exec(
+          `set -o pipefail; jq -n 'reduce range(22) as $i ([1]; [., .])' | cat | wc -l`,
+        );
+        expect(pipeFailRes.exitCode).toBe(126);
+        assertSafeResult(pipeFailRes.stdout, pipeFailRes.stderr, 16_384);
+
+        // Cross-format chains + process/command substitutions
+        const chains = [
+          `yq -p yaml -o json '.items' /proto.yaml | jq -c '.[]' | yq -p json -o yaml '.' | rg 'a:'`,
+          `yq -p json -o csv '.' /proto.json | xan select 0,1 | xan fmt | awk '{print NR, $0}' | sed 's/a/A/g'`,
+          `cat /bin.dat | strings -n 1 | base64 | base64 -d | od -tx1 | head -n 5`,
+          `join <(sort /a.txt) <(sort /b.txt) | column -t | diff -u /a.txt -`,
+          `xan groupby constructor 'sum(a) as s' /dup.csv | xan to json | jq '.[]'`,
+          `x=$(cat /proto.json | jq -r '.[0].b | @uri'); echo "$x" | wc -c`,
+        ];
+        for (const cmd of chains) {
+          const res = await bash.exec(cmd);
+          assertSafeResult(res.stdout, res.stderr, 16_384);
+        }
+
+        // Seeded randomized 2-to-4 stage pipelines
+        const sources = [
+          "cat /proto.yaml",
+          "cat /proto.json",
+          "cat /dup.csv",
+          "cat /bin.dat",
+          "seq 1 20",
+        ] as const;
+        const stages = [
+          "jq -c '.'",
+          "yq -p yaml -o json '.'",
+          "xan count",
+          "awk '{print NR, $1}'",
+          "sed 's/a/A/g'",
+          "sort -u",
+          "uniq -c",
+          "cut -c 1-20",
+          "tr 'a-z' 'A-Z'",
+          "rev",
+          "tac",
+          "fold -w 12",
+          "nl -w 4",
+          "expand -t 4",
+          "column -t",
+          "grep -n '1'",
+          "rg -n 'a'",
+          "od -tx1",
+          "base64",
+          "comm /a.txt -",
+          "diff -u /a.txt -",
+        ] as const;
+
+        const iterations = 35 * SCALE;
+        const t0 = performance.now();
+        for (let i = 0; i < iterations; i++) {
+          const count = rng.int(2, 4);
+          const parts: string[] = [rng.pick(sources)];
+          for (let s = 1; s < count; s++) parts.push(rng.pick(stages));
+          const cmd =
+            (i % 3 === 0 ? "set -o pipefail; " : "") + parts.join(" | ");
+          const res = await bash.exec(cmd);
+          assertSafeResult(res.stdout, res.stderr, 16_384);
+        }
+        expect(performance.now() - t0).toBeLessThan(2000 * SCALE);
+      },
+    );
   });
 });
