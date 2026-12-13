@@ -23,11 +23,78 @@ export function isTruthy(v: QueryValue): boolean {
   return v !== false && v !== null;
 }
 
+export interface ValueTraversalOptions {
+  maxDepth?: number;
+  visit?: () => void;
+}
+
 /**
  * Deep equality check for query values.
+ * Iterative and bounded by optional depth and work callbacks to avoid V8 stack
+ * overflow or exponential DAG serialization via JSON.stringify.
  */
-export function deepEqual(a: QueryValue, b: QueryValue): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+export function deepEqual(
+  a: QueryValue,
+  b: QueryValue,
+  options: ValueTraversalOptions = {},
+): boolean {
+  if (a === b) return true;
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  ) {
+    return false;
+  }
+  const maxDepth = options.maxDepth ?? 2000;
+  const stack: Array<{ left: unknown; right: unknown; depth: number }> = [
+    { left: a, right: b, depth: 0 },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+    options.visit?.();
+    const { left, right, depth } = frame;
+    if (left === right) continue;
+    if (
+      left === null ||
+      right === null ||
+      typeof left !== "object" ||
+      typeof right !== "object"
+    ) {
+      return false;
+    }
+    if (depth >= maxDepth) {
+      throw new ExecutionLimitError(
+        `query depth limit exceeded (${maxDepth})`,
+        "recursion",
+      );
+    }
+    const leftIsArray = Array.isArray(left);
+    const rightIsArray = Array.isArray(right);
+    if (leftIsArray !== rightIsArray) return false;
+    if (leftIsArray && rightIsArray) {
+      if (left.length !== right.length) return false;
+      for (let i = left.length - 1; i >= 0; i--) {
+        stack.push({ left: left[i], right: right[i], depth: depth + 1 });
+      }
+      continue;
+    }
+    const leftRec = asQueryRecord(left);
+    const rightRec = asQueryRecord(right);
+    if (!leftRec || !rightRec) return false;
+    const leftKeys = Object.keys(leftRec);
+    const rightKeys = Object.keys(rightRec);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (let i = leftKeys.length - 1; i >= 0; i--) {
+      const k = leftKeys[i];
+      if (!safeHasOwn(rightRec, k)) return false;
+      stack.push({ left: leftRec[k], right: rightRec[k], depth: depth + 1 });
+    }
+  }
+  return true;
 }
 
 /**
@@ -182,7 +249,21 @@ export function getValueDepth(value: QueryValue, maxCheck = 3000): number {
  * jq sorts by type first (null < bool < number < string < array < object),
  * then by value within type.
  */
-export function compareJq(a: QueryValue, b: QueryValue): number {
+export function compareJq(
+  a: QueryValue,
+  b: QueryValue,
+  options: ValueTraversalOptions = {},
+  depth = 0,
+): number {
+  options.visit?.();
+  if (a === b) return 0;
+  const maxDepth = options.maxDepth ?? 2000;
+  if (depth > maxDepth) {
+    throw new ExecutionLimitError(
+      `query depth limit exceeded (${maxDepth})`,
+      "recursion",
+    );
+  }
   const typeOrder = (v: QueryValue): number => {
     if (v === null) return 0;
     if (typeof v === "boolean") return 1;
@@ -203,7 +284,7 @@ export function compareJq(a: QueryValue, b: QueryValue): number {
     return (a ? 1 : 0) - (b ? 1 : 0);
   if (Array.isArray(a) && Array.isArray(b)) {
     for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      const cmp = compareJq(a[i], b[i]);
+      const cmp = compareJq(a[i], b[i], options, depth + 1);
       if (cmp !== 0) return cmp;
     }
     return a.length - b.length;
@@ -222,7 +303,7 @@ export function compareJq(a: QueryValue, b: QueryValue): number {
     if (aKeys.length !== bKeys.length) return aKeys.length - bKeys.length;
     // Then compare values for each key
     for (const key of aKeys) {
-      const cmp = compareJq(aObj[key], bObj[key]);
+      const cmp = compareJq(aObj[key], bObj[key], options, depth + 1);
       if (cmp !== 0) return cmp;
     }
   }
@@ -233,20 +314,38 @@ export function compareJq(a: QueryValue, b: QueryValue): number {
 /**
  * Check if value a contains value b using jq's containment semantics.
  */
-export function containsDeep(a: QueryValue, b: QueryValue): boolean {
-  if (deepEqual(a, b)) return true;
+export function containsDeep(
+  a: QueryValue,
+  b: QueryValue,
+  options: ValueTraversalOptions = {},
+  depth = 0,
+): boolean {
+  options.visit?.();
+  if (a === b) return true;
+  const maxDepth = options.maxDepth ?? 2000;
+  if (depth > maxDepth) {
+    throw new ExecutionLimitError(
+      `query depth limit exceeded (${maxDepth})`,
+      "recursion",
+    );
+  }
+  if (deepEqual(a, b, options)) return true;
   // jq: string contains substring check
   if (typeof a === "string" && typeof b === "string") {
     return a.includes(b);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
-    return b.every((bItem) => a.some((aItem) => containsDeep(aItem, bItem)));
+    return b.every((bItem) =>
+      a.some((aItem) => containsDeep(aItem, bItem, options, depth + 1)),
+    );
   }
   const aObj = asQueryRecord(a);
   const bObj = asQueryRecord(b);
   if (aObj && bObj) {
     return Object.keys(bObj).every(
-      (k) => safeHasOwn(aObj, k) && containsDeep(aObj[k], bObj[k]),
+      (k) =>
+        safeHasOwn(aObj, k) &&
+        containsDeep(aObj[k], bObj[k], options, depth + 1),
     );
   }
   return false;

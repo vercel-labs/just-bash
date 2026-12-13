@@ -253,10 +253,11 @@ function getUncompressedSize(data: Uint8Array): number {
   if (data.length < 4) return 0;
   const len = data.length;
   return (
-    data[len - 4] |
-    (data[len - 3] << 8) |
-    (data[len - 2] << 16) |
-    (data[len - 1] << 24)
+    (data[len - 4] |
+      (data[len - 3] << 8) |
+      (data[len - 2] << 16) |
+      (data[len - 1] << 24)) >>>
+    0
   );
 }
 
@@ -639,10 +640,10 @@ async function processFile(
         outputPath = inputPath.slice(0, -suffix.length);
       }
 
-      // Check if output exists
+      // Check if output exists (use lstat so broken symlinks are not overwritten)
       if (!flags.force) {
         try {
-          await ctx.fs.stat(outputPath);
+          await ctx.fs.lstat(outputPath);
           return {
             stdout: "",
             stderr: `${cmdName}: ${outputPath} already exists; not overwritten\n`,
@@ -650,6 +651,16 @@ async function processFile(
           };
         } catch {
           // File doesn't exist, good to proceed
+        }
+      } else {
+        // Unlink any existing symlink so writeFile cannot follow it and clobber its target
+        try {
+          const existing = await ctx.fs.lstat(outputPath);
+          if (existing.isSymbolicLink) {
+            await ctx.fs.rm(outputPath);
+          }
+        } catch {
+          // File doesn't exist yet
         }
       }
 
@@ -715,10 +726,10 @@ async function processFile(
 
       outputPath = inputPath + suffix;
 
-      // Check if output exists
+      // Check if output exists (use lstat so broken symlinks are not overwritten)
       if (!flags.force) {
         try {
-          await ctx.fs.stat(outputPath);
+          await ctx.fs.lstat(outputPath);
           return {
             stdout: "",
             stderr: `${cmdName}: ${outputPath} already exists; not overwritten\n`,
@@ -726,6 +737,16 @@ async function processFile(
           };
         } catch {
           // File doesn't exist, good to proceed
+        }
+      } else {
+        // Unlink any existing symlink so writeFile cannot follow it and clobber its target
+        try {
+          const existing = await ctx.fs.lstat(outputPath);
+          if (existing.isSymbolicLink) {
+            await ctx.fs.rm(outputPath);
+          }
+        } catch {
+          // File doesn't exist yet
         }
       }
 

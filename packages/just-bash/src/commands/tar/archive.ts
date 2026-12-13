@@ -376,8 +376,12 @@ export async function createCompressedArchive(
     },
   });
 
-  const compressedStream = stream.pipeThrough(createGzipEncoder());
-  const reader = compressedStream.getReader();
+  // Use modern-tar's gzip encoder via Web Streams.
+  // Drive pipeTo() explicitly and suppress expected abort rejections when
+  // cancelling on budget exceeded so Node.js does not emit unhandledRejection.
+  const encoder = createGzipEncoder();
+  const pipePromise = stream.pipeTo(encoder.writable).catch(() => {});
+  const reader = encoder.readable.getReader();
   const chunks: Uint8Array[] = [];
   const chunkLeases: ResourceLease[] = [];
   let totalLength = 0;
@@ -395,12 +399,14 @@ export async function createCompressedArchive(
         );
         if (chunkLease) chunkLeases.push(chunkLease);
       } catch (error) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
+        await pipePromise;
         throw error;
       }
       totalLength += value.length;
       chunks.push(value);
     }
+    await pipePromise;
 
     // Combining temporarily retains both the stream chunks and output array.
     const resultLease = reserveArchiveBytes(limits, "gzip result", totalLength);
@@ -557,22 +563,31 @@ export async function parseCompressedArchive(
       },
     });
 
-    const decompressedStream = stream.pipeThrough(createGzipDecoder());
-    const reader = decompressedStream.getReader();
+    const decoder = createGzipDecoder();
+    const pipePromise = stream.pipeTo(decoder.writable).catch(() => {});
+    const reader = decoder.readable.getReader();
     const chunks: Uint8Array[] = [];
     let totalLength = 0;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      try {
-        budget.acceptOutput(value.length);
-      } catch (error) {
-        await reader.cancel();
-        throw error;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        try {
+          budget.acceptOutput(value.length);
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          await pipePromise;
+          throw error;
+        }
+        totalLength += value.length;
+        chunks.push(value);
       }
-      totalLength += value.length;
-      chunks.push(value);
+      await pipePromise;
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      await pipePromise;
+      throw error;
     }
 
     // Combine chunks

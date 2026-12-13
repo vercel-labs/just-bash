@@ -43,13 +43,18 @@ interface UnexpandOptions {
  * - A single number: "4" -> use that as uniform tab width
  * - A comma-separated list: "4,8,12" -> explicit tab stop positions
  */
-function parseTabStops(spec: string): number[] | null {
+function parseTabStops(
+  spec: string,
+  maxTabStop: number,
+  maxStops: number,
+): number[] | null {
   const parts = spec.split(",").map((s) => s.trim());
+  if (parts.length > maxStops) return null;
   const stops: number[] = [];
 
   for (const part of parts) {
-    const num = parseInt(part, 10);
-    if (Number.isNaN(num) || num < 1) {
+    const num = /^\d+$/.test(part) ? Number(part) : Number.NaN;
+    if (!Number.isSafeInteger(num) || num < 1 || num > maxTabStop) {
       return null;
     }
     stops.push(num);
@@ -199,13 +204,18 @@ export const unexpand: RuntimeCommand = {
     };
 
     const files: string[] = [];
+    const maxTabStop = Math.min(
+      ctx.limits.maxStringLength,
+      ctx.limits.maxOutputSize,
+    );
+    const maxStops = ctx.limits.maxArrayElements;
     let i = 0;
 
     while (i < args.length) {
       const arg = args[i];
 
       if (arg === "-t" && i + 1 < args.length) {
-        const stops = parseTabStops(args[i + 1]);
+        const stops = parseTabStops(args[i + 1], maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -216,7 +226,7 @@ export const unexpand: RuntimeCommand = {
         options.tabStops = stops;
         i += 2;
       } else if (arg.startsWith("-t") && arg.length > 2) {
-        const stops = parseTabStops(arg.slice(2));
+        const stops = parseTabStops(arg.slice(2), maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -227,7 +237,7 @@ export const unexpand: RuntimeCommand = {
         options.tabStops = stops;
         i++;
       } else if (arg === "--tabs" && i + 1 < args.length) {
-        const stops = parseTabStops(args[i + 1]);
+        const stops = parseTabStops(args[i + 1], maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -238,7 +248,7 @@ export const unexpand: RuntimeCommand = {
         options.tabStops = stops;
         i += 2;
       } else if (arg.startsWith("--tabs=")) {
-        const stops = parseTabStops(arg.slice(7));
+        const stops = parseTabStops(arg.slice(7), maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,

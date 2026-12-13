@@ -163,6 +163,129 @@ function formatCsv(value: unknown, delimiter: string): string {
   return Papa.unparse(value as unknown[], { delimiter: delimiter || "," });
 }
 
+// @banned-pattern-ignore: V8 call-stack invariant for third-party yaml parser recursion
+const MAX_SAFE_YAML_NESTING_DEPTH = 256;
+
+/**
+ * Bound YAML nesting depth across flow collections (`[`, `{`), inline block
+ * sequences (`- - - ...`), and increasing block indentation levels before
+ * invoking the yaml library, whose recursive parser can otherwise overflow
+ * V8's call stack on adversarial deeply nested inputs.
+ */
+function assertYamlNestingDepth(
+  input: string,
+  limits: SanitizeParsedDataLimits,
+): void {
+  const maxDepth = Math.min(
+    limits.maxDepth ?? MAX_SAFE_YAML_NESTING_DEPTH,
+    MAX_SAFE_YAML_NESTING_DEPTH,
+  );
+  const throwDepth = (): never => {
+    throw new ExecutionLimitError(
+      `query input depth limit exceeded (${maxDepth})`,
+      "recursion",
+    );
+  };
+
+  let flowDepth = 0;
+  let quote: "'" | '"' | null = null;
+  const indentStack: number[] = [];
+  let lineStart = 0;
+
+  while (lineStart < input.length) {
+    let lineEnd = input.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = input.length;
+
+    // Track block indentation & inline block-sequence nesting when outside
+    // quoted strings and flow collections.
+    if (quote === null && flowDepth === 0) {
+      let col = lineStart;
+      while (col < lineEnd && input[col] === " ") col++;
+      if (col < lineEnd && input[col] !== "#" && input[col] !== "\r") {
+        const indent = col - lineStart;
+        while (
+          indentStack.length > 0 &&
+          indentStack[indentStack.length - 1] >= indent
+        ) {
+          indentStack.pop();
+        }
+        indentStack.push(indent);
+        if (indentStack.length > maxDepth) {
+          throwDepth();
+        }
+
+        // Count chained inline block-sequence / explicit-key indicators on one line
+        // (e.g., `- - - - ...` or `? - ? - ...`).
+        let inlineDepth = 0;
+        let scan = col;
+        while (scan < lineEnd) {
+          const ch = input[scan];
+          const next = scan + 1 < lineEnd ? input[scan + 1] : "";
+          if (
+            (ch === "-" || ch === "?" || ch === ":") &&
+            (next === " " || next === "\t" || next === "" || next === "\r")
+          ) {
+            inlineDepth++;
+            if (indentStack.length + inlineDepth > maxDepth) {
+              throwDepth();
+            }
+            scan++;
+            while (
+              scan < lineEnd &&
+              (input[scan] === " " || input[scan] === "\t")
+            ) {
+              scan++;
+            }
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    // Track flow collection nesting `[` / `{` on this line, respecting quotes & comments.
+    for (let i = lineStart; i < lineEnd; i++) {
+      const ch = input[i];
+      if (quote !== null) {
+        if (quote === '"' && ch === "\\") {
+          i++;
+          continue;
+        }
+        if (
+          quote === "'" &&
+          ch === "'" &&
+          i + 1 < lineEnd &&
+          input[i + 1] === "'"
+        ) {
+          i++;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === "#") {
+        break;
+      }
+      if (ch === "[" || ch === "{") {
+        flowDepth++;
+        if (indentStack.length + flowDepth > maxDepth) {
+          throwDepth();
+        }
+      } else if (ch === "]" || ch === "}") {
+        if (flowDepth > 0) flowDepth--;
+      }
+    }
+
+    lineStart = lineEnd + 1;
+  }
+}
+
 /**
  * Parse input data from the given format into a QueryValue
  */
@@ -178,10 +301,13 @@ export function parseInput(
 
   switch (options.inputFormat) {
     case "yaml":
-      // SECURITY: maxAliasCount limits YAML alias expansion (billion-laughs defense).
-      // Default schema is 'core' which does NOT resolve !!js/function or other
-      // code-execution tags (those are only in 'yaml-1.1' schema).
-      return sanitize(YAML.parse(trimmed, { maxAliasCount: 100 }));
+      // SECURITY: bound nesting before parsing to avoid V8 stack overflow,
+      // limit alias expansion (billion-laughs defense), and silence YAML warnings
+      // so untrusted tags do not emit to host Node.js stderr.
+      assertYamlNestingDepth(trimmed, limits);
+      return sanitize(
+        YAML.parse(trimmed, { maxAliasCount: 100, logLevel: "error" }),
+      );
 
     case "json":
       // SECURITY: JSON.parse returns plain objects — sanitizeParsedData converts
@@ -262,7 +388,8 @@ export function parseAllYamlDocuments(
     if (lineEnd === -1) break;
     lineStart = lineEnd + 1;
   }
-  const docs = YAML.parseAllDocuments(input);
+  assertYamlNestingDepth(input, limits);
+  const docs = YAML.parseAllDocuments(input, { logLevel: "error" });
   if (docs.length > maxDocuments) {
     throw new ExecutionLimitError(
       `query input document limit exceeded (${maxDocuments})`,
@@ -299,9 +426,10 @@ export function extractFrontMatter(
     if (endMatch && endMatch.index !== undefined) {
       const yamlContent = trimmed.slice(3, endMatch.index + 3);
       const remaining = trimmed.slice(endMatch.index + 3 + endMatch[0].length);
+      assertYamlNestingDepth(yamlContent, limits);
       return {
         frontMatter: sanitizeParsedData(
-          YAML.parse(yamlContent, { maxAliasCount: 100 }),
+          YAML.parse(yamlContent, { maxAliasCount: 100, logLevel: "error" }),
           limits,
         ),
         content: remaining,

@@ -25,6 +25,7 @@ import {
   evalStringBuiltin,
   evalTypeBuiltin,
 } from "./builtins/index.js";
+import { formatJsonValue } from "./json-output.js";
 import type { AstNode, DestructurePattern } from "./parser.js";
 import { deletePath, setPath } from "./path-operations.js";
 import {
@@ -64,8 +65,18 @@ class BreakError extends Error {
 
 // Custom error that preserves the original jq value
 class JqError extends Error {
-  constructor(public readonly value: QueryValue) {
-    super(typeof value === "string" ? value : JSON.stringify(value));
+  constructor(
+    public readonly value: QueryValue,
+    maxBytes = DEFAULT_MAX_STRING_LENGTH,
+  ) {
+    super(
+      typeof value === "string"
+        ? value
+        : formatJsonValue(value, maxBytes, {
+            compact: true,
+            limitKind: "string_length",
+          }),
+    );
     this.name = "JqError";
   }
 }
@@ -75,6 +86,11 @@ const DEFAULT_MAX_STRING_LENGTH = 10 * 1024 * 1024;
 // Depth limit for nested structures - must be low enough to avoid V8 stack overflow
 // during JSON.stringify/parse which have their own recursion limits (~2000-10000 depending on V8 version)
 const DEFAULT_MAX_JQ_DEPTH = 2000;
+// Safe JS call-stack ceiling for recursive AST/function evaluation.
+// Each recursive evaluate() / def call consumes multiple JS stack frames, so
+// capping callDepth at 400 ensures ExecutionLimitError fires before V8 overflows.
+// @banned-pattern-ignore: V8 call-stack invariant bounding recursive JS frames below stack overflow
+const MAX_SAFE_EVAL_CALL_DEPTH = 400;
 
 /**
  * Simple math functions that take a single numeric argument and return a single numeric result.
@@ -427,6 +443,12 @@ function applyPathTransform(
     if (ast.name === "root") {
       return [];
     }
+    if (ast.name === "first" && ast.args.length === 0) {
+      return [...basePath, 0];
+    }
+    if (ast.name === "last" && ast.args.length === 0) {
+      return [...basePath, -1];
+    }
   }
   // For Field/Index on right side, extend the path
   if (ast.type === "Field") {
@@ -530,11 +552,12 @@ export function evaluate(
   }
 
   chargeQueryWork(ctx);
+  const maxCallDepth = Math.min(ctx.limits.maxDepth, MAX_SAFE_EVAL_CALL_DEPTH);
   ctx.budget.callDepth++;
-  if (ctx.budget.callDepth > ctx.limits.maxDepth) {
+  if (ctx.budget.callDepth > maxCallDepth) {
     ctx.budget.callDepth--;
     throw queryLimitError(
-      `query depth limit exceeded (${ctx.limits.maxDepth})`,
+      `query depth limit exceeded (${maxCallDepth})`,
       "recursion",
     );
   }
@@ -662,36 +685,68 @@ function evaluateNode(
     }
 
     case "Pipe": {
-      const leftResults = evaluate(value, ast.left, ctx);
-      const leftPath = extractPathFromAst(ast.left);
-      const pipeResults: QueryValue[] = [];
-      for (const v of leftResults) {
-        try {
-          if (leftPath !== null) {
-            const newCtx = {
-              ...ctx,
-              currentPath: [...(ctx.currentPath ?? []), ...leftPath],
-            };
-            const next = evaluate(v, ast.right, newCtx);
-            appendQueryResults(ctx, pipeResults, next);
-          } else {
-            const next = evaluate(v, ast.right, ctx);
-            appendQueryResults(ctx, pipeResults, next);
-          }
-        } catch (e) {
-          if (e instanceof BreakError) {
-            throw e.withPrependedResults(pipeResults);
-          }
-          throw e;
-        }
+      // Flatten left-leaning pipe chains iteratively so long pipelines
+      // (a | b | c | ...) do not consume O(N) JS call-stack frames.
+      const stages: AstNode[] = [];
+      let current: AstNode = ast;
+      while (current.type === "Pipe") {
+        stages.push(current.right);
+        current = current.left;
       }
-      return pipeResults;
+      stages.push(current);
+      stages.reverse();
+
+      let currentItems: Array<{ value: QueryValue; ctx: EvalContext }> = [
+        { value, ctx },
+      ];
+      for (let stageIdx = 0; stageIdx < stages.length; stageIdx++) {
+        const stage = stages[stageIdx];
+        const hasNextStage = stageIdx < stages.length - 1;
+        const nextItems: Array<{ value: QueryValue; ctx: EvalContext }> = [];
+        for (const item of currentItems) {
+          try {
+            const produced = evaluate(item.value, stage, item.ctx);
+            assertQueryResultCapacity(ctx, nextItems.length, produced.length);
+            const nextPath = hasNextStage
+              ? applyPathTransform(item.ctx.currentPath ?? [], stage)
+              : null;
+            const nextCtx =
+              nextPath !== null
+                ? {
+                    ...item.ctx,
+                    currentPath: nextPath,
+                  }
+                : item.ctx;
+            for (const v of produced) {
+              nextItems.push({ value: v, ctx: nextCtx });
+            }
+          } catch (e) {
+            if (e instanceof BreakError) {
+              throw e.withPrependedResults(nextItems.map((it) => it.value));
+            }
+            throw e;
+          }
+        }
+        currentItems = nextItems;
+      }
+      return currentItems.map((it) => it.value);
     }
     case "Comma": {
-      const leftResults = evaluate(value, ast.left, ctx);
-      const rightResults = evaluate(value, ast.right, ctx);
-      assertQueryResultCapacity(ctx, leftResults.length, rightResults.length);
-      return [...leftResults, ...rightResults];
+      // Flatten left-leaning comma chains iteratively to avoid O(N) stack frames.
+      const branches: AstNode[] = [];
+      let current: AstNode = ast;
+      while (current.type === "Comma") {
+        branches.push(current.right);
+        current = current.left;
+      }
+      branches.push(current);
+      branches.reverse();
+
+      const results: QueryValue[] = [];
+      for (const branch of branches) {
+        appendQueryResults(ctx, results, evaluate(value, branch, ctx));
+      }
+      return results;
     }
 
     case "Literal":
@@ -965,7 +1020,14 @@ function evaluateNode(
               "recursion",
             );
           }
-          output.append(typeof v === "string" ? v : JSON.stringify(v));
+          output.append(
+            typeof v === "string"
+              ? v
+              : formatJsonValue(v, output.remainingBytes, {
+                  compact: true,
+                  limitKind: "string_length",
+                }),
+          );
         }
       }
       return [output.build()];
@@ -1661,8 +1723,17 @@ function evalBinaryOp(
         case "-":
           if (typeof l === "number" && typeof r === "number") return l - r;
           if (Array.isArray(l) && Array.isArray(r)) {
-            const rSet = new Set(r.map((x) => JSON.stringify(x)));
-            return l.filter((x) => !rSet.has(JSON.stringify(x)));
+            const maxBytes = Math.min(
+              ctx.limits.maxStringLength,
+              ctx.limits.maxOutputSize,
+            );
+            const keyOf = (x: QueryValue): string =>
+              formatJsonValue(x, maxBytes, {
+                compact: true,
+                limitKind: "string_length",
+              });
+            const rSet = new Set(r.map(keyOf));
+            return l.filter((x) => !rSet.has(keyOf(x)));
           }
           if (typeof l === "string" && typeof r === "string") {
             // jq: strings cannot be subtracted - format truncates long strings
@@ -1715,7 +1786,11 @@ function evalBinaryOp(
             }
             return l / r;
           }
-          if (typeof l === "string" && typeof r === "string") return l.split(r);
+          if (typeof l === "string" && typeof r === "string") {
+            const parts = l.split(r);
+            assertQueryResultCapacity(ctx, 0, parts.length);
+            return parts;
+          }
           return null;
         case "%":
           if (typeof l === "number" && typeof r === "number") {
@@ -1737,9 +1812,15 @@ function evalBinaryOp(
           }
           return null;
         case "==":
-          return deepEqual(l, r);
+          return deepEqual(l, r, {
+            maxDepth: ctx.limits.maxDepth,
+            visit: () => chargeQueryWork(ctx),
+          });
         case "!=":
-          return !deepEqual(l, r);
+          return !deepEqual(l, r, {
+            maxDepth: ctx.limits.maxDepth,
+            visit: () => chargeQueryWork(ctx),
+          });
         case "<":
           return compare(l, r) < 0;
         case "<=":
@@ -1782,7 +1863,12 @@ function evalBuiltin(
   const dateResult = evalDateBuiltin(value, name, args, ctx, evaluate);
   if (dateResult !== null) return dateResult;
 
-  const formatResult = evalFormatBuiltin(value, name, ctx.limits.maxDepth);
+  const formatResult = evalFormatBuiltin(
+    value,
+    name,
+    ctx.limits.maxDepth,
+    Math.min(ctx.limits.maxStringLength, ctx.limits.maxOutputSize),
+  );
   if (formatResult !== null) return formatResult;
 
   const typeResult = evalTypeBuiltin(value, name);
@@ -1791,6 +1877,17 @@ function evalBuiltin(
   const objectResult = evalObjectBuiltin(value, name, args, ctx, evaluate);
   if (objectResult !== null) return objectResult;
 
+  const traversalOptions = {
+    maxDepth: ctx.limits.maxDepth,
+    visit: () => chargeQueryWork(ctx),
+  };
+  const boundedCompareJq = (a: QueryValue, b: QueryValue): number =>
+    compareJq(a, b, traversalOptions);
+  const boundedContainsDeep = (a: QueryValue, b: QueryValue): boolean =>
+    containsDeep(a, b, traversalOptions);
+  const boundedDeepEqual = (a: QueryValue, b: QueryValue): boolean =>
+    deepEqual(a, b, traversalOptions);
+
   const arrayResult = evalArrayBuiltin(
     value,
     name,
@@ -1798,9 +1895,9 @@ function evalBuiltin(
     ctx,
     evaluate,
     evaluateWithPartialResults,
-    compareJq,
+    boundedCompareJq,
     isTruthy,
-    containsDeep,
+    boundedContainsDeep,
     ExecutionLimitError,
   );
   if (arrayResult !== null) return arrayResult;
@@ -1825,7 +1922,7 @@ function evalBuiltin(
     args,
     ctx,
     evaluate,
-    deepEqual,
+    boundedDeepEqual,
   );
   if (indexResult !== null) return indexResult;
 
@@ -1853,7 +1950,14 @@ function evalBuiltin(
   );
   if (navigationResult !== null) return navigationResult;
 
-  const sqlResult = evalSqlBuiltin(value, name, args, ctx, evaluate, deepEqual);
+  const sqlResult = evalSqlBuiltin(
+    value,
+    name,
+    args,
+    ctx,
+    evaluate,
+    boundedDeepEqual,
+  );
   if (sqlResult !== null) return sqlResult;
 
   switch (name) {
@@ -2025,7 +2129,10 @@ function evalBuiltin(
 
     case "error": {
       const msg = args.length > 0 ? evaluate(value, args[0], ctx)[0] : value;
-      throw new JqError(msg);
+      throw new JqError(
+        msg,
+        Math.min(ctx.limits.maxStringLength, ctx.limits.maxOutputSize),
+      );
     }
 
     // first, last, nth, range handled by evalControlBuiltin

@@ -110,8 +110,10 @@ async function processContent(
   // Only auto-print should have its trailing newline stripped when input has no trailing newline
   let lastOutputWasAutoPrint = false;
 
-  // Extract max output size from limits
-  const maxOutputSize = limits?.maxStringLength ?? 0;
+  // Extract max output size from limits (respect both maxStringLength and maxOutputSize)
+  const maxOutputSize = limits
+    ? Math.min(limits.maxStringLength, limits.maxOutputSize)
+    : 0;
   const appendOutput = (text: string): void => {
     output += text;
     if (maxOutputSize > 0 && output.length > maxOutputSize) {
@@ -131,6 +133,7 @@ async function processContent(
   const fileLineCache = new Map<string, string[]>();
   const fileLinePositions = new Map<string, number>();
   const fileWrites = new Map<string, string>();
+  let totalFileWriteChars = 0;
 
   // Convert to SedExecutionLimits format
   const sedLimits: SedExecutionLimits | undefined = limits
@@ -214,8 +217,18 @@ async function processContent(
           }
         }
 
-        // Accumulate file writes
+        // Accumulate file writes within the output size budget
         for (const write of state.pendingFileWrites) {
+          if (
+            maxOutputSize > 0 &&
+            write.content.length > maxOutputSize - totalFileWriteChars
+          ) {
+            throw new ExecutionLimitError(
+              `sed: output size limit exceeded (${maxOutputSize} bytes)`,
+              "string_length",
+            );
+          }
+          totalFileWriteChars += write.content.length;
           const filePath = fs.resolvePath(cwd, write.filename);
           const existing = fileWrites.get(filePath) || "";
           fileWrites.set(filePath, existing + write.content);
