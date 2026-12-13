@@ -2,6 +2,8 @@
  * Core content matching logic for search commands
  */
 
+import { BoundedStringBuilder } from "../../bounded-builder.js";
+import { utf8ByteLength } from "../../encoding.js";
 import {
   ExecutionAbortedError,
   ExecutionLimitError,
@@ -29,22 +31,57 @@ function preFilterMatches(preFilter: PreFilter, line: string): boolean {
  * Apply a replacement pattern using capture groups from a regex match
  * Supports: $& (full match), $1-$9 (numbered groups), $<name> (named groups)
  */
-function applyReplacement(replacement: string, match: RegExpExecArray): string {
-  return replacement.replace(
-    /\$(&|\d+|<([^>]+)>)/g,
-    (_, ref: string, namedGroup: string | undefined) => {
-      if (ref === "&") {
-        return match[0];
-      }
-      if (namedGroup !== undefined) {
-        // Named group: $<name>
-        return match.groups?.[namedGroup] ?? "";
-      }
-      // Numbered group: $1, $2, etc.
+function applyReplacement(
+  replacement: string,
+  match: RegExpExecArray,
+  maxBytes?: number,
+): string {
+  const builder =
+    maxBytes !== undefined
+      ? new BoundedStringBuilder(
+          Math.max(0, maxBytes),
+          "search replacement",
+          () =>
+            new ExecutionLimitError(
+              `search: output size limit exceeded (${maxBytes} bytes)`,
+              "output_size",
+            ),
+        )
+      : null;
+  const tokenRe = /\$(&|\d+|<([^>]+)>)/g;
+  let lastIndex = 0;
+  let result = "";
+  for (
+    let tok = tokenRe.exec(replacement);
+    tok !== null;
+    tok = tokenRe.exec(replacement)
+  ) {
+    const literal = replacement.slice(lastIndex, tok.index);
+    const ref = tok[1];
+    const namedGroup = tok[2];
+    let sub: string;
+    if (ref === "&") {
+      sub = match[0];
+    } else if (namedGroup !== undefined) {
+      sub = match.groups?.[namedGroup] ?? "";
+    } else {
       const groupNum = parseInt(ref, 10);
-      return match[groupNum] ?? "";
-    },
-  );
+      sub = match[groupNum] ?? "";
+    }
+    if (builder) {
+      builder.append(literal);
+      builder.append(sub);
+    } else {
+      result += literal + sub;
+    }
+    lastIndex = tok.index + tok[0].length;
+  }
+  const tail = replacement.slice(lastIndex);
+  if (builder) {
+    builder.append(tail);
+    return builder.build();
+  }
+  return result + tail;
 }
 
 export interface SearchOptions {
@@ -93,6 +130,8 @@ export interface SearchOptions {
   maxWork?: number;
   /** Maximum retained match objects. */
   maxMatches?: number;
+  /** Maximum formatted output size in UTF-8 bytes. */
+  maxOutputBytes?: number;
   /** Cooperative cancellation signal checked during long scans. */
   signal?: AbortSignal;
 }
@@ -144,6 +183,7 @@ export function searchContent(
     preFilter,
     maxWork,
     maxMatches,
+    maxOutputBytes,
     signal,
   } = options;
 
@@ -167,6 +207,7 @@ export function searchContent(
       preFilter,
       maxWork,
       maxMatches,
+      maxOutputBytes,
       signal,
     });
   }
@@ -182,12 +223,23 @@ export function searchContent(
       );
     }
   };
+  let outputBytes = 0;
   const pushOutput = (lines: string[], value: string): void => {
     if (maxMatches !== undefined && lines.length >= maxMatches) {
       throw new ExecutionLimitError(
         `search: result limit exceeded (${maxMatches})`,
         "array_elements",
       );
+    }
+    if (maxOutputBytes !== undefined) {
+      const lineBytes = utf8ByteLength(value) + 1;
+      if (lineBytes > maxOutputBytes - outputBytes) {
+        throw new ExecutionLimitError(
+          `search: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      outputBytes += lineBytes;
     }
     lines.push(value);
   };
@@ -298,8 +350,14 @@ export function searchContent(
             // If \K was used, extract from the capture group instead of full match
             const rawMatch =
               kResetGroup !== undefined ? (match[kResetGroup] ?? "") : match[0];
+            const remainingBytes =
+              maxOutputBytes !== undefined
+                ? Math.max(0, maxOutputBytes - outputBytes)
+                : undefined;
             const matchText =
-              replace !== null ? applyReplacement(replace, match) : rawMatch;
+              replace !== null
+                ? applyReplacement(replace, match, remainingBytes)
+                : rawMatch;
             let prefix = filename ? `${filename}:` : "";
             if (showByteOffset) prefix += `${byteOffset + match.index}:`;
             if (showLineNumbers) prefix += `${i + 1}:`;
@@ -330,6 +388,7 @@ export function searchContent(
           let outputLine = line;
           if (replace !== null) {
             regex.lastIndex = 0;
+            let lineReplaceBytes = 0;
             // Use replacer function to skip empty matches (ripgrep behavior)
             outputLine = regex.replace(line, (...args) => {
               const matchText = args[0] as string;
@@ -350,7 +409,21 @@ export function searchContent(
                 match.input = args[args.length - 1] as string;
                 match.index = args[args.length - 2] as number;
               }
-              return applyReplacement(replace, match);
+              const remaining =
+                maxOutputBytes !== undefined
+                  ? Math.max(0, maxOutputBytes - outputBytes - lineReplaceBytes)
+                  : undefined;
+              const replaced = applyReplacement(replace, match, remaining);
+              if (maxOutputBytes !== undefined) {
+                lineReplaceBytes += utf8ByteLength(replaced);
+                if (lineReplaceBytes > maxOutputBytes - outputBytes) {
+                  throw new ExecutionLimitError(
+                    `search: output size limit exceeded (${maxOutputBytes} bytes)`,
+                    "output_size",
+                  );
+                }
+              }
+              return replaced;
             });
           }
 
@@ -536,6 +609,7 @@ function searchContentMultiline(
     preFilter?: PreFilter | null;
     maxWork?: number;
     maxMatches?: number;
+    maxOutputBytes?: number;
     signal?: AbortSignal;
   },
 ): SearchResult {
@@ -557,6 +631,7 @@ function searchContentMultiline(
     preFilter,
     maxWork,
     maxMatches,
+    maxOutputBytes,
     signal,
   } = options;
 
@@ -570,6 +645,20 @@ function searchContentMultiline(
         "iterations",
       );
     }
+  };
+  let outputBytes = 0;
+  const pushMultilineOutput = (lines: string[], value: string): void => {
+    if (maxOutputBytes !== undefined) {
+      const lineBytes = utf8ByteLength(value) + 1;
+      if (lineBytes > maxOutputBytes - outputBytes) {
+        throw new ExecutionLimitError(
+          `search: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      outputBytes += lineBytes;
+    }
+    lines.push(value);
   };
 
   // File-level preFilter: if no needle appears anywhere in the content, no line can match.
@@ -769,7 +858,7 @@ function searchContentMultiline(
         let line = lines[i];
         if (showLineNumbers) line = `${i + 1}-${line}`;
         if (filename) line = `${filename}-${line}`;
-        outputLines.push(line);
+        pushMultilineOutput(outputLines, line);
       }
     }
 
@@ -781,7 +870,7 @@ function searchContentMultiline(
       if (showByteOffset) prefix += `${span.byteOffset}:`;
       if (showLineNumbers) prefix += `${span.startLine + 1}:`;
       if (showColumn) prefix += `${span.column}:`;
-      outputLines.push(prefix + matchText);
+      pushMultilineOutput(outputLines, prefix + matchText);
       // Mark lines as printed to handle context correctly
       for (let i = span.startLine; i <= span.endLine; i++) {
         chargeWork();
@@ -806,7 +895,7 @@ function searchContentMultiline(
             prefix += `${span.byteOffset}:`;
           if (showLineNumbers) prefix += `${i + 1}:`;
           if (showColumn && i === span.startLine) prefix += `${span.column}:`;
-          outputLines.push(prefix + line);
+          pushMultilineOutput(outputLines, prefix + line);
         }
       }
     }
@@ -820,7 +909,7 @@ function searchContentMultiline(
         let line = lines[i];
         if (showLineNumbers) line = `${i + 1}-${line}`;
         if (filename) line = `${filename}-${line}`;
-        outputLines.push(line);
+        pushMultilineOutput(outputLines, line);
       }
     }
   }

@@ -1,5 +1,9 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
 
 // Deterministic Mulberry32 PRNG for reproducible fuzzing.
 const SEED = Number(process.env.FUZZ_SEED ?? 0x5eed1001);
@@ -317,6 +321,41 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       const tagRes = await bash.exec("yq '.a' /tags.yaml");
       expect(tagRes.exitCode).toBe(0);
       assertCleanOutput(tagRes.stdout, tagRes.stderr, 32_768);
+
+      // Deep serialization across external formatters must fail with depth limit
+      // instead of overflowing V8's stack, and -o xml on null must not throw TypeError.
+      const defaultBash = new Bash();
+      for (const fmt of ["yaml", "xml", "toml", "ini"]) {
+        const deepSer = await defaultBash.exec(
+          `yq -n -o ${fmt} 'reduce range(400) as $i ({a:1}; {a:.})'`,
+        );
+        expect(deepSer.exitCode, fmt).toBe(126);
+        assertCleanOutput(deepSer.stdout, deepSer.stderr, 32_768);
+      }
+      const xmlNull = await defaultBash.exec(`yq -n -o xml 'null'`);
+      expect(xmlNull.exitCode).toBe(0);
+      assertCleanOutput(xmlNull.stdout, xmlNull.stderr, 32_768);
+
+      // yq -i must unlink pre-existing symlinks rather than overwriting targets.
+      const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "jb-fuzz-yqi-"));
+      try {
+        const root = path.join(tmpBase, "root");
+        const work = path.join(root, "work");
+        fs.mkdirSync(work, { recursive: true });
+        fs.writeFileSync(path.join(root, "secret.yaml"), "a: 1\n");
+        fs.symlinkSync("../secret.yaml", path.join(work, "link.yaml"));
+        const rwBash = new Bash({
+          fs: new ReadWriteFs({ root, allowSymlinks: true }),
+          cwd: "/work",
+        });
+        const inPlace = await rwBash.exec("yq -i '.a = 999' /work/link.yaml");
+        expect(inPlace.exitCode).toBe(0);
+        expect(fs.readFileSync(path.join(root, "secret.yaml"), "utf8")).toBe(
+          "a: 1\n",
+        );
+      } finally {
+        fs.rmSync(tmpBase, { recursive: true, force: true });
+      }
     });
 
     it("handles hostile XML, TOML, INI, and CSV nesting, entities, and prototype keys safely", async () => {
