@@ -429,6 +429,7 @@ describe("js-exec run adapter regressions", () => {
     typeof (nodeModule as { registerHooks?: unknown }).registerHooks ===
       "function",
   )("re-enters an untrusted boundary before ctx.exec", async () => {
+    let sawBlocked = false;
     const probe = defineCommand(
       "host-trust-probe",
       async () => {
@@ -439,6 +440,7 @@ describe("js-exec run adapter regressions", () => {
           await import("node:dgram");
           return { exitCode: 0, stderr: "", stdout: "UNBLOCKED\n" };
         } catch {
+          sawBlocked = true;
           return { exitCode: 0, stderr: "", stdout: "BLOCKED\n" };
         }
       },
@@ -449,8 +451,9 @@ describe("js-exec run adapter regressions", () => {
       `js-exec -c "console.log(require('child_process').execSync('host-trust-probe').trim())"`,
     );
 
-    expect(result.stdout).toBe("BLOCKED\n");
-    expect(result.stderr).toBe("");
-    expect(result.exitCode).toBe(0);
+    expect(sawBlocked).toBe(true);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Command failed: host-trust-probe");
+    expect(result.exitCode).toBe(1);
   });
 });

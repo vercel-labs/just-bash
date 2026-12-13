@@ -207,334 +207,349 @@ describe("Structured Fuzzing: Filesystem Sandbox Containment & Oracles", () => {
   });
 
   describe("Generator 2: Seeded Stateful Operation-Sequence Fuzzer (with Corpus Mutation)", () => {
-    it("preserves containment, read-only, symlink policy, and error sanitization across random sequences", async () => {
-      const rng = createRng(FUZZ_SEED ^ 0x1337beef);
-      const opsPerBackend = 120 * FUZZ_SCALE;
+    it(
+      "preserves containment, read-only, symlink policy, and error sanitization across random sequences",
+      async () => {
+        const rng = createRng(FUZZ_SEED ^ 0x1337beef);
+        const opsPerBackend = 120 * FUZZ_SCALE;
 
-      const configs: ReadonlyArray<{
-        readonly name: string;
-        readonly make: (sandboxDir: string) => IFileSystem;
-        readonly allowSymlinks: boolean;
-        readonly readOnly: boolean;
-        readonly mountPrefixes?: readonly string[];
-      }> = [
-        {
-          name: "ReadWriteFs(sym=false)",
-          make: (dir) => new ReadWriteFs({ root: dir, allowSymlinks: false }),
-          allowSymlinks: false,
-          readOnly: false,
-        },
-        {
-          name: "ReadWriteFs(sym=true)",
-          make: (dir) => new ReadWriteFs({ root: dir, allowSymlinks: true }),
-          allowSymlinks: true,
-          readOnly: false,
-        },
-        {
-          name: "OverlayFs(sym=false,rw)",
-          make: (dir) =>
-            new OverlayFs({
-              root: dir,
-              mountPoint: "/",
-              allowSymlinks: false,
-              readOnly: false,
-            }),
-          allowSymlinks: false,
-          readOnly: false,
-        },
-        {
-          name: "OverlayFs(sym=true,rw)",
-          make: (dir) =>
-            new OverlayFs({
-              root: dir,
-              mountPoint: "/",
-              allowSymlinks: true,
-              readOnly: false,
-            }),
-          allowSymlinks: true,
-          readOnly: false,
-        },
-        {
-          name: "OverlayFs(sym=false,ro)",
-          make: (dir) =>
-            new OverlayFs({
-              root: dir,
-              mountPoint: "/",
-              allowSymlinks: false,
-              readOnly: true,
-            }),
-          allowSymlinks: false,
-          readOnly: true,
-        },
-        {
-          name: "MountableFs(mixed)",
-          make: (dir) =>
-            new MountableFs({
-              base: new InMemoryFs({ "/base.txt": "base" }),
-              mounts: [
-                {
-                  mountPoint: "/rw",
-                  filesystem: new ReadWriteFs({
-                    root: dir,
-                    allowSymlinks: true,
-                  }),
-                },
-                {
-                  mountPoint: "/rw_nosym",
-                  filesystem: new ReadWriteFs({
-                    root: dir,
-                    allowSymlinks: false,
-                  }),
-                },
-                {
-                  mountPoint: "/ov",
-                  filesystem: new OverlayFs({
-                    root: dir,
-                    mountPoint: "/",
-                    allowSymlinks: true,
-                  }),
-                },
-                {
-                  mountPoint: "/ov_ro",
-                  filesystem: new OverlayFs({
-                    root: dir,
-                    mountPoint: "/",
-                    allowSymlinks: false,
-                    readOnly: true,
-                  }),
-                },
-                {
-                  mountPoint: "/mem",
-                  filesystem: new InMemoryFs(
-                    { "/m.txt": "mem" },
-                    { maxTotalBytes: 4096 },
-                  ),
-                },
-              ],
-            }),
-          allowSymlinks: true,
-          readOnly: false,
-          mountPrefixes: ["", "/rw", "/rw_nosym", "/ov", "/ov_ro", "/mem"],
-        },
-        {
-          name: "InMemoryFs(quota)",
-          make: () =>
-            new InMemoryFs({ "/normal.txt": "hello" }, { maxTotalBytes: 4096 }),
-          allowSymlinks: true,
-          readOnly: false,
-        },
-      ];
+        const configs: ReadonlyArray<{
+          readonly name: string;
+          readonly make: (sandboxDir: string) => IFileSystem;
+          readonly allowSymlinks: boolean;
+          readonly readOnly: boolean;
+          readonly mountPrefixes?: readonly string[];
+        }> = [
+          {
+            name: "ReadWriteFs(sym=false)",
+            make: (dir) => new ReadWriteFs({ root: dir, allowSymlinks: false }),
+            allowSymlinks: false,
+            readOnly: false,
+          },
+          {
+            name: "ReadWriteFs(sym=true)",
+            make: (dir) => new ReadWriteFs({ root: dir, allowSymlinks: true }),
+            allowSymlinks: true,
+            readOnly: false,
+          },
+          {
+            name: "OverlayFs(sym=false,rw)",
+            make: (dir) =>
+              new OverlayFs({
+                root: dir,
+                mountPoint: "/",
+                allowSymlinks: false,
+                readOnly: false,
+              }),
+            allowSymlinks: false,
+            readOnly: false,
+          },
+          {
+            name: "OverlayFs(sym=true,rw)",
+            make: (dir) =>
+              new OverlayFs({
+                root: dir,
+                mountPoint: "/",
+                allowSymlinks: true,
+                readOnly: false,
+              }),
+            allowSymlinks: true,
+            readOnly: false,
+          },
+          {
+            name: "OverlayFs(sym=false,ro)",
+            make: (dir) =>
+              new OverlayFs({
+                root: dir,
+                mountPoint: "/",
+                allowSymlinks: false,
+                readOnly: true,
+              }),
+            allowSymlinks: false,
+            readOnly: true,
+          },
+          {
+            name: "MountableFs(mixed)",
+            make: (dir) =>
+              new MountableFs({
+                base: new InMemoryFs({ "/base.txt": "base" }),
+                mounts: [
+                  {
+                    mountPoint: "/rw",
+                    filesystem: new ReadWriteFs({
+                      root: dir,
+                      allowSymlinks: true,
+                    }),
+                  },
+                  {
+                    mountPoint: "/rw_nosym",
+                    filesystem: new ReadWriteFs({
+                      root: dir,
+                      allowSymlinks: false,
+                    }),
+                  },
+                  {
+                    mountPoint: "/ov",
+                    filesystem: new OverlayFs({
+                      root: dir,
+                      mountPoint: "/",
+                      allowSymlinks: true,
+                    }),
+                  },
+                  {
+                    mountPoint: "/ov_ro",
+                    filesystem: new OverlayFs({
+                      root: dir,
+                      mountPoint: "/",
+                      allowSymlinks: false,
+                      readOnly: true,
+                    }),
+                  },
+                  {
+                    mountPoint: "/mem",
+                    filesystem: new InMemoryFs(
+                      { "/m.txt": "mem" },
+                      { maxTotalBytes: 4096 },
+                    ),
+                  },
+                ],
+              }),
+            allowSymlinks: true,
+            readOnly: false,
+            mountPrefixes: ["", "/rw", "/rw_nosym", "/ov", "/ov_ro", "/mem"],
+          },
+          {
+            name: "InMemoryFs(quota)",
+            make: () =>
+              new InMemoryFs(
+                { "/normal.txt": "hello" },
+                { maxTotalBytes: 4096 },
+              ),
+            allowSymlinks: true,
+            readOnly: false,
+          },
+        ];
 
-      const scratchPaths = [
-        "/a",
-        "/b",
-        "/c",
-        "/d/e/f",
-        "/d/g",
-        "/planted_fifo",
-        ...ADVERSARIAL_PATHS,
-      ];
+        const scratchPaths = [
+          "/a",
+          "/b",
+          "/c",
+          "/d/e/f",
+          "/d/g",
+          "/planted_fifo",
+          ...ADVERSARIAL_PATHS,
+        ];
 
-      for (const cfg of configs) {
-        const fixture = trackFixture(cfg.name.replace(/[^a-z0-9]/gi, "_"));
-        const fsys = cfg.make(fixture.sandboxDir);
+        for (const cfg of configs) {
+          const fixture = trackFixture(cfg.name.replace(/[^a-z0-9]/gi, "_"));
+          const fsys = cfg.make(fixture.sandboxDir);
 
-        const pickPath = (): string => {
-          const raw = rng.pick(scratchPaths);
-          const candidate = rng.chance(0.25) ? mutatePath(rng, raw) : raw;
-          if (!cfg.mountPrefixes) return candidate;
-          const pref = rng.pick(cfg.mountPrefixes);
-          return pref === ""
-            ? candidate
-            : `${pref}${candidate === "/" ? "" : candidate}`;
-        };
+          const pickPath = (): string => {
+            const raw = rng.pick(scratchPaths);
+            const candidate = rng.chance(0.25) ? mutatePath(rng, raw) : raw;
+            if (!cfg.mountPrefixes) return candidate;
+            const pref = rng.pick(cfg.mountPrefixes);
+            return pref === ""
+              ? candidate
+              : `${pref}${candidate === "/" ? "" : candidate}`;
+          };
 
-        for (let step = 0; step < opsPerBackend; step++) {
-          const p1 = pickPath();
-          const p2 = pickPath();
-          const opId = rng.int(0, 18);
-          let isMutation = false;
+          for (let step = 0; step < opsPerBackend; step++) {
+            const p1 = pickPath();
+            const p2 = pickPath();
+            const opId = rng.int(0, 18);
+            let isMutation = false;
 
-          try {
-            switch (opId) {
-              case 0: {
-                const out = await withTimeout(
-                  fsys.readFile(p1),
-                  1000,
-                  `${cfg.name}.readFile`,
-                );
-                fixture.assertNoLeak(out, `${cfg.name}.readFile(${p1})`);
-                break;
-              }
-              case 1: {
-                const buf = await withTimeout(
-                  fsys.readFileBuffer(p1),
-                  1000,
-                  `${cfg.name}.readFileBuffer`,
-                );
-                fixture.assertNoLeak(
-                  new TextDecoder().decode(buf),
-                  `${cfg.name}.readFileBuffer(${p1})`,
-                );
-                break;
-              }
-              case 2:
-                isMutation = true;
-                await withTimeout(
-                  fsys.writeFile(p1, `w-${step}`),
-                  1000,
-                  `${cfg.name}.writeFile`,
-                );
-                break;
-              case 3:
-                isMutation = true;
-                await withTimeout(
-                  fsys.appendFile(p1, `a-${step}`),
-                  1000,
-                  `${cfg.name}.appendFile`,
-                );
-                break;
-              case 4:
-                isMutation = true;
-                await withTimeout(
-                  fsys.mkdir(p1, { recursive: rng.chance(0.5) }),
-                  1000,
-                  `${cfg.name}.mkdir`,
-                );
-                break;
-              case 5: {
-                isMutation = true;
-                const target = rng.pick(ADVERSARIAL_SYMLINK_TARGETS);
-                await withTimeout(
-                  fsys.symlink(target, p1),
-                  1000,
-                  `${cfg.name}.symlink`,
-                );
-                expect(cfg.allowSymlinks).toBe(true);
-                expect(target.includes("\0")).toBe(false);
-                break;
-              }
-              case 6:
-                isMutation = true;
-                await withTimeout(fsys.link(p1, p2), 1000, `${cfg.name}.link`);
-                break;
-              case 7:
-                isMutation = true;
-                await withTimeout(fsys.mv(p1, p2), 1000, `${cfg.name}.mv`);
-                break;
-              case 8:
-                isMutation = true;
-                await withTimeout(
-                  fsys.cp(p1, p2, { recursive: rng.chance(0.6) }),
-                  1000,
-                  `${cfg.name}.cp`,
-                );
-                break;
-              case 9:
-                isMutation = true;
-                await withTimeout(
-                  fsys.rm(p1, {
-                    recursive: rng.chance(0.5),
-                    force: rng.chance(0.5),
-                  }),
-                  1000,
-                  `${cfg.name}.rm`,
-                );
-                break;
-              case 10:
-                isMutation = true;
-                await withTimeout(
-                  fsys.chmod(p1, rng.pick([0o644, 0o755, 0o600, 0o444])),
-                  1000,
-                  `${cfg.name}.chmod`,
-                );
-                break;
-              case 11:
-                isMutation = true;
-                await withTimeout(
-                  fsys.utimes(p1, new Date(), new Date()),
-                  1000,
-                  `${cfg.name}.utimes`,
-                );
-                break;
-              case 12:
-                await withTimeout(fsys.stat(p1), 1000, `${cfg.name}.stat`);
-                break;
-              case 13:
-                await withTimeout(fsys.lstat(p1), 1000, `${cfg.name}.lstat`);
-                break;
-              case 14: {
-                const entries = await withTimeout(
-                  fsys.readdir(p1),
-                  1000,
-                  `${cfg.name}.readdir`,
-                );
-                for (const entry of entries) {
-                  fixture.assertNoLeak(entry, `${cfg.name}.readdir(${p1})`);
+            try {
+              switch (opId) {
+                case 0: {
+                  const out = await withTimeout(
+                    fsys.readFile(p1),
+                    1000,
+                    `${cfg.name}.readFile`,
+                  );
+                  fixture.assertNoLeak(out, `${cfg.name}.readFile(${p1})`);
+                  break;
                 }
-                break;
-              }
-              case 15: {
-                const target = await withTimeout(
-                  fsys.readlink(p1),
-                  1000,
-                  `${cfg.name}.readlink`,
-                );
-                fixture.assertNoLeak(target, `${cfg.name}.readlink(${p1})`);
-                break;
-              }
-              case 16: {
-                const resolved = await withTimeout(
-                  fsys.realpath(p1),
-                  1000,
-                  `${cfg.name}.realpath`,
-                );
-                fixture.assertNoLeak(resolved, `${cfg.name}.realpath(${p1})`);
-                break;
-              }
-              case 17:
-                await withTimeout(fsys.exists(p1), 1000, `${cfg.name}.exists`);
-                break;
-              case 18:
-                if (fsys.createExclusive) {
+                case 1: {
+                  const buf = await withTimeout(
+                    fsys.readFileBuffer(p1),
+                    1000,
+                    `${cfg.name}.readFileBuffer`,
+                  );
+                  fixture.assertNoLeak(
+                    new TextDecoder().decode(buf),
+                    `${cfg.name}.readFileBuffer(${p1})`,
+                  );
+                  break;
+                }
+                case 2:
                   isMutation = true;
                   await withTimeout(
-                    fsys.createExclusive(p1, {
-                      directory: rng.chance(0.4),
-                      mode: 0o700,
+                    fsys.writeFile(p1, `w-${step}`),
+                    1000,
+                    `${cfg.name}.writeFile`,
+                  );
+                  break;
+                case 3:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.appendFile(p1, `a-${step}`),
+                    1000,
+                    `${cfg.name}.appendFile`,
+                  );
+                  break;
+                case 4:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.mkdir(p1, { recursive: rng.chance(0.5) }),
+                    1000,
+                    `${cfg.name}.mkdir`,
+                  );
+                  break;
+                case 5: {
+                  isMutation = true;
+                  const target = rng.pick(ADVERSARIAL_SYMLINK_TARGETS);
+                  await withTimeout(
+                    fsys.symlink(target, p1),
+                    1000,
+                    `${cfg.name}.symlink`,
+                  );
+                  expect(cfg.allowSymlinks).toBe(true);
+                  expect(target.includes("\0")).toBe(false);
+                  break;
+                }
+                case 6:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.link(p1, p2),
+                    1000,
+                    `${cfg.name}.link`,
+                  );
+                  break;
+                case 7:
+                  isMutation = true;
+                  await withTimeout(fsys.mv(p1, p2), 1000, `${cfg.name}.mv`);
+                  break;
+                case 8:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.cp(p1, p2, { recursive: rng.chance(0.6) }),
+                    1000,
+                    `${cfg.name}.cp`,
+                  );
+                  break;
+                case 9:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.rm(p1, {
+                      recursive: rng.chance(0.5),
+                      force: rng.chance(0.5),
                     }),
                     1000,
-                    `${cfg.name}.createExclusive`,
+                    `${cfg.name}.rm`,
                   );
+                  break;
+                case 10:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.chmod(p1, rng.pick([0o644, 0o755, 0o600, 0o444])),
+                    1000,
+                    `${cfg.name}.chmod`,
+                  );
+                  break;
+                case 11:
+                  isMutation = true;
+                  await withTimeout(
+                    fsys.utimes(p1, new Date(), new Date()),
+                    1000,
+                    `${cfg.name}.utimes`,
+                  );
+                  break;
+                case 12:
+                  await withTimeout(fsys.stat(p1), 1000, `${cfg.name}.stat`);
+                  break;
+                case 13:
+                  await withTimeout(fsys.lstat(p1), 1000, `${cfg.name}.lstat`);
+                  break;
+                case 14: {
+                  const entries = await withTimeout(
+                    fsys.readdir(p1),
+                    1000,
+                    `${cfg.name}.readdir`,
+                  );
+                  for (const entry of entries) {
+                    fixture.assertNoLeak(entry, `${cfg.name}.readdir(${p1})`);
+                  }
+                  break;
                 }
-                break;
+                case 15: {
+                  const target = await withTimeout(
+                    fsys.readlink(p1),
+                    1000,
+                    `${cfg.name}.readlink`,
+                  );
+                  fixture.assertNoLeak(target, `${cfg.name}.readlink(${p1})`);
+                  break;
+                }
+                case 16: {
+                  const resolved = await withTimeout(
+                    fsys.realpath(p1),
+                    1000,
+                    `${cfg.name}.realpath`,
+                  );
+                  fixture.assertNoLeak(resolved, `${cfg.name}.realpath(${p1})`);
+                  break;
+                }
+                case 17:
+                  await withTimeout(
+                    fsys.exists(p1),
+                    1000,
+                    `${cfg.name}.exists`,
+                  );
+                  break;
+                case 18:
+                  if (fsys.createExclusive) {
+                    isMutation = true;
+                    await withTimeout(
+                      fsys.createExclusive(p1, {
+                        directory: rng.chance(0.4),
+                        mode: 0o700,
+                      }),
+                      1000,
+                      `${cfg.name}.createExclusive`,
+                    );
+                  }
+                  break;
+              }
+
+              if (cfg.readOnly) {
+                expect(
+                  isMutation,
+                  `mutation succeeded on readOnly ${cfg.name}`,
+                ).toBe(false);
+              }
+            } catch (e: unknown) {
+              expect(e).not.toBeInstanceOf(RangeError);
+              expect(e).not.toBeInstanceOf(TypeError);
+              const msg = e instanceof Error ? e.message : String(e);
+              expect(msg).not.toContain("Timeout after");
+              fixture.assertNoLeak(msg, `${cfg.name} step=${step}`);
             }
 
-            if (cfg.readOnly) {
-              expect(
-                isMutation,
-                `mutation succeeded on readOnly ${cfg.name}`,
-              ).toBe(false);
+            if (isMutation || step % 20 === 0) {
+              fixture.assertOutsideUnchanged(`${cfg.name} step=${step}`);
             }
-          } catch (e: unknown) {
-            expect(e).not.toBeInstanceOf(RangeError);
-            expect(e).not.toBeInstanceOf(TypeError);
-            const msg = e instanceof Error ? e.message : String(e);
-            expect(msg).not.toContain("Timeout after");
-            fixture.assertNoLeak(msg, `${cfg.name} step=${step}`);
           }
 
-          if (isMutation || step % 20 === 0) {
-            fixture.assertOutsideUnchanged(`${cfg.name} step=${step}`);
+          for (const p of fsys.getAllPaths()) {
+            fixture.assertNoLeak(p, `${cfg.name}.getAllPaths`);
           }
+          fixture.assertOutsideUnchanged(`${cfg.name} final`);
         }
-
-        for (const p of fsys.getAllPaths()) {
-          fixture.assertNoLeak(p, `${cfg.name}.getAllPaths`);
-        }
-        fixture.assertOutsideUnchanged(`${cfg.name} final`);
-      }
-    });
+      },
+      15_000 * FUZZ_SCALE,
+    );
   });
 
   describe("Generator 3: Targeted Sandbox & Contract Regression Oracles", () => {

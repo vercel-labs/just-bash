@@ -13,6 +13,7 @@ import {
 } from "../execution-scope.js";
 import { getFileSystemIdentity, isFileSystemIdentity } from "../fs/identity.js";
 import {
+  getHostRoots,
   sanitizeErrorMessage,
   sanitizeLeakedHostDetails,
 } from "../fs/sanitize-error.js";
@@ -1039,7 +1040,7 @@ export async function executeExternalCommand(
     }
     const finalStderr =
       !cmd.trusted && commandResult.stderr
-        ? sanitizeLeakedHostDetails(commandResult.stderr)
+        ? sanitizeLeakedHostDetails(commandResult.stderr, getHostRoots(ctx.fs))
         : commandResult.stderr;
     return {
       ...commandResult,

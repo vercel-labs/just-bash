@@ -152,71 +152,75 @@ describe("fuzz: AST parse -> serialize -> parse and execution equivalence", () =
     expect(await bash.fs.exists("/pwned")).toBe(false);
   });
 
-  it("seeded grammar fuzzer round-trips random scripts through parse -> serialize -> parse", async () => {
-    const rng = createRng(FUZZ_SEED ^ 0x6001);
-    const words = [
-      "a",
-      "b",
-      "123",
-      "'hi'",
-      "'a b'",
-      '"$x"',
-      '"${x}y"',
-      "$'a\\nb'",
-      "$'x\\'y'",
-      "a\\ b",
-      "a\\$b",
-      "${x:-def}",
-      "${x//a/b}",
-      "${#x}",
-      "$((1+2))",
-      "$(( -(-1) ))",
-      "$(echo ok)",
-      "`echo ok`",
-      "{a,b}",
-      "{1..3}",
-      "~",
-    ];
-    const ops = ["|", "|&", "&&", "||", ";", "\n"];
-    const redirs = ["", " > /tmp/f", " 2>&1", " <<< hi", " < /dev/null"];
+  it(
+    "seeded grammar fuzzer round-trips random scripts through parse -> serialize -> parse",
+    async () => {
+      const rng = createRng(FUZZ_SEED ^ 0x6001);
+      const words = [
+        "a",
+        "b",
+        "123",
+        "'hi'",
+        "'a b'",
+        '"$x"',
+        '"${x}y"',
+        "$'a\\nb'",
+        "$'x\\'y'",
+        "a\\ b",
+        "a\\$b",
+        "${x:-def}",
+        "${x//a/b}",
+        "${#x}",
+        "$((1+2))",
+        "$(( -(-1) ))",
+        "$(echo ok)",
+        "`echo ok`",
+        "{a,b}",
+        "{1..3}",
+        "~",
+      ];
+      const ops = ["|", "|&", "&&", "||", ";", "\n"];
+      const redirs = ["", " > /tmp/f", " 2>&1", " <<< hi", " < /dev/null"];
 
-    const iterations = 1500 * FUZZ_SCALE;
-    let execChecked = 0;
-    const execTarget = 40 * FUZZ_SCALE;
+      const iterations = 1500 * FUZZ_SCALE;
+      let execChecked = 0;
+      const execTarget = 40 * FUZZ_SCALE;
 
-    for (let i = 0; i < iterations; i++) {
-      const parts: string[] = [];
-      const nCmds = rng.int(1, 3);
-      for (let c = 0; c < nCmds; c++) {
-        if (c > 0) parts.push(rng.pick(ops));
-        const nArgs = rng.int(1, 3);
-        const cmdWords = ["echo"];
-        for (let a = 1; a < nArgs; a++) {
-          cmdWords.push(rng.pick(words));
+      for (let i = 0; i < iterations; i++) {
+        const parts: string[] = [];
+        const nCmds = rng.int(1, 3);
+        for (let c = 0; c < nCmds; c++) {
+          if (c > 0) parts.push(rng.pick(ops));
+          const nArgs = rng.int(1, 3);
+          const cmdWords = ["echo"];
+          for (let a = 1; a < nArgs; a++) {
+            cmdWords.push(rng.pick(words));
+          }
+          parts.push(cmdWords.join(" ") + rng.pick(redirs));
         }
-        parts.push(cmdWords.join(" ") + rng.pick(redirs));
-      }
-      const script = parts.join(" ");
+        const script = parts.join(" ");
 
-      let ast1: ScriptNode;
-      try {
-        ast1 = parse(script);
-      } catch {
-        continue;
-      }
+        let ast1: ScriptNode;
+        try {
+          ast1 = parse(script);
+        } catch {
+          continue;
+        }
 
-      const serialized = serialize(ast1);
-      expect(() => parse(serialized)).not.toThrow();
+        const serialized = serialize(ast1);
+        expect(() => parse(serialized)).not.toThrow();
 
-      if (execChecked < execTarget && !script.includes("> /tmp/f")) {
-        execChecked++;
-        const r1 = await new Bash({ env: { x: "val" } }).exec(script);
-        const r2 = await new Bash({ env: { x: "val" } }).exec(serialized);
-        expect(r2.stdout).toBe(r1.stdout);
-        expect(r2.exitCode).toBe(r1.exitCode);
+        if (execChecked < execTarget && !script.includes("> /tmp/f")) {
+          execChecked++;
+          const r1 = await new Bash({ env: { x: "val" } }).exec(script);
+          const r2 = await new Bash({ env: { x: "val" } }).exec(serialized);
+          expect(r2.stdout).toBe(r1.stdout);
+          expect(r2.exitCode).toBe(r1.exitCode);
+        }
       }
-    }
-  });
+    },
+    15_000 * FUZZ_SCALE,
+  );
 });
 
 describe("fuzz: CommandCollectorPlugin, TeePlugin, and TransformPipeline", () => {

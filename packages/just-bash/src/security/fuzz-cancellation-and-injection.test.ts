@@ -490,6 +490,38 @@ describe("Structured Fuzzing: Nested-Exec Injection & Cancellation Boundaries", 
       expect(leaked.stderr).not.toContain("/home/runner");
       expect(leaked.stderr).not.toContain("node:internal/");
       expect(leaked.stderr).not.toContain("at Object.exec");
+
+      // Dynamic host-root scrubbing: even a custom ReadWriteFs root under
+      // os.tmpdir() is automatically scrubbed at the dispatch boundary while
+      // unrelated virtual /tmp paths are preserved.
+      const customHostRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), "jb-dyn-root-scrub-"),
+      );
+      try {
+        const rwfs = new ReadWriteFs({
+          root: customHostRoot,
+          allowSymlinks: false,
+        });
+        const leakRootCmd = defineCommand("leak_host_root", async () => ({
+          stdout: "",
+          stderr: `open ${customHostRoot}/nested/data.txt failed; virtual /tmp/ok.txt\n`,
+          exitCode: 1,
+        }));
+        leakRootCmd.trusted = false;
+        const rwBash = new Bash({
+          fs: rwfs,
+          cwd: "/",
+          defenseInDepth: true,
+          customCommands: [leakRootCmd],
+        });
+        const rwRes = await rwBash.exec("leak_host_root");
+        expect(rwRes.exitCode).toBe(1);
+        expect(rwRes.stderr).not.toContain(customHostRoot);
+        expect(rwRes.stderr).toContain("<path>");
+        expect(rwRes.stderr).toContain("/tmp/ok.txt");
+      } finally {
+        fs.rmSync(customHostRoot, { recursive: true, force: true });
+      }
     });
 
     it("fails closed via strict SecurityViolationError dispatch latch even when a command swallows the exception", async () => {
