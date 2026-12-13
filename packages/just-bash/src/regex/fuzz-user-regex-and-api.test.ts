@@ -8,7 +8,19 @@
 
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
+import { combineAbortSignals, raceCancellation } from "../abort-signals.js";
 import { Bash } from "../Bash.js";
+import {
+  BoundedByteBuilder,
+  BoundedStringBuilder,
+  boundedRepeat,
+  checkedAdd,
+  checkedMultiply,
+} from "../bounded-builder.js";
+import {
+  createCommandExecutionBudget,
+  ExecutionScope,
+} from "../execution-scope.js";
 import {
   mapToRecord,
   mapToRecordWithExtras,
@@ -16,6 +28,7 @@ import {
 } from "../helpers/env.js";
 import { shellJoinArgs } from "../helpers/shell-quote.js";
 import { resolveLimits } from "../limits.js";
+import { matchGlob } from "../utils/glob.js";
 import {
   ConstantRegex,
   createUserRegex,
@@ -410,5 +423,177 @@ describe("fuzz: Bash public API, limits, helpers/env, and shell-quote", () => {
       expect(res.stdout).toBe(s);
     }
     expect(await b.fs.exists("/pwned")).toBe(false);
+  });
+});
+
+describe("fuzz: ExecutionScope, BoundedStringBuilder, abort-signals, and utils/glob", () => {
+  it("ExecutionScope rejects invalid depth/execDepth bounds, enforces post-close, and exposes least-authority budget", async () => {
+    const limits = resolveLimits();
+    for (const badMax of [
+      Number.NaN,
+      -1,
+      1.5,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const scope = new ExecutionScope(limits);
+      expect(() => scope.enterDepth("rec", badMax, "fuzz")).toThrow(/depth/i);
+    }
+    for (const badDepth of [
+      Number.NaN,
+      -1,
+      1.5,
+      Number.POSITIVE_INFINITY,
+      limits.maxExecDepth + 1,
+    ]) {
+      const scope = new ExecutionScope(limits);
+      expect(() => scope.assertExecDepth(badDepth)).toThrow(/depth/i);
+    }
+
+    const scope = new ExecutionScope(limits);
+    const lease = scope.reserveBytes("buf", 128);
+    lease.release();
+    lease.release();
+    expect(scope.remainingLiveBytes).toBe(limits.maxLiveBytes);
+
+    const budget = createCommandExecutionBudget(scope);
+    expect(Object.getPrototypeOf(budget)).toBeNull();
+    expect(Object.isFrozen(budget)).toBe(true);
+    expect("close" in budget).toBe(false);
+    expect("relinquishOutput" in budget).toBe(false);
+
+    await scope.close();
+    await scope.close();
+    expect(() => scope.consumeWork(1)).toThrow(/closed/i);
+  });
+
+  it("BoundedStringBuilder, BoundedByteBuilder, and abort-signals handle edge bounds and cancellation cleanly", async () => {
+    for (const bad of [
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(() => new BoundedStringBuilder(bad, "t")).toThrow();
+      expect(() => new BoundedByteBuilder(bad, "t")).toThrow();
+      expect(() => checkedAdd(bad, 1, "t")).toThrow();
+      expect(() => checkedMultiply(bad, 2, "t")).toThrow();
+      expect(() => boundedRepeat("a", bad, 100, "t")).toThrow();
+    }
+
+    expect(boundedRepeat("", Number.MAX_SAFE_INTEGER, 10, "t")).toBe("");
+
+    const builder = new BoundedStringBuilder(4, "utf8");
+    builder.append("😀");
+    expect(builder.byteLength).toBe(4);
+    expect(builder.remainingBytes).toBe(0);
+    expect(builder.build()).toBe("😀");
+    expect(() => builder.append("a")).toThrow(/limit/i);
+
+    // combineAbortSignals does not leak listeners on earlier signals when a later signal is already aborted
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    ac2.abort("boom");
+    let addedOnAc1 = 0;
+    const origAdd = ac1.signal.addEventListener.bind(ac1.signal);
+    ac1.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+      addedOnAc1++;
+      return origAdd(...args);
+    }) as typeof origAdd;
+    const combined = combineAbortSignals(ac1.signal, ac2.signal);
+    expect(combined.signal?.aborted).toBe(true);
+    expect(combined.signal?.reason).toBe("boom");
+    expect(addedOnAc1).toBe(0);
+    combined.cleanup();
+
+    // raceCancellation rejects cleanly when aborted mid-flight
+    const ac3 = new AbortController();
+    let rejectLate!: (e: Error) => void;
+    const lateWork = new Promise<string>((_res, rej) => {
+      rejectLate = rej;
+    });
+    const raced = raceCancellation(lateWork, ac3.signal, "cancelled\n");
+    ac3.abort();
+    await expect(raced).rejects.toMatchObject({
+      name: "ExecutionAbortedError",
+      stderr: "cancelled\n",
+    });
+    rejectLate(new Error("late failure"));
+  });
+
+  it("utils/glob matchGlob handles malformed brackets, POSIX [!...] negation, cache collisions, single quotes, and seeded fuzzing", () => {
+    // Regression: cache key collision between ignoreCase:true "foo" and literal "i:foo"
+    expect(matchGlob("FOO", "foo", { ignoreCase: true })).toBe(true);
+    expect(matchGlob("FOO", "i:foo", { ignoreCase: false })).toBe(false);
+    expect(matchGlob("i:foo", "i:foo", { ignoreCase: false })).toBe(true);
+
+    // Regression: single-char quote must not be stripped to ""
+    expect(matchGlob("", '"', { stripQuotes: true })).toBe(false);
+    expect(matchGlob('"', '"', { stripQuotes: true })).toBe(true);
+    expect(matchGlob("", "'", { stripQuotes: true })).toBe(false);
+    expect(matchGlob("'", "'", { stripQuotes: true })).toBe(true);
+
+    // POSIX negation and malformed bracket fallbacks never throw SyntaxError
+    expect(matchGlob("a", "[!a]")).toBe(false);
+    expect(matchGlob("b", "[!a]")).toBe(true);
+    expect(matchGlob("[abc", "[abc")).toBe(true);
+    expect(matchGlob("\\", "[\\]")).toBe(true);
+    for (const pat of [
+      "[abc",
+      "[",
+      "[]",
+      "[]a]",
+      "[z-a]",
+      "[\\]",
+      "[[:alpha:]]",
+      "[[:invalid:]]",
+      "[[[",
+    ]) {
+      expect(() => matchGlob("foobar", pat)).not.toThrow();
+    }
+
+    // Seeded random glob fuzzer + multi-star linear-time complexity bound
+    const rng = createRng(FUZZ_SEED ^ 0x610b);
+    const tokens = [
+      "a",
+      "b",
+      "*",
+      "?",
+      "[",
+      "]",
+      "!",
+      "^",
+      "-",
+      "\\",
+      ".",
+      "(",
+      ")",
+      "{",
+      "}",
+      "+",
+      "|",
+      "$",
+      "'",
+      '"',
+      "i:",
+      "😀",
+    ];
+    const trials = 2000 * FUZZ_SCALE;
+    for (let i = 0; i < trials; i++) {
+      let pat = "";
+      const len = rng.int(0, 12);
+      for (let j = 0; j < len; j++) pat += rng.pick(tokens);
+      expect(
+        typeof matchGlob("ab😀cd", pat, {
+          ignoreCase: i % 2 === 0,
+          stripQuotes: i % 3 === 0,
+        }),
+      ).toBe("boolean");
+    }
+
+    const t0 = performance.now();
+    expect(matchGlob("a".repeat(2000), `${"*a".repeat(50)}*b`)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(500);
   });
 });

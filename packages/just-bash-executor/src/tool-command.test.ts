@@ -194,6 +194,85 @@ describe("parseToolCliArgs", () => {
     );
     expect(cmds.map((c) => c.name)).toEqual(["valid"]);
   });
+
+  it("parses negative numeric values after --key flags and resists seeded hostile args", () => {
+    expect(parseToolCliArgs(["--a", "-5", "--b", "-3.14"], "")).toEqual({
+      a: -5,
+      b: -3.14,
+    });
+
+    let state = 0x2b11 >>> 0;
+    const next = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const tokens = [
+      "--a",
+      "--json",
+      "--help",
+      "--__proto__",
+      "--constructor",
+      "-5",
+      "true",
+      "null",
+      '{"a":1}',
+      '{"__proto__":{"polluted":1}}',
+      "a=1",
+      "__proto__=1",
+      "=x",
+      "--=x",
+      "--",
+    ];
+    for (let i = 0; i < 500; i++) {
+      const n = Math.floor(next() * 6);
+      const args: string[] = [];
+      for (let j = 0; j < n; j++) {
+        args.push(tokens[Math.floor(next() * tokens.length)]);
+      }
+      try {
+        const parsed = parseToolCliArgs(args, '{"__proto__":{"polluted":2}}');
+        if (typeof parsed === "object") {
+          expect(Object.getPrototypeOf(parsed)).toBeNull();
+        }
+      } catch {
+        // Expected on invalid JSON / missing --json argument
+      }
+    }
+    expect("polluted" in Object.prototype).toBe(false);
+  });
+
+  it("createExecutor isolates prototype-key tool paths and turns serialization errors into exitCode 1", async () => {
+    const tools = JSON.parse(
+      '{"ns.__proto__":{}, "ns.toString":{}, "ns.constructor":{}}',
+    ) as Record<string, { execute: (a: unknown) => unknown }>;
+    for (const key of Object.keys(tools)) {
+      tools[key] = { execute: (a: unknown) => ({ got: a }) };
+    }
+    tools["edge.bigint"] = { execute: () => ({ n: 1n }) };
+    tools["edge.undef"] = { execute: () => undefined };
+
+    const executor = await createExecutor({ tools });
+    const sig = new AbortController().signal;
+    for (const badPath of ["toString", "constructor", "valueOf", "__proto__"]) {
+      await expect(executor.invokeTool(badPath, "{}", sig)).rejects.toThrow(
+        /Unknown tool/,
+      );
+    }
+    expect(await executor.invokeTool("edge.undef", "", sig)).toBe("");
+
+    const bash = new Bash({
+      customCommands: executor.commands,
+      javascript: javascriptWithInvokeTool(executor.invokeTool),
+    });
+    const bigRes = await bash.exec("edge bigint");
+    expect(bigRes.exitCode).toBe(1);
+    expect(bigRes.stderr).toContain("BigInt");
+    const undefRes = await bash.exec("edge undef");
+    expect(undefRes.exitCode).toBe(0);
+    expect(undefRes.stdout).toBe("");
+  });
 });
 
 // ── Integration: Bash with tool commands ────────────────────────
