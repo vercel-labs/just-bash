@@ -560,7 +560,13 @@ export async function handleCaseModification(
         patternRegexStr += patternToRegex(expanded, true, extglob);
       }
     }
-    const charPattern = createUserRegex(`^(?:${patternRegexStr})$`);
+    let charPattern: ReturnType<typeof createUserRegex>;
+    try {
+      charPattern = createUserRegex(`^(?:${patternRegexStr})$`);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      return value;
+    }
     const transform =
       operation.direction === "upper"
         ? (c: string) => c.toUpperCase()

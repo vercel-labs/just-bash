@@ -263,6 +263,9 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         const scripts = [
           `v=hello; p='${escaped}'; echo "\${v#$p}" "\${v##$p}" "\${v%$p}" "\${v%%$p}"`,
           `v=hello; p='${escaped}'; echo "\${v/$p/X}" "\${v//$p/X}"`,
+          `v=hello; echo "\${v^^${pat}}" "\${v^${pat}}" "\${v,,${pat}}" "\${v,${pat}}"`,
+          `a=(hello world); echo "\${a[@]^^${pat}}" "\${a[*]^^${pat}}"`,
+          `set -- hello world; echo "\${@^^${pat}}" "\${*,,${pat}}"`,
           `a=(hello world); p='${escaped}'; echo "\${a[@]#$p}" "\${a[@]%$p}" "\${a[@]/$p/X}"`,
           `p='${escaped}'; case hello in $p) echo y;; *) echo n;; esac`,
           `p='${escaped}'; [[ hello == $p ]] && echo y || echo n`,
@@ -439,6 +442,35 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
       expect(assocNameref.exitCode).toBe(0);
       expect(assocNameref.stdout).toBe("ok\nok\n");
       assertPrototypesClean("nameref-assoc-proto-default");
+
+      // parameter expansion matrix: & replacement, slicing, transforms, sparse/assoc arrays, NUL/UTF-8, hostile IFS
+      const expansionMatrix = [
+        `v="${"a".repeat(200)}"; x="\${v//a*/${"&".repeat(100)}}"; echo "\${#x}"`,
+        `a=(hello world); x=("\${a[@]//""/XX}"); echo "\${x[@]}"`,
+        `declare -a a; a[100000]=x; a[200000]=y; echo "\${a[@]:0:2}" "\${a[@]: -100000:2}"`,
+        `v=hello; echo "\${v:9007199254740990:10}" "\${v: -999999999:999999999}"`,
+        `v=$'a\\x00b\\xc3\\xa9\\xf0\\x9f\\x98\\x80'; echo "\${#v}" "\${v@Q}" "\${v@E}" "\${v@P}" "\${v@A}" "\${v@K}" "\${v@k}" "\${v@a}" "\${v@u}" "\${v@U}" "\${v@L}"`,
+        `IFS='.*+?^$()[]{}|\\'; v='a.b*c+d[e]f(g)h\\i'; set -- $v; echo "$#|$1|$2"`,
+        `IFS=$'\\0'; v=$'a\\0b\\0c'; set -- $v; echo "$#"`,
+      ];
+      for (const script of expansionMatrix) {
+        const res = await execBounded(script);
+        expect(res.exitCode, script).toBe(0);
+      }
+
+      // prefix listing & array keys & unicode case-mod growth limits
+      const growthLimits = [
+        `v="${"ß".repeat(3000)}"; x="\${v^^}"`,
+        `v="${"ß".repeat(3000)}"; x="\${v@U}"`,
+        `v="${"x".repeat(1000)}"; a=($v $v $v $v $v $v); x="\${a[*]:0:6}"`,
+        `${Array.from({ length: 40 }, (_, i) => `pfx_${i}_${"a".repeat(120)}=1`).join("; ")}; x="\${!pfx_*}"`,
+        `declare -A m; ${Array.from({ length: 40 }, (_, i) => `m[k_${i}_${"a".repeat(120)}]=1`).join("; ")}; x="\${!m[*]}"`,
+        `IFS=:; v="${":".repeat(2000)}"; set -- $v`,
+      ];
+      for (const script of growthLimits) {
+        const res = await execBounded(script);
+        expect(res.exitCode, script).toBe(126);
+      }
     });
 
     it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {

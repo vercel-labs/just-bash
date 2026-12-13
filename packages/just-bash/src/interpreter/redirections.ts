@@ -47,6 +47,7 @@ import {
   writeFdEntry,
 } from "./fd-table.js";
 import { getErrorCode } from "./helpers/errors.js";
+import { isNameref, resolveNameref } from "./helpers/nameref.js";
 import { checkReadonlyError } from "./helpers/readonly.js";
 import { result as makeResult } from "./helpers/result.js";
 import {
@@ -191,7 +192,32 @@ const fdLimitError = (ctx: InterpreterContext): ExecutionLimitError =>
 
 const hasFdCapacity = (ctx: InterpreterContext, fd: number): boolean =>
   isFdOpen(ctx, fd) ||
-  (ctx.state.fileDescriptors?.size ?? 0) < ctx.limits.maxFileDescriptors;
+  (ctx.state.fileDescriptors?.size ?? 0) +
+    (ctx.state.processSubstitutions?.length ?? 0) <
+    ctx.limits.maxFileDescriptors;
+
+const resolveFdVariableName = (
+  ctx: InterpreterContext,
+  fdVariable: string,
+): string => {
+  checkReadonlyError(ctx, fdVariable);
+  if (!isNameref(ctx, fdVariable)) {
+    return fdVariable;
+  }
+  const resolved = resolveNameref(ctx, fdVariable);
+  if (resolved === undefined) {
+    throw new ExitError(
+      1,
+      "",
+      `bash: ${fdVariable}: circular name reference\n`,
+    );
+  }
+  const targetMatch = resolved.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
+  if (targetMatch) {
+    checkReadonlyError(ctx, targetMatch[1]);
+  }
+  return resolved;
+};
 
 const nextFdVariable = (ctx: InterpreterContext): number => {
   let fd = Math.max(ctx.state.nextFd ?? 10, 10);
@@ -538,8 +564,9 @@ async function prepareRedirectionsWithState(
     if (redir.target.type === "HereDoc") {
       const content = await hereDocContent(ctx, redir.target);
       if (redir.fdVariable) {
+        let fdVarTarget: string;
         try {
-          checkReadonlyError(ctx, redir.fdVariable);
+          fdVarTarget = resolveFdVariableName(ctx, redir.fdVariable);
         } catch (error) {
           if (!(error instanceof ExitError)) throw error;
           return fail(
@@ -552,14 +579,14 @@ async function prepareRedirectionsWithState(
         const capacityError = await requireCapacity(fd, index);
         if (capacityError) return capacityError;
         rememberFd(ctx, transaction.fdVariableSnapshot, fd);
-        if (!transaction.fdVariableEnv.has(redir.fdVariable)) {
+        if (!transaction.fdVariableEnv.has(fdVarTarget)) {
           transaction.fdVariableEnv.set(
-            redir.fdVariable,
-            ctx.state.env.get(redir.fdVariable),
+            fdVarTarget,
+            ctx.state.env.get(fdVarTarget),
           );
         }
         setFdEntry(ctx, fd, { kind: "input", content });
-        ctx.state.env.set(redir.fdVariable, String(fd));
+        ctx.state.env.set(fdVarTarget, String(fd));
         ctx.state.nextFd = fd + 1;
       } else if (effectiveFd !== null && effectiveFd >= FIRST_USER_FD) {
         const capacityError = await requireCapacity(effectiveFd, index);
@@ -615,8 +642,9 @@ async function prepareRedirectionsWithState(
     }
 
     if (redir.fdVariable) {
+      let fdVarTarget: string;
       try {
-        checkReadonlyError(ctx, redir.fdVariable);
+        fdVarTarget = resolveFdVariableName(ctx, redir.fdVariable);
       } catch (error) {
         if (!(error instanceof ExitError)) throw error;
         return fail(
@@ -628,7 +656,7 @@ async function prepareRedirectionsWithState(
 
       if (isDup && target === "-") {
         const existingFd = Number.parseInt(
-          ctx.state.env.get(redir.fdVariable) ?? "",
+          ctx.state.env.get(fdVarTarget) ?? "",
           10,
         );
         if (!Number.isNaN(existingFd)) {
@@ -664,10 +692,10 @@ async function prepareRedirectionsWithState(
         if (capacityError) return capacityError;
       }
       rememberFd(ctx, transaction.fdVariableSnapshot, fd);
-      if (!transaction.fdVariableEnv.has(redir.fdVariable)) {
+      if (!transaction.fdVariableEnv.has(fdVarTarget)) {
         transaction.fdVariableEnv.set(
-          redir.fdVariable,
-          ctx.state.env.get(redir.fdVariable),
+          fdVarTarget,
+          ctx.state.env.get(fdVarTarget),
         );
       }
       let entry: FdEntry | undefined;
@@ -757,7 +785,7 @@ async function prepareRedirectionsWithState(
       ) {
         closeFd(ctx, duplicate.sourceFd);
       }
-      ctx.state.env.set(redir.fdVariable, String(fd));
+      ctx.state.env.set(fdVarTarget, String(fd));
       ctx.state.nextFd = fd + 1;
       continue;
     }
