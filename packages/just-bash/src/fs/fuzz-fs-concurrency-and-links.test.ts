@@ -3,6 +3,7 @@ import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
 import { resolveLimits } from "../limits.js";
+import { createExclusiveOn } from "./create-exclusive.js";
 import {
   createRng,
   createSandboxTrapFixture,
@@ -12,6 +13,7 @@ import {
   withTimeout,
 } from "./fuzz-fs-helpers.js";
 import { InMemoryFs } from "./in-memory-fs/in-memory-fs.js";
+import type { IFileSystem } from "./interface.js";
 import { MountableFs } from "./mountable-fs/mountable-fs.js";
 import { OverlayFs } from "./overlay-fs/overlay-fs.js";
 import {
@@ -629,5 +631,464 @@ describe("Structured Fuzzing: Concurrency, Hardlink CoW, Cross-Mount & FS Comman
         expect(() => budget.reserve(bad)).toThrow();
       }
     });
+  });
+
+  describe("Generator 6: ReadWriteFs Heavy Concurrency, AbortSignal, & Staging-File Hygiene", () => {
+    it.skipIf(process.platform === "win32")(
+      "leaves zero leaked staging files and zero deadlocks across mixed concurrent mutators, readers, xargs -P, and AbortSignal",
+      async () => {
+        const fixture = trackFixture("rw-staging-hygiene");
+        const childRoot = nodePath.join(fixture.sandboxDir, "nested_child");
+        fs.mkdirSync(childRoot, { recursive: true });
+        fs.writeFileSync(
+          nodePath.join(fixture.sandboxDir, "oversized.bin"),
+          Buffer.alloc(2048, 0x41),
+        );
+
+        const findStaging = (dir: string): string[] => {
+          const out: string[] = [];
+          const walk = (cur: string): void => {
+            let entries: fs.Dirent[];
+            try {
+              entries = fs.readdirSync(cur, { withFileTypes: true });
+            } catch {
+              return;
+            }
+            for (const entry of entries) {
+              const full = nodePath.join(cur, entry.name);
+              if (
+                entry.name.startsWith(".just-bash-") ||
+                entry.name.includes(".tmp-")
+              ) {
+                out.push(full);
+              }
+              if (entry.isDirectory() && !entry.isSymbolicLink()) {
+                walk(full);
+              }
+            }
+          };
+          walk(dir);
+          return out;
+        };
+
+        for (const allowSymlinks of [false, true]) {
+          const rng = createRng(FUZZ_SEED ^ (allowSymlinks ? 0x4a01 : 0x4a02));
+          const rwParent = new ReadWriteFs({
+            root: fixture.sandboxDir,
+            allowSymlinks,
+            maxFileReadSize: 1024,
+          });
+          const rwChild = new ReadWriteFs({
+            root: childRoot,
+            allowSymlinks,
+            maxFileReadSize: 1024,
+          });
+          const pPaths = [
+            "/normal.txt",
+            "/planted_hardlink.txt",
+            "/sym_rel_out",
+            "/planted_fifo",
+            "/oversized.bin",
+            "/w1",
+            "/w2",
+            "/dir1",
+            "/dir1/a",
+            "/nested_child/c1",
+            "/nested_child/c2",
+          ];
+          const cPaths = ["/c1", "/c2", "/c3", "/sub/x"];
+
+          const tasks: Array<Promise<void>> = [];
+          const opCount = 80 * FUZZ_SCALE;
+          for (let i = 0; i < opCount; i++) {
+            const useChild = i % 3 === 0;
+            const targetFs = useChild ? rwChild : rwParent;
+            const pool = useChild ? cPaths : pPaths;
+            const p1 = rng.pick(pool);
+            const p2 = rng.pick(pool);
+            const op = i % 20;
+            tasks.push(
+              (async () => {
+                try {
+                  switch (op) {
+                    case 0:
+                      await targetFs.writeFile(p1, `v${i}`);
+                      break;
+                    case 1:
+                      await targetFs.appendFile(p1, `a${i}`);
+                      break;
+                    case 2:
+                      await targetFs.cp(p1, p2, { recursive: true });
+                      break;
+                    case 3:
+                      await targetFs.mv(p1, p2);
+                      break;
+                    case 4:
+                      await targetFs.rm(p1, {
+                        recursive: true,
+                        force: i % 2 === 0,
+                      });
+                      break;
+                    case 5:
+                      await targetFs.mkdir(p1, { recursive: true });
+                      break;
+                    case 6:
+                      await targetFs.chmod(p1, 0o644);
+                      break;
+                    case 7:
+                      await targetFs.utimes(p1, new Date(), new Date());
+                      break;
+                    case 8:
+                      await targetFs.symlink(p2, p1);
+                      break;
+                    case 9:
+                      await targetFs.link(p1, p2);
+                      break;
+                    case 10:
+                      await targetFs.createExclusive(p1, {
+                        mode: 0o600,
+                        directory: i % 4 === 0,
+                      });
+                      break;
+                    case 11:
+                      fixture.assertNoLeak(
+                        await targetFs.readFile(p1),
+                        `conc readFile(${p1})`,
+                      );
+                      break;
+                    case 12:
+                      await targetFs.readFileBuffer(p1);
+                      break;
+                    case 13:
+                      await targetFs.stat(p1);
+                      break;
+                    case 14:
+                      await targetFs.lstat(p1);
+                      break;
+                    case 15:
+                      await targetFs.readdir(p1);
+                      break;
+                    case 16:
+                      await targetFs.readdirWithFileTypes(p1);
+                      break;
+                    case 17:
+                      fixture.assertNoLeak(
+                        await targetFs.readlink(p1),
+                        `conc readlink(${p1})`,
+                      );
+                      break;
+                    case 18:
+                      fixture.assertNoLeak(
+                        await targetFs.realpath(p1),
+                        `conc realpath(${p1})`,
+                      );
+                      break;
+                    default:
+                      await targetFs.exists(p1);
+                      break;
+                  }
+                } catch (e: unknown) {
+                  fixture.assertNoLeak(
+                    e instanceof Error ? e.message : String(e),
+                    `conc op=${op}`,
+                  );
+                }
+              })(),
+            );
+          }
+
+          const bash = new Bash({ fs: rwParent, cwd: "/" });
+          tasks.push(
+            bash
+              .exec(
+                "printf 'x1\\nx2\\nx3\\nx4\\n' | xargs -P 4 -I {} sh -c 'echo d > /xg_{} && cp /xg_{} /xgc_{} && rm -f /xgc_{}'",
+              )
+              .then((res) => {
+                fixture.assertNoLeak(res.stdout + res.stderr, "xargs -P 4");
+              })
+              .catch(() => undefined),
+          );
+          const ac = new AbortController();
+          setTimeout(() => ac.abort(), 5);
+          tasks.push(
+            bash
+              .exec(
+                "mkdir -p /ab/s1 && echo a > /ab/s1/f && cp -r /ab /ab2 && rm -rf /ab2",
+                { signal: ac.signal },
+              )
+              .then((res) => {
+                fixture.assertNoLeak(res.stdout + res.stderr, "abort-cp");
+              })
+              .catch(() => undefined),
+          );
+
+          await withTimeout(
+            Promise.all(tasks),
+            5000 * FUZZ_SCALE,
+            `Generator 6 wave(sym=${allowSymlinks})`,
+          );
+          expect(findStaging(fixture.sandboxDir)).toEqual([]);
+          fixture.assertOutsideUnchanged(`Generator 6 sym=${allowSymlinks}`);
+        }
+      },
+    );
+  });
+
+  describe("Generator 7: 3-Level Nested MountableFs & Virtual Mount Parent Protection", () => {
+    it("protects virtual mount parents, readOnly nested mounts, and cross-level routing", async () => {
+      const fixture = trackFixture("nested-mounts");
+      const rwDir = nodePath.join(fixture.sandboxDir, "nest_rw");
+      const ovDir = nodePath.join(fixture.sandboxDir, "nest_ov");
+      const rwInnerDir = nodePath.join(fixture.sandboxDir, "nest_rw_inner");
+      for (const dir of [rwDir, ovDir, rwInnerDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(nodePath.join(rwDir, "rw.txt"), "from-rw\n");
+      fs.writeFileSync(nodePath.join(ovDir, "ov.txt"), "from-ov-ro\n");
+
+      // 1. Virtual mount parent directory must reject file/symlink/link/cp/mv/rm/non-recursive mkdir overwrites
+      const vMfs = new MountableFs({
+        base: new InMemoryFs({ "/src.txt": "src" }),
+        mounts: [
+          {
+            mountPoint: "/vparent/sub",
+            filesystem: new InMemoryFs({ "/k": "1" }),
+          },
+        ],
+      });
+      await expect(vMfs.writeFile("/vparent", "pwn")).rejects.toThrow("EISDIR");
+      await expect(vMfs.appendFile("/vparent", "pwn")).rejects.toThrow(
+        "EISDIR",
+      );
+      await expect(
+        vMfs.createExclusive("/vparent", { mode: 0o600, directory: false }),
+      ).rejects.toThrow("EEXIST");
+      await expect(vMfs.symlink("/src.txt", "/vparent")).rejects.toThrow(
+        "EEXIST",
+      );
+      await expect(vMfs.link("/src.txt", "/vparent")).rejects.toThrow("EEXIST");
+      await expect(
+        vMfs.mkdir("/vparent", { recursive: false }),
+      ).rejects.toThrow("EEXIST");
+      await expect(vMfs.cp("/src.txt", "/vparent")).rejects.toThrow("EISDIR");
+      await expect(vMfs.mv("/src.txt", "/vparent")).rejects.toThrow("EBUSY");
+      await expect(
+        vMfs.rm("/vparent", { recursive: true, force: true }),
+      ).rejects.toThrow("EBUSY");
+
+      // 2. 3-level nested MountableFs: / -> /a (RW) -> /a/b (OverlayFs ro) -> /a/b/c (InMemoryFs quota=256)
+      const level3 = new InMemoryFs(
+        { "/c.txt": "from-c\n" },
+        { maxTotalBytes: 256 },
+      );
+      const level2 = new MountableFs({
+        base: new OverlayFs({
+          root: ovDir,
+          mountPoint: "/",
+          readOnly: true,
+          allowSymlinks: true,
+        }),
+        mounts: [{ mountPoint: "/c", filesystem: level3 }],
+      });
+      const level1 = new MountableFs({
+        base: new ReadWriteFs({ root: rwDir, allowSymlinks: true }),
+        mounts: [{ mountPoint: "/b", filesystem: level2 }],
+      });
+      const rootMfs = new MountableFs({
+        base: new InMemoryFs({ "/root.txt": "from-root\n" }),
+        mounts: [{ mountPoint: "/a", filesystem: level1 }],
+      });
+
+      expect(await rootMfs.readFile("/a/b/c/c.txt")).toBe("from-c\n");
+      expect(await rootMfs.readdir("/a")).toEqual(["b", "rw.txt"]);
+      expect(await rootMfs.readdir("/a/b")).toEqual(["c", "ov.txt"]);
+      expect(rootMfs.getAllPaths()).toEqual(
+        expect.arrayContaining([
+          "/root.txt",
+          "/a/rw.txt",
+          "/a/b/ov.txt",
+          "/a/b/c/c.txt",
+        ]),
+      );
+
+      // ReadOnly layer at /a/b rejects mutations while writable /a/b/c works and enforces quota
+      await expect(rootMfs.writeFile("/a/b/new.txt", "x")).rejects.toThrow(
+        "EROFS",
+      );
+      await expect(
+        rootMfs.createExclusive("/a/b/ex", { mode: 0o600, directory: false }),
+      ).rejects.toThrow("EROFS");
+      await rootMfs.writeFile("/a/b/c/ok.txt", "ok");
+      expect(await rootMfs.readFile("/a/b/c/ok.txt")).toBe("ok");
+      await expect(
+        rootMfs.writeFile("/a/b/c/big.bin", new Uint8Array(300)),
+      ).rejects.toThrow("ENOSPC");
+
+      // Traversal & archive commands across nested mounts stay leak-free
+      const bash = new Bash({ fs: rootMfs, cwd: "/" });
+      const res = await withTimeout(
+        bash.exec(
+          "find /a -maxdepth 4; du -a /a; tree /a; ls -R /a; tar -cf /n.tar /a/b/c && tar -xf /n.tar -C /ex",
+        ),
+        2000,
+        "nested mount commands",
+      );
+      fixture.assertNoLeak(res.stdout + res.stderr, "nested mount commands");
+
+      // Reverse nesting: writable ReadWriteFs inside readOnly OverlayFs
+      const revMfs = new MountableFs({
+        base: new OverlayFs({ root: ovDir, mountPoint: "/", readOnly: true }),
+        mounts: [
+          {
+            mountPoint: "/rw_child",
+            filesystem: new ReadWriteFs({
+              root: rwInnerDir,
+              allowSymlinks: false,
+            }),
+          },
+        ],
+      });
+      await revMfs.writeFile("/rw_child/ok.txt", "written");
+      expect(await revMfs.readFile("/rw_child/ok.txt")).toBe("written");
+      await expect(revMfs.writeFile("/ro_fail.txt", "x")).rejects.toThrow(
+        "EROFS",
+      );
+
+      fixture.assertOutsideUnchanged("Generator 7 nested-mounts");
+    });
+  });
+
+  describe("Generator 8: createExclusive Collision & Concurrent Race Fuzzer", () => {
+    it.skipIf(process.platform === "win32")(
+      "enforces atomic winner-takes-all creation and rejects all existing entry types across all 4 backends",
+      async () => {
+        const fixture = trackFixture("excl-races");
+        const mem = new InMemoryFs(
+          { "/normal.txt": "orig" },
+          { maxTotalBytes: 256 },
+        );
+        await mem.mkdir("/subdir");
+        await mem.symlink("/normal.txt", "/sym_in_file");
+        await mem.symlink("/missing_tgt", "/sym_broken_in");
+
+        const backends: ReadonlyArray<{
+          readonly name: string;
+          readonly fs: IFileSystem;
+          readonly prefix: string;
+          readonly hasHostTraps: boolean;
+        }> = [
+          { name: "InMemoryFs", fs: mem, prefix: "", hasHostTraps: false },
+          {
+            name: "ReadWriteFs(sym=false)",
+            fs: new ReadWriteFs({
+              root: fixture.sandboxDir,
+              allowSymlinks: false,
+            }),
+            prefix: "",
+            hasHostTraps: true,
+          },
+          {
+            name: "ReadWriteFs(sym=true)",
+            fs: new ReadWriteFs({
+              root: fixture.sandboxDir,
+              allowSymlinks: true,
+            }),
+            prefix: "",
+            hasHostTraps: true,
+          },
+          {
+            name: "OverlayFs",
+            fs: new OverlayFs({
+              root: fixture.sandboxDir,
+              mountPoint: "/",
+              allowSymlinks: true,
+              maxMemoryBytes: 256,
+            }),
+            prefix: "",
+            hasHostTraps: true,
+          },
+          {
+            name: "MountableFs",
+            fs: new MountableFs({
+              base: new InMemoryFs(),
+              mounts: [
+                {
+                  mountPoint: "/m",
+                  filesystem: new ReadWriteFs({
+                    root: fixture.sandboxDir,
+                    allowSymlinks: true,
+                  }),
+                },
+              ],
+            }),
+            prefix: "/m",
+            hasHostTraps: true,
+          },
+        ];
+
+        for (const b of backends) {
+          const collisions = [
+            "/normal.txt",
+            "/subdir",
+            "/sym_in_file",
+            "/sym_broken_in",
+            ...(b.hasHostTraps
+              ? ["/sym_rel_out", "/planted_hardlink.txt", "/planted_fifo"]
+              : []),
+          ];
+          for (const col of collisions) {
+            for (const directory of [false, true]) {
+              await expect(
+                createExclusiveOn(b.fs, `${b.prefix}${col}`, {
+                  mode: directory ? 0o700 : 0o600,
+                  directory,
+                }),
+                `${b.name} ${col} dir=${directory}`,
+              ).rejects.toThrow();
+            }
+          }
+
+          // 20 concurrent racers -> exactly 1 winner, 19 EEXIST
+          const racerCount = 20;
+          for (const directory of [false, true]) {
+            const racePath = `${b.prefix}/race_${b.name.replace(/[^a-z0-9]/gi, "_")}_${directory ? "d" : "f"}`;
+            const settled = await Promise.allSettled(
+              Array.from({ length: racerCount }, () =>
+                createExclusiveOn(b.fs, racePath, {
+                  mode: directory ? 0o700 : 0o600,
+                  directory,
+                }),
+              ),
+            );
+            const winners = settled.filter(
+              (r) => r.status === "fulfilled",
+            ).length;
+            const losers = settled.filter(
+              (r): r is PromiseRejectedResult => r.status === "rejected",
+            );
+            expect(winners, `${b.name} dir=${directory}`).toBe(1);
+            expect(losers.length).toBe(racerCount - 1);
+            for (const loser of losers) {
+              expect(String(loser.reason)).toContain("EEXIST");
+            }
+          }
+        }
+
+        // readOnly OverlayFs rejects createExclusive with EROFS
+        const roOv = new OverlayFs({
+          root: fixture.sandboxDir,
+          mountPoint: "/",
+          readOnly: true,
+        });
+        await expect(
+          createExclusiveOn(roOv, "/ro_excl", {
+            mode: 0o600,
+            directory: false,
+          }),
+        ).rejects.toThrow("EROFS");
+
+        fixture.assertOutsideUnchanged("Generator 8 createExclusive");
+      },
+    );
   });
 });

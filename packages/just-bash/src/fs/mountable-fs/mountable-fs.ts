@@ -411,9 +411,12 @@ export class MountableFs implements IFileSystem {
 
     // Check if this would be a parent of a mount point
     const childMounts = this.getChildMountPoints(normalized);
-    if (childMounts.length > 0 && options?.recursive) {
-      // Virtual parent directory of mounts - consider it exists
-      return;
+    if (childMounts.length > 0) {
+      if (options?.recursive) {
+        // Virtual parent directory of mounts - consider it exists
+        return;
+      }
+      throw new Error(`EEXIST: directory already exists, mkdir '${path}'`);
     }
 
     const { fs, relativePath } = this.routePath(path);
@@ -435,7 +438,10 @@ export class MountableFs implements IFileSystem {
     const normalized = normalizePath(path);
     const syscall = options.directory ? "mkdir" : "open";
 
-    if (this.mounts.has(normalized)) {
+    if (
+      this.mounts.has(normalized) ||
+      this.getChildMountPoints(normalized).length > 0
+    ) {
       throw new Error(`EEXIST: file already exists, ${syscall} '${path}'`);
     }
 
@@ -550,6 +556,14 @@ export class MountableFs implements IFileSystem {
     if (srcStat.isDirectory && isSameOrDescendantPath(src, dest)) {
       throw new Error(`EINVAL: cannot copy '${src}' into itself, '${dest}'`);
     }
+    const normalizedDest = normalizePath(dest);
+    if (
+      !srcStat.isDirectory &&
+      (this.mounts.has(normalizedDest) ||
+        this.getChildMountPoints(normalizedDest).length > 0)
+    ) {
+      throw new Error(`EISDIR: illegal operation on a directory, cp '${dest}'`);
+    }
     const srcRoute = this.routePath(src);
     const destRoute = this.routePath(dest);
 
@@ -582,7 +596,10 @@ export class MountableFs implements IFileSystem {
     if (this.getChildMountPoints(normalized).length > 0) {
       throw new Error(`EBUSY: contains mount points, cannot move '${src}'`);
     }
-    if (this.mounts.has(normalizedDest)) {
+    if (
+      this.mounts.has(normalizedDest) ||
+      this.getChildMountPoints(normalizedDest).length > 0
+    ) {
       throw new Error(`EBUSY: mount point, cannot overwrite '${dest}'`);
     }
 
@@ -656,7 +673,10 @@ export class MountableFs implements IFileSystem {
     validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     const normalized = normalizePath(linkPath);
-    if (this.mounts.has(normalized)) {
+    if (
+      this.mounts.has(normalized) ||
+      this.getChildMountPoints(normalized).length > 0
+    ) {
       throw new Error(`EEXIST: file already exists, symlink '${linkPath}'`);
     }
     const { fs, relativePath } = this.routePath(linkPath);
@@ -664,6 +684,15 @@ export class MountableFs implements IFileSystem {
   }
 
   async link(existingPath: string, newPath: string): Promise<void> {
+    validatePath(existingPath, "link");
+    validatePath(newPath, "link");
+    const newNorm = normalizePath(newPath);
+    if (
+      this.mounts.has(newNorm) ||
+      this.getChildMountPoints(newNorm).length > 0
+    ) {
+      throw new Error(`EEXIST: file already exists, link '${newPath}'`);
+    }
     const existingRoute = this.routePath(existingPath);
     const newRoute = this.routePath(newPath);
 
