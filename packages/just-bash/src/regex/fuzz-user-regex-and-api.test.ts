@@ -625,5 +625,48 @@ describe("fuzz: ExecutionScope, BoundedStringBuilder, abort-signals, and utils/g
     const t0 = performance.now();
     expect(matchGlob("a".repeat(2000), `${"*a".repeat(50)}*b`)).toBe(false);
     expect(performance.now() - t0).toBeLessThan(500);
+
+    // Linear-time unmatched-bracket & POSIX-colon scans + upfront length bound
+    const tBracket = performance.now();
+    expect(matchGlob("x", "[".repeat(4000))).toBe(false);
+    expect(matchGlob("x", "[[:".repeat(1500))).toBe(false);
+    expect(matchGlob("x", `${"[".repeat(3000)}[:alpha:]`)).toBe(false);
+    expect(matchGlob("[a", "[[:alpha:]")).toBe(true);
+    expect(performance.now() - tBracket).toBeLessThan(500);
+
+    // Oversized glob patterns fail upfront before scanning
+    const tOversized = performance.now();
+    expect(() => matchGlob("x", "[".repeat(50_000))).toThrow(
+      /pattern length limit exceeded/i,
+    );
+    expect(performance.now() - tOversized).toBeLessThan(100);
+  });
+
+  it("find -name and grep --include reject oversized unmatched-bracket globs upfront in linear time", async () => {
+    const bash = new Bash({
+      files: { "/dir/a.txt": "hello\n", "/dir/b.txt": "world\n" },
+    });
+    const longUnclosed = "[".repeat(4000);
+    const t0 = performance.now();
+    const findOk = await bash.exec(`find /dir -name '${longUnclosed}'`);
+    expect(findOk.exitCode).toBe(0);
+    expect(findOk.stdout).toBe("");
+    const grepOk = await bash.exec(
+      `grep -r --include='${longUnclosed}' hello /dir`,
+    );
+    expect(grepOk.exitCode).toBe(1);
+    expect(performance.now() - t0).toBeLessThan(500);
+
+    const oversized = "[".repeat(40_000);
+    const t1 = performance.now();
+    const findLimit = await bash.exec(`find /dir -name '${oversized}'`);
+    expect(findLimit.exitCode).toBe(126);
+    expect(findLimit.stderr).toMatch(/pattern length limit exceeded/i);
+    const grepLimit = await bash.exec(
+      `grep -r --include='${oversized}' hello /dir`,
+    );
+    expect(grepLimit.exitCode).toBe(126);
+    expect(grepLimit.stderr).toMatch(/pattern length limit exceeded/i);
+    expect(performance.now() - t1).toBeLessThan(500);
   });
 });
