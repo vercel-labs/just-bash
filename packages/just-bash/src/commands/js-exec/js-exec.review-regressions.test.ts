@@ -433,7 +433,10 @@ describe("js-exec run adapter regressions", () => {
       "host-trust-probe",
       async () => {
         try {
-          await import("node:child_process");
+          // Probe a Node builtin not imported by sibling fork test files so
+          // vite-node's shared isolate:false moduleCache neither masks nor
+          // replays the blocked dynamic import across files.
+          await import("node:dgram");
           return { exitCode: 0, stderr: "", stdout: "UNBLOCKED\n" };
         } catch {
           return { exitCode: 0, stderr: "", stdout: "BLOCKED\n" };
