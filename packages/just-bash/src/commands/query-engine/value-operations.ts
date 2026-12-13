@@ -15,6 +15,87 @@ import {
 
 export type QueryValue = unknown;
 
+const logicalSizeCache = new WeakMap<object, number>();
+
+/**
+ * Estimate the logical tree node count of a QueryValue in O(1) for primitives
+ * and previously registered containers.
+ */
+function getLogicalSize(value: QueryValue): number {
+  if (value === null || typeof value !== "object") {
+    return 1;
+  }
+  const cached = logicalSizeCache.get(value);
+  if (cached !== undefined) {
+    return cached;
+  }
+  if (Array.isArray(value)) {
+    let size = 1;
+    for (let i = 0; i < value.length; i++) {
+      const child = value[i];
+      size +=
+        child !== null && typeof child === "object"
+          ? (logicalSizeCache.get(child) ?? 1)
+          : 1;
+    }
+    logicalSizeCache.set(value, size);
+    return size;
+  }
+  const record = asQueryRecord(value);
+  if (!record) return 1;
+  const keys = Object.keys(record);
+  let size = 1;
+  for (let i = 0; i < keys.length; i++) {
+    const child = record[keys[i]];
+    size +=
+      child !== null && typeof child === "object"
+        ? (logicalSizeCache.get(child) ?? 1)
+        : 1;
+  }
+  logicalSizeCache.set(value, size);
+  return size;
+}
+
+/**
+ * Register a newly constructed array/object's logical tree size and reject
+ * exponential shared-reference DAG amplification at construction time.
+ */
+export function registerCompoundValue<T>(value: T, maxLogicalNodes: number): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (!Number.isFinite(maxLogicalNodes)) {
+    return value;
+  }
+  let size = 1;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      size += getLogicalSize(value[i]);
+      if (size > maxLogicalNodes) {
+        throw new ExecutionLimitError(
+          `query logical value size limit exceeded (${maxLogicalNodes})`,
+          "array_elements",
+        );
+      }
+    }
+  } else {
+    const record = asQueryRecord(value);
+    if (!record) return value;
+    const keys = Object.keys(record);
+    for (let i = 0; i < keys.length; i++) {
+      size += getLogicalSize(record[keys[i]]);
+      if (size > maxLogicalNodes) {
+        throw new ExecutionLimitError(
+          `query logical value size limit exceeded (${maxLogicalNodes})`,
+          "array_elements",
+        );
+      }
+    }
+  }
+  logicalSizeCache.set(value as object, size);
+  return value;
+}
+
 /**
  * Check if a value is truthy in jq semantics.
  * In jq: false and null are falsy, everything else is truthy.

@@ -11,11 +11,12 @@ import {
   assertQueryResultCapacity,
   chargeQueryWork,
   type EvalContext,
+  maxLogicalValueNodes,
 } from "../evaluator.js";
 import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
-import type { QueryValue } from "../value-operations.js";
+import { type QueryValue, registerCompoundValue } from "../value-operations.js";
 
 type EvalFn = (
   value: QueryValue,
@@ -234,7 +235,7 @@ export function evalArrayBuiltin(
               merged.push(item);
             }
           }
-          return merged;
+          return registerCompoundValue(merged, maxLogicalValueNodes(ctx));
         }
         if (
           filtered.every((x) => x && typeof x === "object" && !Array.isArray(x))
@@ -247,7 +248,10 @@ export function evalArrayBuiltin(
             totalKeys += keyCount;
           }
           // Use null-prototype to prevent prototype pollution from user-controlled JSON
-          return mergeToNullPrototype(...(filtered as object[]));
+          return registerCompoundValue(
+            mergeToNullPrototype(...(filtered as object[])),
+            maxLogicalValueNodes(ctx),
+          );
         }
         return null;
       };

@@ -517,6 +517,29 @@ const BANNED_PATTERNS = [
     autoSafe: [/asQueryRecord/],
   },
   {
+    name: "Raw JSON.stringify() in query-engine/yq",
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bJSON\.stringify\s*\(/,
+    filePattern: /src\/commands\/(?:query-engine|yq)\/.*\.ts$/,
+    message:
+      "Raw JSON.stringify() on QueryValue inputs bypasses output/string size limits and\n" +
+      "expands shared-reference DAGs exponentially.",
+    solutions: [
+      "Use formatJsonValue() from query-engine/json-output.ts for bounded serialization",
+      "Use formatValueForError() from query-engine/json-output.ts for error previews",
+    ],
+  },
+  {
+    name: "Raw Array.prototype.flat() in query-engine/yq",
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\.flat\s*\(/,
+    filePattern: /src\/commands\/(?:query-engine|yq)\/.*\.ts$/,
+    message:
+      "Raw .flat() bypasses query element, depth, and work limits and expands shared\n" +
+      "DAGs exponentially into multi-million-element arrays.",
+    solutions: [
+      "Use an iterative bounded loop enforcing assertQueryResultCapacity(), maxDepth, and chargeQueryWork()",
+    ],
+  },
+  {
     name: "Inline WASM hook callback in worker modules",
     // Skip comment lines
     pattern:
