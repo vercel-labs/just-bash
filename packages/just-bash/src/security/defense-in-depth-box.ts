@@ -1199,6 +1199,16 @@ export class DefenseInDepthBox {
     // descriptor wrapping so lazy getters are never eagerly initialized.
     this.protectLazyHostGlobals(excludedViolationTypes);
 
+    // Guard lazy process properties (stdin, finalization, debugPort) via
+    // descriptor wrapping so lazy getters (like getStdin) are never triggered.
+    this.protectLazyProcessProperties(excludedViolationTypes);
+
+    // Guard Node's undici global HTTP dispatcher symbol when present on
+    // globalThis so untrusted code cannot bypass globalThis.fetch blocking.
+    if (!excludedViolationTypes.has("network_global")) {
+      this.protectUndiciGlobalDispatcher();
+    }
+
     // Note: process.connected is NOT blocked in the main thread — it is a
     // boolean primitive used by Node.js IPC internals and blocking it
     // interferes with test runners and process managers. It IS blocked in
@@ -1281,8 +1291,23 @@ export class DefenseInDepthBox {
       Boolean.prototype,
       Symbol.prototype,
       Date.prototype,
+      globalThis.Function,
+      globalThis.Error,
     ]) {
       protectedTargets.add(proto);
+    }
+    for (const entry of this.originalDescriptors) {
+      if (
+        entry.target === globalThis &&
+        (entry.prop === "Function" || entry.prop === "Error") &&
+        typeof entry.descriptor?.value === "function"
+      ) {
+        protectedTargets.add(entry.descriptor.value);
+      }
+    }
+    const undiciDispatcherSym = Symbol.for("undici.globalDispatcher.1");
+    if (nativeGetOwnPropertyDescriptor(globalThis, undiciDispatcherSym)) {
+      addProtectedProperty(globalThis, undiciDispatcherSym);
     }
 
     // Guard every patched (target, prop) descriptor (Error.prepareStackTrace,
@@ -2505,6 +2530,110 @@ export class DefenseInDepthBox {
       } catch {
         // Best-effort
       }
+    }
+  }
+
+  /**
+   * Protect lazy process properties (stdin, finalization, debugPort) via
+   * descriptor wrapping so getters like getStdin are never eagerly invoked.
+   */
+  private protectLazyProcessProperties(
+    excludedViolationTypes: Set<SecurityViolationType>,
+  ): void {
+    if (typeof process === "undefined") return;
+    const box = this;
+    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
+      ["stdin", "process_binding"],
+      ["finalization", "process_exception_handler"],
+      ["debugPort", "process_report"],
+    ];
+
+    for (const [prop, violationType] of targets) {
+      if (excludedViolationTypes.has(violationType)) continue;
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(process, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: process,
+          prop,
+          descriptor,
+        });
+        const path = `process.${prop}`;
+        let currentValue = descriptor.value;
+        nativeDefineProperty(process, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            if (box.shouldBlock()) {
+              const message = `${path} access is blocked during script execution`;
+              const violation = box.recordViolation(
+                violationType,
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (box.shouldAudit()) {
+              box.recordViolation(
+                violationType,
+                path,
+                `${path} accessed (audit mode)`,
+              );
+            }
+            return descriptor.get ? descriptor.get.call(process) : currentValue;
+          },
+          set(value: unknown) {
+            if (box.shouldBlock()) {
+              const message = `${path} modification is blocked during script execution`;
+              const violation = box.recordViolation(
+                violationType,
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(process, value);
+            } else {
+              currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
+    }
+  }
+
+  /**
+   * Guard Node's undici global HTTP dispatcher symbol when present on
+   * globalThis so untrusted code cannot bypass globalThis.fetch blocking via
+   * globalThis[Symbol.for("undici.globalDispatcher.1")].dispatch(...).
+   */
+  private protectUndiciGlobalDispatcher(): void {
+    try {
+      const sym = Symbol.for("undici.globalDispatcher.1");
+      const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
+      if (
+        !descriptor ||
+        !descriptor.writable ||
+        !descriptor.value ||
+        typeof descriptor.value !== "object"
+      ) {
+        return;
+      }
+      const original = descriptor.value as object;
+      const proxy = this.createBlockingObjectProxy(
+        original,
+        "globalThis[Symbol.for('undici.globalDispatcher.1')]",
+        "network_global",
+      );
+      nativeDefineProperty(globalThis, sym, { value: proxy });
+      this.moduleAccessorResets.push(() => {
+        nativeDefineProperty(globalThis, sym, { value: original });
+      });
+    } catch {
+      // Best-effort
     }
   }
 

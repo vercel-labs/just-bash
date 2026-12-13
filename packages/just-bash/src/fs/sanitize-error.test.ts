@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeHostErrorMessage } from "./sanitize-error.js";
+import {
+  sanitizeErrorMessage,
+  sanitizeHostErrorMessage,
+} from "./sanitize-error.js";
 
 describe("sanitizeErrorMessage", () => {
   it("scrubs additional host paths and file URLs that previously leaked", () => {
@@ -9,5 +12,15 @@ describe("sanitizeErrorMessage", () => {
     expect(sanitizeHostErrorMessage(input)).toBe(
       "ENOENT: open '<path>' then '<path>' then '<path>' via <path>",
     );
+  });
+
+  it("scrubs case-insensitive file URLs, Windows drive/UNC paths, and CRLF stack traces", () => {
+    const input =
+      "Failed FILE:///Users/alice/a.js and file:///C:/Users/bob/b.js and c:\\Users\\bob\\c.txt and D:/secret/d.txt and \\\\fileserver\\share\\secret.txt\r\n    at Object.run (node:internal/modules/cjs/loader:1:1)";
+    const sanitized = sanitizeErrorMessage(input);
+    expect(sanitized).toBe(
+      "Failed <path> and <path> and <path> and <path> and <path>",
+    );
+    expect(sanitizeHostErrorMessage(input)).toBe(sanitized);
   });
 });
