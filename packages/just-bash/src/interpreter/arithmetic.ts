@@ -101,12 +101,35 @@ function applyBinaryOp(left: number, right: number, operator: string): number {
         throw new ArithmeticError("division by 0");
       }
       return left % right;
-    case "**":
+    case "**": {
       // Bash disallows negative exponents
       if (right < 0) {
         throw new ArithmeticError("exponent less than 0");
       }
-      return left ** right;
+      const res = left ** right;
+      if (Number.isSafeInteger(res)) {
+        return res;
+      }
+      // Fall back to modular 64-bit signed integer exponentiation so huge
+      // exponents never leak JS Infinity / floating-point scientific notation.
+      const baseInt = BigInt(Math.trunc(left));
+      let exp = BigInt(Math.trunc(right));
+      if (baseInt % 2n === 0n && exp >= 64n) {
+        return 0;
+      }
+      let acc = 1n;
+      let base = BigInt.asUintN(64, baseInt);
+      while (exp > 0n) {
+        if ((exp & 1n) === 1n) {
+          acc = BigInt.asUintN(64, acc * base);
+        }
+        exp >>= 1n;
+        if (exp > 0n) {
+          base = BigInt.asUintN(64, base * base);
+        }
+      }
+      return Number(BigInt.asIntN(64, acc));
+    }
     case "<<":
       return left << right;
     case ">>":
@@ -732,7 +755,17 @@ async function evaluateArithmeticInternal(
             const expandedKey = await getVariable(ctx, expr.operand.index.name);
             elementKey = expandedKey;
           } else if (expr.operand.index) {
-            const index = await evaluate(expr.operand.index);
+            let index = await evaluate(expr.operand.index);
+            if (!isAssoc && index < 0) {
+              const elements = getArrayElements(ctx, arrayName);
+              if (elements.length > 0) {
+                const maxIndex = getMaxElementIndex(elements);
+                index = maxIndex + 1 + index;
+              }
+              if (index < 0) {
+                throw new ArithmeticError(`${arrayName}: bad array subscript`);
+              }
+            }
             elementKey = String(index);
           } else {
             return operand;
@@ -865,6 +898,9 @@ async function evaluateArithmeticInternal(
             if (elements.length > 0) {
               const maxIndex = getMaxElementIndex(elements);
               index = maxIndex + 1 + index;
+            }
+            if (index < 0) {
+              throw new ArithmeticError(`${name}: bad array subscript`);
             }
           }
           arrayKey = String(index);

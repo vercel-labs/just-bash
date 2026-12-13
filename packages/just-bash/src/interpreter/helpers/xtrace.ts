@@ -6,6 +6,7 @@
  * PS4 is expanded (variable substitution) before each trace line.
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { Parser } from "../../parser/parser.js";
 import { ArithmeticError, ControlFlowError } from "../errors.js";
 import { expandWord } from "../expansion.js";
@@ -54,6 +55,7 @@ async function getXtracePrefix(ctx: InterpreterContext): Promise<string> {
 
     return expanded;
   } catch (error) {
+    rethrowFatalExecutionError(error);
     // A runtime arithmetic error in PS4 affects the prompt only. Bash reports
     // it but still executes the command; keeping the literal prompt preserves
     // that non-fatal behavior without allowing execution/security errors to be

@@ -468,6 +468,83 @@ describe("structured parser and lexer fuzz suite", () => {
       const elapsedMs = performance.now() - t0;
       expect(elapsedMs).toBeLessThan(15_000 * FUZZ_SCALE);
     });
+
+    it("parses arithmetic commands with -=, /=, <<=, -, /, and <<- without subshell or heredoc misparsing", () => {
+      const arithCommands = [
+        "(( a -= 2 ))",
+        "(( a /= 2 ))",
+        "(( a <<= 2 ))",
+        "(( a - 2 ))",
+        "(( a / 2 ))",
+        "(( a -- ))",
+        "(( a <<- 1 ))",
+        "(( 1 << 32 ))",
+      ];
+      for (const script of arithCommands) {
+        const ast = parse(script);
+        const cmd = ast.statements[0]?.pipelines[0]?.commands[0];
+        expect(cmd?.type, script).toBe("ArithmeticCommand");
+      }
+    });
+
+    it("handles binary, control-character, lone UTF-16 surrogate, and Unicode parser/lexer mutations safely", () => {
+      const rng = createRng(FUZZ_SEED ^ 0x4c0b1a99);
+      const weirdChars = [
+        "\x00",
+        "\x01",
+        "\x07",
+        "\x0b",
+        "\x0c",
+        "\x1b",
+        "\x1f",
+        "\x7f",
+        "\r\n",
+        "\\\r\n",
+        "\u2028",
+        "\u2029",
+        "\ufeff",
+        "\ud800",
+        "\udbff",
+        "\udc00",
+        "\udfff",
+        "\ud800\ud800",
+        "\udfff\ud800",
+        "😀",
+        "e\u0301",
+        "ß",
+        "\\",
+        "'",
+        '"',
+        "`",
+        "$",
+        "(",
+        ")",
+        "{",
+        "}",
+        "[",
+        "]",
+        "<",
+        ">",
+      ] as const;
+
+      const count = Math.round(2500 * FUZZ_SCALE);
+      const t0 = performance.now();
+      for (let i = 0; i < count; i++) {
+        let out: string = rng.pick(MUTATION_SEEDS);
+        const edits = rng.int(1, 4);
+        for (let k = 0; k < edits; k++) {
+          const pos = rng.int(0, out.length);
+          const ch = rng.pick(weirdChars);
+          if (rng.int(0, 1) === 0) {
+            out = out.slice(0, pos) + ch + out.slice(pos);
+          } else {
+            out = out.slice(0, pos) + ch + out.slice(pos + rng.int(1, 4));
+          }
+        }
+        assertSafeParse(out, i % 4 === 0);
+      }
+      expect(performance.now() - t0).toBeLessThan(10_000 * FUZZ_SCALE);
+    });
   });
 
   describe("algorithmic complexity bounds", () => {
