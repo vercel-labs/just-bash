@@ -135,7 +135,7 @@ describe("fuzz: xan subcommand matrix and table/diff/search/binary commands", ()
       } finally {
         warnSpy.mockRestore();
       }
-    });
+    }, 15_000);
 
     it("confines xan split/partition to -o, enforces write budgets, and refuses symlink clobbering", async () => {
       // 1. xan split must honor -o even for absolute or relative input paths

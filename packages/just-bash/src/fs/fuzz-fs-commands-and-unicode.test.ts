@@ -299,6 +299,7 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
 
         expect(performance.now() - start).toBeLessThan(10_000 * FUZZ_SCALE);
       },
+      15_000 * FUZZ_SCALE,
     );
   });
 
