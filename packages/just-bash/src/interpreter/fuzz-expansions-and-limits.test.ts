@@ -152,6 +152,31 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
       expect(res.stderr).toContain("custom boom");
     });
 
+    it("preserves full bash operator precedence, associativity, and short-circuiting", async () => {
+      const checks: ReadonlyArray<readonly [string, string]> = [
+        [`echo $((1 + 2 * 3)) $((10 - 3 - 2)) $((20 / 4 / 2))`, "7 5 2\n"],
+        [
+          `echo $((2 ** 3 ** 2)) $((2 ** 3 * 2)) $((2 * 3 ** 2))`,
+          "512 16 18\n",
+        ],
+        [
+          `echo $((1 << 2 + 1)) $((8 >> 1 + 1)) $((1 << 2 < 5)) $((1 < 2 == 1))`,
+          "8 2 1 1\n",
+        ],
+        [`echo $((1 | 2 ^ 3 & 1)) $((6 & 3 | 8)) $((5 ^ 3 & 1))`, "3 10 4\n"],
+        [`a=0; b=0; echo $((1 || (a=1))) $a $((0 && (b=1))) $b`, "1 0 0 0\n"],
+        [
+          `echo $((1 ? 2 : 3 ? 4 : 5)) $((0 ? 2 : 1 ? 4 : 5)) $((a = 1, b = a + 2, a = b = 10, a + b))`,
+          "2 4 20\n",
+        ],
+      ];
+      for (const [script, expectedStdout] of checks) {
+        const res = await execBounded(script);
+        expect(res.exitCode, script).toBe(0);
+        expect(res.stdout, script).toBe(expectedStdout);
+      }
+    });
+
     it("enforces maxArrayElements on dynamic arithmetic array assignments", async () => {
       const res = await execBounded(
         `foo=a; for ((i=0;i<150;i++)); do ((x$foo[i]=i)); done; echo "\${#xa[@]}"`,
@@ -199,6 +224,10 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
       [
         "default assignment on readonly array element",
         `declare -r -a ra=(1); echo "\${ra[1]:=9}"; echo "\${ra[@]}"`,
+      ],
+      [
+        "default assignment through nameref to readonly scalar",
+        `declare -r ro=""; declare -n r=ro; echo "\${r:=9}"; echo "$ro"`,
       ],
       [
         "arithmetic braced default assignment on unset readonly",
@@ -334,17 +363,31 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         readonly [string, string, readonly number[]]
       > = [
         ["printf width bomb", `printf '%100000000s' a`, [1, 126]],
+        ["printf star width bomb", `printf '%*s' 999999999 a`, [1, 126]],
+        ["printf float precision bomb", `printf '%.999999999f' 1`, [1, 126]],
         ["printf precision bomb", `printf '%.100000000d' 1`, [1, 126]],
         ["@Q string growth", `v="${q3000}"; x="\${v@Q}"`, [126]],
         ["concat string growth", `v="${s3000}"; x="$v$v"`, [126]],
         ["brace cartesian bomb", `echo {1..50}{1..50}{1..50}`, [126]],
+        ["brace chained 2^10", `echo ${"{a,b}".repeat(10)}`, [126]],
+        ["brace huge range", `echo {1..1000000000}`, [126]],
         ["heredoc size bomb", `cat <<EOF\n${"a".repeat(5000)}\nEOF\n`, [2]],
+        [
+          "globstar segment cap",
+          `shopt -s globstar; echo /**/**/**/**/**/**/x`,
+          [126],
+        ],
         [
           "FD exhaustion",
           `for ((i=0;i<30;i++)); do exec {fd}>/dev/null; done`,
           [126],
         ],
         ["eval recursion", `f='eval "$f"'; eval "$f"`, [126]],
+        [
+          "source recursion",
+          `echo 'source /tmp/s.sh' > /tmp/s.sh; source /tmp/s.sh`,
+          [126],
+        ],
         ["function recursion", `f() { f; }; f`, [126]],
         [
           "compgen -F recursion",
@@ -357,6 +400,45 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         const res = await execBounded(script);
         expect(expectedExits, label).toContain(res.exitCode);
       }
+
+      // mapfile -O overflow near MAX_SAFE_INTEGER and file-backed read/mapfile limits
+      const mapfileOverflow = await execBounded(
+        `mapfile -O 9007199254740990 a <<< $'1\\n2\\n3'`,
+      );
+      expect(mapfileOverflow.exitCode).toBe(1);
+      expect(mapfileOverflow.stderr).toContain("invalid array origin");
+
+      const fileBash = new Bash({
+        executionLimits: TIGHT_LIMITS,
+        files: { "/big.txt": `${"a".repeat(6000)}\n` },
+      });
+      const readBig = await fileBash.exec("read -r x < /big.txt");
+      expect(readBig.exitCode).toBe(126);
+      const mapfileBig = await fileBash.exec("mapfile -t a < /big.txt");
+      expect(mapfileBig.exitCode).toBe(126);
+
+      // printf unclosed strftime %(...)T must stay linear even with decoy )x)T
+      const tPrintf = performance.now();
+      const decoyRes = await execBounded(
+        `printf '${"%(".repeat(800)}${"x".repeat(2400)})x)T' a`,
+        { ...TIGHT_LIMITS, maxStringLength: 16384, maxOutputSize: 32768 },
+      );
+      expect(typeof decoyRes.exitCode).toBe("number");
+      expect(performance.now() - tPrintf).toBeLessThan(1500);
+
+      // alias expansion cycles terminate cleanly
+      const aliasCycle = await execBounded(
+        `shopt -s expand_aliases\nalias a='b '\nalias b='a '\na x`,
+      );
+      expect(aliasCycle.exitCode).toBe(127);
+
+      // nameref default assignment to associative array prototype key
+      const assocNameref = await execBounded(
+        `declare -A m; declare -n r='m[__proto__]'; echo "\${r:=ok}"; echo "\${m[__proto__]}"`,
+      );
+      expect(assocNameref.exitCode).toBe(0);
+      expect(assocNameref.stdout).toBe("ok\nok\n");
+      assertPrototypesClean("nameref-assoc-proto-default");
     });
 
     it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {

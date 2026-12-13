@@ -126,6 +126,7 @@ export function parseFor(
         TokenType.EOF,
       )
     ) {
+      p.checkIterationLimit();
       if (p.isWord()) {
         words.push(p.parseWord());
       } else {
@@ -170,6 +171,7 @@ function parseCStyleFor(
 
   // Read until ))
   while (!p.check(TokenType.DPAREN_END, TokenType.EOF)) {
+    p.checkIterationLimit();
     const token = p.advance();
     if (token.type === TokenType.SEMICOLON && depth === 0) {
       partIdx++;

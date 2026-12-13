@@ -295,6 +295,59 @@ describe("structured parser and lexer fuzz suite", () => {
           "nested arithmetic binary + parens",
           `echo $(( ${"(1+".repeat(overLimit)}1${")".repeat(overLimit)} ))`,
         ],
+        [
+          "nested if statements",
+          `${"if true; then ".repeat(overLimit)}true${"; fi".repeat(overLimit)}`,
+        ],
+        [
+          "nested while statements",
+          `${"while false; do ".repeat(overLimit)}true${"; done".repeat(overLimit)}`,
+        ],
+        [
+          "nested until statements",
+          `${"until true; do ".repeat(overLimit)}true${"; done".repeat(overLimit)}`,
+        ],
+        [
+          "nested for statements",
+          `${"for i in a; do ".repeat(overLimit)}true${"; done".repeat(overLimit)}`,
+        ],
+        [
+          "nested C-style for statements",
+          `${"for ((i=0;i<1;i++)); do ".repeat(overLimit)}true${"; done".repeat(overLimit)}`,
+        ],
+        [
+          "nested subshells",
+          `${"(".repeat(overLimit)}true${")".repeat(overLimit)}`,
+        ],
+        [
+          "nested command groups",
+          `${"{ ".repeat(overLimit)}true; ${"}".repeat(overLimit)}`,
+        ],
+        [
+          "nested function bodies",
+          `${"f() { ".repeat(overLimit)}true;${" }".repeat(overLimit)}`,
+        ],
+        [
+          "nested conditional groups",
+          `[[ ${"( ".repeat(overLimit)}a${" )".repeat(overLimit)} ]]`,
+        ],
+        ["nested conditional negations", `[[ ${"! ".repeat(overLimit)}a ]]`],
+        [
+          "nested parameter default expansions",
+          `echo ${"${a:-".repeat(overLimit)}x${"}".repeat(overLimit)}`,
+        ],
+        [
+          "nested command substitutions",
+          `echo ${"$(".repeat(overLimit)}echo 1${")".repeat(overLimit)}`,
+        ],
+        [
+          "nested process substitutions",
+          `cat ${"<(cat ".repeat(overLimit)}/dev/null${")".repeat(overLimit)}`,
+        ],
+        [
+          "nested brace lists",
+          `echo ${"{a,".repeat(overLimit)}b${"}".repeat(overLimit)}`,
+        ],
       ];
 
       for (const [label, script] of deepCases) {
@@ -319,6 +372,28 @@ describe("structured parser and lexer fuzz suite", () => {
           assertSafeParse(`echo $(cat ${op}\n${body}\nEOF\n)`, true);
           assertSafeParse(`cat ${op}\n${body}`, true);
         }
+      }
+
+      const lexerEdgeCases = [
+        "echo a\\\r\nb",
+        "cat <<EOF\r\nhello\r\nEOF\r\n",
+        "cat <<-EOF\r\n\thello\r\n\tEOF\r\n",
+        "cat <<E <<E <<E\na\nE\nb\nE\nc\nE\n",
+        "echo $(cat <<E1) $(cat <<E2)\nbody1\nE1\nbody2\nE2\n",
+        "cat <<E\0F\nhello\nE\0F\n",
+        "echo a\0b 'c\0d' \"e\0f\" $'g\\0h'",
+        "echo \\",
+        "echo $'abc\\",
+        "echo $'\\x' $'\\u' $'\\U' $'\\c' $'\\U00110000' $'\\uD800'",
+        'echo "abc\\',
+        "echo `abc\\",
+        "echo hi # 'unclosed \"quote <<EOF\necho ok\n",
+        "# comment at EOF without newline",
+        "for ((a=1;b=2;c=3;d=4)); do true; done",
+        "[[ -a ]] ; [[ -o ]] ; [[ a =~ ]] ; [[ a == !(b|c ]] ; [[ (a =~ (b)) ]]",
+      ];
+      for (const script of lexerEdgeCases) {
+        assertSafeParse(script, true);
       }
     });
   });
