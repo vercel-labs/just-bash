@@ -59,6 +59,9 @@ if (typeof __BROWSER__ !== "undefined" && __BROWSER__) {
  */
 const BODYLESS_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+/** RFC 7230 HTTP method token (no whitespace, control chars, or separators). */
+const HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 /**
  * Redirect status codes
  */
@@ -347,14 +350,18 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
 
   /**
    * Checks if an HTTP method is allowed by the configuration.
-   * @throws MethodNotAllowedError if the method is not allowed
+   * @throws MethodNotAllowedError if the method is invalid or not allowed
    */
   function checkMethodAllowed(method: string): void {
+    const upperMethod = method.toUpperCase();
+    if (!HTTP_METHOD_TOKEN_RE.test(upperMethod)) {
+      throw new MethodNotAllowedError(upperMethod, allowedMethods);
+    }
+
     if (config.dangerouslyAllowFullInternetAccess) {
       return;
     }
 
-    const upperMethod = method.toUpperCase();
     if (!allowedMethods.includes(upperMethod as HttpMethod)) {
       throw new MethodNotAllowedError(upperMethod, allowedMethods);
     }

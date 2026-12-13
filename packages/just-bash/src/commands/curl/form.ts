@@ -62,7 +62,8 @@ export function encodeFormData(input: string): string {
 
 /**
  * Parse -F/--form field specification
- * Supports: name=value, name=@file, name=<file, name=value;type=mime
+ * Supports: name=value, name=@file, name=<file, name=value;type=mime;filename=alt
+ * (with `;type=` and `;filename=` accepted in either order).
  */
 export function parseFormField(spec: string): FormField | null {
   const eqIndex = spec.indexOf("=");
@@ -73,18 +74,24 @@ export function parseFormField(spec: string): FormField | null {
   let filename: string | undefined;
   let contentType: string | undefined;
 
-  // Check for ;type= suffix
-  const typeMatch = value.match(/;type=([^;]+)$/);
-  if (typeMatch) {
-    contentType = typeMatch[1];
-    value = value.slice(0, -typeMatch[0].length);
-  }
-
-  // Check for ;filename= suffix
-  const filenameMatch = value.match(/;filename=([^;]+)/);
-  if (filenameMatch) {
-    filename = filenameMatch[1];
-    value = value.replace(filenameMatch[0], "");
+  // Strip trailing `;type=...` and `;filename=...` parameters in any order.
+  while (true) {
+    const lastSemi = value.lastIndexOf(";");
+    if (lastSemi < 0) break;
+    const param = value.slice(lastSemi + 1);
+    if (param.startsWith("type=") && contentType === undefined) {
+      const parsed = param.slice(5);
+      if (!parsed) break;
+      contentType = parsed;
+      value = value.slice(0, lastSemi);
+    } else if (param.startsWith("filename=") && filename === undefined) {
+      const parsed = param.slice(9);
+      if (!parsed) break;
+      filename = parsed;
+      value = value.slice(0, lastSemi);
+    } else {
+      break;
+    }
   }
 
   // @ means file upload, < means file content

@@ -70,6 +70,20 @@ function pushUrlencodePart(options: CurlOptions, value: string): void {
   options.dataParts.push({ value: encodeFormData(value) });
 }
 
+/** RFC 7230 HTTP method token. */
+const HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function validateMethod(method: string): ExecResult | null {
+  if (!HTTP_METHOD_TOKEN_RE.test(method)) {
+    return {
+      stdout: "",
+      stderr: `curl: (3) invalid HTTP method: ${method}\n`,
+      exitCode: 3,
+    };
+  }
+  return null;
+}
+
 /**
  * Safely apply a header to a Headers object, returning an error ExecResult
  * instead of throwing an uncaught TypeError on invalid header names/values
@@ -143,13 +157,22 @@ export function parseOptions(args: string[]): CurlOptions | ExecResult {
     }
 
     if (arg === "-X" || arg === "--request") {
-      options.method = args[++i] ?? "GET";
+      const method = args[++i] ?? "GET";
+      const err = validateMethod(method);
+      if (err) return err;
+      options.method = method;
       explicitMethod = true;
     } else if (arg.startsWith("-X")) {
-      options.method = arg.slice(2);
+      const method = arg.slice(2);
+      const err = validateMethod(method);
+      if (err) return err;
+      options.method = method;
       explicitMethod = true;
     } else if (arg.startsWith("--request=")) {
-      options.method = arg.slice(10);
+      const method = arg.slice(10);
+      const err = validateMethod(method);
+      if (err) return err;
+      options.method = method;
       explicitMethod = true;
     } else if (arg === "-H" || arg === "--header") {
       const header = args[++i];

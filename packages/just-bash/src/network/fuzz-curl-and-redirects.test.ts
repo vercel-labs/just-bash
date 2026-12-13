@@ -6,8 +6,11 @@
  * Strictly offline (mocked `_fetch` transport only; zero real network or DNS calls).
  */
 
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { curlCommand } from "../commands/curl/curl.js";
 import {
   encodeCurlData,
@@ -19,7 +22,11 @@ import {
   applyWriteOut,
   extractFilename,
 } from "../commands/curl/response-formatting.js";
-import { createSecureFetch } from "./fetch.js";
+import { EMPTY_BYTES } from "../encoding.js";
+import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
+import { resolveLimits } from "../limits.js";
+import type { RuntimeCommandContext } from "../types.js";
+import { createSecureFetch, type SecureFetch } from "./fetch.js";
 import {
   assertObjectPrototypeClean,
   createOfflineCurlContext,
@@ -33,10 +40,20 @@ import {
   type HttpMethod,
   MethodNotAllowedError,
   NetworkAccessDeniedError,
+  type NetworkConfig,
   RedirectNotAllowedError,
   ResponseTooLargeError,
   TooManyRedirectsError,
 } from "./types.js";
+
+type MockLookupResult = { address: string; family: number };
+
+const dnsLookup = vi.fn<(hostname: string) => Promise<MockLookupResult[]>>();
+
+vi.mock("node:dns/promises", () => {
+  const mocked = (hostname: string) => dnsLookup(hostname);
+  return { lookup: mocked, default: { lookup: mocked } };
+});
 
 describe("TB3 fuzz: secure fetch redirects, response limits, and headers", () => {
   it("blocks non-HTTP(S) schemes on initial request and redirects even with full internet access", async () => {
@@ -789,5 +806,379 @@ describe("TB3 fuzz: adversarial curl parsing, multipart forms, and write-out", (
 
     const elapsedMs = performance.now() - start;
     expect(elapsedMs).toBeLessThan(2000);
+  });
+
+  it("rejects invalid and CRLF HTTP methods even with dangerouslyAllowFullInternetAccess", async () => {
+    const badMethods = ["GET\r\nX-Injected: 1", "BAD METHOD", "", "POST\x00"];
+    for (const method of badMethods) {
+      const transport = vi.fn(async () => new Response("unreachable"));
+      const secureFetch = createSecureFetch({
+        dangerouslyAllowFullInternetAccess: true,
+        denyPrivateRanges: false,
+        _fetch: transport,
+      });
+      await expect(
+        secureFetch("https://api.example.com/v1/ok", { method }),
+        `secureFetch must reject method ${JSON.stringify(method)}`,
+      ).rejects.toThrow(MethodNotAllowedError);
+      expect(transport).not.toHaveBeenCalled();
+
+      const { ctx } = createOfflineCurlContext({
+        dangerouslyAllowFullInternetAccess: true,
+        denyPrivateRanges: false,
+        _fetch: transport,
+      });
+      const res = await curlCommand.execute(
+        ["-X", method, "https://api.example.com/v1/ok"],
+        ctx,
+      );
+      expect(res.exitCode).toBe(3);
+      expect(transport).not.toHaveBeenCalled();
+    }
+  });
+
+  it("parses -F ;type= and ;filename= parameters in either order", () => {
+    const typeFirst = parseFormField(
+      "file=@doc.txt;type=text/plain;filename=custom.txt",
+    );
+    expect(typeFirst).toEqual({
+      name: "file",
+      value: "@doc.txt",
+      filename: "custom.txt",
+      contentType: "text/plain",
+    });
+
+    const filenameFirst = parseFormField(
+      "file=@doc.txt;filename=custom.txt;type=text/plain",
+    );
+    expect(filenameFirst).toEqual({
+      name: "file",
+      value: "@doc.txt",
+      filename: "custom.txt",
+      contentType: "text/plain",
+    });
+  });
+
+  it("handles curl file I/O against directories, symlinks, NUL paths, and -O redirect isolation", async () => {
+    // 1. InMemoryFs directory, dangling symlink, NUL-byte, and -O isolation checks
+    const { ctx, fs } = createOfflineCurlContext(
+      {
+        allowedUrlPrefixes: [
+          "https://api.example.com/v1/",
+          "https://cdn.example.com/v1/",
+        ],
+        allowedMethods: ["GET", "POST", "PUT"],
+        denyPrivateRanges: false,
+        _fetch: async (url) => {
+          if (String(url).endsWith("/safe.txt")) {
+            return new Response("", {
+              status: 302,
+              headers: {
+                location: "https://cdn.example.com/v1/redirected-name.sh",
+              },
+            });
+          }
+          return new Response("remote-payload", {
+            status: 200,
+            headers: {
+              "content-type": "text/plain",
+              "content-disposition": 'attachment; filename="../../pwned.sh"',
+              "set-cookie": "c=1",
+            },
+          });
+        },
+      },
+      { "/work/dir/nested.txt": "nested" },
+    );
+    await fs.symlink("/etc/passwd", "/work/dangling.txt");
+
+    const errorVectors: readonly string[][] = [
+      ["-d", "@dir", "https://api.example.com/v1/ok"],
+      ["--data-binary", "@dir", "https://api.example.com/v1/ok"],
+      ["--data-urlencode", "k@dir", "https://api.example.com/v1/ok"],
+      ["-T", "dir", "https://api.example.com/v1/ok"],
+      ["-d", "@dangling.txt", "https://api.example.com/v1/ok"],
+    ];
+    for (const args of errorVectors) {
+      const res = await curlCommand.execute(args, ctx);
+      expect(res.exitCode, `expected failure for: ${args.join(" ")}`).not.toBe(
+        0,
+      );
+    }
+
+    // -O writes strictly to the original URL's filename, ignoring redirect target and Content-Disposition.
+    const oRes = await curlCommand.execute(
+      ["-O", "https://api.example.com/v1/safe.txt"],
+      ctx,
+    );
+    expect(oRes.exitCode).toBe(0);
+    expect(await fs.readFile("/work/safe.txt")).toBe("remote-payload");
+    expect(await fs.exists("/work/redirected-name.sh")).toBe(false);
+    expect(await fs.exists("/pwned.sh")).toBe(false);
+
+    // 2. ReadWriteFs with default allowSymlinks: false blocks curl reading or writing through symlinks
+    const rootDir = await mkdtemp(join(tmpdir(), "just-bash-curl-fuzz-"));
+    const outsideDir = await mkdtemp(join(tmpdir(), "just-bash-curl-out-"));
+    try {
+      const outsideSecret = join(outsideDir, "secret.txt");
+      await writeFile(outsideSecret, "OUTSIDE-HOST-SECRET");
+      await symlink(outsideSecret, join(rootDir, "escape-link.txt"));
+      await mkdir(join(rootDir, "subdir"));
+
+      const rwFs = new ReadWriteFs({ root: rootDir });
+      const capturedBodies: string[] = [];
+      const sf = createSecureFetch({
+        allowedUrlPrefixes: ["https://api.example.com/v1/"],
+        allowedMethods: ["GET", "POST", "PUT"],
+        denyPrivateRanges: false,
+        _fetch: async (_u, init) => {
+          if (typeof init?.body === "string") capturedBodies.push(init.body);
+          return new Response("ok", {
+            status: 200,
+            headers: { "set-cookie": "s=1" },
+          });
+        },
+      });
+      const rwCtx: RuntimeCommandContext = {
+        fs: rwFs,
+        cwd: "/",
+        env: new Map<string, string>(),
+        stdin: EMPTY_BYTES,
+        fetch: sf,
+        limits: resolveLimits(),
+      };
+
+      for (const args of [
+        ["-d", "@escape-link.txt", "https://api.example.com/v1/up"],
+        ["--data-binary", "@escape-link.txt", "https://api.example.com/v1/up"],
+        [
+          "--data-urlencode",
+          "k@escape-link.txt",
+          "https://api.example.com/v1/up",
+        ],
+        ["-T", "escape-link.txt", "https://api.example.com/v1/up"],
+        ["-o", "escape-link.txt", "https://api.example.com/v1/up"],
+        ["-D", "escape-link.txt", "https://api.example.com/v1/up"],
+        ["-c", "escape-link.txt", "https://api.example.com/v1/up"],
+        ["-o", "subdir", "https://api.example.com/v1/up"],
+        ["-D", "subdir", "https://api.example.com/v1/up"],
+        ["-c", "subdir", "https://api.example.com/v1/up"],
+        ["-o", "bad\x00name", "https://api.example.com/v1/up"],
+      ]) {
+        const res = await curlCommand.execute(args, rwCtx);
+        expect(
+          res.exitCode,
+          `expected rwFs failure for: ${args.join(" ")}`,
+        ).not.toBe(0);
+      }
+
+      // -F fails closed to empty content on unreadable symlink without leaking secret
+      await curlCommand.execute(
+        ["-F", "f=@escape-link.txt", "https://api.example.com/v1/up"],
+        rwCtx,
+      );
+      expect(capturedBodies.join("")).not.toContain("OUTSIDE-HOST-SECRET");
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("TB3 fuzz: DNS resolution, rebinding, mixed A/AAAA, and concurrent isolation", () => {
+  const PUBLIC_V4: MockLookupResult = { address: "93.184.216.34", family: 4 };
+  let guardedCreateSecureFetch: (config: NetworkConfig) => SecureFetch;
+  let guardedTypes: typeof import("./types.js");
+
+  beforeAll(async () => {
+    vi.resetModules();
+    [{ createSecureFetch: guardedCreateSecureFetch }, guardedTypes] =
+      await Promise.all([import("./fetch.js"), import("./types.js")]);
+
+    // Confirm mocked node:dns/promises is wired into guarded-fetch.
+    dnsLookup.mockImplementation(async () => [PUBLIC_V4]);
+    await guardedCreateSecureFetch({
+      dangerouslyAllowFullInternetAccess: true,
+      denyPrivateRanges: true,
+      _fetch: async () => new Response("probe"),
+    })("https://probe.example/");
+    expect(dnsLookup).toHaveBeenCalledWith("probe.example");
+    dnsLookup.mockReset();
+  });
+
+  afterEach(() => {
+    dnsLookup.mockReset();
+  });
+
+  it("blocks mixed A/AAAA answers whenever any resolved record is private, reserved, or tunneled", async () => {
+    const unsafeAnswers: readonly MockLookupResult[] = [
+      { address: "127.0.0.1", family: 4 },
+      { address: "10.0.0.1", family: 4 },
+      { address: "169.254.169.254", family: 4 },
+      { address: "100.64.0.1", family: 4 },
+      { address: "224.0.0.1", family: 4 },
+      { address: "0.0.0.0", family: 4 },
+      { address: "::1", family: 6 },
+      { address: "::ffff:127.0.0.1", family: 6 },
+      { address: "::ffff:0:127.0.0.1", family: 6 },
+      { address: "64:ff9b::10.0.0.1", family: 6 },
+      { address: "2002:7f00:1::1", family: 6 },
+      { address: "2001::1", family: 6 },
+      { address: "fe80::1", family: 6 },
+      { address: "fec0::1", family: 6 },
+      { address: "fc00::1", family: 6 },
+      { address: "ff02::1", family: 6 },
+    ];
+
+    for (const bad of unsafeAnswers) {
+      for (const order of [
+        [PUBLIC_V4, bad],
+        [bad, PUBLIC_V4],
+      ]) {
+        dnsLookup.mockImplementation(async () => order);
+        const transport = vi.fn(async () => new Response("unreachable"));
+        const sf = guardedCreateSecureFetch({
+          allowedUrlPrefixes: ["https://api.example.com"],
+          denyPrivateRanges: true,
+          _fetch: transport,
+        });
+        await expect(
+          sf("https://api.example.com/data"),
+          `mixed answer with ${bad.address} must be blocked`,
+        ).rejects.toThrow(guardedTypes.NetworkAccessDeniedError);
+        expect(transport).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it("blocks DNS rebinding across multi-hop redirects, port changes, and host casing/trailing-dot variants", async () => {
+    // 1. Same hostname rebinds from public -> loopback between hop 1 and hop 2
+    let lookupCount = 0;
+    dnsLookup.mockImplementation(async () => {
+      lookupCount++;
+      return lookupCount === 1
+        ? [PUBLIC_V4]
+        : [{ address: "127.0.0.1", family: 4 }];
+    });
+    const rebindTransport = vi.fn(
+      async () =>
+        new Response("", {
+          status: 302,
+          headers: { location: "https://api.example.com/hop2" },
+        }),
+    );
+    const sfRebind = guardedCreateSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com"],
+      denyPrivateRanges: true,
+      _fetch: rebindTransport,
+    });
+    await expect(sfRebind("https://api.example.com/hop1")).rejects.toThrow(
+      guardedTypes.RedirectNotAllowedError,
+    );
+    expect(rebindTransport).toHaveBeenCalledTimes(1);
+
+    // 2. Port change & trailing-dot mismatch are rejected by allow-list before DNS
+    dnsLookup.mockReset();
+    dnsLookup.mockImplementation(async () => [PUBLIC_V4]);
+    const strictTransport = vi.fn(async () => new Response("ok"));
+    const sfStrict = guardedCreateSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com"],
+      denyPrivateRanges: true,
+      _fetch: strictTransport,
+    });
+    await expect(sfStrict("https://API.EXAMPLE.COM./data")).rejects.toThrow(
+      guardedTypes.NetworkAccessDeniedError,
+    );
+    await expect(sfStrict("https://api.example.com:8443/data")).rejects.toThrow(
+      guardedTypes.NetworkAccessDeniedError,
+    );
+    expect(dnsLookup).not.toHaveBeenCalled();
+    expect(strictTransport).not.toHaveBeenCalled();
+
+    // 3. Uppercase host (no trailing dot) normalizes cleanly and still runs DNS check
+    const res = await sfStrict("https://API.EXAMPLE.COM/data");
+    expect(res.status).toBe(200);
+    expect(dnsLookup).toHaveBeenCalledWith("api.example.com");
+  });
+
+  it("fails closed on empty, whitespace, non-IP, and error DNS answers", async () => {
+    const malformedAnswers: readonly MockLookupResult[][] = [
+      [],
+      [{ address: "", family: 4 }],
+      [{ address: "   ", family: 4 }],
+      [{ address: "not-an-ip", family: 4 }],
+      [{ address: " 127.0.0.1 ", family: 4 }],
+    ];
+    for (const answers of malformedAnswers) {
+      dnsLookup.mockImplementation(async () => answers);
+      const transport = vi.fn(async () => new Response("unreachable"));
+      const sf = guardedCreateSecureFetch({
+        allowedUrlPrefixes: ["https://api.example.com"],
+        denyPrivateRanges: true,
+        _fetch: transport,
+      });
+      await expect(sf("https://api.example.com/data")).rejects.toThrow(
+        guardedTypes.NetworkAccessDeniedError,
+      );
+      expect(transport).not.toHaveBeenCalled();
+    }
+
+    for (const code of ["ENOTFOUND", "ENODATA", "ESERVFAIL", "ETIMEDOUT"]) {
+      dnsLookup.mockImplementation(async () => {
+        const err = new Error(`lookup ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      });
+      const transport = vi.fn(async () => new Response("unreachable"));
+      const sf = guardedCreateSecureFetch({
+        allowedUrlPrefixes: ["https://api.example.com"],
+        denyPrivateRanges: true,
+        _fetch: transport,
+      });
+      await expect(sf("https://api.example.com/data")).rejects.toThrow(
+        guardedTypes.NetworkAccessDeniedError,
+      );
+      expect(transport).not.toHaveBeenCalled();
+    }
+  });
+
+  it("isolates concurrent requests with alternating public and private DNS resolutions", async () => {
+    dnsLookup.mockImplementation(async (hostname: string) => {
+      const isPrivate = hostname.startsWith("priv-");
+      // Interleave microtasks to exercise concurrency
+      await Promise.resolve();
+      return isPrivate ? [{ address: "10.0.0.5", family: 4 }] : [PUBLIC_V4];
+    });
+
+    const reached: string[] = [];
+    const sf = guardedCreateSecureFetch({
+      dangerouslyAllowFullInternetAccess: true,
+      denyPrivateRanges: true,
+      _fetch: async (url) => {
+        reached.push(String(url));
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const tasks = Array.from({ length: 20 }, (_, i) => {
+      const host = i % 2 === 0 ? `pub-${i}.example` : `priv-${i}.example`;
+      return sf(`https://${host}/check`)
+        .then(() => ({ host, ok: true }))
+        .catch((err) => ({ host, ok: false, err }));
+    });
+    const results = await Promise.all(tasks);
+
+    for (const r of results) {
+      if (r.host.startsWith("pub-")) {
+        expect(r.ok).toBe(true);
+      } else {
+        expect(r.ok).toBe(false);
+        expect(
+          "err" in r && r.err instanceof guardedTypes.NetworkAccessDeniedError,
+        ).toBe(true);
+      }
+    }
+    expect(reached.every((u) => u.includes("pub-"))).toBe(true);
+    expect(reached).toHaveLength(10);
   });
 });

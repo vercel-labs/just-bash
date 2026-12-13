@@ -106,12 +106,25 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
       "/v1/%ef%bc%bc..%ef%bc%bcadmin",
       "/v1/%c0%ae%c0%ae/admin",
       "/v1/%c0%af../admin",
+      "/v1/%e0%80%ae%e0%80%ae/admin",
+      "/v1/%f0%80%80%ae/admin",
+      "/v1/%c1%9cadmin",
+      "/v1/%c0%80",
+      "/v1/%ed%a0%80",
+      "/v1/%ed%bf%bf",
       "/v1/%2e%2e/admin",
+      "/v1/%2E%2e/admin",
       "/v1/%252e%252e/admin",
+      "/v1/%252E%252e/admin",
+      "/v1/%25252E/admin",
+      "/v1/%2525252e/admin",
+      "/v1/%25252520",
       "/v1/..%2fadmin",
       "/v1/..%5cadmin",
       "/v1/..;/admin",
       "/v1/.;/admin",
+      "/v1\\..\\admin",
+      "/v1?#../admin",
     ];
 
     for (const p of hostilePaths) {
@@ -121,6 +134,19 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
         `path-scoped entry must reject ${p}`,
       ).toBe(false);
     }
+
+    // Empty-host URLs must never match.
+    for (const u of ["https:///v1/ok", "http://:80/v1/ok", "https://"]) {
+      expect(matchesAllowListEntry(u, pathEntry)).toBe(false);
+    }
+
+    // Query/fragment after `/v1/` keep pathname === `/v1/` and stay within scope.
+    expect(
+      matchesAllowListEntry("https://api.example.com/v1/?/../admin", pathEntry),
+    ).toBe(true);
+    expect(
+      matchesAllowListEntry("https://api.example.com/v1/#/../admin", pathEntry),
+    ).toBe(true);
 
     // Legitimate UTF-8 and ordinary paths continue to be allowed.
     const validPaths = [
@@ -278,6 +304,10 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
       "[::1]",
       "::1%lo0",
       "fe80::1",
+      "fe80::",
+      "[fe80::]",
+      "[fe80::%25eth0]",
+      "fe80:0:0:0:0:0:0:1",
       "fe80::1%eth0",
       "fe80::1%25eth0",
       "[fe80::1%25eth0]",
@@ -294,9 +324,12 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
       "2001:20::1",
       "2001:db8::1",
       "::ffff:127.0.0.1",
+      "::ffff:0x7f.0.0.1",
+      "::ffff:0177.0.0.1",
       "::ffff:7f00:1",
       "0:0:0:0:0:ffff:169.254.169.254",
       "::ffff:0:127.0.0.1",
+      "0:0:0:0:ffff:0:127.0.0.1",
       "::ffff:0:7f00:1",
       "::ffff:0:0",
       "::127.0.0.1",
@@ -333,6 +366,9 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
       "223.255.255.255",
       "2001:470::1",
       "2606:4700:4700::1111",
+      "1::",
+      "1:2:3:4:5:6:7:8",
+      "1:2:3:4:5:6:127.0.0.1",
       "::ffff:8.8.8.8",
       "64:ff9b::8.8.8.8",
       "2002:808:808::",
@@ -340,7 +376,17 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
       ":::1",
       "::1:",
       "fe80:::1",
+      "fe80::1::2",
       "1:2:3:4:5:6:7::8",
+      "1:2:3:4:5:6:7:127.0.0.1",
+      "0:0:0:0:0:0:0:127.0.0.1",
+      "0:0:0:0:0:ffff:0:127.0.0.1",
+      "::1:2:3:4:5:6:127.0.0.1",
+      "00001::1",
+      "00000::1",
+      "::ffff:-1.0.0.1",
+      "::ffff:+127.0.0.1",
+      "::ffff:127.0.0.1.",
       "::ffff:127.0.0.1%",
       "127.0.0.1..",
       "127.0.0.1%eth0",
