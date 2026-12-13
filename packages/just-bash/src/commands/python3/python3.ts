@@ -295,9 +295,18 @@ function processNextExecution(queueState: QueueState): void {
   // per worker lifetime, not per execution).
   let worker: Worker;
   try {
+    // Isolate the worker's Node process.env (preventing host secret and host TZ leakage).
+    const workerProcessEnv: Record<string, string> = Object.assign(
+      Object.create(null) as Record<string, string>,
+      { TZ: next.input.env.TZ ?? "UTC" },
+    );
     worker = DefenseInDepthBox.runTrusted(
       // @banned-pattern-ignore: constructor is immediately owned by next.controller lifecycle
-      () => new Worker(workerPath, { workerData: next.input }),
+      () =>
+        new Worker(workerPath, {
+          workerData: next.input,
+          env: workerProcessEnv,
+        }),
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -512,8 +521,15 @@ async function executePython(
     stdin,
     cwd: ctx.cwd,
     // Convert Map to null-prototype object for worker transfer
-    // (Maps can't be postMessage'd, and null-prototype prevents prototype pollution)
-    env: mapToRecord(ctx.env),
+    // (Maps can't be postMessage'd, and null-prototype prevents prototype pollution).
+    // Default TZ to UTC when unset so Emscripten CPython does not leak the host timezone.
+    env: (() => {
+      const workerEnv = mapToRecord(ctx.env);
+      if (workerEnv.TZ === undefined) {
+        workerEnv.TZ = "UTC";
+      }
+      return workerEnv;
+    })(),
     args: scriptArgs,
     scriptPath,
     timeoutMs,
@@ -679,17 +695,26 @@ export const python3Command: RuntimeCommand = {
       stdin = "";
       scriptPath = "-";
     } else if (parsed.scriptFile !== null) {
-      const filePath = ctx.fs.resolvePath(ctx.cwd, parsed.scriptFile);
-
-      if (!(await ctx.fs.exists(filePath))) {
-        return {
-          stdout: "",
-          stderr: `python3: can't open file '${parsed.scriptFile}': [Errno 2] No such file or directory\n`,
-          exitCode: 2,
-        };
-      }
-
       try {
+        const filePath = ctx.fs.resolvePath(ctx.cwd, parsed.scriptFile);
+
+        if (!(await ctx.fs.exists(filePath))) {
+          return {
+            stdout: "",
+            stderr: `python3: can't open file '${parsed.scriptFile}': [Errno 2] No such file or directory\n`,
+            exitCode: 2,
+          };
+        }
+
+        const fileStat = await ctx.fs.stat(filePath);
+        if (fileStat.size > ctx.limits.maxStringLength) {
+          return {
+            stdout: "",
+            stderr: `python3: can't open file '${parsed.scriptFile}': file exceeds ${ctx.limits.maxStringLength} byte limit\n`,
+            exitCode: 2,
+          };
+        }
+
         pythonCode = await ctx.fs.readFile(filePath);
         scriptPath = parsed.scriptFile;
       } catch (e) {
