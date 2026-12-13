@@ -7,6 +7,7 @@
  * If no FILE is specified, standard input is read.
  */
 
+import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
 import type {
   ExecResult,
@@ -172,9 +173,13 @@ function unexpandLine(line: string, options: UnexpandOptions): string {
   return result;
 }
 
-function processContent(content: string, options: UnexpandOptions): string {
+function processContent(
+  content: string,
+  options: UnexpandOptions,
+  output: BoundedStringBuilder,
+): void {
   if (content === "") {
-    return "";
+    return;
   }
 
   const lines = content.split("\n");
@@ -184,8 +189,13 @@ function processContent(content: string, options: UnexpandOptions): string {
     lines.pop();
   }
 
-  const unexpandedLines = lines.map((line) => unexpandLine(line, options));
-  return unexpandedLines.join("\n") + (hasTrailingNewline ? "\n" : "");
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) output.append("\n");
+    output.append(unexpandLine(lines[i], options));
+  }
+  if (hasTrailingNewline) {
+    output.append("\n");
+  }
 }
 
 export const unexpand: RuntimeCommand = {
@@ -272,13 +282,16 @@ export const unexpand: RuntimeCommand = {
       }
     }
 
-    let output = "";
+    const output = new BoundedStringBuilder(
+      Math.min(ctx.limits.maxOutputSize, ctx.limits.maxStringLength),
+      "unexpand",
+    );
 
     if (files.length === 0) {
       // unexpand counts column positions for tab-stop math; decode bytes so
       // a multibyte char doesn't pretend to be several columns wide.
       const input = decodeBytesToUtf8(ctx.stdin) ?? "";
-      output = processContent(input, options);
+      processContent(input, options, output);
     } else {
       for (const file of files) {
         const filePath = ctx.fs.resolvePath(ctx.cwd, file);
@@ -286,18 +299,18 @@ export const unexpand: RuntimeCommand = {
         if (content === null) {
           return {
             exitCode: 1,
-            stdout: output,
+            stdout: output.build(),
             stderr: `unexpand: ${file}: No such file or directory\n`,
           };
         }
-        output += processContent(content, options);
+        processContent(content, options, output);
       }
     }
 
     // unexpand emits text; the pipeline handles encoding.
     return {
       exitCode: 0,
-      stdout: output,
+      stdout: output.build(),
       stderr: "",
     };
   },

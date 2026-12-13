@@ -737,6 +737,10 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         await memFs.writeFile("/b.txt", "a X\nb Y\nd Z\n");
         await memFs.writeFile("/l.txt", `${"a".repeat(100)}\n`.repeat(100));
         await memFs.writeFile(
+          "/u.txt",
+          `${Array.from({ length: 2500 }, (_, i) => String(i)).join("\n")}\n`,
+        );
+        await memFs.writeFile(
           "/ca.txt",
           `${Array.from({ length: 500 }, (_, i) => `a${String(i).padStart(4, "0")}_${"x".repeat(20)}`).join("\n")}\n`,
         );
@@ -769,6 +773,21 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         expect(commRes.exitCode).toBe(126);
         expect(commRes.stderr).toContain("comm:");
         assertSafeResult(commRes.stdout, commRes.stderr, 16_384);
+
+        const revRes = await bash.exec("rev /l.txt /l.txt /l.txt");
+        expect(revRes.exitCode).toBe(126);
+        expect(revRes.stderr).toContain("rev:");
+        assertSafeResult(revRes.stdout, revRes.stderr, 16_384);
+
+        const unexpRes = await bash.exec("unexpand -a /l.txt /l.txt /l.txt");
+        expect(unexpRes.exitCode).toBe(126);
+        expect(unexpRes.stderr).toContain("unexpand:");
+        assertSafeResult(unexpRes.stdout, unexpRes.stderr, 16_384);
+
+        const uniqRes = await bash.exec("uniq -c /u.txt");
+        expect(uniqRes.exitCode).toBe(126);
+        expect(uniqRes.stderr).toContain("uniq:");
+        assertSafeResult(uniqRes.stdout, uniqRes.stderr, 16_384);
 
         // Mid-pipeline ExecutionLimitError with pipefail propagates exit 126.
         const pipeFailRes = await bash.exec(
