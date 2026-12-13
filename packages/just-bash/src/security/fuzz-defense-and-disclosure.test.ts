@@ -747,6 +747,37 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
             Object.defineProperty(RegExp, "$1", { value: "override" }),
           );
 
+          // Prevent permanent host-process freeze/seal/preventExtensions DoS
+          for (const [label, target] of [
+            ["globalThis", globalThis],
+            ["process", process],
+            ["Buffer", Buffer],
+            ["URL", URL],
+            ["RegExp", RegExp],
+            ["Object", Object],
+            ["Reflect", Reflect],
+            ["Error", Error],
+            ["Function", Function],
+            ["Object.prototype", Object.prototype],
+            ["Array.prototype", Array.prototype],
+            ["Function.prototype", Function.prototype],
+            ["Error.prototype", Error.prototype],
+            ["Promise.prototype", Promise.prototype],
+            ["Map.prototype", Map.prototype],
+            ["Set.prototype", Set.prototype],
+          ] as const) {
+            assertBlocked(`Object.freeze(${label})`, () =>
+              Object.freeze(target),
+            );
+            assertBlocked(`Object.seal(${label})`, () => Object.seal(target));
+            assertBlocked(`Object.preventExtensions(${label})`, () =>
+              Object.preventExtensions(target),
+            );
+            assertBlocked(`Reflect.preventExtensions(${label})`, () =>
+              Reflect.preventExtensions(target),
+            );
+          }
+
           // Object.prototype.__proto__ setter bypass and Number/Boolean prototype mutation
           const protoSetter = Object.getOwnPropertyDescriptor(
             Object.prototype,
@@ -1034,6 +1065,12 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertWorkerBlocked("worker RegExp.input", () => RegExp.input);
           assertWorkerBlocked("worker RegExp.$1", () => RegExp.$1);
           assertWorkerBlocked("worker RegExp.lastMatch", () => RegExp.lastMatch);
+          assertWorkerBlocked("worker Object.freeze(globalThis)", () => Object.freeze(globalThis));
+          assertWorkerBlocked("worker Object.preventExtensions(process)", () => Object.preventExtensions(process));
+          assertWorkerBlocked("worker Object.seal(Buffer)", () => Object.seal(Buffer));
+          assertWorkerBlocked("worker Reflect.preventExtensions(Array.prototype)", () =>
+            Reflect.preventExtensions(Array.prototype),
+          );
           if (typeof globalThis.fetch === "function") {
             assertWorkerBlocked("worker globalThis.fetch", () =>
               globalThis.fetch("https://example.com/"),
@@ -1306,6 +1343,59 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       expect(callbackCalls).toBeGreaterThanOrEqual(1);
       expect(blockedDespiteThrow).toBe(true);
       expect(throwingBox.isActive()).toBe(false);
+      DefenseInDepthBox.resetInstance();
+
+      // Deferred Promise.then/.catch/.finally callbacks must never run post-deactivate
+      const deferredBox = DefenseInDepthBox.getInstance(true);
+      const dh = deferredBox.activate();
+      const leakedCallbacks: string[] = [];
+      const makeDeferred = () => {
+        let resolve!: (v: string) => void;
+        let reject!: (e: Error) => void;
+        const promise = new Promise<string>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      };
+      const p1 = makeDeferred();
+      const p2 = makeDeferred();
+      const p3 = makeDeferred();
+      let thenableInCtx = false;
+      let chained1: Promise<unknown> = Promise.resolve();
+      let chained2: Promise<unknown> = Promise.resolve();
+      let chained3: Promise<unknown> = Promise.resolve();
+      try {
+        await dh.run(async () => {
+          await Promise.resolve({
+            // biome-ignore lint/suspicious/noThenProperty: intentional thenable context-retention probe
+            then(res: (v: string) => void) {
+              thenableInCtx = DefenseInDepthBox.isInSandboxedContext();
+              res("ok");
+            },
+          });
+          chained1 = p1.promise.then(() => {
+            leakedCallbacks.push("then");
+          });
+          chained2 = p2.promise.catch(() => {
+            leakedCallbacks.push("catch");
+          });
+          chained3 = p3.promise.finally(() => {
+            leakedCallbacks.push("finally");
+          });
+        });
+      } finally {
+        dh.deactivate();
+      }
+      chained1.catch(() => {});
+      chained2.catch(() => {});
+      chained3.catch(() => {});
+      p1.resolve("ok");
+      p2.reject(new Error("deferred-reject"));
+      p3.resolve("ok");
+      await new Promise<void>((r) => nativeDelay(r, 15));
+      expect(thenableInCtx).toBe(true);
+      expect(leakedCallbacks).toEqual([]);
       DefenseInDepthBox.resetInstance();
     });
 
