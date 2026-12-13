@@ -1,7 +1,11 @@
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import { ExecutionLimitError } from "../../interpreter/errors.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import type { ExecutionLimits } from "../../limits.js";
 import {
   assertDefenseContext,
@@ -234,12 +238,7 @@ async function processContent(
               }
             }
           } catch (e) {
-            if (
-              e instanceof SecurityViolationError ||
-              e instanceof ExecutionLimitError
-            ) {
-              throw e;
-            }
+            rethrowFatalExecutionError(e);
             // File not found - silently ignore (matches GNU sed behavior)
           }
         }
@@ -359,9 +358,7 @@ async function processContent(
           writeFileReplacingSymlink(fs, filePath, fileContent),
         );
       } catch (e) {
-        if (e instanceof SecurityViolationError) {
-          throw e;
-        }
+        rethrowFatalExecutionError(e);
         // Write error - silently ignore for now
       }
     }
@@ -480,9 +477,7 @@ export const sedCommand: RuntimeCommand = {
           }
         }
       } catch (e) {
-        if (e instanceof SecurityViolationError) {
-          throw e;
-        }
+        rethrowFatalExecutionError(e);
         return {
           stdout: "",
           stderr: `sed: couldn't open file ${scriptFile}: No such file or directory\n`,
@@ -560,7 +555,10 @@ export const sedCommand: RuntimeCommand = {
             writeFileReplacingSymlink(ctx.fs, filePath, result.output),
           );
         } catch (e) {
-          if (e instanceof SecurityViolationError) {
+          if (
+            e instanceof SecurityViolationError ||
+            e instanceof ExecutionAbortedError
+          ) {
             throw e;
           }
           if (e instanceof ExecutionLimitError) {
@@ -605,7 +603,10 @@ export const sedCommand: RuntimeCommand = {
           exitCode: result.exitCode ?? 0,
         };
       } catch (e) {
-        if (e instanceof SecurityViolationError) {
+        if (
+          e instanceof SecurityViolationError ||
+          e instanceof ExecutionAbortedError
+        ) {
           throw e;
         }
         if (e instanceof ExecutionLimitError) {
@@ -640,7 +641,10 @@ export const sedCommand: RuntimeCommand = {
             ctx.fs.readFile(filePath),
           );
         } catch (e) {
-          if (e instanceof SecurityViolationError) {
+          if (
+            e instanceof SecurityViolationError ||
+            e instanceof ExecutionAbortedError
+          ) {
             throw e;
           }
           if (e instanceof ExecutionLimitError) {
@@ -687,7 +691,10 @@ export const sedCommand: RuntimeCommand = {
         exitCode: result.exitCode ?? 0,
       };
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionAbortedError
+      ) {
         throw e;
       }
       if (e instanceof ExecutionLimitError) {

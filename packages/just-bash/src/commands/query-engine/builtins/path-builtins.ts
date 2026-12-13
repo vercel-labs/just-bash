@@ -213,9 +213,21 @@ export function evalPathBuiltin(
     case "delpaths": {
       if (args.length === 0) return [value];
       const pathLists = evaluate(value, args[0], ctx);
-      const paths = pathLists[0] as (string | number)[][];
+      const rawPaths = pathLists[0];
+      if (!Array.isArray(rawPaths)) {
+        throw new Error("Paths must be specified as an array");
+      }
+      const validated: (string | number)[][] = [];
+      for (const p of rawPaths) {
+        chargeQueryWork(ctx);
+        if (!Array.isArray(p)) {
+          throw new Error("Path must be specified as an array");
+        }
+        validated.push(p as (string | number)[]);
+      }
       let result = value;
-      for (const path of paths.sort((a, b) => b.length - a.length)) {
+      for (const path of validated.sort((a, b) => b.length - a.length)) {
+        chargeQueryWork(ctx);
         result = deletePath(result, path);
       }
       return [result];

@@ -662,9 +662,17 @@ function evaluateNode(
         return boundedFlatMap(ctx, starts, (s) =>
           ends.map((e) => {
             // jq uses floor for start and ceil for end (for fractional indices)
-            // NaN in start position → 0, NaN in end position → length
-            const sNum = s as number;
-            const eNum = e as number;
+            // null / NaN in start position → 0, null / NaN in end position → length
+            if (
+              (s !== null && typeof s !== "number") ||
+              (e !== null && typeof e !== "number")
+            ) {
+              throw new Error(
+                "Start and end indices of an array slice must be numbers",
+              );
+            }
+            const sNum = s === null ? 0 : s;
+            const eNum = e === null ? len : e;
             const startRaw = Number.isNaN(sNum)
               ? 0
               : Number.isInteger(sNum)
