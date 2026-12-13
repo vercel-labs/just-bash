@@ -100,36 +100,49 @@ export function evalFormatBuiltin(
 
     case "@uri":
       if (typeof value === "string") {
+        // Encode UTF-8 bytes directly (TextEncoder maps lone UTF-16 surrogates
+        // to U+FFFD rather than throwing URIError like encodeURIComponent).
         const out = createFormatBuilder(effectiveMaxBytes);
-        // Chunk encoding so huge strings fail before allocating 3x-9x output
-        const chunkSize = 4096;
-        for (let i = 0; i < value.length; ) {
-          let end = Math.min(i + chunkSize, value.length);
-          // Avoid splitting a surrogate pair across chunks
-          if (
-            end < value.length &&
-            value.charCodeAt(end - 1) >= 0xd800 &&
-            value.charCodeAt(end - 1) <= 0xdbff
-          ) {
-            end++;
+        const bytes = new TextEncoder().encode(value);
+        const HEX = "0123456789ABCDEF";
+        let run = "";
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          const isUnreserved =
+            (b >= 0x41 && b <= 0x5a) || // A-Z
+            (b >= 0x61 && b <= 0x7a) || // a-z
+            (b >= 0x30 && b <= 0x39) || // 0-9
+            b === 0x2d || // -
+            b === 0x2e || // .
+            b === 0x5f || // _
+            b === 0x7e; // ~
+          if (isUnreserved) {
+            run += String.fromCharCode(b);
+            if (run.length >= 4096) {
+              out.append(run);
+              run = "";
+            }
+          } else {
+            if (run.length > 0) {
+              out.append(run);
+              run = "";
+            }
+            out.append(`%${HEX[(b >> 4) & 0xf]}${HEX[b & 0xf]}`);
           }
-          // encodeURIComponent doesn't encode !'()*~ but jq encodes !'()*
-          const encoded = encodeURIComponent(value.slice(i, end))
-            .replace(/!/g, "%21")
-            .replace(/'/g, "%27")
-            .replace(/\(/g, "%28")
-            .replace(/\)/g, "%29")
-            .replace(/\*/g, "%2A");
-          out.append(encoded);
-          i = end;
         }
+        if (run.length > 0) out.append(run);
         return [out.build()];
       }
       return [null];
 
     case "@urid":
       if (typeof value === "string") {
-        const decoded = decodeURIComponent(value);
+        let decoded: string;
+        try {
+          decoded = decodeURIComponent(value);
+        } catch {
+          throw new Error("invalid URI encoding");
+        }
         assertFormatBytes(utf8ByteLength(decoded), effectiveMaxBytes);
         return [decoded];
       }

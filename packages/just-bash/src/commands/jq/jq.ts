@@ -5,8 +5,12 @@
  */
 
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import { ExecutionLimitError } from "../../interpreter/errors.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import {
   assertDefenseContext,
   awaitWithDefenseContext,
@@ -326,7 +330,8 @@ export const jqCommand: RuntimeCommand = {
         let parsed: unknown[];
         try {
           parsed = parseJsonStream(json.trim(), jsonLimits);
-        } catch {
+        } catch (e) {
+          rethrowFatalExecutionError(e);
           return jqArgError("invalid JSON text passed to --argjson");
         }
         if (parsed.length !== 1) {
@@ -393,7 +398,8 @@ export const jqCommand: RuntimeCommand = {
         let parsed: unknown[];
         try {
           parsed = parseJsonStream(a.trim(), jsonLimits);
-        } catch {
+        } catch (e) {
+          rethrowFatalExecutionError(e);
           return jqArgError("invalid JSON text passed to --jsonargs");
         }
         if (parsed.length !== 1) {
@@ -430,7 +436,8 @@ export const jqCommand: RuntimeCommand = {
               name,
               trimmed ? parseJsonStream(trimmed, jsonLimits) : [],
             );
-          } catch {
+          } catch (e) {
+            rethrowFatalExecutionError(e);
             return jqArgError("invalid JSON text passed to --slurpfile");
           }
         }
@@ -622,7 +629,10 @@ export const jqCommand: RuntimeCommand = {
         exitCode,
       };
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionAbortedError
+      ) {
         throw e;
       }
       if (e instanceof ExecutionLimitError) {

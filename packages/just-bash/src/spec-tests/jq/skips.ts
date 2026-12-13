@@ -413,7 +413,6 @@ const SKIP_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\.\[\d+\.\d+:\d+\.\d+\] =/, reason: "Float slice assignment" },
 
   // del/delpaths edge cases
-  { pattern: /try delpaths\(\d+\)/, reason: "delpaths type error" },
   { pattern: /del\(\.\),/, reason: "del(.) expression" },
   { pattern: /del\(empty\)/, reason: "del(empty) expression" },
   { pattern: /del\(\(\.[^)]+,\.[^)]+\)/, reason: "del with comma expressions" },

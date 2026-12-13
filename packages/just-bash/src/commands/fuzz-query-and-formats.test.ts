@@ -238,12 +238,34 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       for (const badGetpath of [
         `jq -n 'getpath(123)'`,
         `jq -n 'getpath("constructor")'`,
+        `jq -n 'delpaths(null)'`,
+        `jq -n 'delpaths(1e308)'`,
+        `jq -n '{"a":1} | delpaths([null])'`,
+        `jq -n '{"a":1} | delpaths([1, 2])'`,
+        `jq -n 'skip({"a": 1}; 1, 2, 3)'`,
+        `jq -n 'limit({"a": 1}; 1, 2, 3)'`,
+        `jq -n 'nth({"a": 1}; 1, 2, 3)'`,
+        `jq -n '[1, 2] | .[{}:{}]'`,
+        `jq -n 'range({})'`,
+        `jq -n '"%ZZ" | @urid'`,
       ]) {
         const gpRes = await bash.exec(badGetpath);
         expect(gpRes.exitCode, badGetpath).toBe(5);
-        expect(gpRes.stderr).toContain("Path must be specified as an array");
         assertCleanOutput(gpRes.stdout, gpRes.stderr, 8192);
       }
+
+      // @uri must encode lone UTF-16 surrogates cleanly (U+FFFD) without URIError.
+      const uriSurrogate = await bash.exec("jq '@uri'", {
+        stdin: '"\\uD800"',
+      });
+      expect(uriSurrogate.exitCode).toBe(0);
+      expect(uriSurrogate.stdout.trim()).toBe('"%EF%BF%BD"');
+
+      // --argjson must propagate ExecutionLimitError instead of swallowing it as invalid JSON.
+      const argJsonLimit = await bash.exec(
+        `jq -n --argjson x '${"[".repeat(500)}1${"]".repeat(500)}' '$x'`,
+      );
+      expect(argJsonLimit.exitCode).toBe(126);
 
       // Prototype-chain keys (especially constructor) must never resolve to
       // Object.prototype / Function / Date methods across jq and yq.
