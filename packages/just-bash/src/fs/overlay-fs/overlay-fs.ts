@@ -133,7 +133,10 @@ export interface OverlayFsOptions {
 /** Default mount point for OverlayFs */
 const DEFAULT_MOUNT_POINT = "/home/user/project";
 
+let nextOverlayFsInstanceId = 1;
+
 export class OverlayFs implements IFileSystem {
+  private readonly fsInstanceId = nextOverlayFsInstanceId++;
   private readonly root: string;
   private readonly canonicalRoot: string;
   private readonly mountPoint: string;
@@ -204,7 +207,7 @@ export class OverlayFs implements IFileSystem {
   private identityFor(entry: MemoryEntry): string {
     if (entry.type === "symlink") return "";
     if (!entry.identity) {
-      entry.identity = `overlay:${this.nextMemoryIdentity++}`;
+      entry.identity = `overlay:${this.fsInstanceId}:${this.nextMemoryIdentity++}`;
     }
     return entry.identity;
   }
@@ -1616,7 +1619,9 @@ export class OverlayFs implements IFileSystem {
       content,
       mode: existingStat.mode,
       mtime: new Date(),
-      identity: existingStat.identity ?? `overlay:${this.nextMemoryIdentity++}`,
+      identity:
+        existingStat.identity ??
+        `overlay:${this.fsInstanceId}:${this.nextMemoryIdentity++}`,
     });
     this.deleted.delete(newNorm);
   }

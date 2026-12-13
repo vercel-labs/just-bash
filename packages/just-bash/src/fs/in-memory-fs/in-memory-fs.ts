@@ -64,6 +64,7 @@ export interface InMemoryFsOptions {
 
 // Text encoder for legacy string content conversion
 const textEncoder = new TextEncoder();
+let nextInMemoryFsInstanceId = 1;
 
 /**
  * Type guard to check if a value is a FileInit object
@@ -80,6 +81,7 @@ function isFileInit(
 }
 
 export class InMemoryFs implements IFileSystem {
+  private readonly fsInstanceId = nextInMemoryFsInstanceId++;
   private data: Map<string, FsEntry> = new Map();
   private entryIdentities = new WeakMap<FsEntry, string>();
   private nextEntryIdentity = 1;
@@ -197,7 +199,7 @@ export class InMemoryFs implements IFileSystem {
   private identityFor(entry: FsEntry): string {
     let identity = this.entryIdentities.get(entry);
     if (!identity) {
-      identity = `memfs:${this.nextEntryIdentity++}`;
+      identity = `memfs:${this.fsInstanceId}:${this.nextEntryIdentity++}`;
       this.entryIdentities.set(entry, identity);
     }
     return identity;

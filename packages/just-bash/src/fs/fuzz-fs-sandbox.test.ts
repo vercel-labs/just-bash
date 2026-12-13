@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { fromBuffer, getEncoding, toBuffer } from "./encoding.js";
 import {
   ADVERSARIAL_PATHS,
   ADVERSARIAL_SYMLINK_TARGETS,
@@ -12,12 +13,15 @@ import {
   type SandboxTrapFixture,
   withTimeout,
 } from "./fuzz-fs-helpers.js";
+import { getFileSystemIdentity, isFileSystemIdentity } from "./identity.js";
 import { InMemoryFs } from "./in-memory-fs/in-memory-fs.js";
+import { initFilesystem } from "./init.js";
 import type { BufferEncoding, IFileSystem } from "./interface.js";
 import { MountableFs } from "./mountable-fs/mountable-fs.js";
 import { OverlayFs } from "./overlay-fs/overlay-fs.js";
 import { ReadWriteFs } from "./read-write-fs/read-write-fs.js";
 import { sanitizeFsError } from "./real-fs-utils.js";
+import { compareFileIdentity } from "./traversal.js";
 
 const fixtures: SandboxTrapFixture[] = [];
 
@@ -1290,6 +1294,157 @@ describe("Structured Fuzzing: Filesystem Sandbox Containment & Oracles", () => {
       ).rejects.toThrow("ENOSPC");
 
       fixture.assertOutsideUnchanged("Generator 7 differential & quotas");
+    });
+  });
+
+  describe("Generator 8: Encoding, Init, & Cross-Mount File Identity Oracles", () => {
+    it("handles hostile encodings, initialFiles maps, initFilesystem, and cross-mount identities", async () => {
+      const fixture = trackFixture("enc-init-id");
+
+      // 1. encoding.ts: latin1 surrogate length parity across 64KB, invalid base64, odd/non-hex, surrogates & NULs
+      const smallSurr = toBuffer("🚀", "latin1");
+      const bigSurr = toBuffer(`${"a".repeat(65536)}🚀`, "latin1").subarray(
+        65536,
+      );
+      expect(smallSurr).toEqual(bigSurr);
+      expect(smallSurr.length).toBe(2);
+
+      for (const badB64 of [
+        "!!!invalid!!!",
+        "a",
+        "abc",
+        "ab=c",
+        "a\nb",
+        "a\x00b",
+        "----",
+      ]) {
+        expect(Buffer.from(toBuffer(badB64, "base64"))).toEqual(
+          Buffer.from(badB64, "base64"),
+        );
+      }
+      for (const hex of ["a", "abc", "zz", "41zz42", "0x41", "41 42", "4142"]) {
+        expect(Buffer.from(toBuffer(hex, "hex"))).toEqual(
+          Buffer.from(hex, "hex"),
+        );
+      }
+      expect(
+        fromBuffer(toBuffer("\ud800\udfff\0hi", "utf8"), "utf8"),
+      ).toContain("\0hi");
+      expect(getEncoding({ encoding: "base64" })).toBe("base64");
+      expect(getEncoding(null)).toBeUndefined();
+
+      // 2. init.ts & hostile initialFiles maps
+      const protoInit = Object.assign(
+        Object.create(null) as Record<string, string>,
+        {
+          "/__proto__/a": "proto",
+          "/constructor/b": "ctor",
+          "/prototype/c": "pt",
+          "/../../etc/passwd": "trav",
+        },
+      );
+      const memProto = new InMemoryFs(protoInit);
+      expect((Object.prototype as Record<string, unknown>).a).toBeUndefined();
+      expect(await memProto.readFile("/etc/passwd")).toBe("trav");
+      expect(() => new InMemoryFs({ "/a": "1", "/a/b": "2" })).toThrow(
+        "ENOTDIR",
+      );
+      expect(() => new InMemoryFs({ "/a/b": "2", "/a": "1" })).toThrow(
+        "EISDIR",
+      );
+      expect(() => new InMemoryFs({ "/bad\0name": "x" })).toThrow("null byte");
+
+      const rwTmp = new ReadWriteFs({
+        root: fixture.sandboxDir,
+        allowSymlinks: true,
+      });
+      const mfsInit = new MountableFs({
+        base: new InMemoryFs(),
+        mounts: [{ mountPoint: "/tmp", filesystem: rwTmp }],
+      });
+      initFilesystem(mfsInit, true);
+      expect(await mfsInit.exists("/dev/null")).toBe(true);
+      expect(await mfsInit.exists("/proc/self/status")).toBe(true);
+
+      // 3. identity.ts & compareFileIdentity across distinct mounts, hardlinks, and aliased RW roots
+      const tokA = getFileSystemIdentity(memProto);
+      expect(tokA).toBe(getFileSystemIdentity(memProto));
+      expect(tokA).not.toBe(getFileSystemIdentity(rwTmp));
+      expect(isFileSystemIdentity(tokA)).toBe(true);
+      expect(isFileSystemIdentity(Object.create(null) as object)).toBe(false);
+      expect(Object.getPrototypeOf(tokA)).toBeNull();
+      expect(Object.isFrozen(tokA)).toBe(true);
+
+      const ovRoot1 = nodePath.join(fixture.sandboxDir, "id_ov1");
+      const ovRoot2 = nodePath.join(fixture.sandboxDir, "id_ov2");
+      const rwRoot1 = nodePath.join(fixture.sandboxDir, "id_rw1");
+      fs.mkdirSync(ovRoot1, { recursive: true });
+      fs.mkdirSync(ovRoot2, { recursive: true });
+      fs.mkdirSync(rwRoot1, { recursive: true });
+
+      const mfsId = new MountableFs({
+        base: new InMemoryFs(),
+        mounts: [
+          { mountPoint: "/m1", filesystem: new InMemoryFs({ "/f": "1" }) },
+          { mountPoint: "/m2", filesystem: new InMemoryFs({ "/f": "2" }) },
+          {
+            mountPoint: "/o1",
+            filesystem: new OverlayFs({
+              root: ovRoot1,
+              mountPoint: "/",
+              allowSymlinks: true,
+            }),
+          },
+          {
+            mountPoint: "/o2",
+            filesystem: new OverlayFs({
+              root: ovRoot2,
+              mountPoint: "/",
+              allowSymlinks: true,
+            }),
+          },
+          {
+            mountPoint: "/r1",
+            filesystem: new ReadWriteFs({ root: rwRoot1, allowSymlinks: true }),
+          },
+          {
+            mountPoint: "/r1_alias",
+            filesystem: new ReadWriteFs({ root: rwRoot1, allowSymlinks: true }),
+          },
+        ],
+      });
+      await mfsId.writeFile("/o1/f", "1");
+      await mfsId.writeFile("/o2/f", "2");
+      await mfsId.writeFile("/r1/f", "1");
+
+      // Distinct InMemoryFs & OverlayFs mounts must never collide on identity
+      expect(await compareFileIdentity(mfsId, "/m1/f", "/m2/f")).toBe(
+        "different",
+      );
+      expect(await compareFileIdentity(mfsId, "/o1/f", "/o2/f")).toBe(
+        "different",
+      );
+      // Same-mount hardlink & aliased ReadWriteFs mount must compare "same"
+      await mfsId.link("/m1/f", "/m1/f_hl");
+      expect(await compareFileIdentity(mfsId, "/m1/f", "/m1/f_hl")).toBe(
+        "same",
+      );
+      expect(await compareFileIdentity(mfsId, "/r1/f", "/r1_alias/f")).toBe(
+        "same",
+      );
+      // Broken & cyclic symlinks stay conservatively "unknown"
+      await mfsId.symlink("/missing", "/m1/broken1");
+      await mfsId.symlink("/missing2", "/m1/broken2");
+      await mfsId.symlink("/m1/cb", "/m1/ca");
+      await mfsId.symlink("/m1/ca", "/m1/cb");
+      expect(
+        await compareFileIdentity(mfsId, "/m1/broken1", "/m1/broken2"),
+      ).toBe("unknown");
+      expect(await compareFileIdentity(mfsId, "/m1/ca", "/m1/cb")).toBe(
+        "unknown",
+      );
+
+      fixture.assertOutsideUnchanged("Generator 8 enc-init-id");
     });
   });
 });
