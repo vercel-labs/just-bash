@@ -656,6 +656,15 @@ export class OverlayFs implements IFileSystem {
     }
   }
 
+  private async statOrNull(path: string): Promise<FsStat | null> {
+    try {
+      return await this.stat(path);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      return null;
+    }
+  }
+
   private async isExistingDirectory(normalized: string): Promise<boolean> {
     if (this.deleted.has(normalized)) return false;
     const memEntry = this.memory.get(normalized);
@@ -688,7 +697,7 @@ export class OverlayFs implements IFileSystem {
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
     }
-    const targetStat = await this.stat(normalized).catch(() => null);
+    const targetStat = await this.statOrNull(normalized);
     if (targetStat?.isDirectory) {
       throw new Error(
         `EISDIR: illegal operation on a directory, write '${path}'`,
@@ -976,7 +985,7 @@ export class OverlayFs implements IFileSystem {
       if (!options?.recursive) {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
-      const existingStat = await this.stat(normalized).catch(() => null);
+      const existingStat = await this.statOrNull(normalized);
       if (!existingStat?.isDirectory) {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
@@ -994,7 +1003,7 @@ export class OverlayFs implements IFileSystem {
           throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
         }
       } else {
-        const parentStat = await this.stat(parent).catch(() => null);
+        const parentStat = await this.statOrNull(parent);
         if (!parentStat?.isDirectory) {
           throw new Error(`ENOTDIR: not a directory, mkdir '${path}'`);
         }
@@ -1237,12 +1246,13 @@ export class OverlayFs implements IFileSystem {
       let resolvedParent: string;
       try {
         resolvedParent = await this.realpath(parent);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         throw new Error(
           `ENOENT: no such file or directory, ${syscall} '${path}'`,
         );
       }
-      const parentStat = await this.stat(resolvedParent).catch(() => null);
+      const parentStat = await this.statOrNull(resolvedParent);
       if (!parentStat) {
         throw new Error(
           `ENOENT: no such file or directory, ${syscall} '${path}'`,
