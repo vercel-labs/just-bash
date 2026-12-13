@@ -1,4 +1,5 @@
 import { type ByteString, readBytesFrom } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExclusiveCreateUnsupportedError } from "../create-exclusive.js";
 import { InMemoryFs } from "../in-memory-fs/in-memory-fs.js";
 import type {
@@ -317,7 +318,8 @@ export class MountableFs implements IFileSystem {
       // Return stats from the root of the mounted filesystem
       try {
         return await filesystem.stat("/");
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Fallback to synthetic directory stats
         return {
           isFile: false,
@@ -337,7 +339,8 @@ export class MountableFs implements IFileSystem {
       try {
         const baseStat = await this.baseFs.stat(normalized);
         return baseStat;
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Virtual directory from mount points only
         return {
           isFile: false,
@@ -364,7 +367,8 @@ export class MountableFs implements IFileSystem {
       // Return stats from the root of the mounted filesystem
       try {
         return await filesystem.lstat("/");
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Fallback to synthetic directory stats
         return {
           isFile: false,
@@ -382,7 +386,8 @@ export class MountableFs implements IFileSystem {
     if (childMounts.length > 0) {
       try {
         return await this.baseFs.lstat(normalized);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return {
           isFile: false,
           isDirectory: true,
@@ -565,12 +570,14 @@ export class MountableFs implements IFileSystem {
               isDirectory: st.isDirectory && !st.isSymbolicLink,
               isSymbolicLink: st.isSymbolicLink,
             });
-          } catch {
+          } catch (lstatErr) {
+            rethrowFatalExecutionError(lstatErr);
             // Entry vanished concurrently or unreadable — skip
           }
         }
       }
     } catch (err) {
+      rethrowFatalExecutionError(err);
       // Path might not exist in base FS if only mount points are there
       const code = (err as { code?: string }).code;
       const message = (err as { message?: string }).message || "";
@@ -803,7 +810,8 @@ export class MountableFs implements IFileSystem {
     if (this.getChildMountPoints(normalized).length > 0) {
       try {
         return await this.baseFs.realpath(normalized);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return normalized;
       }
     }

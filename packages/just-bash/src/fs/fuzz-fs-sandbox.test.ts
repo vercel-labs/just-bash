@@ -1141,6 +1141,40 @@ describe("Structured Fuzzing: Filesystem Sandbox Containment & Oracles", () => {
           b.fs.link(p("/reg.txt"), p("/dir")),
           b.name,
         ).rejects.toThrow("EEXIST");
+        // readdirWithFileTypes parity with readdir + accurate symlink/file/dir flags
+        const dirents = await b.fs.readdirWithFileTypes?.(b.prefix || "/");
+        expect(dirents, b.name).toBeDefined();
+        if (dirents) {
+          expect(dirents.map((d) => d.name)).toEqual(
+            await b.fs.readdir(b.prefix || "/"),
+          );
+          const dlinkEntry = dirents.find((d) => d.name === "dlink");
+          const brokenEntry = dirents.find((d) => d.name === "broken");
+          const dirEntry = dirents.find((d) => d.name === "dir");
+          const regEntry = dirents.find((d) => d.name === "reg.txt");
+          expect(dlinkEntry).toEqual({
+            name: "dlink",
+            isFile: false,
+            isDirectory: false,
+            isSymbolicLink: true,
+          });
+          expect(brokenEntry).toEqual({
+            name: "broken",
+            isFile: false,
+            isDirectory: false,
+            isSymbolicLink: true,
+          });
+          expect(dirEntry?.isDirectory).toBe(true);
+          expect(regEntry?.isFile).toBe(true);
+        }
+        await expect(
+          b.fs.readdirWithFileTypes?.(p("/reg.txt")),
+          b.name,
+        ).rejects.toThrow("ENOTDIR");
+        await expect(
+          b.fs.readdirWithFileTypes?.(p("/no_such_dir")),
+          b.name,
+        ).rejects.toThrow("ENOENT");
       }
 
       // 2. Seeded 4-backend differential state-machine sequence (clean core file/dir ops)
