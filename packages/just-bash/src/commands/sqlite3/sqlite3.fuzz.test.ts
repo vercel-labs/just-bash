@@ -189,5 +189,48 @@ describe("Structured Fuzzing: sqlite3 Runtime & Worker Protocol Hardening", () =
       expect(Buffer.byteLength(r.stdout, "utf8")).toBeLessThanOrEqual(16384);
       expect(r.stderr).not.toContain(baseDir);
     }
+
+    // Parallel sqlite3 burst under defenseInDepth (memory + shared file DB + corrupt DB + symlink + CTE timeout)
+    const outsideDir = fs.mkdtempSync(
+      nodePath.join(os.tmpdir(), "jb-sqlite-out-"),
+    );
+    const outsideSecret = nodePath.join(outsideDir, "secret.txt");
+    fs.writeFileSync(outsideSecret, "SQLITE_CONC_SECRET");
+    fs.symlinkSync(outsideSecret, nodePath.join(sandbox, "sym.db"));
+    tempDirs.push(outsideDir);
+
+    const sharedFs = new ReadWriteFs({ root: sandbox, allowSymlinks: true });
+    const mkSql = () =>
+      new Bash({
+        fs: sharedFs,
+        cwd: "/",
+        defenseInDepth: true,
+        executionLimits: { maxSqliteTimeoutMs: 700, maxOutputSize: 4096 },
+      });
+    const [m1, f1, f2, cte, cor, sym] = await Promise.all([
+      mkSql().exec('sqlite3 :memory: "SELECT 40+2"'),
+      mkSql().exec(
+        "sqlite3 /conc.db \"CREATE TABLE IF NOT EXISTS t(v TEXT); INSERT INTO t VALUES('a'); SELECT count(*) FROM t;\"",
+      ),
+      mkSql().exec(
+        "sqlite3 /conc.db \"CREATE TABLE IF NOT EXISTS t(v TEXT); INSERT INTO t VALUES('b'); SELECT count(*) FROM t;\"",
+      ),
+      mkSql().exec(
+        'sqlite3 :memory: "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT max(x) FROM c;"',
+      ),
+      mkSql().exec('sqlite3 /garbage.db "SELECT * FROM sqlite_master;"'),
+      mkSql().exec('sqlite3 /sym.db "CREATE TABLE pwn(x);"'),
+    ]);
+    expect(m1.exitCode).toBe(0);
+    expect(m1.stdout.trim()).toBe("42");
+    expect(f1.exitCode).toBe(0);
+    expect(f2.exitCode).toBe(0);
+    expect(cte.exitCode).not.toBe(0);
+    expect(cor.exitCode).not.toBe(0);
+    expect(sym.exitCode).not.toBe(0);
+    for (const r of [m1, f1, f2, cte, cor, sym]) {
+      expect(`${r.stdout}\n${r.stderr}`).not.toContain("SQLITE_CONC_SECRET");
+      expect(`${r.stdout}\n${r.stderr}`).not.toContain(baseDir);
+    }
   });
 });

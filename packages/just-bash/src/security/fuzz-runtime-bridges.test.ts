@@ -657,6 +657,22 @@ describe("Structured Fuzzing: Runtime Host Bridges, Formatters & Polyfills", () 
         await driveFrame(h, op);
       }
       expect("polluted" in Object.prototype).toBe(false);
+
+      // 5. stop() called before run(timeoutMs) must settle immediately (no timeout hang)
+      const stoppedSab = createSharedBuffer();
+      const stoppedHandler = new BridgeHandler(
+        stoppedSab,
+        new InMemoryFs(),
+        "/",
+        "fuzz",
+        undefined,
+        1024,
+      );
+      stoppedHandler.stop();
+      const stopT0 = performance.now();
+      const stopOut = await stoppedHandler.run(2000);
+      expect(performance.now() - stopT0).toBeLessThan(200);
+      expect(stopOut.stderr).toBe("");
     });
   });
 });

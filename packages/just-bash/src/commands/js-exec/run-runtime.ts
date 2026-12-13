@@ -658,9 +658,18 @@ const enqueue = <T>(
       reject(new JsExecQueueCanceledError());
     };
     signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) {
+      signal.removeEventListener("abort", cancel);
+      reject(new JsExecQueueCanceledError());
+      return;
+    }
+    if (executionQueue.length >= 1024) {
+      signal?.removeEventListener("abort", cancel);
+      reject(new Error("too many concurrent js-exec executions"));
+      return;
+    }
     executionQueue.push(queued);
-    if (signal?.aborted) cancel();
-    else processNextExecution();
+    processNextExecution();
   });
 };
 
