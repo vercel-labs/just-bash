@@ -1166,19 +1166,30 @@ export function tokenToRedirectOp(
   _p: Parser,
   type: TokenType,
 ): RedirectionOperator {
-  const map: Partial<Record<TokenType, RedirectionOperator>> = {
-    [TokenType.LESS]: "<",
-    [TokenType.GREAT]: ">",
-    [TokenType.DGREAT]: ">>",
-    [TokenType.LESSAND]: "<&",
-    [TokenType.GREATAND]: ">&",
-    [TokenType.LESSGREAT]: "<>",
-    [TokenType.CLOBBER]: ">|",
-    [TokenType.TLESS]: "<<<",
-    [TokenType.AND_GREAT]: "&>",
-    [TokenType.AND_DGREAT]: "&>>",
-    [TokenType.DLESS]: "<", // Here-doc operator is <
-    [TokenType.DLESSDASH]: "<",
-  };
-  return map[type] || ">";
+  switch (type) {
+    case TokenType.LESS:
+    case TokenType.DLESS:
+    case TokenType.DLESSDASH:
+      return "<";
+    case TokenType.GREAT:
+      return ">";
+    case TokenType.DGREAT:
+      return ">>";
+    case TokenType.LESSAND:
+      return "<&";
+    case TokenType.GREATAND:
+      return ">&";
+    case TokenType.LESSGREAT:
+      return "<>";
+    case TokenType.CLOBBER:
+      return ">|";
+    case TokenType.TLESS:
+      return "<<<";
+    case TokenType.AND_GREAT:
+      return "&>";
+    case TokenType.AND_DGREAT:
+      return "&>>";
+    default:
+      return ">";
+  }
 }
