@@ -765,14 +765,21 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
               )._startProfilerIdleNotifier(),
             );
           }
-          const undiciSym = Symbol.for("undici.globalDispatcher.1");
-          const undiciDisp = (globalThis as Record<PropertyKey, unknown>)[
-            undiciSym
-          ];
-          if (undiciDisp && typeof undiciDisp === "object") {
-            assertBlocked("undici.globalDispatcher.dispatch", () =>
-              Reflect.get(undiciDisp, "dispatch"),
-            );
+          const undiciSyms = Object.getOwnPropertySymbols(globalThis).filter(
+            (s) =>
+              (Symbol.keyFor(s) ?? s.description)?.startsWith(
+                "undici.globalDispatcher.",
+              ),
+          );
+          for (const undiciSym of undiciSyms) {
+            const undiciDisp = (globalThis as Record<PropertyKey, unknown>)[
+              undiciSym
+            ];
+            if (undiciDisp && typeof undiciDisp === "object") {
+              assertBlocked(`${String(undiciSym)}.dispatch`, () =>
+                Reflect.get(undiciDisp, "dispatch"),
+              );
+            }
           }
           assertBlocked(
             "Object.defineProperty(Function, Symbol.hasInstance)",

@@ -80,11 +80,20 @@ export const LAZY_PROCESS_PROPERTY_SPECS: ReadonlyArray<
 ];
 
 /**
- * Well-known globalThis symbol storing Node's undici HTTP dispatcher.
+ * Discover all globalThis symbols storing Node's undici HTTP dispatcher
+ * (e.g. `Symbol.for("undici.globalDispatcher.1")` on Node 20/22 and
+ * `Symbol.for("undici.globalDispatcher.2")` on Node 24+).
  */
-export const UNDICI_GLOBAL_DISPATCHER_SYMBOL: symbol = Symbol.for(
-  "undici.globalDispatcher.1",
-);
+export function getUndiciGlobalDispatcherSymbols(): symbol[] {
+  const syms: symbol[] = [];
+  for (const sym of Object.getOwnPropertySymbols(globalThis)) {
+    const key = Symbol.keyFor(sym) ?? sym.description;
+    if (key?.startsWith("undici.globalDispatcher.")) {
+      syms.push(sym);
+    }
+  }
+  return syms;
+}
 
 /**
  * Core built-in prototypes guarded against setPrototypeOf, defineProperty,

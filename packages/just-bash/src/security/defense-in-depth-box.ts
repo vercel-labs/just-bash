@@ -41,10 +41,10 @@ import {
   ADDITIONAL_MODULE_SURFACE_PROPS,
   getCoreProtectedConstructors,
   getCoreProtectedPrototypes,
+  getUndiciGlobalDispatcherSymbols,
   LAZY_HOST_GLOBAL_SPECS,
   LAZY_PROCESS_PROPERTY_SPECS,
   LEGACY_REGEXP_STATIC_PROPS,
-  UNDICI_GLOBAL_DISPATCHER_SYMBOL,
 } from "./defense-shared.js";
 import { getSafeTimestamp } from "./safe-timestamp.js";
 import type {
@@ -1354,13 +1354,8 @@ export class DefenseInDepthBox {
         protectedTargets.add(entry.descriptor.value);
       }
     }
-    if (
-      nativeGetOwnPropertyDescriptor(
-        globalThis,
-        UNDICI_GLOBAL_DISPATCHER_SYMBOL,
-      )
-    ) {
-      addProtectedProperty(globalThis, UNDICI_GLOBAL_DISPATCHER_SYMBOL);
+    for (const sym of getUndiciGlobalDispatcherSymbols()) {
+      addProtectedProperty(globalThis, sym);
     }
     if (typeof process !== "undefined") {
       addProtectedProperty(process, "stdout");
@@ -2711,29 +2706,31 @@ export class DefenseInDepthBox {
    * globalThis[Symbol.for("undici.globalDispatcher.1")].dispatch(...).
    */
   private protectUndiciGlobalDispatcher(): void {
-    try {
-      const sym = UNDICI_GLOBAL_DISPATCHER_SYMBOL;
-      const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
-      if (
-        !descriptor ||
-        !descriptor.writable ||
-        !descriptor.value ||
-        typeof descriptor.value !== "object"
-      ) {
-        return;
+    for (const sym of getUndiciGlobalDispatcherSymbols()) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
+        if (
+          !descriptor ||
+          !descriptor.writable ||
+          !descriptor.value ||
+          typeof descriptor.value !== "object"
+        ) {
+          continue;
+        }
+        const original = descriptor.value as object;
+        const label = Symbol.keyFor(sym) ?? sym.description ?? "undici";
+        const proxy = this.createBlockingObjectProxy(
+          original,
+          `globalThis[Symbol.for('${label}')]`,
+          "network_global",
+        );
+        nativeDefineProperty(globalThis, sym, { value: proxy });
+        this.moduleAccessorResets.push(() => {
+          nativeDefineProperty(globalThis, sym, { value: original });
+        });
+      } catch {
+        // Best-effort
       }
-      const original = descriptor.value as object;
-      const proxy = this.createBlockingObjectProxy(
-        original,
-        "globalThis[Symbol.for('undici.globalDispatcher.1')]",
-        "network_global",
-      );
-      nativeDefineProperty(globalThis, sym, { value: proxy });
-      this.moduleAccessorResets.push(() => {
-        nativeDefineProperty(globalThis, sym, { value: original });
-      });
-    } catch {
-      // Best-effort
     }
   }
 

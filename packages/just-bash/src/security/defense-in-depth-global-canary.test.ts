@@ -34,9 +34,12 @@ const KNOWN_SAFE_GLOBAL_KEYS = [
   "EvalError",
   "RangeError",
   "ReferenceError",
+  "SuppressedError",
   "SyntaxError",
   "TypeError",
   "URIError",
+  "DisposableStack",
+  "AsyncDisposableStack",
   "Iterator",
   "globalThis",
   "global",
@@ -200,6 +203,7 @@ const NEVER_ALLOWLISTED_GLOBAL_KEYS = [
   "localStorage",
   "sessionStorage",
   "Symbol(undici.globalDispatcher.1)",
+  "Symbol(undici.globalDispatcher.2)",
 ] as const;
 
 const NEVER_ALLOWLISTED_PROCESS_KEYS = [
@@ -394,70 +398,74 @@ describe("DefenseInDepthBox Node globalThis / process Surface Canary", () => {
       import { Worker } from "node:worker_threads";
 
       const workerCode = \`
-        import { parentPort } from "node:worker_threads";
-        import { types } from "node:util";
-        const { register } = await import(${JSON.stringify(tsxApiUrl)});
-        register();
-        const { WorkerDefenseInDepth, WorkerSecurityViolationError } = await import(${JSON.stringify(workerDefenseUrl)});
+        (async () => {
+          const { parentPort } = await import("node:worker_threads");
+          const { types } = await import("node:util");
+          const { register } = await import(${JSON.stringify(tsxApiUrl)});
+          register();
+          const { WorkerDefenseInDepth, WorkerSecurityViolationError } = await import(${JSON.stringify(workerDefenseUrl)});
 
-        const safeGlobals = new Set(${JSON.stringify(KNOWN_SAFE_GLOBAL_KEYS)});
-        const safeProcess = new Set(${JSON.stringify(workerSafeProcessKeys)});
+          const safeGlobals = new Set(${JSON.stringify(KNOWN_SAFE_GLOBAL_KEYS)});
+          const safeProcess = new Set(${JSON.stringify(workerSafeProcessKeys)});
 
-        const workerDefense = new WorkerDefenseInDepth({});
-        const unexpectedGlobals = [];
-        const unexpectedProcess = [];
-        let blockedGlobalCount = 0;
-        let blockedProcessCount = 0;
+          const workerDefense = new WorkerDefenseInDepth({});
+          const unexpectedGlobals = [];
+          const unexpectedProcess = [];
+          let blockedGlobalCount = 0;
+          let blockedProcessCount = 0;
 
-        const verifyBlocked = (target, key) => {
-          let value;
-          try {
-            value = target[key];
-          } catch (err) {
-            return err instanceof WorkerSecurityViolationError;
-          }
-          if (!types.isProxy(value)) {
-            return false;
-          }
-          if (typeof value === "function") {
-            try { value(); } catch (err) {
-              if (err instanceof WorkerSecurityViolationError) return true;
-            }
-            try { new value(); } catch (err) {
-              if (err instanceof WorkerSecurityViolationError) return true;
-            }
-            return false;
-          }
-          if (value && typeof value === "object") {
-            try { Reflect.get(value, "__canary__"); } catch (err) {
+          const verifyBlocked = (target, key) => {
+            let value;
+            try {
+              value = target[key];
+            } catch (err) {
               return err instanceof WorkerSecurityViolationError;
             }
-          }
-          return false;
-        };
+            if (!types.isProxy(value)) {
+              return false;
+            }
+            if (typeof value === "function") {
+              try { value(); } catch (err) {
+                if (err instanceof WorkerSecurityViolationError) return true;
+              }
+              try { new value(); } catch (err) {
+                if (err instanceof WorkerSecurityViolationError) return true;
+              }
+              return false;
+            }
+            if (value && typeof value === "object") {
+              try { Reflect.get(value, "__canary__"); } catch (err) {
+                if (err instanceof WorkerSecurityViolationError) return true;
+              }
+            }
+            return false;
+          };
 
-        try {
-          for (const key of Reflect.ownKeys(globalThis)) {
-            const name = String(key);
-            if (safeGlobals.has(name)) continue;
-            if (verifyBlocked(globalThis, key)) blockedGlobalCount++;
-            else unexpectedGlobals.push(name);
+          try {
+            for (const key of Reflect.ownKeys(globalThis)) {
+              const name = String(key);
+              if (safeGlobals.has(name)) continue;
+              if (verifyBlocked(globalThis, key)) blockedGlobalCount++;
+              else unexpectedGlobals.push(name);
+            }
+            for (const key of Reflect.ownKeys(process)) {
+              const name = String(key);
+              if (safeProcess.has(name)) continue;
+              if (verifyBlocked(process, key)) blockedProcessCount++;
+              else unexpectedProcess.push(name);
+            }
+          } finally {
+            workerDefense.deactivate();
           }
-          for (const key of Reflect.ownKeys(process)) {
-            const name = String(key);
-            if (safeProcess.has(name)) continue;
-            if (verifyBlocked(process, key)) blockedProcessCount++;
-            else unexpectedProcess.push(name);
-          }
-        } finally {
-          workerDefense.deactivate();
-        }
 
-        parentPort.postMessage({
-          unexpectedGlobals,
-          unexpectedProcess,
-          blockedGlobalCount,
-          blockedProcessCount,
+          parentPort.postMessage({
+            unexpectedGlobals,
+            unexpectedProcess,
+            blockedGlobalCount,
+            blockedProcessCount,
+          });
+        })().catch((err) => {
+          setImmediate(() => { throw err; });
         });
       \`;
 

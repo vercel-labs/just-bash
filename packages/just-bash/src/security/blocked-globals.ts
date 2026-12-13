@@ -581,6 +581,13 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.cpuUsage could enable timing side-channel attacks",
     },
     {
+      prop: "threadCpuUsage",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason: "process.threadCpuUsage could enable timing side-channel attacks",
+    },
+    {
       prop: "memoryUsage",
       target: process,
       violationType: "process_timing",
