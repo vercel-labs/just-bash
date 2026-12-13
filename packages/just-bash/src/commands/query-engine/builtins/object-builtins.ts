@@ -11,7 +11,7 @@ import {
   chargeQueryWork,
   type EvalContext,
 } from "../evaluator.js";
-import { formatJsonValue } from "../json-output.js";
+import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import {
   asQueryRecord,
@@ -122,10 +122,7 @@ export function evalObjectBuiltin(
       // jq: throws error for non-strings with type info
       const typeName =
         value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-      const valueStr =
-        typeName === "array" || typeName === "object"
-          ? JSON.stringify(value)
-          : String(value);
+      const valueStr = formatValueForError(value);
       throw new Error(
         `${typeName} (${valueStr}) only strings have UTF-8 byte length`,
       );
@@ -380,10 +377,7 @@ export function evalObjectBuiltin(
       }
       const typeName =
         value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-      const valueStr =
-        typeName === "array" || typeName === "object"
-          ? JSON.stringify(value)
-          : String(value);
+      const valueStr = formatValueForError(value);
       throw new Error(
         `${typeName} (${valueStr}) cannot be parsed as a boolean`,
       );

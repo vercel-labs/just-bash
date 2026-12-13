@@ -12,7 +12,7 @@ import {
   chargeQueryWork,
   type EvalContext,
 } from "../evaluator.js";
-import { formatJsonValue } from "../json-output.js";
+import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
 import type { QueryValue } from "../value-operations.js";
@@ -91,7 +91,7 @@ export function evalArrayBuiltin(
               ? "object"
               : typeof value;
         throw new Error(
-          `${typeName} (${JSON.stringify(value)}) cannot be searched from`,
+          `${typeName} (${formatValueForError(value)}) cannot be searched from`,
         );
       }
       if (args.length === 0) return [null];

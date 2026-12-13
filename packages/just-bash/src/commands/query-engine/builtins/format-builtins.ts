@@ -7,7 +7,7 @@
 import { BoundedStringBuilder } from "../../../bounded-builder.js";
 import { utf8ByteLength } from "../../../encoding.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
-import { formatJsonValue } from "../json-output.js";
+import { coerceStringBounded, formatJsonValue } from "../json-output.js";
 import type { QueryValue } from "../value-operations.js";
 import { getValueDepth } from "../value-operations.js";
 
@@ -151,7 +151,7 @@ export function evalFormatBuiltin(
           continue;
         }
         // Only quote strings that contain special characters (comma, quote, newline)
-        const s = String(v);
+        const s = coerceStringBounded(v, out.remainingBytes);
         if (
           s.includes(",") ||
           s.includes('"') ||
@@ -181,7 +181,7 @@ export function evalFormatBuiltin(
       const out = createFormatBuilder(effectiveMaxBytes);
       for (let i = 0; i < value.length; i++) {
         if (i > 0) out.append("\t");
-        const s = String(value[i] ?? "");
+        const s = coerceStringBounded(value[i] ?? "", out.remainingBytes);
         let start = 0;
         for (let j = 0; j < s.length; j++) {
           const ch = s[j];
@@ -259,7 +259,7 @@ export function evalFormatBuiltin(
         return [value];
       }
       if (value === null || value === undefined) return [""];
-      const text = String(value);
+      const text = coerceStringBounded(value, effectiveMaxBytes);
       assertFormatBytes(utf8ByteLength(text), effectiveMaxBytes);
       return [text];
     }
