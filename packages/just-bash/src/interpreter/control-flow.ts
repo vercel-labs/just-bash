@@ -35,10 +35,9 @@ import {
   SubshellExitError,
 } from "./errors.js";
 import {
-  escapeGlobChars,
   expandWord,
+  expandWordForPattern,
   expandWordWithGlob,
-  isWordFullyQuoted,
 } from "./expansion.js";
 import { appendBoundedElements } from "./helpers/bounded-array.js";
 import { executeCondition } from "./helpers/condition.js";
@@ -48,7 +47,7 @@ import {
   BREAK_CONTINUE_STATUS,
   handleLoopError,
 } from "./helpers/loop.js";
-import { checkReadonlyError } from "./helpers/readonly.js";
+import { checkNamerefReadonlyError } from "./helpers/readonly.js";
 import { failure, throwExecutionLimit } from "./helpers/result.js";
 import {
   type PreparedRedirections,
@@ -263,7 +262,7 @@ async function executeForBody(
         );
       }
 
-      checkReadonlyError(ctx, node.variable);
+      checkNamerefReadonlyError(ctx, node.variable);
       ctx.state.env.set(node.variable, value);
 
       try {
@@ -646,13 +645,9 @@ async function executeCaseBody(
     let matched = fallThrough; // If falling through, automatically match
 
     if (!fallThrough) {
-      // Normal pattern matching
+      // Normal pattern matching: expand preserving escaped and quoted literals
       for (const pattern of item.patterns) {
-        let patternStr = await expandWord(ctx, pattern);
-        // If the pattern is fully quoted, escape glob characters for literal matching
-        if (isWordFullyQuoted(pattern)) {
-          patternStr = escapeGlobChars(patternStr);
-        }
+        const patternStr = await expandWordForPattern(ctx, pattern);
         const nocasematch = ctx.state.shoptOptions.nocasematch;
         const extglob = ctx.state.shoptOptions.extglob;
         if (

@@ -421,22 +421,30 @@ async function evaluateTestAnd(
   return { value, pos: newPos };
 }
 
+const MAX_TEST_EXPR_DEPTH = 200;
+
 async function evaluateTestNot(
   ctx: InterpreterContext,
   args: string[],
   pos: number,
 ): Promise<{ value: boolean; pos: number }> {
+  // Cap recursion below V8's async call-stack ceiling even when maxCallDepth is high.
+  const maxDepth = Math.min(ctx.limits.maxCallDepth, MAX_TEST_EXPR_DEPTH);
+  let negated = false;
+  let cur = pos;
+  while (args[cur] === "!") {
+    ctx.executionScope.consumeWork(1, "test expression");
+    negated = !negated;
+    cur++;
+  }
   const depth = ctx.executionScope.enterDepth(
     "test_expression",
-    ctx.limits.maxCallDepth,
+    maxDepth,
     "test expression",
   );
   try {
-    if (args[pos] === "!") {
-      const { value, pos: newPos } = await evaluateTestNot(ctx, args, pos + 1);
-      return { value: !value, pos: newPos };
-    }
-    return evaluateTestPrimary(ctx, args, pos);
+    const { value, pos: newPos } = await evaluateTestPrimary(ctx, args, cur);
+    return { value: negated ? !value : value, pos: newPos };
   } finally {
     depth.release();
   }

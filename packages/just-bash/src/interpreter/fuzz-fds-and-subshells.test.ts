@@ -209,6 +209,16 @@ describe("structured FD table, redirection, process-substitution, and isolation 
         ].join("\n"),
       );
       expect(procSub.stdout).toBe("ps|parent|1 2|orig|P|/tmp|off\n");
+
+      const patternCmdSub = await execBounded(
+        [
+          `shopt -s extglob; x=parent; f() { echo P; }; cd /tmp`,
+          `touch /tmp/patfile; echo /tmp/@($(x=c; f() { echo C; }; cd /; shopt -u extglob; declare -r x; echo patfile)) >/dev/null`,
+          `shopt -q extglob && eg=on || eg=off`,
+          `echo "$x|$(f)|$(pwd)|$eg"`,
+        ].join("\n"),
+      );
+      expect(patternCmdSub.stdout).toBe("parent|P|/tmp|on\n");
     });
 
     it("enforces command, output, call-depth, and substitution-depth budgets across subshells, pipelines, eval, and substitutions", async () => {

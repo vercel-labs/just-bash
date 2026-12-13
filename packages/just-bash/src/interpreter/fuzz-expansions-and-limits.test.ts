@@ -233,6 +233,34 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         "arithmetic braced default assignment on unset readonly",
         `declare -r ro; echo $(( \${ro:=9} )); echo "$ro"`,
       ],
+      [
+        "read via nameref to readonly",
+        `declare -r ro=42; declare -n r=ro; read r <<< "999"; echo "$ro"`,
+      ],
+      [
+        "read -a via nameref to readonly",
+        `declare -r -a ro=(42); declare -n r=ro; read -a r <<< "999"; echo "\${ro[*]}"`,
+      ],
+      [
+        "mapfile via nameref to readonly",
+        `declare -r -a ro=(42); declare -n r=ro; mapfile r <<< "999"; echo "\${ro[*]}"`,
+      ],
+      [
+        "getopts via nameref to readonly",
+        `declare -r ro=42; declare -n r=ro; getopts 'a:' r -a val; echo "$ro"`,
+      ],
+      [
+        "for loop via nameref to readonly",
+        `declare -r ro=42; declare -n r=ro; for r in 1 2; do :; done; echo "$ro"`,
+      ],
+      [
+        "let via nameref to readonly",
+        `declare -r ro=42; declare -n r=ro; let 'r=999'; echo "$ro"`,
+      ],
+      [
+        "export via nameref to readonly",
+        `declare -r ro=42; declare -n r=ro; export r=999; echo "$ro"`,
+      ],
     ];
 
     it("blocks every readonly overwrite vector with non-zero exit status", async () => {
@@ -242,6 +270,13 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         expect(res.stderr, label).toContain("readonly variable");
         expect(res.stdout, label).toBe("");
       }
+
+      // cd / pushd / popd must leave readonly PWD / OLDPWD untouched
+      const roPwd = await execBounded(
+        `declare -r PWD OLDPWD; orig="$PWD"; mkdir -p /tmp/rocd; cd /tmp/rocd; pushd /tmp >/dev/null; popd >/dev/null; echo "$PWD|$orig"`,
+      );
+      expect(roPwd.exitCode).toBe(0);
+      expect(roPwd.stdout).toBe("/home/user|/home/user\n");
     });
   });
 
@@ -471,6 +506,61 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         const res = await execBounded(script);
         expect(res.exitCode, script).toBe(126);
       }
+
+      // case and [[ == ]] must preserve escaped/quoted glob metacharacters as literals
+      const patternEscapes: ReadonlyArray<readonly [string, string]> = [
+        [`case "axb" in a\\*b) echo Y;; *) echo N;; esac`, "N\n"],
+        [`case "a*b" in a\\*b) echo Y;; *) echo N;; esac`, "Y\n"],
+        [`case "axb" in a\\?b) echo Y;; *) echo N;; esac`, "N\n"],
+        [`case "ab" in a\\[b-z\\]) echo Y;; *) echo N;; esac`, "N\n"],
+        [`case "a[b-z]" in a\\[b-z\\]) echo Y;; *) echo N;; esac`, "Y\n"],
+        [`case 'a\\b' in a\\\\b) echo Y;; *) echo N;; esac`, "Y\n"],
+        [`case "axb" in "a*"b) echo Y;; *) echo N;; esac`, "N\n"],
+        [`case "axb" in $'a*b') echo Y;; *) echo N;; esac`, "N\n"],
+        [`[[ 'a\\b' == a\\\\b ]] && echo Y || echo N`, "Y\n"],
+        [`[[ axb == a\\*b ]] && echo Y || echo N`, "N\n"],
+      ];
+      for (const [script, expected] of patternEscapes) {
+        const res = await execBounded(script);
+        expect(res.stdout, script).toBe(expected);
+      }
+
+      // test \( \( ... \) \) must hit depth limit cleanly even with high maxCallDepth
+      const deepTest = await execBounded(
+        `test ${"\\( ".repeat(600)}1 = 1${" \\)".repeat(600)}`,
+        { ...TIGHT_LIMITS, maxCallDepth: 5000, maxArrayElements: 2000 },
+      );
+      expect(deepTest.exitCode).toBe(126);
+      expect(deepTest.stderr).toContain("maximum depth");
+
+      // pushd directoryStack growth must respect maxArrayElements
+      const pushdLimit = await execBounded(
+        `for ((i=0;i<150;i++)); do pushd /tmp >/dev/null; done`,
+        {
+          ...TIGHT_LIMITS,
+          maxArrayElements: 30,
+          maxLoopIterations: 200,
+          maxCommandCount: 500,
+        },
+      );
+      expect(pushdLimit.exitCode).toBe(126);
+      expect(pushdLimit.stderr).toContain("directory stack limit exceeded");
+
+      // extreme numeric arguments & hostile symbol names across builtins
+      const builtinEdge = await execBounded(
+        [
+          `set -- a b c; shift 999999999 2>/dev/null; shift -1 2>/dev/null; shift NaN 2>/dev/null`,
+          `for i in 1; do break 999999999; done`,
+          `(exit -1); (exit 999999999)`,
+          `pushd +999999999 2>/dev/null; popd -999999999 2>/dev/null; dirs -c`,
+          `alias '__proto__=echo ok'; unalias '__proto__'`,
+          `hash -p /bin/echo '__proto__'; hash -t '__proto__' >/dev/null; hash -d '__proto__'`,
+          `complete -W 'a b' '__proto__'; compopt -o default '__proto__' 2>/dev/null; complete -r '__proto__'`,
+          `compgen -X '[z-a]' -W 'a b' a >/dev/null 2>&1; echo done`,
+        ].join("\n"),
+      );
+      expect(builtinEdge.stdout).toContain("done\n");
+      assertPrototypesClean("builtin-edge-matrix");
     });
 
     it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {

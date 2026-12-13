@@ -900,7 +900,7 @@ export function parseAnsiCQuoted(
   }
 
   return {
-    part: AST.literal(result),
+    part: AST.singleQuoted(result),
     endIndex: i,
   };
 }
