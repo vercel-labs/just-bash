@@ -7,6 +7,7 @@
 
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { latin1FromBytes } from "../../encoding.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex } from "../../regex/index.js";
 import type {
@@ -1015,17 +1016,7 @@ async function extractTarArchive(
         }
 
         if (isAborted(ctx)) return abortedResult();
-        // Unlink any pre-existing symlink at targetPath so writeFile cannot
-        // follow it and overwrite an arbitrary target file.
-        try {
-          const existing = await ctx.fs.lstat(targetPath);
-          if (existing.isSymbolicLink) {
-            await ctx.fs.rm(targetPath);
-          }
-        } catch {
-          // Does not exist yet
-        }
-        await ctx.fs.writeFile(targetPath, entry.content);
+        await writeFileReplacingSymlink(ctx.fs, targetPath, entry.content);
 
         // Set permissions if preserving
         if (options.preserve && entry.mode) {

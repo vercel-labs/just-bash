@@ -10,7 +10,7 @@
 
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
-import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import {
@@ -458,22 +458,8 @@ export const yqCommand: RuntimeCommand = {
 
       // Handle inplace mode
       if (options.inplace && filePath) {
-        // Unlink any pre-existing symlink at filePath so in-place writes cannot
-        // follow a symlink and overwrite a target outside the working directory.
-        try {
-          const existing = await withDefenseContext("in-place lstat", () =>
-            ctx.fs.lstat(filePath),
-          );
-          if (existing.isSymbolicLink) {
-            await withDefenseContext("in-place unlink symlink", () =>
-              ctx.fs.rm(filePath),
-            );
-          }
-        } catch (lstatErr) {
-          rethrowFatalExecutionError(lstatErr);
-        }
         await withDefenseContext("in-place write", () =>
-          ctx.fs.writeFile(filePath, finalOutput),
+          writeFileReplacingSymlink(ctx.fs, filePath, finalOutput),
         );
         return { stdout: "", stderr: "", exitCode: 0 };
       }

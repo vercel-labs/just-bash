@@ -6,6 +6,7 @@
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8, utf8ByteLength } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import { formatJsonValue } from "../query-engine/json-output.js";
@@ -326,7 +327,7 @@ export async function cmdSplit(
         );
       }
       totalWrittenBytes += csvBytes;
-      await writeOutputFileSafely(ctx, filePath, csvContent);
+      await writeFileReplacingSymlink(ctx.fs, filePath, csvContent);
     }
     // xan emits text; the pipeline handles encoding.
     return {
@@ -353,24 +354,6 @@ export async function cmdSplit(
       exitCode: 0,
     };
   }
-}
-
-async function writeOutputFileSafely(
-  ctx: RuntimeCommandContext,
-  filePath: string,
-  content: string,
-): Promise<void> {
-  // Unlink any pre-existing symlink at filePath so writeFile cannot follow it
-  // and overwrite a target outside the output directory.
-  try {
-    const existing = await ctx.fs.lstat(filePath);
-    if (existing.isSymbolicLink) {
-      await ctx.fs.rm(filePath);
-    }
-  } catch {
-    // Does not exist yet
-  }
-  await ctx.fs.writeFile(filePath, content);
 }
 
 function sanitizeForFilename(val: string): string {
@@ -497,7 +480,7 @@ export async function cmdPartition(
         );
       }
       totalWrittenBytes += csvBytes;
-      await writeOutputFileSafely(ctx, filePath, csvContent);
+      await writeFileReplacingSymlink(ctx.fs, filePath, csvContent);
     }
     // xan emits text; the pipeline handles encoding.
     return {

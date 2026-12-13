@@ -1,4 +1,5 @@
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecutionLimits } from "../../limits.js";
@@ -354,25 +355,8 @@ async function processContent(
   if (fs && cwd) {
     for (const [filePath, fileContent] of fileWrites) {
       try {
-        // Unlink any pre-existing symlink at filePath so w/W cannot follow it
-        // and overwrite a target outside the working directory.
-        try {
-          const existing = await withDefenseContext(
-            "check pending file write target",
-            () => fs.lstat(filePath),
-          );
-          if (existing.isSymbolicLink) {
-            await withDefenseContext("unlink symlink before file write", () =>
-              fs.rm(filePath),
-            );
-          }
-        } catch (lstatErr) {
-          if (lstatErr instanceof SecurityViolationError) {
-            throw lstatErr;
-          }
-        }
         await withDefenseContext("flush pending file writes", () =>
-          fs.writeFile(filePath, fileContent),
+          writeFileReplacingSymlink(fs, filePath, fileContent),
         );
       } catch (e) {
         if (e instanceof SecurityViolationError) {
@@ -573,7 +557,7 @@ export const sedCommand: RuntimeCommand = {
             };
           }
           await withDefenseContext("in-place output write", () =>
-            ctx.fs.writeFile(filePath, result.output),
+            writeFileReplacingSymlink(ctx.fs, filePath, result.output),
           );
         } catch (e) {
           if (e instanceof SecurityViolationError) {

@@ -5,6 +5,7 @@ import type {
   BufferEncoding,
   CpOptions,
   CreateExclusiveOptions,
+  DirentEntry,
   FileContent,
   FsStat,
   IFileSystem,
@@ -529,6 +530,76 @@ export class MountableFs implements IFileSystem {
     }
 
     return Array.from(entries).sort();
+  }
+
+  async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
+    validatePath(path, "scandir");
+    const normalized = normalizePath(path);
+    const entries = new Map<string, DirentEntry>();
+    let readdirError: Error | null = null;
+
+    // Get entries from the owning filesystem
+    const { fs, relativePath } = this.routePath(path);
+    try {
+      if (fs.readdirWithFileTypes) {
+        const fsEntries = await fs.readdirWithFileTypes(relativePath);
+        for (const entry of fsEntries) {
+          entries.set(entry.name, {
+            name: entry.name,
+            isFile: entry.isFile && !entry.isSymbolicLink,
+            isDirectory: entry.isDirectory && !entry.isSymbolicLink,
+            isSymbolicLink: entry.isSymbolicLink,
+          });
+        }
+      } else {
+        // Fallback: readdir + lstat (never stat, so symlinks are never followed)
+        const names = await fs.readdir(relativePath);
+        for (const name of names) {
+          const childRel =
+            relativePath === "/" ? `/${name}` : `${relativePath}/${name}`;
+          try {
+            const st = await fs.lstat(childRel);
+            entries.set(name, {
+              name,
+              isFile: st.isFile && !st.isSymbolicLink,
+              isDirectory: st.isDirectory && !st.isSymbolicLink,
+              isSymbolicLink: st.isSymbolicLink,
+            });
+          } catch {
+            // Entry vanished concurrently or unreadable — skip
+          }
+        }
+      }
+    } catch (err) {
+      // Path might not exist in base FS if only mount points are there
+      const code = (err as { code?: string }).code;
+      const message = (err as { message?: string }).message || "";
+
+      if (code !== "ENOENT" && !message.includes("ENOENT")) {
+        throw err;
+      }
+      readdirError = err as Error;
+    }
+
+    // Add mount points that are immediate children (taking precedence over shadowed base entries)
+    const childMounts = this.getChildMountPoints(normalized);
+    for (const child of childMounts) {
+      entries.set(child, {
+        name: child,
+        isFile: false,
+        isDirectory: true,
+        isSymbolicLink: false,
+      });
+    }
+
+    // If no entries found and we had an error, throw the original error
+    if (entries.size === 0 && readdirError && !this.mounts.has(normalized)) {
+      throw readdirError;
+    }
+
+    return Array.from(entries.values()).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
   }
 
   async rm(path: string, options?: RmOptions): Promise<void> {

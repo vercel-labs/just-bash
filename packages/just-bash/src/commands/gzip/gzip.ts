@@ -9,6 +9,7 @@ import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { latin1FromBytes } from "../../encoding.js";
 import type { ResourceLease } from "../../execution-scope.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { traverseFileTree } from "../../fs/traversal.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type {
@@ -652,20 +653,10 @@ async function processFile(
         } catch {
           // File doesn't exist, good to proceed
         }
-      } else {
-        // Unlink any existing symlink so writeFile cannot follow it and clobber its target
-        try {
-          const existing = await ctx.fs.lstat(outputPath);
-          if (existing.isSymbolicLink) {
-            await ctx.fs.rm(outputPath);
-          }
-        } catch {
-          // File doesn't exist yet
-        }
       }
 
-      // Write decompressed file
-      await ctx.fs.writeFile(outputPath, decompressed);
+      // Write decompressed file (replacing any pre-existing symlink when -f is set)
+      await writeFileReplacingSymlink(ctx.fs, outputPath, decompressed);
 
       // Remove original unless -k
       if (!flags.keep && !toStdout) {
@@ -738,20 +729,10 @@ async function processFile(
         } catch {
           // File doesn't exist, good to proceed
         }
-      } else {
-        // Unlink any existing symlink so writeFile cannot follow it and clobber its target
-        try {
-          const existing = await ctx.fs.lstat(outputPath);
-          if (existing.isSymbolicLink) {
-            await ctx.fs.rm(outputPath);
-          }
-        } catch {
-          // File doesn't exist yet
-        }
       }
 
-      // Write compressed file
-      await ctx.fs.writeFile(outputPath, compressed);
+      // Write compressed file (replacing any pre-existing symlink when -f is set)
+      await writeFileReplacingSymlink(ctx.fs, outputPath, compressed);
 
       // Remove original unless -k
       if (!flags.keep && !toStdout) {
