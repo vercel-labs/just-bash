@@ -190,6 +190,58 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       strategy: "throw",
       reason: "process.openStdin attaches directly to the host process stdin",
     },
+    ...[
+      "_getActiveHandles",
+      "_getActiveRequests",
+      "_rawDebug",
+      "getuid",
+      "geteuid",
+      "getgid",
+      "getegid",
+      "getgroups",
+      "setuid",
+      "seteuid",
+      "setgid",
+      "setegid",
+      "setgroups",
+      "initgroups",
+    ].map(
+      (prop): BlockedGlobal => ({
+        prop,
+        target: process,
+        violationType: "process_binding",
+        strategy: "throw",
+        reason: `process.${prop} exposes host handles, direct debug output, or OS credentials`,
+      }),
+    ),
+    ...[
+      "moduleLoadList",
+      "_preload_modules",
+      "allowedNodeEnvironmentFlags",
+    ].map(
+      (prop): BlockedGlobal => ({
+        prop,
+        target: process,
+        violationType: "process_report",
+        strategy: "throw",
+        reason: `process.${prop} discloses host runtime modules or flags`,
+      }),
+    ),
+    {
+      prop: "hasUncaughtExceptionCaptureCallback",
+      target: process,
+      violationType: "process_exception_handler",
+      strategy: "throw",
+      reason:
+        "process.hasUncaughtExceptionCaptureCallback discloses host exception handler state",
+    },
+    {
+      prop: "emitWarning",
+      target: process,
+      violationType: "process_exception_handler",
+      strategy: "throw",
+      reason: "process.emitWarning injects spoofed host runtime warnings",
+    },
     {
       prop: "getBuiltinModule",
       target: process,
@@ -424,6 +476,33 @@ export function getBlockedGlobals(): BlockedGlobal[] {
     },
 
     // Timing side-channel vectors
+    {
+      prop: "PerformanceObserver",
+      target: globalThis,
+      violationType: "performance_timing",
+      strategy: "throw",
+      reason:
+        "PerformanceObserver provides high-resolution timing entries enabling side-channel attacks",
+    },
+    ...(typeof globalThis.URL === "function"
+      ? [
+          {
+            prop: "createObjectURL",
+            target: globalThis.URL,
+            violationType: "network_global" as const,
+            strategy: "throw" as const,
+            reason:
+              "URL.createObjectURL mints host blob: URLs and can leak host memory",
+          },
+          {
+            prop: "revokeObjectURL",
+            target: globalThis.URL,
+            violationType: "network_global" as const,
+            strategy: "throw" as const,
+            reason: "URL.revokeObjectURL could disrupt host-owned blob: URLs",
+          },
+        ]
+      : []),
     {
       prop: "cpuUsage",
       target: process,

@@ -13,10 +13,13 @@ function sanitizeWithUnixPrefixes(
   if (!message) return message;
 
   // Strip stack trace lines (lines starting with whitespace + "at ")
-  let sanitized = message.replace(/\n\s+at\s.*/g, "");
+  let sanitized = message.replace(/\r?\n\s+at\s.*/g, "");
 
   if (includeFileUrls) {
-    sanitized = sanitized.replace(/\bfile:\/\/\/?[^\s'",)}\]:]+/g, "<path>");
+    sanitized = sanitized.replace(
+      /\bfile:\/\/\/?(?:[A-Za-z]:)?[^\s'",)}\]:]+/gi,
+      "<path>",
+    );
   }
 
   // Replace real OS paths with <path>
@@ -28,15 +31,16 @@ function sanitizeWithUnixPrefixes(
   );
 
   // Strip Node.js internal module paths (e.g., "node:internal/modules/cjs/loader")
-  sanitized = sanitized.replace(/node:internal\/[^\s'",)}\]:]+/g, "<internal>");
+  sanitized = sanitized.replace(
+    /node:internal\/[^\s'",)}\]:]+/gi,
+    "<internal>",
+  );
 
-  // Match Windows-style absolute paths (C:\, D:\, etc.)
-  sanitized = sanitized.replace(/[A-Z]:\\[^\s'",)}\]:]+/g, "<path>");
+  // Match Windows-style absolute paths (C:\, c:\, C:/, D:/, etc.)
+  sanitized = sanitized.replace(/\b[A-Za-z]:[/\\][^\s'",)}\]:]+/g, "<path>");
 
-  if (includeFileUrls) {
-    // Match UNC-style Windows network paths.
-    sanitized = sanitized.replace(/\\\\[^\s\\]+\\[^\s'",)}\]:]+/g, "<path>");
-  }
+  // Match UNC-style Windows network paths (\\server\share\...).
+  sanitized = sanitized.replace(/\\\\[^\s\\]+\\[^\s'",)}\]:]+/g, "<path>");
 
   return sanitized;
 }
@@ -48,7 +52,7 @@ function sanitizeWithUnixPrefixes(
  * the default runtime.
  */
 export function sanitizeErrorMessage(message: string): string {
-  return sanitizeWithUnixPrefixes(message, false, false);
+  return sanitizeWithUnixPrefixes(message, false, true);
 }
 
 /**

@@ -320,6 +320,10 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
 
   describe("Generator 2: DefenseInDepthBox Adversarial Escape & Mutation Matrix", () => {
     it("blocks constructor chains, process escapes, intrinsic redefinition, and delete Error.prepareStackTrace", async () => {
+      // Ensure Node's undici globalDispatcher symbol is initialized (zero network I/O)
+      if (typeof globalThis.fetch === "function") {
+        await globalThis.fetch("data:text/plain,ok").catch(() => undefined);
+      }
       const box = DefenseInDepthBox.getInstance(true);
       const handle = box.activate();
       expect(box.getPatchFailures()).toEqual([]);
@@ -590,6 +594,154 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertBlocked("process.setMaxListeners", () =>
             process.setMaxListeners(10),
           );
+          assertBlocked("process.hasUncaughtExceptionCaptureCallback", () =>
+            process.hasUncaughtExceptionCaptureCallback(),
+          );
+          assertBlocked("process.emitWarning", () =>
+            process.emitWarning("fuzz-warning"),
+          );
+          assertBlocked("process.stdin", () => process.stdin);
+          assertBlocked("process.debugPort (read)", () => process.debugPort);
+          assertBlocked("process.debugPort (write)", () => {
+            process.debugPort = 9229;
+          });
+          if ("finalization" in process) {
+            assertBlocked(
+              "process.finalization",
+              () =>
+                (process as unknown as Record<string, unknown>).finalization,
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              ._getActiveHandles === "function"
+          ) {
+            assertBlocked("process._getActiveHandles", () =>
+              (
+                process as unknown as { _getActiveHandles: () => unknown[] }
+              )._getActiveHandles(),
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              ._getActiveRequests === "function"
+          ) {
+            assertBlocked("process._getActiveRequests", () =>
+              (
+                process as unknown as { _getActiveRequests: () => unknown[] }
+              )._getActiveRequests(),
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)._rawDebug ===
+            "function"
+          ) {
+            assertBlocked("process._rawDebug", () =>
+              (
+                process as unknown as { _rawDebug: (m: string) => void }
+              )._rawDebug("fuzz"),
+            );
+          }
+          if ("moduleLoadList" in process) {
+            assertBlocked("process.moduleLoadList", () =>
+              Reflect.get(
+                (process as unknown as { moduleLoadList: unknown[] })
+                  .moduleLoadList,
+                0,
+              ),
+            );
+          }
+          if ("_preload_modules" in process) {
+            assertBlocked("process._preload_modules", () =>
+              Reflect.get(
+                (process as unknown as { _preload_modules: unknown[] })
+                  ._preload_modules,
+                0,
+              ),
+            );
+          }
+          if ("allowedNodeEnvironmentFlags" in process) {
+            assertBlocked(
+              "process.allowedNodeEnvironmentFlags",
+              () => process.allowedNodeEnvironmentFlags.size,
+            );
+          }
+          if (typeof process.getuid === "function") {
+            assertBlocked("process.getuid", () => process.getuid?.());
+          }
+          if (typeof process.getgroups === "function") {
+            assertBlocked("process.getgroups", () => process.getgroups?.());
+          }
+
+          // Timing observer, Blob URL, undici globalDispatcher, and Symbol.hasInstance guards
+          if (typeof PerformanceObserver === "function") {
+            assertBlocked(
+              "new PerformanceObserver",
+              () => new PerformanceObserver(() => {}),
+            );
+          }
+          if (typeof URL.createObjectURL === "function") {
+            assertBlocked("URL.createObjectURL", () =>
+              URL.createObjectURL(new Blob(["fuzz"])),
+            );
+          }
+          if (typeof URL.revokeObjectURL === "function") {
+            assertBlocked("URL.revokeObjectURL", () =>
+              URL.revokeObjectURL(
+                "blob:nodedata:00000000-0000-0000-0000-000000000000",
+              ),
+            );
+          }
+          const undiciSym = Symbol.for("undici.globalDispatcher.1");
+          const undiciDisp = (globalThis as Record<PropertyKey, unknown>)[
+            undiciSym
+          ];
+          if (undiciDisp && typeof undiciDisp === "object") {
+            assertBlocked("undici.globalDispatcher.dispatch", () =>
+              Reflect.get(undiciDisp, "dispatch"),
+            );
+          }
+          assertBlocked(
+            "Object.defineProperty(Function, Symbol.hasInstance)",
+            () =>
+              Object.defineProperty(Function, Symbol.hasInstance, {
+                value: () => true,
+              }),
+          );
+          assertBlocked(
+            "Object.defineProperty(Error, Symbol.hasInstance)",
+            () =>
+              Object.defineProperty(Error, Symbol.hasInstance, {
+                value: () => true,
+              }),
+          );
+
+          // Deprecated process-global static RegExp properties must not leak host matches
+          await DefenseInDepthBox.runTrustedAsync(async () => {
+            /SECRET_TOKEN=([a-z0-9]+)/.exec("SECRET_TOKEN=hostregex999");
+          });
+          for (const legacyProp of [
+            "input",
+            "$_",
+            "lastMatch",
+            "$&",
+            "lastParen",
+            "$+",
+            "leftContext",
+            "$`",
+            "rightContext",
+            "$'",
+            "$1",
+            "$9",
+          ]) {
+            assertBlocked(
+              `RegExp[${legacyProp}]`,
+              () => (RegExp as unknown as Record<string, unknown>)[legacyProp],
+            );
+          }
+          assertBlocked("Object.defineProperty(RegExp, '$1')", () =>
+            Object.defineProperty(RegExp, "$1", { value: "override" }),
+          );
 
           // Object.prototype.__proto__ setter bypass and Number/Boolean prototype mutation
           const protoSetter = Object.getOwnPropertyDescriptor(
@@ -759,8 +911,12 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       }
 
       expect(failures).toEqual([]);
+      expect(box.getPatchFailures()).toEqual([]);
       expect(box.isActive()).toBe(false);
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+      // Host RegExp static getter works normally after deactivate()
+      /HOST_OK=([a-z]+)/.exec("HOST_OK=restored");
+      expect(RegExp.$1).toBe("restored");
     });
 
     it("enforces descriptor-mutation, Error.prepareStackTrace, and process.* parity in WorkerDefenseInDepth", () => {
@@ -854,6 +1010,26 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           if ("navigator" in globalThis) {
             assertWorkerBlocked("worker globalThis.navigator", () => globalThis.navigator);
           }
+          assertWorkerBlocked("worker process.stdin", () => process.stdin);
+          assertWorkerBlocked("worker process.debugPort", () => process.debugPort);
+          if ("finalization" in process) {
+            assertWorkerBlocked("worker process.finalization", () => process.finalization);
+          }
+          if (typeof PerformanceObserver === "function") {
+            assertWorkerBlocked("worker PerformanceObserver", () => new PerformanceObserver(() => {}));
+          }
+          if (typeof URL.createObjectURL === "function") {
+            assertWorkerBlocked("worker URL.createObjectURL", () => URL.createObjectURL(new Blob(["w"])));
+          }
+          assertWorkerBlocked("worker Object.defineProperty(Function, Symbol.hasInstance)", () =>
+            Object.defineProperty(Function, Symbol.hasInstance, { value: () => true }),
+          );
+          assertWorkerBlocked("worker Object.defineProperty(Error, Symbol.hasInstance)", () =>
+            Object.defineProperty(Error, Symbol.hasInstance, { value: () => true }),
+          );
+          assertWorkerBlocked("worker RegExp.input", () => RegExp.input);
+          assertWorkerBlocked("worker RegExp.$1", () => RegExp.$1);
+          assertWorkerBlocked("worker RegExp.lastMatch", () => RegExp.lastMatch);
           if (typeof globalThis.fetch === "function") {
             assertWorkerBlocked("worker globalThis.fetch", () =>
               globalThis.fetch("https://example.com/"),

@@ -93,35 +93,42 @@ try {
     const originalLoad = NodeModule._load;
     const originalResolveFilename = NodeModule._resolveFilename;
     const blockedModules = new Set([
+      "async_hooks",
       "child_process",
-      "node:child_process",
       "cluster",
-      "node:cluster",
       "dgram",
-      "node:dgram",
+      "diagnostics_channel",
       "dns",
-      "node:dns",
-      "net",
-      "node:net",
-      "tls",
-      "node:tls",
-      "vm",
-      "node:vm",
-      "v8",
-      "node:v8",
+      "http",
+      "http2",
+      "https",
       "inspector",
-      "node:inspector",
-      "inspector/promises",
-      "node:inspector/promises",
-      "trace_events",
-      "node:trace_events",
+      "module",
+      "net",
       "perf_hooks",
-      "node:perf_hooks",
+      "readline",
+      "repl",
+      "tls",
+      "trace_events",
+      "v8",
+      "vm",
       "worker_threads",
-      "node:worker_threads",
     ]);
+    const isBlockedWorkerRequest = (request: unknown): boolean => {
+      if (typeof request !== "string") return false;
+      const cleaned = request
+        .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+        .replace(/[\t\r\n]/g, "")
+        .toLowerCase();
+      const withoutPrefix = cleaned.startsWith("node:")
+        ? cleaned.slice(5)
+        : cleaned;
+      const withoutQuery = withoutPrefix.split(/[?#]/, 1)[0] ?? "";
+      const base = withoutQuery.split("/", 1)[0] ?? "";
+      return blockedModules.has(withoutQuery) || blockedModules.has(base);
+    };
     NodeModule._load = function (request: string, ...rest: unknown[]) {
-      if (blockedModules.has(request)) {
+      if (isBlockedWorkerRequest(request)) {
         throw new Error(
           `[Defense-in-depth] require('${request}') is blocked in worker context`,
         );
@@ -132,7 +139,7 @@ try {
       request: string,
       ...rest: unknown[]
     ) {
-      if (blockedModules.has(request)) {
+      if (isBlockedWorkerRequest(request)) {
         throw new Error(
           `[Defense-in-depth] resolving '${request}' is blocked in worker context`,
         );

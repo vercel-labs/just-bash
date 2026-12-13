@@ -704,6 +704,20 @@ export class WorkerDefenseInDepth {
     // eagerly triggering their getters.
     this.protectLazyHostGlobals(excludeTypes);
 
+    // Guard lazy process properties (stdin, finalization, debugPort) without
+    // eagerly triggering their getters.
+    this.protectLazyProcessProperties(excludeTypes);
+
+    // Guard Node's undici global HTTP dispatcher symbol when present.
+    if (!excludeTypes.has("network_global")) {
+      this.protectUndiciGlobalDispatcher();
+    }
+
+    // Block deprecated V8 process-global static RegExp properties.
+    if (!excludeTypes.has("regexp_static")) {
+      this.protectLegacyRegExpStatics();
+    }
+
     const criticalPaths = [
       "Function.prototype.constructor",
       "Module._load",
@@ -754,7 +768,18 @@ export class WorkerDefenseInDepth {
       Boolean.prototype,
       Symbol.prototype,
       Date.prototype,
+      globalThis.Function,
+      globalThis.Error,
     ]);
+    for (const entry of this.originalDescriptors) {
+      if (
+        entry.target === globalThis &&
+        (entry.prop === "Function" || entry.prop === "Error") &&
+        typeof entry.descriptor?.value === "function"
+      ) {
+        protectedTargets.add(entry.descriptor.value);
+      }
+    }
     const protectedProperties = new Map<object, Set<PropertyKey>>();
     const addProtectedProperty = (target: object, prop: PropertyKey): void => {
       let props = protectedProperties.get(target);
@@ -767,6 +792,10 @@ export class WorkerDefenseInDepth {
 
     for (const entry of this.originalDescriptors) {
       addProtectedProperty(entry.target, entry.prop);
+    }
+    const undiciDispatcherSym = Symbol.for("undici.globalDispatcher.1");
+    if (nativeGetOwnPropertyDescriptor(globalThis, undiciDispatcherSym)) {
+      addProtectedProperty(globalThis, undiciDispatcherSym);
     }
 
     const isObjectLike = (value: unknown): value is object =>
@@ -1172,6 +1201,181 @@ export class WorkerDefenseInDepth {
               descriptor.set.call(globalThis, value);
             } else {
               currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
+    }
+  }
+
+  /**
+   * Protect lazy process properties (stdin, finalization, debugPort) without
+   * eagerly invoking their getters.
+   */
+  private protectLazyProcessProperties(
+    excludeTypes: Set<SecurityViolationType>,
+  ): void {
+    if (typeof process === "undefined") return;
+    const self = this;
+    const auditMode = this.config.auditMode;
+    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
+      ["stdin", "process_binding"],
+      ["finalization", "process_exception_handler"],
+      ["debugPort", "process_report"],
+    ];
+
+    for (const [prop, violationType] of targets) {
+      if (excludeTypes.has(violationType)) continue;
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(process, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: process,
+          prop,
+          descriptor,
+        });
+        const path = `process.${prop}`;
+        let currentValue = descriptor.value;
+        nativeDefineProperty(process, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get ? descriptor.get.call(process) : currentValue;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(process, value);
+            } else {
+              currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
+    }
+  }
+
+  /**
+   * Guard Node's undici global HTTP dispatcher symbol when present on
+   * globalThis in worker realms.
+   */
+  private protectUndiciGlobalDispatcher(): void {
+    try {
+      const sym = Symbol.for("undici.globalDispatcher.1");
+      const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
+      if (
+        !descriptor ||
+        !descriptor.writable ||
+        !descriptor.value ||
+        typeof descriptor.value !== "object"
+      ) {
+        return;
+      }
+      const original = descriptor.value as object;
+      const proxy = this.createBlockingObjectProxy(
+        original,
+        "globalThis[Symbol.for('undici.globalDispatcher.1')]",
+        "network_global",
+      );
+      nativeDefineProperty(globalThis, sym, { value: proxy });
+      this.moduleAccessorResets.push(() => {
+        nativeDefineProperty(globalThis, sym, { value: original });
+      });
+    } catch {
+      // Best-effort
+    }
+  }
+
+  /**
+   * Block deprecated V8 static RegExp properties in worker contexts.
+   */
+  private protectLegacyRegExpStatics(): void {
+    const self = this;
+    const auditMode = this.config.auditMode;
+    const legacyProps = [
+      "input",
+      "$_",
+      "lastMatch",
+      "$&",
+      "lastParen",
+      "$+",
+      "leftContext",
+      "$`",
+      "rightContext",
+      "$'",
+      "$1",
+      "$2",
+      "$3",
+      "$4",
+      "$5",
+      "$6",
+      "$7",
+      "$8",
+      "$9",
+    ];
+    // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+    const RegExpCtor = RegExp;
+
+    for (const prop of legacyProps) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(RegExpCtor, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: RegExpCtor,
+          prop,
+          descriptor,
+        });
+        const path = `RegExp.${prop}`;
+        nativeDefineProperty(RegExpCtor, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              "regexp_static",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get
+              ? descriptor.get.call(RegExpCtor)
+              : descriptor.value;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              "regexp_static",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(RegExpCtor, value);
             }
           },
         });
