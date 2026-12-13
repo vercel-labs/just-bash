@@ -96,7 +96,10 @@ export function parseToolCliArgs(
   const remainingArgs: string[] = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--help") return HELP_SENTINEL;
-    if (args[i] === "--json" && i + 1 < args.length) {
+    if (args[i] === "--json") {
+      if (i + 1 >= args.length) {
+        throw new Error("Invalid --json value: missing argument");
+      }
       jsonFlagValue = args[++i];
     } else if (args[i].startsWith("--json=")) {
       jsonFlagValue = args[i].slice(7);
@@ -364,7 +367,7 @@ export function buildNamespaceCommands(
 
   for (const tool of tools) {
     const dotIdx = tool.path.indexOf(".");
-    if (dotIdx === -1) continue; // Skip tools without a namespace
+    if (dotIdx <= 0 || dotIdx === tool.path.length - 1) continue; // Skip invalid or un-namespaced tools
 
     const namespace = tool.path.slice(0, dotIdx);
     const rawName = tool.path.slice(dotIdx + 1);
