@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { defineCommand } from "../custom-commands.js";
 import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
 import { DefenseInDepthBox } from "./defense-in-depth-box.js";
 
@@ -440,6 +441,55 @@ describe("Structured Fuzzing: Nested-Exec Injection & Cancellation Boundaries", 
           // best-effort cleanup
         }
       }
+    });
+
+    it("enforces post-command abort and stderr leak scrubbing even for untrusted custom commands", async () => {
+      const nativeDelay = setTimeout;
+      const swallowAbortCmd = defineCommand(
+        "swallow_abort",
+        async (_args, ctx) => {
+          await new Promise<void>((resolve) => {
+            if (ctx.signal?.aborted) {
+              resolve();
+              return;
+            }
+            ctx.signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+            nativeDelay(resolve, 150);
+          });
+          // Intentionally ignore abort and return exitCode 0
+          return { stdout: "swallowed\n", stderr: "", exitCode: 0 };
+        },
+      );
+      swallowAbortCmd.trusted = false;
+
+      const leakyCmd = defineCommand("leaky_stderr", async () => ({
+        stdout: "",
+        stderr:
+          "leaky: failed /Users/alice/secret.key and /home/runner/work/token\n    at Object.exec (node:internal/modules/cjs/loader:1:1)\n",
+        exitCode: 1,
+      }));
+      leakyCmd.trusted = false;
+
+      const bash = new Bash({
+        defenseInDepth: true,
+        customCommands: [swallowAbortCmd, leakyCmd],
+      });
+
+      const controller = new AbortController();
+      nativeDelay(() => controller.abort(), 15);
+      const aborted = await bash.exec("swallow_abort", {
+        signal: controller.signal,
+      });
+      expect(aborted.exitCode).toBe(124);
+
+      const leaked = await bash.exec("leaky_stderr");
+      expect(leaked.exitCode).toBe(1);
+      expect(leaked.stderr).not.toContain("/Users/alice");
+      expect(leaked.stderr).not.toContain("/home/runner");
+      expect(leaked.stderr).not.toContain("node:internal/");
+      expect(leaked.stderr).not.toContain("at Object.exec");
     });
   });
 });

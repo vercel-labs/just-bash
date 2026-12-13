@@ -194,6 +194,9 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       "_getActiveHandles",
       "_getActiveRequests",
       "_rawDebug",
+      "_fatalException",
+      "_startProfilerIdleNotifier",
+      "_stopProfilerIdleNotifier",
       "getuid",
       "geteuid",
       "getgid",
@@ -515,6 +518,58 @@ export function getBlockedGlobals(): BlockedGlobal[] {
             violationType: "network_global" as const,
             strategy: "throw" as const,
             reason: "URL.revokeObjectURL could disrupt host-owned blob: URLs",
+          },
+        ]
+      : []),
+    ...(typeof globalThis.AbortSignal === "function"
+      ? [
+          {
+            prop: "timeout",
+            target: globalThis.AbortSignal,
+            violationType: "setTimeout" as const,
+            strategy: "throw" as const,
+            reason:
+              "AbortSignal.timeout schedules host timers that can bypass setTimeout blocking and outlive sandbox deactivation",
+          },
+        ]
+      : []),
+    ...(typeof globalThis.console === "object" && globalThis.console !== null
+      ? [
+          {
+            prop: "Console",
+            target: globalThis.console,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason:
+              "console.Console can construct console writers targeting arbitrary host streams",
+          },
+          {
+            prop: "profile",
+            target: globalThis.console,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason: "console.profile controls the host V8 CPU profiler",
+          },
+          {
+            prop: "profileEnd",
+            target: globalThis.console,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason: "console.profileEnd controls the host V8 CPU profiler",
+          },
+        ]
+      : []),
+    ...(typeof Intl !== "undefined" &&
+    typeof Intl.DateTimeFormat === "function" &&
+    Intl.DateTimeFormat.prototype
+      ? [
+          {
+            prop: "resolvedOptions",
+            target: Intl.DateTimeFormat.prototype,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason:
+              "Intl.DateTimeFormat.prototype.resolvedOptions discloses the host machine IANA timezone and locale",
           },
         ]
       : []),

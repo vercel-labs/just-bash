@@ -1145,6 +1145,43 @@ export class WorkerDefenseInDepth {
     if (nodeBufferApi) {
       wrapAlloc(nodeBufferApi, "SlowBuffer", true);
     }
+
+    // Prevent guest mutation of Buffer.poolSize while keeping reads working.
+    try {
+      const poolDesc = nativeGetOwnPropertyDescriptor(Buffer, "poolSize");
+      if (poolDesc?.configurable && "value" in poolDesc) {
+        let currentPoolSize = poolDesc.value as number;
+        this.originalDescriptors.push({
+          target: Buffer,
+          prop: "poolSize",
+          descriptor: poolDesc,
+        });
+        nativeDefineProperty(Buffer, "poolSize", {
+          enumerable: poolDesc.enumerable,
+          configurable: true,
+          get() {
+            return currentPoolSize;
+          },
+          set(value: number) {
+            if (self.isActivated) {
+              const path = "Buffer.poolSize";
+              const message = `${path} modification is blocked in worker context`;
+              const violation = self.recordViolation(
+                "prototype_mutation",
+                path,
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            }
+            currentPoolSize = value;
+          },
+        });
+      }
+    } catch {
+      // Best-effort
+    }
   }
 
   /**

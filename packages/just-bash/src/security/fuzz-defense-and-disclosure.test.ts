@@ -696,6 +696,60 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
               ),
             );
           }
+          if (typeof AbortSignal.timeout === "function") {
+            assertBlocked("AbortSignal.timeout", () => AbortSignal.timeout(10));
+          }
+          assertBlocked("Buffer.poolSize write", () => {
+            Buffer.poolSize = 1024;
+          });
+          assertBlocked("Object.defineProperty(Buffer, 'poolSize')", () =>
+            Object.defineProperty(Buffer, "poolSize", { value: 1024 }),
+          );
+          if (
+            typeof (console as unknown as Record<string, unknown>).Console ===
+            "function"
+          ) {
+            assertBlocked(
+              "console.Console",
+              () =>
+                new (
+                  console as unknown as { Console: new (s: unknown) => unknown }
+                ).Console(process.stdout),
+            );
+          }
+          if (
+            typeof (console as unknown as Record<string, unknown>).profile ===
+            "function"
+          ) {
+            assertBlocked("console.profile", () =>
+              (console as unknown as { profile: () => void }).profile(),
+            );
+          }
+          assertBlocked("Intl.DateTimeFormat().resolvedOptions()", () =>
+            new Intl.DateTimeFormat().resolvedOptions(),
+          );
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              ._fatalException === "function"
+          ) {
+            assertBlocked("process._fatalException", () =>
+              (
+                process as unknown as { _fatalException: (e: unknown) => void }
+              )._fatalException(new Error("probe")),
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              ._startProfilerIdleNotifier === "function"
+          ) {
+            assertBlocked("process._startProfilerIdleNotifier", () =>
+              (
+                process as unknown as {
+                  _startProfilerIdleNotifier: () => void;
+                }
+              )._startProfilerIdleNotifier(),
+            );
+          }
           const undiciSym = Symbol.for("undici.globalDispatcher.1");
           const undiciDisp = (globalThis as Record<PropertyKey, unknown>)[
             undiciSym
@@ -1056,6 +1110,15 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           if (typeof URL.createObjectURL === "function") {
             assertWorkerBlocked("worker URL.createObjectURL", () => URL.createObjectURL(new Blob(["w"])));
           }
+          if (typeof AbortSignal.timeout === "function") {
+            assertWorkerBlocked("worker AbortSignal.timeout", () => AbortSignal.timeout(10));
+          }
+          assertWorkerBlocked("worker Buffer.poolSize write", () => {
+            Buffer.poolSize = 1024;
+          });
+          assertWorkerBlocked("worker Intl.DateTimeFormat().resolvedOptions()", () =>
+            new Intl.DateTimeFormat().resolvedOptions(),
+          );
           assertWorkerBlocked("worker Object.defineProperty(Function, Symbol.hasInstance)", () =>
             Object.defineProperty(Function, Symbol.hasInstance, { value: () => true }),
           );

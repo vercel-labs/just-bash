@@ -68,15 +68,16 @@ export function sanitizeHostErrorMessage(message: string): string {
 // appear in normal virtual bash stderr (preserves virtual /tmp, /home/user,
 // /etc, /usr, /var paths untouched).
 const UNAMBIGUOUS_HOST_LEAK_RE =
-  /\r?\n\s+at\s|node:internal\/|\bfile:\/\/\/?|\/(?:Users|private|Library|System)\b|\b[A-Za-z]:[/\\]|\\\\[^\s\\]+\\[^\s'",)}\]:]+/i;
+  /\r?\n\s+at\s|node:internal\/|\bfile:\/\/\/?|\/(?:Users|private|Library|System|nix|snap|workspace)\b|\/home\/(?!user(?:[/\s'",)}\]:]|$))|\b[A-Za-z]:[/\\]|\\\\[^\s\\]+\\[^\s'",)}\]:]+/i;
 
 /**
  * Dispatch-boundary sanitizer for command stderr.
  *
  * Unlike sanitizeErrorMessage(), this preserves virtual bash paths (/tmp,
  * /home/user, /etc, /usr, /var) while scrubbing unambiguous host leaks:
- * JS stack frames, node:internal/ paths, file:// URLs, macOS host roots
- * (/Users, /private, /Library, /System), Windows drive paths, and UNC paths.
+ * JS stack frames, node:internal/ paths, file:// URLs, macOS/Linux/CI host
+ * roots (/Users, /private, /Library, /System, /nix, /snap, /workspace,
+ * /home/<non-default-user>), Windows drive paths, and UNC paths.
  */
 export function sanitizeLeakedHostDetails(message: string): string {
   if (!message || !UNAMBIGUOUS_HOST_LEAK_RE.test(message)) {
@@ -88,7 +89,11 @@ export function sanitizeLeakedHostDetails(message: string): string {
     "<path>",
   );
   sanitized = sanitized.replace(
-    /(?:\/(?:Users|private|Library|System))\b[^\s'",)}\]:]*/g,
+    /(?:\/(?:Users|private|Library|System|nix|snap|workspace))\b[^\s'",)}\]:]*/g,
+    "<path>",
+  );
+  sanitized = sanitized.replace(
+    /\/home\/(?!user(?:[/\s'",)}\]:]|$))[^\s'",)}\]:]+/g,
     "<path>",
   );
   sanitized = sanitized.replace(

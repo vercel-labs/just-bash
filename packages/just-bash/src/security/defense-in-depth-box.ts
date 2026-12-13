@@ -2468,6 +2468,49 @@ export class DefenseInDepthBox {
     if (nodeBufferApi) {
       wrapAlloc(nodeBufferApi, "SlowBuffer", true);
     }
+
+    // Prevent untrusted mutation of Buffer.poolSize (reads remain allowed for
+    // internal Node Buffer.from / Buffer.alloc slab threshold checks).
+    try {
+      const poolDesc = nativeGetOwnPropertyDescriptor(Buffer, "poolSize");
+      if (poolDesc?.configurable && "value" in poolDesc) {
+        let currentPoolSize = poolDesc.value as number;
+        this.originalDescriptors.push({
+          target: Buffer,
+          prop: "poolSize",
+          descriptor: poolDesc,
+        });
+        nativeDefineProperty(Buffer, "poolSize", {
+          enumerable: poolDesc.enumerable,
+          configurable: true,
+          get() {
+            return currentPoolSize;
+          },
+          set(value: number) {
+            if (box.shouldBlock()) {
+              const path = "Buffer.poolSize";
+              const message = `${path} modification is blocked during script execution`;
+              const violation = box.recordViolation(
+                "prototype_mutation",
+                path,
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            if (box.shouldAudit()) {
+              box.recordViolation(
+                "prototype_mutation",
+                "Buffer.poolSize",
+                "Buffer.poolSize modified (audit mode)",
+              );
+            }
+            currentPoolSize = value;
+          },
+        });
+      }
+    } catch {
+      // Best-effort
+    }
   }
 
   /**
