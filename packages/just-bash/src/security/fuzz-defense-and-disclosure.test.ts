@@ -1008,6 +1008,248 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       expect(RegExp.$1).toBe("restored");
     });
 
+    it("blocks exhaustive constructor escape gadget chains across primitives, prototypes, descriptors, subclasses, and Reflect", async () => {
+      const box = DefenseInDepthBox.getInstance(true);
+      const handle = box.activate();
+      const failures: string[] = [];
+
+      const asyncFn = async () => {};
+      const genFn = function* () {
+        yield 1;
+      };
+      const asyncGenFn = async function* () {
+        yield 1;
+      };
+      const genInstance = genFn();
+      const asyncGenInstance = asyncGenFn();
+
+      const assertCtorBlocked = async (
+        label: string,
+        fn: () => unknown,
+      ): Promise<void> => {
+        let caught: unknown;
+        try {
+          await fn();
+        } catch (error) {
+          caught = error;
+        }
+        if (!(caught instanceof SecurityViolationError)) {
+          failures.push(
+            `${label}: expected SecurityViolationError, got ${String(caught)}`,
+          );
+        }
+      };
+
+      try {
+        await handle.run(async () => {
+          type CtorFn = (code: string) => () => unknown;
+          const runCtor = (ctor: unknown) => (ctor as CtorFn)("return 42")();
+
+          // Primitive & built-in object .constructor.constructor chains
+          const sampleValues: Array<[string, unknown]> = [
+            ["{}", Object.create(Object.prototype)],
+            ["''", ""],
+            ["1", 1],
+            ["true", true],
+            ["1n", 1n],
+            ["Symbol()", Symbol()],
+            ["[]", []],
+            ["/a/", /a/],
+            ["Date", new Date()],
+            ["Map", new Map()],
+            ["Set", new Set()],
+            ["Uint8Array", new Uint8Array(1)],
+            ["ArrayBuffer", new ArrayBuffer(1)],
+            ["DataView", new DataView(new ArrayBuffer(1))],
+            ["Error", new Error("x")],
+            ["TypeError", new TypeError("x")],
+            ["Promise", new Promise(() => {})],
+            ["URL", new URL("https://example.com")],
+            ["ReadableStream", new ReadableStream()],
+            ["AbortController", new AbortController()],
+            ["TextEncoder", new TextEncoder()],
+            ["Blob", new Blob([])],
+            ["Headers", new Headers()],
+            ["Buffer", Buffer.from("a")],
+            ["Generator", genInstance],
+            ["AsyncGenerator", asyncGenInstance],
+          ];
+          for (const [label, value] of sampleValues) {
+            await assertCtorBlocked(`${label}.constructor.constructor`, () => {
+              const c1 = (value as { constructor: { constructor: unknown } })
+                .constructor;
+              return runCtor(c1.constructor);
+            });
+          }
+
+          // Function-family, built-in methods, prototypes, descriptors, Reflect, bind/call, subclasses
+          const directChains: Array<[string, () => unknown]> = [
+            ["(() => {}).constructor", () => runCtor((() => {}).constructor)],
+            ["asyncFn.constructor", () => runCtor(asyncFn.constructor)],
+            ["genFn.constructor", () => runCtor(genFn.constructor)],
+            ["asyncGenFn.constructor", () => runCtor(asyncGenFn.constructor)],
+            [
+              "getPrototypeOf(asyncFn).constructor",
+              () =>
+                runCtor(
+                  (Object.getPrototypeOf(asyncFn) as { constructor: unknown })
+                    .constructor,
+                ),
+            ],
+            [
+              "getPrototypeOf(genFn).constructor",
+              () =>
+                runCtor(
+                  (Object.getPrototypeOf(genFn) as { constructor: unknown })
+                    .constructor,
+                ),
+            ],
+            [
+              "getPrototypeOf(asyncGenFn).constructor",
+              () =>
+                runCtor(
+                  (
+                    Object.getPrototypeOf(asyncGenFn) as {
+                      constructor: unknown;
+                    }
+                  ).constructor,
+                ),
+            ],
+            [
+              "Object.prototype.toString.constructor",
+              () => runCtor(Object.prototype.toString.constructor),
+            ],
+            [
+              "Array.prototype.map.constructor",
+              () => runCtor(Array.prototype.map.constructor),
+            ],
+            [
+              "Promise.prototype.then.constructor",
+              () => runCtor(Promise.prototype.then.constructor),
+            ],
+            ["Reflect.get.constructor", () => runCtor(Reflect.get.constructor)],
+            ["JSON.parse.constructor", () => runCtor(JSON.parse.constructor)],
+            ["Buffer.from.constructor", () => runCtor(Buffer.from.constructor)],
+            ["Error.constructor", () => runCtor(Error.constructor)],
+            ["Proxy.constructor", () => runCtor(Proxy.constructor)],
+            [
+              "process.nextTick.constructor",
+              () => runCtor(process.nextTick.constructor),
+            ],
+            [
+              "crypto.randomUUID.constructor",
+              () => runCtor(crypto.randomUUID.constructor),
+            ],
+            [
+              "asyncFn.bind(null).constructor",
+              () => runCtor(asyncFn.bind(null).constructor),
+            ],
+            [
+              "getOwnPropertyDescriptor(Function.prototype, constructor)",
+              () => {
+                const d = Object.getOwnPropertyDescriptor(
+                  Function.prototype,
+                  "constructor",
+                );
+                return runCtor(d?.value ?? d?.get?.call(Function.prototype));
+              },
+            ],
+            [
+              "getOwnPropertyDescriptor(AsyncFnProto, constructor)",
+              () => {
+                const p = Object.getPrototypeOf(asyncFn);
+                const d = Object.getOwnPropertyDescriptor(p, "constructor");
+                return runCtor(d?.value ?? d?.get?.call(p));
+              },
+            ],
+            [
+              "getOwnPropertyDescriptors(Function.prototype).constructor",
+              () => {
+                const d = Reflect.get(
+                  Object.getOwnPropertyDescriptors(Function.prototype),
+                  "constructor",
+                ) as PropertyDescriptor | undefined;
+                return runCtor(d?.value ?? d?.get?.call(Function.prototype));
+              },
+            ],
+            [
+              "Reflect.get(Function.prototype, constructor)",
+              () => runCtor(Reflect.get(Function.prototype, "constructor")),
+            ],
+            [
+              "Reflect.construct(Function, ...)",
+              () =>
+                (Reflect.construct(Function, ["return 42"]) as () => unknown)(),
+            ],
+            [
+              "Reflect.apply(Function, ...)",
+              () =>
+                (
+                  Reflect.apply(Function, null, ["return 42"]) as () => unknown
+                )(),
+            ],
+            [
+              "Function.prototype.bind.call(ctor, ...)",
+              () =>
+                (
+                  Function.prototype.bind.call(
+                    (() => {}).constructor,
+                    null,
+                    "return 42",
+                  ) as () => () => unknown
+                )()(),
+            ],
+            [
+              "class Evil extends Function",
+              () => {
+                class Evil extends Function {}
+                return new Evil("return 42")();
+              },
+            ],
+            [
+              "class Evil extends ((() => {}).constructor)",
+              () => {
+                const Base = (() => {}).constructor as FunctionConstructor;
+                class Evil extends Base {}
+                return new Evil("return 42")();
+              },
+            ],
+            [
+              "Object.create(Function.prototype).constructor",
+              () =>
+                runCtor(
+                  (
+                    Object.create(Function.prototype) as {
+                      constructor: unknown;
+                    }
+                  ).constructor,
+                ),
+            ],
+            [
+              "Object.setPrototypeOf({}, Function.prototype).constructor",
+              () =>
+                runCtor(
+                  (
+                    Object.setPrototypeOf(
+                      Object.create(null),
+                      Function.prototype,
+                    ) as { constructor: unknown }
+                  ).constructor,
+                ),
+            ],
+          ];
+          for (const [label, fn] of directChains) {
+            await assertCtorBlocked(label, fn);
+          }
+        });
+      } finally {
+        handle.deactivate();
+      }
+
+      expect(failures).toEqual([]);
+      expect(box.isActive()).toBe(false);
+    });
+
     it("enforces descriptor-mutation, Error.prepareStackTrace, and process.* parity in WorkerDefenseInDepth", () => {
       // Run in an isolated Node subprocess because WorkerDefenseInDepth
       // intentionally freezes Reflect/JSON/Math for process lifetime.
@@ -1133,6 +1375,26 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertWorkerBlocked("worker Object.seal(Buffer)", () => Object.seal(Buffer));
           assertWorkerBlocked("worker Reflect.preventExtensions(Array.prototype)", () =>
             Reflect.preventExtensions(Array.prototype),
+          );
+          const wAsync = async () => {};
+          const wGen = function* () { yield 1; };
+          const wAsyncGen = async function* () { yield 1; };
+          assertWorkerBlocked("worker ({}).constructor.constructor", () => ({}).constructor.constructor("return 1")());
+          assertWorkerBlocked("worker (1n).constructor.constructor", () => (1n).constructor.constructor("return 1")());
+          assertWorkerBlocked("worker wAsync.constructor", () => wAsync.constructor("return 1")());
+          assertWorkerBlocked("worker wGen.constructor", () => wGen.constructor("return 1")());
+          assertWorkerBlocked("worker wAsyncGen.constructor", () => wAsyncGen.constructor("return 1")());
+          assertWorkerBlocked("worker wGen().constructor.constructor", () => wGen().constructor.constructor("return 1")());
+          assertWorkerBlocked("worker class Evil extends Function", () => {
+            class Evil extends Function {}
+            return new Evil("return 1")();
+          });
+          assertWorkerBlocked("worker getOwnPropertyDescriptor(Function.prototype, constructor)", () => {
+            const d = Object.getOwnPropertyDescriptor(Function.prototype, "constructor");
+            return (d?.value ?? d?.get?.call(Function.prototype))("return 1")();
+          });
+          assertWorkerBlocked("worker Object.create(AsyncFnProto).constructor", () =>
+            Object.create(Object.getPrototypeOf(wAsync)).constructor("return 1")(),
           );
           if (typeof globalThis.fetch === "function") {
             assertWorkerBlocked("worker globalThis.fetch", () =>
