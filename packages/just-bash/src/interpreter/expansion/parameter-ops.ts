@@ -20,6 +20,7 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { createUserRegex } from "../../regex/index.js";
@@ -27,12 +28,14 @@ import { evaluateArithmetic } from "../arithmetic.js";
 import {
   ArithmeticError,
   BadSubstitutionError,
+  ControlFlowError,
   ExecutionLimitError,
   ExitError,
 } from "../errors.js";
 import { getArrayElement, setArrayElement } from "../helpers/array.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
 import { getNamerefTarget, isNameref } from "../helpers/nameref.js";
+import { checkReadonlyError } from "../helpers/readonly.js";
 import { escapeRegex } from "../helpers/regex.js";
 import type { InterpreterContext } from "../types.js";
 import { patternToRegex } from "./pattern.js";
@@ -148,6 +151,7 @@ export async function handleAssignDefault(
           `${ctx.state.expansionStderr || ""}bash: ${parameter}: bad array subscript\n`,
         );
       }
+      checkReadonlyError(ctx, arrayName);
       // Evaluate subscript as arithmetic expression
       let index: number;
       if (/^\d+$/.test(subscriptExpr)) {
@@ -157,7 +161,9 @@ export async function handleAssignDefault(
           const parser = new Parser();
           const arithAst = parseArithmeticExpression(parser, subscriptExpr);
           index = await evaluateArithmetic(ctx, arithAst.expression);
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) throw error;
           const varValue = ctx.state.env.get(subscriptExpr);
           index = varValue ? Number.parseInt(varValue, 10) : 0;
         }
@@ -166,6 +172,7 @@ export async function handleAssignDefault(
       // Set array element
       setArrayElement(ctx, arrayName, index, defaultValue);
     } else {
+      checkReadonlyError(ctx, parameter);
       ctx.state.env.set(parameter, defaultValue);
     }
     return defaultValue;

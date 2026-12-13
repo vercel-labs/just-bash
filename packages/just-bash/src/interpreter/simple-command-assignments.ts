@@ -9,12 +9,18 @@
 
 import type { SimpleCommandNode, WordNode } from "../ast/types.js";
 import { boundedJoin } from "../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import { applyCaseTransform, isInteger } from "./builtins/index.js";
-import { ArithmeticError, ExecutionLimitError, ExitError } from "./errors.js";
+import {
+  ArithmeticError,
+  ControlFlowError,
+  ExecutionLimitError,
+  ExitError,
+} from "./errors.js";
 import { applyAssignmentTildeExpansion } from "./expansion/tilde.js";
 import {
   expandWord,
@@ -27,6 +33,7 @@ import {
   cloneArray,
   getArray,
   getArrayElement,
+  getMaxElementIndex,
   parseKeyedElementFromWord,
   setArrayElement,
   wordToLiteralString,
@@ -523,7 +530,9 @@ async function processIndexedArrayWithKeysAssignment(
         const parser = new Parser();
         const arithAst = parseArithmeticExpression(parser, pending.indexExpr);
         index = await evaluateArithmetic(ctx, arithAst.expression, false);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) throw error;
         if (/^-?\d+$/.test(pending.indexExpr)) {
           index = Number.parseInt(pending.indexExpr, 10);
         } else {
@@ -584,9 +593,7 @@ async function processSimpleArrayAssignment(
   if (append) {
     const elements = getArrayElements(ctx, name);
     if (elements.length > 0) {
-      const maxIndex = Math.max(
-        ...elements.map(([idx]) => (typeof idx === "number" ? idx : 0)),
-      );
+      const maxIndex = getMaxElementIndex(elements);
       startIndex = maxIndex + 1;
     } else {
       const scalarValue = ctx.state.env.get(name);
@@ -746,7 +753,8 @@ export async function computeIndexedArrayIndex(
       const arithAst = parseArithmeticExpression(parser, evalExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression, false);
     } catch (e) {
-      if (e instanceof ExitError) throw e;
+      rethrowFatalExecutionError(e);
+      if (e instanceof ControlFlowError) throw e;
       if (e instanceof ArithmeticError) {
         const lineNum = ctx.state.currentLine;
         const errorMsg = `bash: line ${lineNum}: ${subscriptExpr}: ${e.message}\n`;
@@ -782,9 +790,7 @@ export async function computeIndexedArrayIndex(
         ),
       };
     }
-    const maxIndex = Math.max(
-      ...elements.map(([idx]) => (typeof idx === "number" ? idx : 0)),
-    );
+    const maxIndex = getMaxElementIndex(elements);
     index = maxIndex + 1 + index;
     if (index < 0) {
       const lineNum = ctx.state.currentLine;
@@ -872,7 +878,9 @@ async function processScalarAssignment(
         const arithAst = parseArithmeticExpression(parser, value);
         finalValue = String(await evaluateArithmetic(ctx, arithAst.expression));
       }
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      if (error instanceof ControlFlowError) throw error;
       finalValue = "0";
     }
   } else {
@@ -942,7 +950,9 @@ async function computeNamerefArrayKey(
       const parser = new Parser();
       const arithAst = parseArithmeticExpression(parser, subscriptExpr);
       index = await evaluateArithmetic(ctx, arithAst.expression, false);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      if (error instanceof ControlFlowError) throw error;
       const varValue = ctx.state.env.get(subscriptExpr);
       index = varValue ? Number.parseInt(varValue, 10) : 0;
     }
@@ -952,7 +962,7 @@ async function computeNamerefArrayKey(
   if (index < 0) {
     const elements = getArrayElements(ctx, arrayName);
     if (elements.length > 0) {
-      const maxIdx = Math.max(...elements.map((e) => e[0] as number));
+      const maxIdx = getMaxElementIndex(elements);
       index = maxIdx + 1 + index;
     }
   }

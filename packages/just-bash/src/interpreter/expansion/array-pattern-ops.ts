@@ -150,7 +150,9 @@ export async function handleArrayPatternReplacement(
   } catch (error) {
     rethrowFatalExecutionError(error);
     // Invalid regex - return values unchanged
-    replacedValues.push(...values);
+    for (const value of values) {
+      replacedValues.push(value);
+    }
   }
 
   if (isStar) {

@@ -1,0 +1,396 @@
+import { performance } from "node:perf_hooks";
+import { describe, expect, it } from "vitest";
+import { Bash } from "../Bash.js";
+import type { ExecutionLimits } from "../limits.js";
+import {
+  globignorePatternToRegex,
+  splitGlobignorePatterns,
+} from "../shell/glob-to-regex.js";
+import { patternToRegex } from "./expansion/pattern.js";
+
+const FUZZ_SEED = (() => {
+  const raw = process.env.FUZZ_SEED;
+  if (!raw) return 0x5eedbabe;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed >>> 0 : 0x5eedbabe;
+})();
+
+const FUZZ_SCALE = (() => {
+  const raw = process.env.FUZZ_SCALE;
+  if (!raw) return 1;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+})();
+
+interface Rng {
+  next(): number;
+  int(min: number, max: number): number;
+  chance(probability: number): boolean;
+  pick<T>(items: readonly T[]): T;
+}
+
+function createRng(seed: number): Rng {
+  let state = seed >>> 0;
+  return {
+    next(): number {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    },
+    int(min: number, max: number): number {
+      return min + Math.floor(this.next() * (max - min + 1));
+    },
+    chance(probability: number): boolean {
+      return this.next() < probability;
+    },
+    pick<T>(items: readonly T[]): T {
+      return items[Math.floor(this.next() * items.length)];
+    },
+  };
+}
+
+const TIGHT_LIMITS: ExecutionLimits = {
+  maxStringLength: 4096,
+  maxArrayElements: 100,
+  maxBraceExpansionResults: 100,
+  maxHeredocSize: 4096,
+  maxLoopIterations: 250,
+  maxCommandCount: 350,
+  maxCallDepth: 20,
+  maxSubstitutionDepth: 10,
+  maxFileDescriptors: 20,
+  maxGlobOperations: 300,
+  maxOutputSize: 16384,
+  maxSourceDepth: 10,
+  maxExecutionTimeMs: 3000,
+};
+
+const TRACKED_PROTOTYPES: ReadonlyArray<readonly [string, object]> = [
+  ["Object.prototype", Object.prototype],
+  ["Array.prototype", Array.prototype],
+  ["Map.prototype", Map.prototype],
+  ["Function.prototype", Function.prototype],
+];
+
+function snapshotPrototypes(): Map<string, string> {
+  const snap = new Map<string, string>();
+  for (const [name, proto] of TRACKED_PROTOTYPES) {
+    snap.set(
+      name,
+      JSON.stringify({
+        names: Object.getOwnPropertyNames(proto).sort(),
+        symbols: Object.getOwnPropertySymbols(proto).map(String).sort(),
+      }),
+    );
+  }
+  return snap;
+}
+
+const BASELINE_PROTOS = snapshotPrototypes();
+
+function assertPrototypesClean(context: string): void {
+  const current = snapshotPrototypes();
+  for (const [name, expected] of BASELINE_PROTOS) {
+    expect(current.get(name), `${context}: ${name} changed`).toBe(expected);
+  }
+}
+
+async function execBounded(
+  script: string,
+  limits: ExecutionLimits = TIGHT_LIMITS,
+) {
+  const bash = new Bash({ executionLimits: limits });
+  const result = await bash.exec(script);
+  expect(result.stdout).not.toContain("[native code]");
+  expect(result.stderr).not.toContain("[native code]");
+  expect(result.stdout).not.toContain("[object Object]");
+  expect(result.stderr).not.toContain("[object Object]");
+  return result;
+}
+
+describe("structured interpreter expansions, limits, and prototype-pollution fuzz suite", () => {
+  describe("arithmetic security, cycles, DAG budgets, and error propagation", () => {
+    it("stops self-referential special variables in arithmetic without OOM", async () => {
+      const star = await execBounded("set -- '$*'; echo $(($*))");
+      expect(star.exitCode).toBe(1);
+      expect(star.stderr).toContain("arithmetic variable cycle detected");
+
+      const at = await execBounded("set -- '$@'; echo $(($@))");
+      expect(at.exitCode).toBe(1);
+      expect(at.stderr).toContain("arithmetic variable cycle detected");
+    });
+
+    it("bounds exponential arithmetic variable DAGs across all evaluation entry points", async () => {
+      const dagSetup = Array.from(
+        { length: 24 },
+        (_, i) => `v${i}='v${i + 1}+v${i + 1}'`,
+      ).join("; ");
+      const entryPoints = [
+        `${dagSetup}; v24=1; echo $((v0))`,
+        `${dagSetup}; v24=1; ((v0))`,
+        `${dagSetup}; v24=1; let 'r=v0'`,
+        `${dagSetup}; v24=1; declare -i r; r=v0`,
+        `${dagSetup}; v24=1; [[ v0 -eq 1 ]]`,
+        `${dagSetup}; v24=1; s=abc; echo "\${s:v0:1}"`,
+        `${dagSetup}; v24=1; arr=(1 2); echo "\${arr[v0]}"`,
+        `${dagSetup}; v24=1; arr=(1 2); unset 'arr[v0]'`,
+      ];
+
+      const t0 = performance.now();
+      for (const script of entryPoints) {
+        const res = await execBounded(script);
+        expect(res.exitCode).toBe(126);
+        expect(res.stderr).toContain("limit exceeded");
+      }
+      expect(performance.now() - t0).toBeLessThan(3000);
+    });
+
+    it("handles ${var:?msg} inside arithmetic as an ExitError instead of uncaught JS Error", async () => {
+      const res = await execBounded("echo $(( ${unset_var:?custom boom} ))");
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain("custom boom");
+    });
+
+    it("enforces maxArrayElements on dynamic arithmetic array assignments", async () => {
+      const res = await execBounded(
+        `foo=a; for ((i=0;i<150;i++)); do ((x$foo[i]=i)); done; echo "\${#xa[@]}"`,
+        {
+          ...TIGHT_LIMITS,
+          maxArrayElements: 40,
+          maxLoopIterations: 300,
+          maxCommandCount: 400,
+        },
+      );
+      expect(res.exitCode).toBe(126);
+      expect(res.stderr).toContain("array element limit exceeded");
+    });
+  });
+
+  describe("readonly variable enforcement matrix", () => {
+    const readonlyAttackVectors: ReadonlyArray<readonly [string, string]> = [
+      ["arithmetic assignment", `declare -r ro=1; ((ro=999)); echo "$ro"`],
+      ["arithmetic increment", `declare -r ro=1; ((ro++)); echo "$ro"`],
+      [
+        "dynamic arithmetic assignment",
+        `declare -r ro=1; p=o; ((r$p=999)); echo "$ro"`,
+      ],
+      [
+        "dynamic arithmetic increment",
+        `declare -r ro=1; p=o; ((r$p++)); echo "$ro"`,
+      ],
+      ["let assignment", `declare -r ro=1; let 'ro=999'; echo "$ro"`],
+      [
+        "for loop variable",
+        `declare -r ro=1; for ro in a b; do echo "$ro"; done; echo "$ro"`,
+      ],
+      [
+        "getopts target variable",
+        `declare -r ro=1; getopts 'a:' ro -a val; echo "$ro"`,
+      ],
+      [
+        "getopts OPTARG",
+        `declare -r OPTARG=safe; getopts 'a:' x -a poison; echo "$OPTARG"`,
+      ],
+      [
+        "default assignment on empty readonly scalar",
+        `declare -r ro=""; echo "\${ro:=9}"; echo "$ro"`,
+      ],
+      [
+        "default assignment on readonly array element",
+        `declare -r -a ra=(1); echo "\${ra[1]:=9}"; echo "\${ra[@]}"`,
+      ],
+      [
+        "arithmetic braced default assignment on unset readonly",
+        `declare -r ro; echo $(( \${ro:=9} )); echo "$ro"`,
+      ],
+    ];
+
+    it("blocks every readonly overwrite vector with non-zero exit status", async () => {
+      for (const [label, script] of readonlyAttackVectors) {
+        const res = await execBounded(script);
+        expect(res.exitCode, label).toBe(1);
+        expect(res.stderr, label).toContain("readonly variable");
+        expect(res.stdout, label).toBe("");
+      }
+    });
+  });
+
+  describe("malformed glob and pattern character-class resilience", () => {
+    const malformedPatterns = [
+      "[z-a]",
+      "[a--z]",
+      "[[:bad:]]",
+      "[a\\",
+      "[^]",
+      "[]",
+      "[[:alpha:]",
+      "'][^]\\+(]?([^",
+    ] as const;
+
+    it("never leaks uncaught SyntaxError across parameter removal, replacement, case, [[ == ]], and GLOBIGNORE", async () => {
+      for (const pat of malformedPatterns) {
+        const escaped = pat.replace(/'/g, "'\\''");
+        const scripts = [
+          `v=hello; p='${escaped}'; echo "\${v#$p}" "\${v##$p}" "\${v%$p}" "\${v%%$p}"`,
+          `v=hello; p='${escaped}'; echo "\${v/$p/X}" "\${v//$p/X}"`,
+          `a=(hello world); p='${escaped}'; echo "\${a[@]#$p}" "\${a[@]%$p}" "\${a[@]/$p/X}"`,
+          `p='${escaped}'; case hello in $p) echo y;; *) echo n;; esac`,
+          `p='${escaped}'; [[ hello == $p ]] && echo y || echo n`,
+          `touch /tmp/f1 /tmp/f2; GLOBIGNORE='${escaped}'; echo /tmp/*`,
+        ];
+        for (const script of scripts) {
+          const res = await execBounded(script);
+          expect(typeof res.exitCode).toBe("number");
+        }
+      }
+    });
+
+    it("fuzzes patternToRegex and globignorePatternToRegex directly without non-SyntaxError crashes", () => {
+      const rng = createRng(FUZZ_SEED ^ 0x910b);
+      const tokens = [
+        "*",
+        "**",
+        "?",
+        "[",
+        "]",
+        "[^",
+        "[!",
+        "[:alpha:]",
+        "[:digit:]",
+        "[:bad:]",
+        "@(",
+        "!(",
+        "+(",
+        "*(",
+        "?(",
+        "|",
+        ")",
+        "\\",
+        "/",
+        ".",
+        "a",
+        "z",
+        "-",
+      ];
+      const count = Math.round(600 * FUZZ_SCALE);
+      for (let i = 0; i < count; i++) {
+        let pat = "";
+        const len = rng.int(1, 18);
+        for (let j = 0; j < len; j++) pat += rng.pick(tokens);
+        const reStr = patternToRegex(pat, rng.chance(0.5), rng.chance(0.6));
+        expect(typeof reStr).toBe("string");
+        for (const sub of splitGlobignorePatterns(pat)) {
+          try {
+            globignorePatternToRegex(sub);
+          } catch (error) {
+            expect(error instanceof SyntaxError).toBe(true);
+          }
+        }
+      }
+    });
+  });
+
+  describe("prototype pollution matrix", () => {
+    const protoKeys = [
+      "__proto__",
+      "constructor",
+      "prototype",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+      "then",
+    ] as const;
+
+    it("preserves built-in prototypes across variables, assoc arrays, namerefs, functions, aliases, and builtins", async () => {
+      for (const key of protoKeys) {
+        const script = [
+          `${key}=polluted`,
+          `declare -A m=([${key}]=polluted)`,
+          `((m[${key}]=1))`,
+          `declare -n ref=${key}`,
+          `printf -v ${key} '%s' ok`,
+          `printf -v "m[${key}]" '%s' ok`,
+          `read -r ${key} <<< val`,
+          `mapfile -t arr <<< "${key}"`,
+          `getopts 'a:' ${key} -a v`,
+          `${key}() { echo fn; }; ${key}; unset -f ${key}`,
+          `shopt -s expand_aliases; alias ${key}='echo al'; unalias ${key}`,
+          `complete -W "x y" ${key}; compgen -W "x y" -- ${key}`,
+          `exec {${key}}>/dev/null 2>/dev/null`,
+          `unset "m[${key}]" ${key}`,
+        ].join("\n");
+        await execBounded(script);
+        assertPrototypesClean(`proto-matrix:${key}`);
+      }
+    });
+  });
+
+  describe("execution limits and seeded randomized interpreter fuzzing", () => {
+    it("enforces string, brace, heredoc, FD, and recursion limits", async () => {
+      const s3000 = "a".repeat(3000);
+      const q3000 = "'".repeat(3000);
+      const probes: ReadonlyArray<
+        readonly [string, string, readonly number[]]
+      > = [
+        ["printf width bomb", `printf '%100000000s' a`, [1, 126]],
+        ["printf precision bomb", `printf '%.100000000d' 1`, [1, 126]],
+        ["@Q string growth", `v="${q3000}"; x="\${v@Q}"`, [126]],
+        ["concat string growth", `v="${s3000}"; x="$v$v"`, [126]],
+        ["brace cartesian bomb", `echo {1..50}{1..50}{1..50}`, [126]],
+        ["heredoc size bomb", `cat <<EOF\n${"a".repeat(5000)}\nEOF\n`, [2]],
+        [
+          "FD exhaustion",
+          `for ((i=0;i<30;i++)); do exec {fd}>/dev/null; done`,
+          [126],
+        ],
+        ["eval recursion", `f='eval "$f"'; eval "$f"`, [126]],
+        ["function recursion", `f() { f; }; f`, [126]],
+        [
+          "compgen -F recursion",
+          `f() { COMPREPLY=(a); compgen -F f -- a; }; f`,
+          [126],
+        ],
+      ];
+
+      for (const [label, script, expectedExits] of probes) {
+        const res = await execBounded(script);
+        expect(expectedExits, label).toContain(res.exitCode);
+      }
+    });
+
+    it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {
+      const rng = createRng(FUZZ_SEED ^ 0xbadc0de);
+      const snippets = [
+        `a=1; b=hello; echo "\${a:-def}" "\${b//l/L}" "\${b#he}" "\${b%%lo}"`,
+        `declare -A m=([k]=v [__proto__]=p); echo "\${m[__proto__]}" "\${!m[@]}"`,
+        `declare -a arr=(1 2 3); ((arr[0]+=2)); echo "\${arr[-1]}" "\${#arr[@]}"`,
+        `declare -n ref=a; a=7; echo "$ref" "\${!ref}"`,
+        `v=hello; p='[z-a]'; echo "\${v#$p}" "\${v%$p}" "\${v/$p/X}"`,
+        `case abc in [z-a]|[[:bad:]]) echo bad;; a*) echo ok;; esac`,
+        `[[ abc == a*c && abc =~ ^a.*c$ ]] && echo y`,
+        `printf -v out '%s:%d' hi 42; echo "$out"`,
+        `read -r x y <<< "foo bar"; mapfile -t ls <<< $'1\\n2'; echo "$x|\${#ls[@]}"`,
+        `set -- a b c; shift 1; getopts 'ab' opt -a; echo "$opt|$#"`,
+        `foo=a; ((x$foo[0]=5)); ((x$foo[0]++)); echo "\${xa[0]}"`,
+        `echo $(( $ )) $[$[1]] $((1+2*3))`,
+        `shopt -s extglob; [[ abc == !(xyz) ]] && echo ext`,
+        `GLOBIGNORE='[z-a]:[a\\'; echo /tmp/*`,
+        `eval 'echo $((2**3))'; let 'z=3+4'; echo "$z"`,
+      ] as const;
+
+      const count = Math.round(180 * FUZZ_SCALE);
+      const t0 = performance.now();
+      for (let i = 0; i < count; i++) {
+        const lines: string[] = [];
+        const n = rng.int(2, 5);
+        for (let j = 0; j < n; j++) {
+          lines.push(rng.pick(snippets));
+        }
+        await execBounded(lines.join("\n"));
+      }
+      assertPrototypesClean("seeded-interpreter-fuzz");
+      expect(performance.now() - t0).toBeLessThan(15_000 * FUZZ_SCALE);
+    });
+  });
+});

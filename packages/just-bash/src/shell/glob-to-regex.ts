@@ -198,6 +198,12 @@ export function globignorePatternToRegex(pattern: string): RegexLike {
         classEnd++;
       }
 
+      // If there is no closing ']', treat '[' as a literal character (matches bash)
+      if (classEnd >= pattern.length) {
+        regex += "\\[";
+        continue;
+      }
+
       // Track position in class content (for determining if dash is at start/end)
       const classStartPos = j;
 

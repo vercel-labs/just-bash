@@ -48,6 +48,7 @@ import {
   BREAK_CONTINUE_STATUS,
   handleLoopError,
 } from "./helpers/loop.js";
+import { checkReadonlyError } from "./helpers/readonly.js";
 import { failure, throwExecutionLimit } from "./helpers/result.js";
 import {
   type PreparedRedirections,
@@ -262,6 +263,7 @@ async function executeForBody(
         );
       }
 
+      checkReadonlyError(ctx, node.variable);
       ctx.state.env.set(node.variable, value);
 
       try {
