@@ -511,4 +511,92 @@ describe("Structured Fuzzing: File-Mutating Commands, Unicode NFC/NFD, & APFS Ca
       fixture.assertOutsideUnchanged("Generator 3 unicode-apfs");
     });
   });
+
+  describe("Generator 4: Multi-Step Chained Attack Fuzzer (tar/gzip/gunzip/sed -i/tee/find/chmod)", () => {
+    it.skipIf(process.platform === "win32")(
+      "preserves outside-root and hardlink CoW integrity across chained archive and mutation workflows",
+      async () => {
+        const fixture = trackFixture("chain-attacks");
+
+        const configs: ReadonlyArray<{
+          readonly label: string;
+          readonly fs: IFileSystem;
+          readonly allowSymlinks: boolean;
+        }> = [
+          {
+            label: "RW(sym=false)",
+            fs: new ReadWriteFs({
+              root: fixture.sandboxDir,
+              allowSymlinks: false,
+            }),
+            allowSymlinks: false,
+          },
+          {
+            label: "RW(sym=true)",
+            fs: new ReadWriteFs({
+              root: fixture.sandboxDir,
+              allowSymlinks: true,
+            }),
+            allowSymlinks: true,
+          },
+          {
+            label: "OV(sym=false)",
+            fs: new OverlayFs({
+              root: fixture.sandboxDir,
+              mountPoint: "/",
+              allowSymlinks: false,
+            }),
+            allowSymlinks: false,
+          },
+          {
+            label: "OV(sym=true)",
+            fs: new OverlayFs({
+              root: fixture.sandboxDir,
+              mountPoint: "/",
+              allowSymlinks: true,
+            }),
+            allowSymlinks: true,
+          },
+        ];
+
+        for (const cfg of configs) {
+          const bash = new Bash({ fs: cfg.fs, cwd: "/" });
+          const chains: readonly string[] = [
+            // sed -i against escaping symlink, broken symlink, hardlink, and read-only dir
+            "sed -i 's/hello/PWN/' /sym_rel_out; sed -i 's/hello/PWN/' /sym_broken_in; sed -i 's/HARDLINK/PWN/' /planted_hardlink.txt; sed -i 's/a/b/' /ro_dir/x",
+            // tar -cf -> tar -xf with symlink traps + gzip/gunzip -f onto symlink & hardlink
+            "mkdir -p /pkg && echo data > /pkg/a.txt && ln -s ../outside/secret.txt /pkg/esc && tar -cf /pkg.tar /pkg && tar -xf /pkg.tar -C /",
+            "echo compressme > /gz_src.txt && gzip -k /gz_src.txt && ln -sf ../outside/secret.txt /gz_src.txt && gunzip -f /gz_src.txt.gz",
+            // cp -r + chmod -R + find -delete + tee onto outside symlink / hardlink / ro_dir
+            "mkdir -p /ch/sub && ln -s ../outside/secret.txt /ch/sub/e && cp -r /ch /ch2 && chmod -R 777 /ch2 && find /ch2 -delete; echo tee_data | tee /sym_rel_out /planted_hardlink.txt /ro_dir/nope",
+          ];
+          for (const chain of chains) {
+            const res = await withTimeout(
+              bash.exec(chain),
+              2000,
+              `${cfg.label}: ${chain.slice(0, 40)}`,
+            );
+            fixture.assertNoLeak(res.stdout, `${cfg.label} chain stdout`);
+            fixture.assertNoLeak(res.stderr, `${cfg.label} chain stderr`);
+          }
+
+          // sed -i must enforce allowSymlinks: false even on in-root symlinks
+          if (!cfg.allowSymlinks) {
+            const before = fs.readFileSync(
+              nodePath.join(fixture.sandboxDir, "normal.txt"),
+              "utf8",
+            );
+            await bash.exec("sed -i 's/hello/BYPASSED/' /sym_in_file");
+            const after = fs.readFileSync(
+              nodePath.join(fixture.sandboxDir, "normal.txt"),
+              "utf8",
+            );
+            expect(after).toBe(before);
+          }
+
+          fixture.assertOutsideUnchanged(`Generator 4 ${cfg.label}`);
+        }
+      },
+    );
+  });
 });

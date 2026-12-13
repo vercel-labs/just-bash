@@ -677,6 +677,14 @@ export class OverlayFs implements IFileSystem {
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
     }
+    if (this.memory.get(normalized)?.type === "symlink") {
+      const targetStat = await this.stat(normalized).catch(() => null);
+      if (targetStat?.isDirectory) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, write '${path}'`,
+        );
+      }
+    }
     this.ensureParentDirs(normalized);
 
     const encoding = getEncoding(options);
@@ -960,7 +968,7 @@ export class OverlayFs implements IFileSystem {
       return;
     }
 
-    // Check parent exists
+    // Check parent exists and is a directory
     const parent = dirname(normalized);
     if (parent !== "/") {
       const parentExists = await this.existsInOverlay(parent);
@@ -969,6 +977,11 @@ export class OverlayFs implements IFileSystem {
           await this.mkdir(parent, { recursive: true });
         } else {
           throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
+        }
+      } else {
+        const parentStat = await this.stat(parent).catch(() => null);
+        if (!parentStat?.isDirectory) {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${path}'`);
         }
       }
     }
@@ -991,6 +1004,11 @@ export class OverlayFs implements IFileSystem {
   ): Promise<Map<string, DirentEntry>> {
     if (this.deleted.has(normalized)) {
       throw new Error(`ENOENT: no such file or directory, scandir '${path}'`);
+    }
+
+    const memEntry = this.memory.get(normalized);
+    if (memEntry && memEntry.type !== "directory") {
+      throw new Error(`ENOTDIR: not a directory, scandir '${path}'`);
     }
 
     const entriesMap = new Map<string, DirentEntry>();
@@ -1072,14 +1090,18 @@ export class OverlayFs implements IFileSystem {
           }
         }
       } catch (e) {
-        // If it's ENOENT and we don't have it in memory, throw
+        // If it's ENOENT or ENOTDIR and we don't have a directory in memory, throw
         if ((e as NodeJS.ErrnoException).code === "ENOENT") {
           if (!this.memory.has(normalized)) {
             throw new Error(
               `ENOENT: no such file or directory, scandir '${path}'`,
             );
           }
-        } else if ((e as NodeJS.ErrnoException).code !== "ENOTDIR") {
+        } else if ((e as NodeJS.ErrnoException).code === "ENOTDIR") {
+          if (!this.memory.has(normalized)) {
+            throw new Error(`ENOTDIR: not a directory, scandir '${path}'`);
+          }
+        } else {
           this.sanitizeError(e, path, "scandir");
         }
       }
@@ -1362,6 +1384,9 @@ export class OverlayFs implements IFileSystem {
     if (!srcExists) {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
     }
+    if (srcNorm === destNorm) {
+      throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
+    }
 
     const srcStat = await this.lstat(srcNorm);
 
@@ -1498,25 +1523,36 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
     }
 
+    // Follow symlinks (POSIX chmod operates on the target and fails with ENOENT on broken symlinks)
+    let targetPath = normalized;
+    const rawEntry = this.memory.get(normalized);
+    if (rawEntry?.type === "symlink") {
+      try {
+        targetPath = await this.realpath(normalized);
+      } catch {
+        throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
+      }
+    }
+
     // If in memory, update there
-    const entry = this.memory.get(normalized);
+    const entry = this.memory.get(targetPath);
     if (entry) {
       entry.mode = mode;
       return;
     }
 
     // If from real fs, we need to copy to memory layer first
-    const stat = await this.stat(normalized);
+    const stat = await this.stat(targetPath);
     if (stat.isFile) {
-      const content = await this.readFileBuffer(normalized);
-      this.setMemoryEntry(normalized, {
+      const content = await this.readFileBuffer(targetPath);
+      this.setMemoryEntry(targetPath, {
         type: "file",
         content,
         mode,
         mtime: new Date(),
       });
     } else if (stat.isDirectory) {
-      this.setMemoryEntry(normalized, {
+      this.setMemoryEntry(targetPath, {
         type: "directory",
         mode,
         mtime: new Date(),
@@ -1798,25 +1834,36 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, utimes '${path}'`);
     }
 
+    // Follow symlinks (POSIX utimes operates on the target and fails with ENOENT on broken symlinks)
+    let targetPath = normalized;
+    const rawEntry = this.memory.get(normalized);
+    if (rawEntry?.type === "symlink") {
+      try {
+        targetPath = await this.realpath(normalized);
+      } catch {
+        throw new Error(`ENOENT: no such file or directory, utimes '${path}'`);
+      }
+    }
+
     // If in memory, update there
-    const entry = this.memory.get(normalized);
+    const entry = this.memory.get(targetPath);
     if (entry) {
       entry.mtime = mtime;
       return;
     }
 
     // If from real fs, we need to copy to memory layer first
-    const stat = await this.stat(normalized);
+    const stat = await this.stat(targetPath);
     if (stat.isFile) {
-      const content = await this.readFileBuffer(normalized);
-      this.setMemoryEntry(normalized, {
+      const content = await this.readFileBuffer(targetPath);
+      this.setMemoryEntry(targetPath, {
         type: "file",
         content,
         mode: stat.mode,
         mtime,
       });
     } else if (stat.isDirectory) {
-      this.setMemoryEntry(normalized, {
+      this.setMemoryEntry(targetPath, {
         type: "directory",
         mode: stat.mode,
         mtime,

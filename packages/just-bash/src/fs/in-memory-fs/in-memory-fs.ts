@@ -269,6 +269,20 @@ export class InMemoryFs implements IFileSystem {
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
     }
+    if (existing?.type === "symlink") {
+      let targetIsDir = false;
+      try {
+        const resolved = this.resolvePathWithSymlinks(normalized);
+        targetIsDir = this.data.get(resolved)?.type === "directory";
+      } catch {
+        targetIsDir = false;
+      }
+      if (targetIsDir) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, write '${path}'`,
+        );
+      }
+    }
     this.ensureParentDirs(normalized);
 
     // Store content - convert to Uint8Array for internal storage
@@ -411,6 +425,20 @@ export class InMemoryFs implements IFileSystem {
       throw new Error(
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
+    }
+    if (existing && existing.type === "symlink") {
+      try {
+        const resolved = this.resolvePathWithSymlinks(normalized);
+        if (this.data.get(resolved)?.type === "directory") {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, write '${path}'`,
+          );
+        }
+      } catch (e) {
+        if ((e as Error).message?.startsWith("EISDIR:")) {
+          throw e;
+        }
+      }
     }
 
     const encoding = getEncoding(options);
@@ -720,6 +748,22 @@ export class InMemoryFs implements IFileSystem {
       if (entry?.type === "file") {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
+      if (entry?.type === "symlink") {
+        if (!options?.recursive) {
+          throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
+        }
+        let targetIsDir = false;
+        try {
+          const resolved = this.resolvePathWithSymlinks(normalized);
+          targetIsDir = this.data.get(resolved)?.type === "directory";
+        } catch {
+          targetIsDir = false;
+        }
+        if (!targetIsDir) {
+          throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
+        }
+        return;
+      }
       // Directory already exists
       if (!options?.recursive) {
         throw new Error(`EEXIST: directory already exists, mkdir '${path}'`);
@@ -728,11 +772,27 @@ export class InMemoryFs implements IFileSystem {
     }
 
     const parent = dirname(normalized);
-    if (parent !== "/" && !this.data.has(parent)) {
-      if (options?.recursive) {
-        this.mkdirSync(parent, { recursive: true });
-      } else {
-        throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
+    if (parent !== "/") {
+      const parentEntry = this.data.get(parent);
+      if (!parentEntry) {
+        if (options?.recursive) {
+          this.mkdirSync(parent, { recursive: true });
+        } else {
+          throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
+        }
+      } else if (parentEntry.type !== "directory") {
+        let parentIsDir = false;
+        if (parentEntry.type === "symlink") {
+          try {
+            const resolvedParent = this.resolvePathWithSymlinks(parent);
+            parentIsDir = this.data.get(resolvedParent)?.type === "directory";
+          } catch {
+            parentIsDir = false;
+          }
+        }
+        if (!parentIsDir) {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${path}'`);
+        }
       }
     }
 
@@ -842,6 +902,9 @@ export class InMemoryFs implements IFileSystem {
     if (!srcEntry) {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
     }
+    if (srcNorm === destNorm) {
+      throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
+    }
 
     if (srcEntry.type === "file") {
       if (this.data.get(destNorm)?.type === "directory") {
@@ -944,8 +1007,8 @@ export class InMemoryFs implements IFileSystem {
   // Change file/directory permissions
   async chmod(path: string, mode: number): Promise<void> {
     validatePath(path, "chmod");
-    const normalized = normalizePath(path);
-    const entry = this.data.get(normalized);
+    const resolved = this.resolvePathWithSymlinks(path);
+    const entry = this.data.get(resolved);
 
     if (!entry) {
       throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);

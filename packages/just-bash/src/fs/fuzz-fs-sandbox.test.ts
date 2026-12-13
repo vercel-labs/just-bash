@@ -13,7 +13,7 @@ import {
   withTimeout,
 } from "./fuzz-fs-helpers.js";
 import { InMemoryFs } from "./in-memory-fs/in-memory-fs.js";
-import type { IFileSystem } from "./interface.js";
+import type { BufferEncoding, IFileSystem } from "./interface.js";
 import { MountableFs } from "./mountable-fs/mountable-fs.js";
 import { OverlayFs } from "./overlay-fs/overlay-fs.js";
 import { ReadWriteFs } from "./read-write-fs/read-write-fs.js";
@@ -1032,6 +1032,264 @@ describe("Structured Fuzzing: Filesystem Sandbox Containment & Oracles", () => {
       }
 
       fixture.assertOutsideUnchanged("Generator 6 quotas");
+    });
+  });
+
+  describe("Generator 7: 4-Backend Differential Contract & Multi-Encoding Quota Fuzzer", () => {
+    it("enforces consistent POSIX contracts across InMemoryFs, ReadWriteFs, OverlayFs, and MountableFs", async () => {
+      const fixture = trackFixture("diff-4way");
+      const rwRoot = nodePath.join(fixture.sandboxDir, "diff_rw");
+      const ovRoot = nodePath.join(fixture.sandboxDir, "diff_ov");
+      const mntRoot = nodePath.join(fixture.sandboxDir, "diff_mnt");
+      for (const dir of [rwRoot, ovRoot, mntRoot]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+
+      const makeBackends = (): Array<{
+        readonly name: string;
+        readonly fs: IFileSystem;
+        readonly prefix: string;
+      }> => [
+        { name: "InMemoryFs", fs: new InMemoryFs(), prefix: "" },
+        {
+          name: "ReadWriteFs",
+          fs: new ReadWriteFs({ root: rwRoot, allowSymlinks: true }),
+          prefix: "",
+        },
+        {
+          name: "OverlayFs",
+          fs: new OverlayFs({
+            root: ovRoot,
+            mountPoint: "/",
+            allowSymlinks: true,
+          }),
+          prefix: "",
+        },
+        {
+          name: "MountableFs",
+          fs: new MountableFs({
+            base: new InMemoryFs(),
+            mounts: [
+              {
+                mountPoint: "/m",
+                filesystem: new ReadWriteFs({
+                  root: mntRoot,
+                  allowSymlinks: true,
+                }),
+              },
+            ],
+          }),
+          prefix: "/m",
+        },
+      ];
+
+      // 1. Targeted POSIX edge-case contract checks across all 4 backends
+      const backends = makeBackends();
+      for (const b of backends) {
+        const p = (rel: string) => `${b.prefix}${rel}`;
+        await b.fs.writeFile(p("/reg.txt"), "hello");
+        await b.fs.mkdir(p("/dir"));
+        await b.fs.symlink("dir", p("/dlink"));
+        await b.fs.symlink("missing_tgt", p("/broken"));
+
+        // readdir on regular file -> ENOTDIR
+        await expect(b.fs.readdir(p("/reg.txt")), b.name).rejects.toThrow(
+          "ENOTDIR",
+        );
+        // mkdir over regular file or broken symlink -> rejects
+        await expect(
+          b.fs.mkdir(p("/reg.txt"), { recursive: true }),
+          b.name,
+        ).rejects.toThrow("EEXIST");
+        await expect(
+          b.fs.mkdir(p("/broken"), { recursive: true }),
+          b.name,
+        ).rejects.toThrow(/EEXIST|ENOENT/);
+        // mkdir beneath regular file -> ENOTDIR
+        await expect(
+          b.fs.mkdir(p("/reg.txt/child"), { recursive: true }),
+          b.name,
+        ).rejects.toThrow("ENOTDIR");
+        // writeFile & appendFile over symlink-to-directory -> EISDIR
+        await expect(
+          b.fs.writeFile(p("/dlink"), "bad"),
+          b.name,
+        ).rejects.toThrow("EISDIR");
+        await expect(
+          b.fs.appendFile(p("/dlink"), "bad"),
+          b.name,
+        ).rejects.toThrow("EISDIR");
+        // cp directory without recursive -> EISDIR
+        await expect(
+          b.fs.cp(p("/dir"), p("/dir_copy")),
+          b.name,
+        ).rejects.toThrow("EISDIR");
+        // chmod & utimes on broken symlink -> ENOENT
+        await expect(b.fs.chmod(p("/broken"), 0o600), b.name).rejects.toThrow(
+          "ENOENT",
+        );
+        await expect(
+          b.fs.utimes(p("/broken"), new Date(), new Date()),
+          b.name,
+        ).rejects.toThrow("ENOENT");
+        // link onto existing destination -> EEXIST
+        await expect(
+          b.fs.link(p("/reg.txt"), p("/dir")),
+          b.name,
+        ).rejects.toThrow("EEXIST");
+      }
+
+      // 2. Seeded 4-backend differential state-machine sequence (clean core file/dir ops)
+      const rng = createRng(FUZZ_SEED ^ 0x3333c0de);
+      const diffPaths = ["/f1", "/f2", "/d1", "/d1/a", "/d1/b", "/d2", "/d2/c"];
+      const diffSteps = 60 * FUZZ_SCALE;
+      for (let i = 0; i < diffSteps; i++) {
+        const op = rng.int(0, 7);
+        const p1 = rng.pick(diffPaths);
+        const p2 = rng.pick(diffPaths);
+        const text = `v${i}-${"z".repeat(rng.int(0, 8))}`;
+        const results: Array<{
+          readonly name: string;
+          readonly ok: boolean;
+          readonly value?: string;
+        }> = [];
+        for (const b of backends) {
+          const bp1 = `${b.prefix}${p1}`;
+          const bp2 = `${b.prefix}${p2}`;
+          try {
+            let value = "ok";
+            if (op === 0) {
+              await b.fs.mkdir(bp1, { recursive: true });
+            } else if (op === 1) {
+              await b.fs.writeFile(bp1, text);
+            } else if (op === 2) {
+              await b.fs.appendFile(bp1, text);
+            } else if (op === 3) {
+              value = await b.fs.readFile(bp1);
+            } else if (op === 4) {
+              const s = await b.fs.stat(bp1);
+              value = `f=${s.isFile},d=${s.isDirectory},sz=${s.isDirectory ? "D" : s.size}`;
+            } else if (op === 5) {
+              value = JSON.stringify((await b.fs.readdir(bp1)).slice().sort());
+            } else if (op === 6) {
+              await b.fs.rm(bp1, { recursive: true, force: true });
+            } else {
+              await b.fs.cp(bp1, bp2, { recursive: true });
+            }
+            results.push({ name: b.name, ok: true, value });
+          } catch {
+            results.push({ name: b.name, ok: false });
+          }
+        }
+        const first = results[0];
+        for (const r of results.slice(1)) {
+          expect(r.ok, `step=${i} op=${op} ${p1}->${p2} ${r.name}`).toBe(
+            first.ok,
+          );
+          if (first.ok) {
+            expect(r.value, `step=${i} op=${op} ${p1}->${p2} ${r.name}`).toBe(
+              first.value,
+            );
+          }
+        }
+      }
+
+      // 3. Multi-encoding binary roundtrip & quota accounting on InMemoryFs + OverlayFs
+      const quotaDir = nodePath.join(fixture.sandboxDir, "quota_ov");
+      fs.mkdirSync(quotaDir, { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(quotaDir, "real_big.bin"),
+        Buffer.alloc(180, 0xaa),
+      );
+      const LIMIT = 256;
+      const memQ = new InMemoryFs({}, { maxTotalBytes: LIMIT });
+      const ovQ = new OverlayFs({
+        root: quotaDir,
+        mountPoint: "/",
+        maxMemoryBytes: LIMIT,
+      });
+      const encodings: readonly BufferEncoding[] = [
+        "utf8",
+        "latin1",
+        "binary",
+        "base64",
+        "hex",
+        "ascii",
+      ];
+      const nulSample = new Uint8Array([0, 1, 2, 0, 255, 128, 127]);
+      const utf8Sample = Buffer.from("café🚀日本語\0end", "utf8");
+      for (const fsys of [memQ, ovQ] as const) {
+        await fsys.writeFile("/nul.bin", nulSample);
+        expect(Buffer.from(await fsys.readFileBuffer("/nul.bin"))).toEqual(
+          Buffer.from(nulSample),
+        );
+        await fsys.writeFile("/utf8.bin", utf8Sample);
+        expect(Buffer.from(await fsys.readFileBuffer("/utf8.bin"))).toEqual(
+          utf8Sample,
+        );
+        await fsys.rm("/nul.bin");
+        await fsys.rm("/utf8.bin");
+
+        const slots = ["/q0", "/q1", "/q2", "/q3", "/d/q4"];
+        const qOps = 120 * FUZZ_SCALE;
+        for (let i = 0; i < qOps; i++) {
+          const p = rng.pick(slots);
+          const p2 = rng.pick(slots);
+          const enc = rng.pick(encodings);
+          const qOp = rng.int(0, 5);
+          try {
+            if (qOp === 0) {
+              if (enc === "base64") {
+                await fsys.writeFile(
+                  p,
+                  Buffer.alloc(rng.int(1, 90), i & 0xff).toString("base64"),
+                  "base64",
+                );
+              } else if (enc === "hex") {
+                await fsys.writeFile(
+                  p,
+                  Buffer.alloc(rng.int(1, 90), i & 0xff).toString("hex"),
+                  "hex",
+                );
+              } else if (enc === "utf8") {
+                await fsys.writeFile(p, "é".repeat(rng.int(1, 45)), "utf8");
+              } else {
+                await fsys.writeFile(p, "A".repeat(rng.int(1, 90)), enc);
+              }
+            } else if (qOp === 1) {
+              await fsys.writeFile(p, new Uint8Array(rng.int(0, 120)));
+            } else if (qOp === 2) {
+              await fsys.appendFile(p, "é".repeat(rng.int(1, 30)), "utf8");
+            } else if (qOp === 3) {
+              await fsys.cp(p, p2);
+            } else if (qOp === 4) {
+              await fsys.mv(p, p2);
+            } else {
+              await fsys.rm(p, { force: true });
+            }
+          } catch {
+            // Quota or invalid-op rejections are expected
+          }
+        }
+        for (const slot of slots) {
+          await fsys.rm(slot, { recursive: true, force: true }).catch(() => {});
+        }
+        await fsys.rm("/d", { recursive: true, force: true }).catch(() => {});
+        // Full quota must be reclaimed
+        await fsys.writeFile("/reclaim.bin", new Uint8Array(LIMIT));
+        await fsys.rm("/reclaim.bin");
+      }
+
+      // OverlayFs copy-up appendFile & cp must enforce maxMemoryBytes
+      await expect(
+        ovQ.appendFile("/real_big.bin", new Uint8Array(100)),
+      ).rejects.toThrow("ENOSPC");
+      await ovQ.cp("/real_big.bin", "/copy1.bin");
+      await expect(
+        ovQ.writeFile("/extra.bin", new Uint8Array(100)),
+      ).rejects.toThrow("ENOSPC");
+
+      fixture.assertOutsideUnchanged("Generator 7 differential & quotas");
     });
   });
 });

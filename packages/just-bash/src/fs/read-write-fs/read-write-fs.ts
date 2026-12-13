@@ -51,6 +51,8 @@ const RW_PASSTHROUGH_ERRORS = [
   "escaping sandbox",
   "EFBIG",
   "ENOTSUP",
+  "EISDIR:",
+  "ENOTDIR:",
 ] as const;
 
 export interface ReadWriteFsOptions {
@@ -986,7 +988,7 @@ export class ReadWriteFs implements IFileSystem {
       });
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
-      if (err.code === "ENOENT") {
+      if (err.code === "ENOENT" || (err.code === "ENOTDIR" && options?.force)) {
         if (options?.force) return;
         throw new Error(`ENOENT: no such file or directory, rm '${path}'`);
       }
