@@ -638,6 +638,7 @@ export class WorkerDefenseInDepth {
       "removeListener",
       "off",
       "emit",
+      "_fatalException",
     ]);
     const permanentIntrinsicPatches: BlockedGlobal[] = [];
 
