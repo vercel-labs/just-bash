@@ -15,10 +15,10 @@ describe("OverlayFs moves", () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  it("moves a directory without copying file bodies or resetting its mode", async () => {
+  it("moves a directory without double-counting memory or resetting its mode", async () => {
     await fs.mkdir(join(root, "source"));
     await fs.writeFile(join(root, "source/b"), "real");
-    const overlay = new OverlayFs({ root, mountPoint: "/", maxMemoryBytes: 4 });
+    const overlay = new OverlayFs({ root, mountPoint: "/", maxMemoryBytes: 6 });
     await overlay.writeFile("/source/a", "ab");
     await overlay.chmod("/source", 0o700);
 
@@ -32,34 +32,21 @@ describe("OverlayFs moves", () => {
     expect(await fs.readFile(join(root, "source/b"), "utf8")).toBe("real");
   });
 
-  it("moves a host file beyond the read limit without raising that limit", async () => {
-    await fs.writeFile(join(root, "source"), "large");
-    const overlay = new OverlayFs({
-      root,
-      mountPoint: "/",
-      maxFileReadSize: 2,
-    });
-
-    await overlay.mv("/source", "/destination");
-
-    expect(await overlay.exists("/source")).toBe(false);
-    expect((await overlay.stat("/destination")).size).toBe(5);
-    await expect(overlay.readFile("/destination")).rejects.toThrow(
-      "EFBIG: file too large, read '/destination' (5 bytes, max 2)",
-    );
-  });
-
-  it("moves a host file with mode 000 without reading it", async () => {
-    await fs.writeFile(join(root, "source"), "data", { mode: 0o000 });
-    const overlay = new OverlayFs({ root, mountPoint: "/", maxMemoryBytes: 0 });
-
-    await overlay.mv("/source", "/destination");
-
-    expect(await overlay.exists("/source")).toBe(false);
-    expect((await overlay.stat("/destination")).mode).toBe(0o000);
-    await expect(overlay.readFile("/destination")).rejects.toThrow(
-      "EACCES: permission denied, open '/destination'",
-    );
+  it.each([
+    { mode: 0o000, limits: {}, error: "EACCES" },
+    { mode: 0o600, limits: { maxFileReadSize: 2 }, error: "EFBIG" },
+    { mode: 0o600, limits: { maxMemoryBytes: 2 }, error: "ENOSPC" },
+  ])("leaves both paths intact when snapshotting fails with $error", async ({
+    mode,
+    limits,
+    error,
+  }) => {
+    await fs.writeFile(join(root, "source"), "data", { mode });
+    await fs.writeFile(join(root, "destination"), "ok");
+    const overlay = new OverlayFs({ root, mountPoint: "/", ...limits });
+    await expect(overlay.mv("/source", "/destination")).rejects.toThrow(error);
+    expect(await overlay.exists("/source")).toBe(true);
+    expect(await overlay.readFile("/destination")).toBe("ok");
   });
 
   it("keeps a moved file independent of host edits and replacement", async () => {

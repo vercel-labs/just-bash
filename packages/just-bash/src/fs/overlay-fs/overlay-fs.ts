@@ -67,7 +67,12 @@ import {
 } from "../real-fs-utils.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
-const OVERLAY_PASSTHROUGH_ERRORS = ["ELOOP", "EFBIG", "EPERM"] as const;
+const OVERLAY_PASSTHROUGH_ERRORS = [
+  "ELOOP",
+  "EFBIG",
+  "EPERM",
+  "ENOSPC",
+] as const;
 
 interface MemoryFileEntry {
   type: "file";
@@ -559,7 +564,7 @@ export class OverlayFs implements IFileSystem {
         throw new Error(`EACCES: permission denied, open '${requestedPath}'`);
       }
       if (memEntry.hostFile) {
-        return this.readMovedHostFile(memEntry.hostFile, requestedPath);
+        return this.readHostFile(memEntry.hostFile, requestedPath);
       }
       if (!memEntry.appendChunks || memEntry.appendChunks.length === 0) {
         return memEntry.content;
@@ -657,20 +662,11 @@ export class OverlayFs implements IFileSystem {
     }
   }
 
-  private readMovedHostFile(
-    file: HostFileReference,
-    path: string,
-  ): Promise<Uint8Array>;
-  private readMovedHostFile(
-    file: HostFileReference,
-    path: string,
-    maximumSnapshotSize: number,
-  ): Promise<Uint8Array | undefined>;
-  private async readMovedHostFile(
+  private async readHostFile(
     file: HostFileReference,
     path: string,
     maximumSnapshotSize?: number,
-  ): Promise<Uint8Array | undefined> {
+  ): Promise<Uint8Array> {
     const canonical = this.resolveRealPath_(this.toRealPath(file.path));
     if (!canonical)
       throw new Error(`ENOENT: no such file or directory, open '${path}'`);
@@ -690,7 +686,9 @@ export class OverlayFs implements IFileSystem {
           maximumSnapshotSize !== undefined &&
           stat.size > maximumSnapshotSize
         ) {
-          return undefined;
+          throw new Error(
+            `ENOSPC: overlay memory byte limit exceeded (${this.maxMemoryBytes} bytes)`,
+          );
         }
         if (this.maxFileReadSize > 0 && stat.size > this.maxFileReadSize) {
           throw new Error(
@@ -1520,7 +1518,15 @@ export class OverlayFs implements IFileSystem {
     for (let index = 0; index < pending.length; index++) {
       const current = pending[index];
       let entry = this.memory.get(current.path);
-      if (!entry) {
+      if (entry?.type === "file" && entry.hostFile) {
+        const content = await this.readHostFile(
+          entry.hostFile,
+          current.path,
+          remainingSnapshotBytes,
+        );
+        entry = { ...entry, content, hostFile: undefined };
+        remainingSnapshotBytes -= content.length;
+      } else if (!entry) {
         entry = await this.moveHostEntry(
           current.path,
           current.stat,
@@ -1581,33 +1587,17 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`EPERM: operation not permitted, mv '${path}'`);
     }
     const hostFile = { path, dev: stat.dev, ino: stat.ino, size: stat.size };
-    let snapshot: Uint8Array | undefined;
-    if (
-      (stat.mode & 0o400) !== 0 &&
-      stat.size <= remainingSnapshotBytes &&
-      (this.maxFileReadSize <= 0 || stat.size <= this.maxFileReadSize)
-    ) {
-      try {
-        snapshot = await this.readMovedHostFile(
-          hostFile,
-          path,
-          remainingSnapshotBytes,
-        );
-      } catch (error) {
-        if (
-          !isPermissionDenied(error) &&
-          !(error instanceof Error && error.message.startsWith("EFBIG:"))
-        ) {
-          throw error;
-        }
-      }
-    }
+    if (!(stat.mode & 0o400)) throw new ReadPermissionError(path);
+    const content = await this.readHostFile(
+      hostFile,
+      path,
+      remainingSnapshotBytes,
+    );
     return {
       type: "file",
-      content: snapshot ?? new Uint8Array(0),
+      content,
       ...metadata,
       identity: `real:${stat.dev}:${stat.ino}`,
-      hostFile: snapshot === undefined ? hostFile : undefined,
     };
   }
 
@@ -1659,6 +1649,36 @@ export class OverlayFs implements IFileSystem {
     }
   }
 
+  // Metadata changes need no host read permission. Keep the original identity
+  // when the host denies copy-up, and enforce host access on subsequent reads.
+  private async metadataBody(path: string, stat: FsStat) {
+    const entry = this.memory.get(path);
+    if (entry?.type === "file" && entry.hostFile) {
+      return { content: entry.content, hostFile: entry.hostFile };
+    }
+    try {
+      return {
+        content: await this.readFileBufferInternal(
+          path,
+          new Set(),
+          path,
+          false,
+        ),
+      };
+    } catch (error) {
+      if (
+        !isPermissionDenied(error) ||
+        stat.dev === undefined ||
+        stat.ino === undefined
+      )
+        throw error;
+      return {
+        content: new Uint8Array(0),
+        hostFile: { path, dev: stat.dev, ino: stat.ino, size: stat.size },
+      };
+    }
+  }
+
   async chmod(path: string, mode: number): Promise<void> {
     validatePath(path, "chmod");
     this.assertWritable(`chmod '${path}'`);
@@ -1679,15 +1699,10 @@ export class OverlayFs implements IFileSystem {
     // If from real fs, we need to copy to memory layer first
     const stat = await this.stat(normalized);
     if (stat.isFile) {
-      const content = await this.readFileBufferInternal(
-        normalized,
-        new Set(),
-        normalized,
-        false,
-      );
+      const body = await this.metadataBody(normalized, stat);
       this.setMemoryEntry(normalized, {
         type: "file",
-        content,
+        ...body,
         mode,
         mtime: new Date(),
         identity: stat.identity,
@@ -1749,16 +1764,11 @@ export class OverlayFs implements IFileSystem {
     }
 
     // Copy content to new location
-    const content = await this.readFileBufferInternal(
-      existingNorm,
-      new Set(),
-      existingNorm,
-      false,
-    );
+    const body = await this.metadataBody(existingNorm, existingStat);
     this.ensureParentDirs(newNorm);
     this.setMemoryEntry(newNorm, {
       type: "file",
-      content,
+      ...body,
       mode: existingStat.mode,
       mtime: new Date(),
       identity: existingStat.identity ?? `overlay:${this.nextMemoryIdentity++}`,
@@ -1990,15 +2000,10 @@ export class OverlayFs implements IFileSystem {
     // If from real fs, we need to copy to memory layer first
     const stat = await this.stat(normalized);
     if (stat.isFile) {
-      const content = await this.readFileBufferInternal(
-        normalized,
-        new Set(),
-        normalized,
-        false,
-      );
+      const body = await this.metadataBody(normalized, stat);
       this.setMemoryEntry(normalized, {
         type: "file",
-        content,
+        ...body,
         mode: stat.mode,
         mtime,
       });

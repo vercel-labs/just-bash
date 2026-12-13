@@ -126,4 +126,20 @@ describe("InMemoryFs file permissions", () => {
     await fs.writeFile("/data", "updated");
     expect(await fs.readFile("/data")).toBe("updated");
   });
+
+  it("reports the byte size of unreadable lazy files", async () => {
+    const fs = new InMemoryFs();
+    fs.writeFileLazy("/secret", () => "é", { mode: 0 });
+    expect((await fs.lstat("/secret")).size).toBe(2);
+    expect((await fs.stat("/secret")).size).toBe(2);
+    await expect(fs.readFile("/secret")).rejects.toThrow("EACCES");
+  });
+
+  it("replaces a read-only file with a symlink during recursive copy", async () => {
+    const fs = new InMemoryFs({ "/dst/file": { content: "old", mode: 0o444 } });
+    await fs.mkdir("/src");
+    await fs.symlink("/target", "/src/file");
+    await fs.cp("/src", "/dst", { recursive: true });
+    expect(await fs.readlink("/dst/file")).toBe("/target");
+  });
 });

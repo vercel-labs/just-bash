@@ -9,6 +9,7 @@ import {
   readBytesFrom,
 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { statForRead } from "../../fs/entry-path.js";
 import { isPermissionDenied } from "../../fs/permission-utils.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
@@ -162,7 +163,7 @@ export async function processHeadTailFiles(
 
     try {
       const filePath = ctx.fs.resolvePath(ctx.cwd, file);
-      const stat = await ctx.fs.stat(filePath);
+      const stat = await statForRead(ctx.fs, filePath);
       if (stat.size > ctx.limits.maxInputBytes - aggregateInput) {
         throw new ExecutionLimitError(
           `${cmdName}: aggregate input size limit exceeded (${ctx.limits.maxInputBytes} bytes)`,

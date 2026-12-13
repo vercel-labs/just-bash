@@ -1,6 +1,7 @@
 import type { FsStat, IFileSystem } from "./interface.js";
 
 interface EntryPathOperations {
+  statForRead?(path: string): Promise<FsStat>;
   lstat?(path: string): Promise<FsStat>;
   realpath?(path: string): Promise<string>;
   replaceRegularFile?(path: string, content: Uint8Array, mode: number): boolean;
@@ -25,6 +26,15 @@ export function registerEntryPathOperations(
     configurable: true,
     value: ops,
   });
+}
+
+/** Check read access before a size query can invoke a lazy provider. */
+export function statForRead(fs: IFileSystem, path: string): Promise<FsStat> {
+  return (
+    (fs as FileSystemWithEntryOperations)[entryPathOperations]?.statForRead?.(
+      path,
+    ) ?? fs.stat(path)
+  );
 }
 
 /** Inspect an entry without loading a lazy file just to determine its type. */

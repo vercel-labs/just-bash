@@ -286,6 +286,7 @@ export class InMemoryFs implements IFileSystem {
       return this.openFileWrite(path, options);
     });
     registerEntryPathOperations(this, {
+      statForRead: (path) => this.statInternal(path, true),
       lstat: (path) =>
         this.lstat === InMemoryFs.prototype.lstat
           ? this.lstatInternal(path, false)
@@ -597,6 +598,10 @@ export class InMemoryFs implements IFileSystem {
   }
 
   async stat(path: string): Promise<FsStat> {
+    return this.statInternal(path, false);
+  }
+
+  private async statInternal(path: string, forRead: boolean): Promise<FsStat> {
     validatePath(path, "stat");
     // Resolve all symlinks in the path (including intermediate components)
     const resolvedPath = this.resolvePathWithSymlinks(path);
@@ -607,11 +612,8 @@ export class InMemoryFs implements IFileSystem {
     }
 
     // Materialize lazy files to get accurate size
-    if (
-      entry.type === "file" &&
-      "lazy" in entry &&
-      (entry.mode & 0o400) !== 0
-    ) {
+    if (entry.type === "file" && "lazy" in entry) {
+      if (forRead && !(entry.mode & 0o400)) throw new ReadPermissionError(path);
       entry = await this.materializeLazy(resolvedPath, entry);
     }
 
@@ -667,12 +669,7 @@ export class InMemoryFs implements IFileSystem {
     }
 
     // Materialize lazy files to get accurate size
-    if (
-      entry.type === "file" &&
-      "lazy" in entry &&
-      loadContent &&
-      (entry.mode & 0o400) !== 0
-    ) {
+    if (entry.type === "file" && "lazy" in entry && loadContent) {
       entry = await this.materializeLazy(resolvedPath, entry);
     }
 
@@ -991,15 +988,14 @@ export class InMemoryFs implements IFileSystem {
       throw new ReadPermissionError(src);
     }
 
-    const resolvedDest = this.resolvePathWithSymlinks(destNorm);
-    const destEntry = this.data.get(resolvedDest);
-    if (destEntry?.type === "file" && (destEntry.mode & 0o200) === 0) {
-      throw new Error(`EACCES: permission denied, open '${dest}'`);
-    }
-
     if (srcEntry.type === "file") {
+      const destEntry = this.data.get(this.resolvePathWithSymlinks(destNorm));
+      if (destEntry?.type === "file" && (destEntry.mode & 0o200) === 0) {
+        throw new Error(`EACCES: permission denied, open '${dest}'`);
+      }
       this.ensureParentDirs(destNorm);
       const mode = destEntry?.type === "file" ? destEntry.mode : srcEntry.mode;
+      let copy: FileEntry | LazyFileEntry;
       // Deep copy: create a new Uint8Array to avoid sharing the buffer reference
       if ("content" in srcEntry) {
         const sourceBytes =
@@ -1011,15 +1007,20 @@ export class InMemoryFs implements IFileSystem {
           srcEntry.content instanceof Uint8Array
             ? new Uint8Array(srcEntry.content)
             : srcEntry.content;
-        this.setEntry(destNorm, { ...srcEntry, content: contentCopy, mode });
+        copy = { ...srcEntry, content: contentCopy, mode };
       } else {
         // Lazy file - copy the lazy reference (will be materialized on read)
-        this.setEntry(destNorm, { ...srcEntry, mode });
+        copy = { ...srcEntry, mode };
       }
+      if (destEntry?.type === "file" && this.data.get(destNorm) === destEntry) {
+        this.entryIdentities.set(copy, this.identityFor(destEntry));
+      }
+      this.setEntry(destNorm, copy);
     } else if (srcEntry.type === "symlink") {
       // Copy the symlink itself (not its target)
       this.ensureParentDirs(destNorm);
-      this.data.set(destNorm, { ...srcEntry });
+      this.detachOpenFile(destNorm);
+      this.setEntry(destNorm, { ...srcEntry });
     } else if (srcEntry.type === "directory") {
       if (!options?.recursive) {
         throw new Error(`EISDIR: is a directory, cp '${src}'`);

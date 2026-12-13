@@ -156,12 +156,7 @@ export class ReadWriteFs implements IFileSystem {
           (content, encoding, append) =>
             this.withFilesystemMutation(async () => {
               try {
-                // Keep the existing hard-link isolation even after opening a descriptor.
-                if ((await opened.stat()).nlink > 1) {
-                  throw new Error(
-                    `EACCES: file has multiple links, write '${path}'`,
-                  );
-                }
+                await this.validateWriteHandle(opened, path);
                 if (!append) await opened.truncate(0);
                 await this.writeToHandle(
                   opened,
@@ -207,22 +202,30 @@ export class ReadWriteFs implements IFileSystem {
         (append ? fs.constants.O_APPEND : 0),
     );
     try {
-      const opened = await handle.stat();
-      const current = await fs.promises.lstat(
-        this.resolveAndValidate(realPath, path),
-      );
-      if (
-        !opened.isFile() ||
-        opened.nlink !== 1 ||
-        opened.dev !== current.dev ||
-        opened.ino !== current.ino
-      ) {
-        throw new Error(`EACCES: file identity changed, open '${path}'`);
-      }
+      await this.validateWriteHandle(handle, path);
       return handle;
     } catch (error) {
       await handle.close().catch(() => {});
       throw error;
+    }
+  }
+
+  // A persistent descriptor can outlive the directory entry we validated at open.
+  private async validateWriteHandle(
+    handle: fs.promises.FileHandle,
+    path: string,
+  ): Promise<void> {
+    const opened = await handle.stat();
+    const current = await fs.promises.lstat(
+      this.resolveAndValidate(this.toRealPath(path), path),
+    );
+    if (
+      !opened.isFile() ||
+      opened.nlink !== 1 ||
+      opened.dev !== current.dev ||
+      opened.ino !== current.ino
+    ) {
+      throw new Error(`EACCES: file identity changed, open '${path}'`);
     }
   }
 

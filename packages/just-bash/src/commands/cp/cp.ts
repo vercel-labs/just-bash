@@ -1,4 +1,8 @@
-import { lstatEntry, realpathOnMount } from "../../fs/entry-path.js";
+import {
+  lstatEntry,
+  realpathOnMount,
+  statForRead,
+} from "../../fs/entry-path.js";
 import { isSameOrDescendantPath } from "../../fs/path-utils.js";
 import {
   isPermissionDenied,
@@ -111,7 +115,7 @@ export const cpCommand: RuntimeCommand = {
       let targetArgument = dest;
       try {
         srcPath = ctx.fs.resolvePath(ctx.cwd, src);
-        const srcStat = await ctx.fs.stat(srcPath);
+        const srcStat = await statForRead(ctx.fs, srcPath);
 
         if (destIsDir) {
           const basename = src.split("/").pop() || src;
@@ -213,7 +217,7 @@ export const cpCommand: RuntimeCommand = {
         if (isPermissionDenied(error)) {
           if (
             error instanceof ReadPermissionError &&
-            error.path.startsWith(`${srcPath}/`)
+            (error.path === srcPath || error.path.startsWith(`${srcPath}/`))
           ) {
             const child = `${src.replace(/\/$/, "")}${error.path.slice(srcPath.length)}`;
             stderr += `cp: cannot open '${child}' for reading: Permission denied\n`;

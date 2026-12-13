@@ -263,4 +263,15 @@ describe("permission regressions", () => {
     });
     expect(await bash.fs.readFile("/data.txt")).toBe("original\n");
   });
+
+  it("keeps an open destination descriptor usable across cp", async () => {
+    const bash = new Bash({ files: { "/src": "copy", "/dst": "old" } });
+    expect(
+      await bash.exec("exec 3>>/dst; cp /src /dst; printf X >&3; cat /dst"),
+    ).toMatchObject({
+      stdout: "copyX",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });

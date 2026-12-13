@@ -8,6 +8,7 @@ import {
   realpathOnMount,
   registerEntryPathOperations,
   replaceRegularFile,
+  statForRead,
   writeFileAt,
 } from "../entry-path.js";
 import { InMemoryFs } from "../in-memory-fs/in-memory-fs.js";
@@ -97,6 +98,7 @@ export class MountableFs implements IFileSystem {
       this.openFileWrite(path, options),
     );
     registerEntryPathOperations(this, {
+      statForRead: (path) => this.lstatInternal(path, statForRead),
       lstat: (path) => this.lstatInternal(path, lstatEntry),
       realpath: (path) => this.realpathInternal(path, true),
       replaceRegularFile: (path, content, mode) => {

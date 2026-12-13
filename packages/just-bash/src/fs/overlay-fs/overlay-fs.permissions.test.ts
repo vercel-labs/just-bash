@@ -291,4 +291,16 @@ describe("OverlayFs file permissions", () => {
 
     expect(await overlay.readFile("/dir/source")).toBe("data");
   });
+
+  it("allows metadata changes without host read permission", async () => {
+    const file = path.join(tempDir, "data");
+    fs.writeFileSync(file, "original", { mode: 0o200 });
+    const overlay = new OverlayFs({ root: tempDir, mountPoint: "/" });
+    await overlay.utimes("/data", new Date(0), new Date(0));
+    await overlay.link("/data", "/link");
+    await overlay.chmod("/data", 0o600);
+    expect((await overlay.stat("/link")).size).toBe(8);
+    fs.chmodSync(file, 0o600);
+    expect(await overlay.readFile("/data")).toBe("original");
+  });
 });

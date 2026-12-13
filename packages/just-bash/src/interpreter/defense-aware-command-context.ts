@@ -3,6 +3,7 @@ import {
   realpathOnMount,
   registerEntryPathOperations,
   replaceRegularFile,
+  statForRead,
   writeFileAt,
 } from "../fs/entry-path.js";
 import { assertDefenseContext } from "../security/defense-context.js";
@@ -206,6 +207,12 @@ function wrapFileSystem(
   }
 
   registerEntryPathOperations(wrappedFs, {
+    statForRead: wrapFunction(
+      (path) => statForRead(fs, path),
+      requireDefenseContext,
+      component,
+      "fs.statForRead",
+    ),
     lstat: wrapFunction(
       (path) => lstatEntry(fs, path),
       requireDefenseContext,

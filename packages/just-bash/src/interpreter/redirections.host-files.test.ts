@@ -75,4 +75,14 @@ describe("host-backed redirections", () => {
     expect(await fs.readFile(data, "utf8")).toBe("Xriginal");
     expect(await fs.readFile(alias, "utf8")).toBe("original");
   });
+
+  it("rejects a write when the original path now names another file", async () => {
+    const bash = new Bash({ fs: new ReadWriteFs({ root }), cwd: "/" });
+    const result = await bash.exec(
+      "exec 3>>data; mv data moved; echo new >data; printf X >&3",
+    );
+    expect(result.exitCode).not.toBe(0);
+    expect(await fs.readFile(join(root, "moved"), "utf8")).toBe("original");
+    expect(await fs.readFile(data, "utf8")).toBe("new\n");
+  });
 });

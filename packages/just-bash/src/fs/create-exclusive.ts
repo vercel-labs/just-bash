@@ -56,7 +56,8 @@ export async function replaceFileFromTemp(
   path: string,
   stage: (tempPath: string) => Promise<void>,
 ): Promise<void> {
-  const tempDir = joinPath(dirname(path), `.replace-${crypto.randomUUID()}`);
+  const suffix = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const tempDir = joinPath(dirname(path), `.replace-${suffix}`);
   await createExclusiveOn(fs, tempDir, { directory: true, mode: 0o700 });
   try {
     const tempPath = joinPath(tempDir, "data");
