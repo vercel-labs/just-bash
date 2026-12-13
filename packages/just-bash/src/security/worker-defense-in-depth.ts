@@ -115,6 +115,7 @@ type WorkerNodeModuleApi = {
   default?: NodeModuleClass;
 };
 let nodeModuleClass: NodeModuleClass | null = null;
+let nodeBufferApi: Record<string, unknown> | null = null;
 try {
   const getBuiltinModule = (
     process as typeof process & {
@@ -130,6 +131,10 @@ try {
         : null;
   nodeModuleClass = moduleApi?.Module ?? moduleApi?.default ?? null;
   if (typeof getBuiltinModule === "function") {
+    nodeBufferApi =
+      (getBuiltinModule("node:buffer") as
+        | Record<string, unknown>
+        | undefined) ?? null;
     const workerThreads = getBuiltinModule("worker_threads") as
       | { isMainThread?: boolean }
       | undefined;
@@ -621,6 +626,9 @@ export class WorkerDefenseInDepth {
       "addListener",
       "prependListener",
       "prependOnceListener",
+      "removeListener",
+      "off",
+      "emit",
     ]);
     const permanentIntrinsicPatches: BlockedGlobal[] = [];
 
@@ -688,6 +696,14 @@ export class WorkerDefenseInDepth {
       this.protectProxyRevocable();
     }
 
+    // Zero-fill Buffer.allocUnsafe / Buffer.allocUnsafeSlow / SlowBuffer inside
+    // worker contexts to prevent uninitialized host heap disclosure.
+    this.protectBufferAllocUnsafe();
+
+    // Guard lazy host globals (localStorage, sessionStorage, navigator) without
+    // eagerly triggering their getters.
+    this.protectLazyHostGlobals(excludeTypes);
+
     const criticalPaths = [
       "Function.prototype.constructor",
       "Module._load",
@@ -723,7 +739,22 @@ export class WorkerDefenseInDepth {
    * Error.prepareStackTrace, Proxy.revocable).
    */
   private protectPatchedDescriptors(): void {
-    const protectedTargets = new Set<object>([Error.prototype]);
+    const protectedTargets = new Set<object>([
+      Object.prototype,
+      Function.prototype,
+      Array.prototype,
+      Error.prototype,
+      Promise.prototype,
+      Map.prototype,
+      Set.prototype,
+      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+      RegExp.prototype,
+      String.prototype,
+      Number.prototype,
+      Boolean.prototype,
+      Symbol.prototype,
+      Date.prototype,
+    ]);
     const protectedProperties = new Map<object, Set<PropertyKey>>();
     const addProtectedProperty = (target: object, prop: PropertyKey): void => {
       let props = protectedProperties.get(target);
@@ -865,6 +896,53 @@ export class WorkerDefenseInDepth {
       // once isActivated is cleared.
       wrapMutationMethod(Reflect, prop, "Reflect", false);
     }
+
+    // Wrap Object.prototype.__proto__ setter so target.__proto__ = ... and
+    // extracted setter calls cannot bypass Object.setPrototypeOf protection.
+    const protoDescriptor = nativeGetOwnPropertyDescriptor(
+      Object.prototype,
+      "__proto__",
+    );
+    if (
+      protoDescriptor?.configurable &&
+      typeof protoDescriptor.set === "function"
+    ) {
+      const originalProtoSet = protoDescriptor.set;
+      addProtectedProperty(Object.prototype, "__proto__");
+      this.originalDescriptors.push({
+        target: Object.prototype,
+        prop: "__proto__",
+        descriptor: protoDescriptor,
+      });
+      nativeDefineProperty(Object.prototype, "__proto__", {
+        ...protoDescriptor,
+        set(value: unknown) {
+          if (
+            self.isActivated &&
+            !self.inTrap &&
+            isObjectLike(this) &&
+            (protectedTargets.has(this) || protectedProperties.has(this))
+          ) {
+            self.inTrap = true;
+            try {
+              const path = "Object.prototype.__proto__";
+              const message = `${path} modification is blocked for protected intrinsics in worker context`;
+              const violation = self.recordViolation(
+                "prototype_mutation",
+                path,
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            } finally {
+              self.inTrap = false;
+            }
+          }
+          return Reflect.apply(originalProtoSet, this, [value]);
+        },
+      });
+    }
   }
 
   /**
@@ -984,6 +1062,122 @@ export class WorkerDefenseInDepth {
       });
     } catch {
       // Could not protect Proxy.revocable
+    }
+  }
+
+  /**
+   * Zero-fill Buffer.allocUnsafe, Buffer.allocUnsafeSlow, and SlowBuffer in
+   * worker contexts to prevent uninitialized host heap memory disclosure.
+   */
+  private protectBufferAllocUnsafe(): void {
+    if (typeof Buffer === "undefined") return;
+    const self = this;
+    const auditMode = this.config.auditMode;
+    const originalAlloc = Buffer.alloc.bind(Buffer);
+
+    const wrapAlloc = (
+      target: object,
+      prop: string,
+      unpooled: boolean,
+    ): void => {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(target, prop);
+        if (
+          !descriptor?.configurable ||
+          typeof descriptor.value !== "function"
+        ) {
+          return;
+        }
+        const original = descriptor.value as (size: number) => Buffer;
+        this.originalDescriptors.push({ target, prop, descriptor });
+        const safeWrapper = function (this: unknown, size: number): Buffer {
+          if (self.isActivated && !auditMode) {
+            return unpooled
+              ? Reflect.apply(original, this, [size]).fill(0)
+              : originalAlloc(size);
+          }
+          return Reflect.apply(original, this, [size]);
+        };
+        nativeDefineProperty(target, prop, {
+          ...descriptor,
+          value: safeWrapper,
+        });
+      } catch {
+        // Best-effort
+      }
+    };
+
+    wrapAlloc(Buffer, "allocUnsafe", false);
+    wrapAlloc(Buffer, "allocUnsafeSlow", true);
+    if (nodeBufferApi) {
+      wrapAlloc(nodeBufferApi, "SlowBuffer", true);
+    }
+  }
+
+  /**
+   * Protect lazy host globals (localStorage, sessionStorage, navigator)
+   * without eagerly triggering their getters.
+   */
+  private protectLazyHostGlobals(
+    excludeTypes: Set<SecurityViolationType>,
+  ): void {
+    const self = this;
+    const auditMode = this.config.auditMode;
+    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
+      ["localStorage", "storage_global"],
+      ["sessionStorage", "storage_global"],
+      ["navigator", "process_report"],
+    ];
+
+    for (const [prop, violationType] of targets) {
+      if (excludeTypes.has(violationType)) continue;
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(globalThis, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: globalThis,
+          prop,
+          descriptor,
+        });
+        const path = `globalThis.${prop}`;
+        let currentValue = descriptor.value;
+        nativeDefineProperty(globalThis, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get
+              ? descriptor.get.call(globalThis)
+              : currentValue;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(globalThis, value);
+            } else {
+              currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
     }
   }
 

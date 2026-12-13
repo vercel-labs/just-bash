@@ -389,6 +389,12 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       "addListener",
       "prependListener",
       "prependOnceListener",
+      "listeners",
+      "rawListeners",
+      "removeAllListeners",
+      "removeListener",
+      "off",
+      "setMaxListeners",
     ].map(
       (prop): BlockedGlobal => ({
         prop,
@@ -396,7 +402,7 @@ export function getBlockedGlobals(): BlockedGlobal[] {
         violationType: "process_exception_handler",
         strategy: "throw",
         reason:
-          "process-global listeners can outlive the sandbox and lose its security context",
+          "process-global listener APIs can hijack, inspect, or strip host events",
       }),
     ),
 

@@ -130,7 +130,8 @@ export type SecurityViolationType =
   | "process_exception_handler"
   | "network_global"
   | "ipc_global"
-  | "shadow_realm";
+  | "shadow_realm"
+  | "storage_global";
 
 /**
  * Information about a detected security violation.
