@@ -5,6 +5,7 @@
  */
 
 import { BoundedStringBuilder } from "../../../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { mergeToNullPrototype } from "../../../helpers/env.js";
 import { ExecutionLimitError as QueryExecutionLimitError } from "../../../interpreter/errors.js";
 import {
@@ -66,7 +67,7 @@ export function evalArrayBuiltin(
   compareJq: CompareFn,
   isTruthy: IsTruthyFn,
   containsDeep: ContainsDeepFn,
-  ExecutionLimitError: ExecutionLimitErrorClass,
+  _ExecutionLimitError: ExecutionLimitErrorClass,
 ): QueryValue[] | null {
   switch (name) {
     case "sort":
@@ -279,8 +280,7 @@ export function evalArrayBuiltin(
             if (cond.some(isTruthy)) return [true];
           }
         } catch (e) {
-          // Always re-throw execution limit errors
-          if (e instanceof ExecutionLimitError) throw e;
+          rethrowFatalExecutionError(e);
           // Error occurred but we might have found a truthy value already
         }
         return [false];
@@ -308,8 +308,7 @@ export function evalArrayBuiltin(
             if (!cond.some(isTruthy)) return [false];
           }
         } catch (e) {
-          // Always re-throw execution limit errors
-          if (e instanceof ExecutionLimitError) throw e;
+          rethrowFatalExecutionError(e);
           // Error occurred but we might have found a falsy value already
         }
         return [true];

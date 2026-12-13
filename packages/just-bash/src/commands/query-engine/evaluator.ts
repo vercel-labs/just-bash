@@ -6,6 +6,7 @@
  */
 
 import { BoundedStringBuilder } from "../../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { mapToRecord } from "../../helpers/env.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { assertDefenseContext } from "../../security/defense-context.js";
@@ -513,8 +514,7 @@ function evaluateWithPartialResults(
       const left = evaluate(value, ast.left, ctx);
       appendQueryResults(ctx, results, left);
     } catch (e) {
-      // Always re-throw execution limit errors - they must not be suppressed
-      if (e instanceof ExecutionLimitError) throw e;
+      rethrowFatalExecutionError(e);
       // Left side errored, check if we have any results
       if (results.length > 0) return results;
       throw new Error("evaluation failed");
@@ -523,8 +523,7 @@ function evaluateWithPartialResults(
       const right = evaluate(value, ast.right, ctx);
       appendQueryResults(ctx, results, right);
     } catch (e) {
-      // Always re-throw execution limit errors
-      if (e instanceof ExecutionLimitError) throw e;
+      rethrowFatalExecutionError(e);
       // Right side errored, return what we have from left
       return results;
     }
@@ -868,7 +867,7 @@ function evaluateNode(
       try {
         return evaluate(value, ast.body, ctx);
       } catch (e) {
-        if (e instanceof ExecutionLimitError) throw e;
+        rethrowFatalExecutionError(e);
         if (ast.catch) {
           // jq: In catch handler, input is the error value (preserved if JqError)
           const errorVal =
@@ -883,8 +882,14 @@ function evaluateNode(
       }
     }
 
-    case "Call":
-      return evalBuiltin(value, ast.name, ast.args, ctx);
+    case "Call": {
+      const results = evalBuiltin(value, ast.name, ast.args, ctx);
+      const maxNodes = maxLogicalValueNodes(ctx);
+      for (let i = 0; i < results.length; i++) {
+        registerCompoundValue(results[i], maxNodes);
+      }
+      return results;
+    }
 
     case "VarBind": {
       const values = evaluate(value, ast.value, ctx);
@@ -1002,7 +1007,7 @@ function evaluateNode(
       try {
         return evaluate(value, ast.expr, ctx);
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         return [];
       }
     }
