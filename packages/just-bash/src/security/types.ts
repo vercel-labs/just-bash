@@ -127,7 +127,10 @@ export type SecurityViolationType =
   | "json_mutation"
   | "math_mutation"
   | "process_report"
-  | "process_exception_handler";
+  | "process_exception_handler"
+  | "network_global"
+  | "ipc_global"
+  | "shadow_realm";
 
 /**
  * Information about a detected security violation.

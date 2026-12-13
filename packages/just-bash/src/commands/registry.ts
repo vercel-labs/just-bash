@@ -588,10 +588,13 @@ function createLazyCommand(def: LazyCommandDef): RuntimeCommand {
         ctx.coverage &&
         (typeof __BROWSER__ === "undefined" || !__BROWSER__)
       ) {
-        const { emitFlagCoverage } = await raceCancellation(
-          import("./flag-coverage.js"),
-          ctx.signal,
-          `bash: ${def.name} was cancelled before it started\n`,
+        const { emitFlagCoverage } = await DefenseInDepthBox.runTrustedAsync(
+          () =>
+            raceCancellation(
+              import("./flag-coverage.js"),
+              ctx.signal,
+              `bash: ${def.name} was cancelled before it started\n`,
+            ),
         );
         emitFlagCoverage(ctx.coverage, def.name, args);
       }

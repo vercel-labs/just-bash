@@ -7,6 +7,7 @@ import { decodeBytesToUtf8 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex, type RegexLike } from "../../regex/index.js";
+import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import { readFiles } from "../../utils/file-reader.js";
 import { type EvaluateOptions, evaluate } from "../query-engine/index.js";
@@ -436,6 +437,8 @@ export async function cmdFmt(
   ctx: RuntimeCommandContext,
 ): Promise<ExecResult> {
   // Fmt is essentially an alias for view
-  const { cmdView } = await import("./xan-view.js");
+  const { cmdView } = await DefenseInDepthBox.runTrustedAsync(
+    () => import("./xan-view.js"),
+  );
   return cmdView(args, ctx);
 }
