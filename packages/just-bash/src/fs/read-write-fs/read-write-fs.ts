@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { type ByteString, unsafeBytesFromLatin1 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   type FileContent,
   fromBuffer,
@@ -306,6 +307,7 @@ export class ReadWriteFs implements IFileSystem {
           await fh.close();
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
       await this.replaceFile(canonical, buffer, existingStat);
@@ -376,6 +378,7 @@ export class ReadWriteFs implements IFileSystem {
           await permissionHandle.close();
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
 
@@ -551,6 +554,7 @@ export class ReadWriteFs implements IFileSystem {
     try {
       return await fs.promises.open(canonical, flags | noAtime);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       if ((e as NodeJS.ErrnoException).code !== "EPERM") throw e;
       return fs.promises.open(canonical, flags);
     }
@@ -586,6 +590,7 @@ export class ReadWriteFs implements IFileSystem {
         );
         break;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
     }
@@ -680,7 +685,8 @@ export class ReadWriteFs implements IFileSystem {
       const canonical = this.resolveAndValidate(realPath, path);
       await fs.promises.access(canonical);
       return true;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       return false;
     }
   }
@@ -806,7 +812,8 @@ export class ReadWriteFs implements IFileSystem {
         revalidated === canonical &&
         current.dev === createdStat.dev &&
         current.ino === createdStat.ino;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       ok = false;
     }
     if (ok) return;
@@ -1050,6 +1057,7 @@ export class ReadWriteFs implements IFileSystem {
         const destEntry = this.validateParent(destReal, dest);
         destEntryStat = await fs.promises.lstat(destEntry);
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
           this.sanitizeError(e, dest, "cp");
         }
@@ -1067,6 +1075,7 @@ export class ReadWriteFs implements IFileSystem {
       try {
         destStat = await fs.promises.stat(destCanonical);
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
           this.sanitizeError(e, dest, "cp");
         }
@@ -1270,6 +1279,7 @@ export class ReadWriteFs implements IFileSystem {
         tempIdentity = await fs.promises.lstat(tempCanonical);
         break;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         const err = e as NodeJS.ErrnoException;
         if (err.code !== "EEXIST" && !err.message.startsWith("EEXIST:")) {
           throw e;
@@ -1414,6 +1424,7 @@ export class ReadWriteFs implements IFileSystem {
             );
           }
         } catch (e) {
+          rethrowFatalExecutionError(e);
           if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
         }
       }
@@ -1619,6 +1630,7 @@ export class ReadWriteFs implements IFileSystem {
         await fs.promises.rename(destReal, backupReal);
         destinationBackedUp = true;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
       await fs.promises.rename(stageReal, destReal);
@@ -1771,7 +1783,8 @@ export class ReadWriteFs implements IFileSystem {
           this.scanDir(virtualPath, paths);
         }
       }
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Ignore errors
     }
   }

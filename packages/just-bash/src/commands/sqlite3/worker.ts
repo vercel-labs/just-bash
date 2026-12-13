@@ -342,6 +342,7 @@ async function executeQuery(data: WorkerInput): Promise<WorkerOutput> {
     // ever executing inside a trusted bootstrap window.
     activateDefense();
   } catch (e) {
+    // leaf-catch: isolated worker thread bootstrap returns structured error to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,

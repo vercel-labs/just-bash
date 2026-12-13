@@ -4,41 +4,37 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { sanitizeFsError } from "../fs/real-fs-utils.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../interpreter/errors.js";
+import { SecurityViolationError } from "./defense-in-depth-box.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const INTERPRETER_DIR = path.resolve(HERE, "../interpreter");
-const COMMANDS_DIR = path.resolve(HERE, "../commands");
+const SRC_DIR = path.resolve(HERE, "..");
+const INTERPRETER_DIR = path.join(SRC_DIR, "interpreter");
+const COMMANDS_DIR = path.join(SRC_DIR, "commands");
+const CORE_SUBSYSTEM_DIRS = [
+  "fs",
+  "network",
+  "transform",
+  "sandbox",
+  "regex",
+] as const;
 
-const EXCLUDED_COMMAND_DIRS = new Set([
-  "query-engine",
-  "jq",
-  "yq",
-  "xan",
-  "sort",
-  "curl",
-  "tar",
-  "gzip",
-  "sed",
-  "worker-bridge",
-  "python3",
-  "sqlite3",
-  "js-exec",
-]);
-
-function walkNonTestTsFiles(
-  dir: string,
-  excludeTopDirs?: ReadonlySet<string>,
-  isRoot = true,
-): string[] {
+function walkNonTestTsFiles(dir: string): string[] {
   const files: string[] = [];
+  if (!fs.existsSync(dir)) return files;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (isRoot && entry.isDirectory() && excludeTopDirs?.has(entry.name)) {
-      continue;
-    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      files.push(...walkNonTestTsFiles(full, excludeTopDirs, false));
-    } else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
+      files.push(...walkNonTestTsFiles(full));
+    } else if (
+      entry.name.endsWith(".ts") &&
+      !entry.name.endsWith(".test.ts") &&
+      !entry.name.endsWith("-helpers.ts")
+    ) {
       files.push(full);
     }
   }
@@ -88,8 +84,19 @@ function catchRethrowsFatalErrors(
     return true;
   }
   const stmts = catchClause.block.statements;
-  if (stmts.length > 0 && ts.isThrowStatement(stmts[stmts.length - 1])) {
-    return true;
+  if (stmts.length > 0) {
+    const last = stmts[stmts.length - 1];
+    if (ts.isThrowStatement(last)) {
+      return true;
+    }
+    // `this.sanitizeError(...)` delegates to `sanitizeFsError`, which is
+    // asserted below to rethrow all fatal execution errors verbatim.
+    if (
+      ts.isExpressionStatement(last) &&
+      last.expression.getText(sf).startsWith("this.sanitizeError(")
+    ) {
+      return true;
+    }
   }
   // Explicit opt-out for pure leaf catches where fatal errors cannot occur.
   if (fullText.includes("leaf-catch:")) {
@@ -98,17 +105,17 @@ function catchRethrowsFatalErrors(
   return false;
 }
 
-function scanDirectoryForViolations(
-  baseDir: string,
-  excludeTopDirs?: ReadonlySet<string>,
-): { fileCount: number; violations: string[] } {
+function scanDirectoryForViolations(baseDir: string): {
+  fileCount: number;
+  violations: string[];
+} {
   const violations: string[] = [];
-  const files = walkNonTestTsFiles(baseDir, excludeTopDirs);
+  const files = walkNonTestTsFiles(baseDir);
 
   for (const file of files) {
     const src = fs.readFileSync(file, "utf8");
     const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
-    const rel = path.relative(baseDir, file);
+    const rel = path.relative(SRC_DIR, file);
 
     const visit = (node: ts.Node) => {
       if (ts.isTryStatement(node) && node.catchClause) {
@@ -131,7 +138,7 @@ function scanDirectoryForViolations(
   return { fileCount: files.length, violations };
 }
 
-describe("interpreter and command catch-block hygiene", () => {
+describe("repository-wide catch-block hygiene", () => {
   it("rethrows fatal execution errors in every risky catch block across src/interpreter/", () => {
     const { fileCount, violations } =
       scanDirectoryForViolations(INTERPRETER_DIR);
@@ -142,16 +149,47 @@ describe("interpreter and command catch-block hygiene", () => {
     ).toEqual([]);
   });
 
-  it("rethrows fatal execution errors in every risky catch block across audited src/commands/ directories", () => {
-    const { fileCount, violations } = scanDirectoryForViolations(
-      COMMANDS_DIR,
-      EXCLUDED_COMMAND_DIRS,
-    );
-    expect(fileCount).toBeGreaterThan(80);
+  it("rethrows fatal execution errors in every risky catch block across all of src/commands/", () => {
+    const { fileCount, violations } = scanDirectoryForViolations(COMMANDS_DIR);
+    expect(fileCount).toBeGreaterThan(150);
     expect(
       violations,
       `Unguarded command catch blocks must call rethrowFatalExecutionError(error) first (or annotate with // leaf-catch: <reason>):\n${violations.join("\n")}`,
     ).toEqual([]);
+  });
+
+  it("rethrows fatal execution errors across src/fs/, src/network/, src/transform/, src/sandbox/, and src/regex/", () => {
+    let totalFiles = 0;
+    const allViolations: string[] = [];
+    for (const relDir of CORE_SUBSYSTEM_DIRS) {
+      const { fileCount, violations } = scanDirectoryForViolations(
+        path.join(SRC_DIR, relDir),
+      );
+      totalFiles += fileCount;
+      allViolations.push(...violations);
+    }
+    expect(totalFiles).toBeGreaterThan(25);
+    expect(
+      allViolations,
+      `Unguarded subsystem catch blocks must call rethrowFatalExecutionError(error) first (or annotate with // leaf-catch: <reason>):\n${allViolations.join("\n")}`,
+    ).toEqual([]);
+  });
+
+  it("preserves fatal execution errors verbatim through sanitizeFsError", () => {
+    const limitErr = new ExecutionLimitError("limit", "commands");
+    const abortErr = new ExecutionAbortedError("aborted");
+    const secErr = new SecurityViolationError("blocked", {
+      timestamp: 0,
+      type: "module_load",
+      message: "blocked",
+      path: "test",
+      stack: "",
+      executionId: "test",
+    });
+
+    expect(() => sanitizeFsError(limitErr, "/p", "open", [])).toThrow(limitErr);
+    expect(() => sanitizeFsError(abortErr, "/p", "open", [])).toThrow(abortErr);
+    expect(() => sanitizeFsError(secErr, "/p", "open", [])).toThrow(secErr);
   });
 
   it("propagates aborts and execution limits immediately across nested control flow without running trailing statements", async () => {
