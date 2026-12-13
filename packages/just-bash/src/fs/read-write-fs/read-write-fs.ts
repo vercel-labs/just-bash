@@ -263,6 +263,11 @@ export class ReadWriteFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "write");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const realPath = this.toRealPath(path);
     let canonical = this.resolveAndValidate(realPath, path);
     const encoding = getEncoding(options);
@@ -329,6 +334,11 @@ export class ReadWriteFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "append");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const realPath = this.toRealPath(path);
     const encoding = getEncoding(options);
     const buffer = toBuffer(content, encoding);

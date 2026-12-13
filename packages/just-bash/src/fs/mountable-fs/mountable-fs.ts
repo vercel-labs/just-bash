@@ -255,6 +255,11 @@ export class MountableFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "write");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
     if (
       this.mounts.has(normalized) ||
@@ -274,6 +279,11 @@ export class MountableFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "append");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
     if (
       this.mounts.has(normalized) ||

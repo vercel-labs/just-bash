@@ -674,19 +674,22 @@ export class OverlayFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "write");
     this.assertWritable(`write '${path}'`);
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
     if (await this.isExistingDirectory(normalized)) {
       throw new Error(
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
     }
-    if (this.memory.get(normalized)?.type === "symlink") {
-      const targetStat = await this.stat(normalized).catch(() => null);
-      if (targetStat?.isDirectory) {
-        throw new Error(
-          `EISDIR: illegal operation on a directory, write '${path}'`,
-        );
-      }
+    const targetStat = await this.stat(normalized).catch(() => null);
+    if (targetStat?.isDirectory) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
     }
     this.ensureParentDirs(normalized);
 
@@ -709,6 +712,11 @@ export class OverlayFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "append");
     this.assertWritable(`append '${path}'`);
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
     if (await this.isExistingDirectory(normalized)) {
       throw new Error(

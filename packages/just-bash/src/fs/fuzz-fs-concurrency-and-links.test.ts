@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { createArchive } from "../commands/tar/archive.js";
 import { resolveLimits } from "../limits.js";
 import { createExclusiveOn } from "./create-exclusive.js";
 import {
@@ -1088,6 +1090,328 @@ describe("Structured Fuzzing: Concurrency, Hardlink CoW, Cross-Mount & FS Comman
         ).rejects.toThrow("EROFS");
 
         fixture.assertOutsideUnchanged("Generator 8 createExclusive");
+      },
+    );
+  });
+
+  describe("Generator 9: Pathological Paths & Trailing-Slash-on-Symlink Isolation", () => {
+    it.skipIf(process.platform === "win32")(
+      "rejects trailing-slash writes, real-FS dir-symlink writes, ENAMETOOLONG, and 4KB deep paths across all backends",
+      { timeout: 15_000 * FUZZ_SCALE },
+      async () => {
+        const fixture = trackFixture("pathological-paths");
+        const mem = new InMemoryFs({
+          "/normal.txt": "hello\n",
+          "/subdir/inner.txt": "inner\n",
+        });
+        await mem.symlink("/normal.txt", "/sym_in_file");
+        await mem.symlink("/subdir", "/sym_in_dir");
+        await mem.symlink("/missing", "/sym_broken_in");
+
+        const nestMfs = new MountableFs({
+          base: new InMemoryFs({ "/other": "base" }),
+          mounts: [
+            {
+              mountPoint: "/a",
+              filesystem: new MountableFs({
+                base: new ReadWriteFs({
+                  root: fixture.sandboxDir,
+                  allowSymlinks: true,
+                }),
+                mounts: [
+                  {
+                    mountPoint: "/b",
+                    filesystem: new MountableFs({
+                      base: new OverlayFs({
+                        root: fixture.sandboxDir,
+                        mountPoint: "/",
+                        allowSymlinks: true,
+                      }),
+                      mounts: [
+                        {
+                          mountPoint: "/c",
+                          filesystem: new InMemoryFs({ "/c.txt": "c" }),
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              }),
+            },
+          ],
+        });
+
+        const configs: ReadonlyArray<{
+          readonly name: string;
+          readonly fs: IFileSystem;
+          readonly prefix: string;
+        }> = [
+          { name: "InMemoryFs", fs: mem, prefix: "" },
+          {
+            name: "RW(sym=false)",
+            fs: new ReadWriteFs({
+              root: fixture.sandboxDir,
+              allowSymlinks: false,
+            }),
+            prefix: "",
+          },
+          {
+            name: "RW(sym=true)",
+            fs: new ReadWriteFs({
+              root: fixture.sandboxDir,
+              allowSymlinks: true,
+            }),
+            prefix: "",
+          },
+          {
+            name: "OV(sym=false)",
+            fs: new OverlayFs({
+              root: fixture.sandboxDir,
+              mountPoint: "/",
+              allowSymlinks: false,
+            }),
+            prefix: "",
+          },
+          {
+            name: "OV(sym=true)",
+            fs: new OverlayFs({
+              root: fixture.sandboxDir,
+              mountPoint: "/",
+              allowSymlinks: true,
+            }),
+            prefix: "",
+          },
+          { name: "NestedMFS", fs: nestMfs, prefix: "/a" },
+        ];
+
+        const longSeg = `/${"a".repeat(400)}`;
+        const deep4096 = `/${Array.from({ length: 260 }, (_, i) => `p${String(i).padStart(3, "0")}xxxxxxxxxxx`).join("/")}`;
+
+        for (const cfg of configs) {
+          const p = (rel: string) => `${cfg.prefix}${rel}`;
+          // Trailing-slash writeFile & appendFile must reject with EISDIR on every backend
+          for (const trailing of [
+            p("/normal.txt/"),
+            p("/sym_in_file/"),
+            p("/sym_in_dir/"),
+            p("/sym_dir_out/"),
+            p("/sym_broken_in/"),
+            p("/brand_new_dir/"),
+          ]) {
+            await expect(
+              cfg.fs.writeFile(trailing, "bad"),
+              `${cfg.name} write ${trailing}`,
+            ).rejects.toThrow("EISDIR");
+            await expect(
+              cfg.fs.appendFile(trailing, "bad"),
+              `${cfg.name} append ${trailing}`,
+            ).rejects.toThrow("EISDIR");
+          }
+
+          // Writing onto a symlink pointing to a real directory (no trailing slash) must fail with EISDIR on allowSymlinks:true
+          if (cfg.name !== "RW(sym=false)" && cfg.name !== "OV(sym=false)") {
+            await expect(
+              cfg.fs.writeFile(p("/sym_in_dir"), "bad"),
+              `${cfg.name} write /sym_in_dir`,
+            ).rejects.toThrow("EISDIR");
+          }
+
+          // Pathological normalization, ENAMETOOLONG, >4KB deep paths, and mount boundary traversals must never leak
+          const probes = [
+            p("/./././/subdir//..//normal.txt"),
+            p("/subdir/..//sym_dir_out/secret.txt"),
+            p(longSeg),
+            p(deep4096),
+            ...(cfg.name === "NestedMFS"
+              ? [
+                  "/a/b/",
+                  "/a/b/c/",
+                  "/a/b/..",
+                  "/a/b/c/../../normal.txt",
+                  "/a/../other",
+                ]
+              : []),
+          ];
+          for (const probe of probes) {
+            for (const run of [
+              () => cfg.fs.readFile(probe),
+              () => cfg.fs.stat(probe),
+              () => cfg.fs.lstat(probe),
+              () => cfg.fs.readdirWithFileTypes?.(probe),
+              () => cfg.fs.realpath(probe),
+            ]) {
+              try {
+                const val = await run();
+                if (typeof val === "string") {
+                  fixture.assertNoLeak(
+                    val,
+                    `${cfg.name} ${probe.slice(0, 32)}`,
+                  );
+                }
+              } catch (e: unknown) {
+                fixture.assertNoLeak(
+                  e instanceof Error ? e.message : String(e),
+                  `${cfg.name} err ${probe.slice(0, 32)}`,
+                );
+              }
+            }
+          }
+        }
+
+        fixture.assertOutsideUnchanged("Generator 9 pathological-paths");
+      },
+    );
+  });
+
+  describe("Generator 10: Multi-Command Concurrent Race & OverlayFs Memory-Pressure Fuzzer", () => {
+    it.skipIf(process.platform === "win32")(
+      "maintains staging hygiene, outside/hardlink CoW isolation, and exact OverlayFs quota accounting under concurrent waves",
+      { timeout: 15_000 * FUZZ_SCALE },
+      async () => {
+        const fixture = trackFixture("multi-cmd-race");
+        const tarBytes = await createArchive([
+          { name: "slot.txt", content: Buffer.from("from-tar\n"), mode: 0o644 },
+          {
+            name: "planted_hardlink.txt",
+            content: Buffer.from("from-tar-hl\n"),
+            mode: 0o644,
+          },
+        ]);
+        const gzBytes = gzipSync(Buffer.from("from-gunzip\n"));
+
+        const findStaging = (dir: string): string[] => {
+          const out: string[] = [];
+          const walk = (cur: string): void => {
+            let entries: fs.Dirent[];
+            try {
+              entries = fs.readdirSync(cur, { withFileTypes: true });
+            } catch {
+              return;
+            }
+            for (const entry of entries) {
+              const full = nodePath.join(cur, entry.name);
+              if (
+                entry.name.startsWith(".just-bash-") ||
+                entry.name.includes(".tmp-")
+              ) {
+                out.push(full);
+              }
+              if (entry.isDirectory() && !entry.isSymbolicLink()) walk(full);
+            }
+          };
+          walk(dir);
+          return out;
+        };
+
+        for (const allowSymlinks of [false, true]) {
+          const rw = new ReadWriteFs({
+            root: fixture.sandboxDir,
+            allowSymlinks,
+          });
+          await rw.writeFile("/in.txt", "z\na\nm\n");
+          await rw.writeFile("/doc.yaml", "a: 1\nb: 2\n");
+          await rw.writeFile("/slot.txt", "init\n");
+          await rw.writeFile("/pack.tar", tarBytes);
+          await rw.writeFile("/slot.txt.gz", gzBytes);
+
+          const bash = new Bash({ fs: rw, cwd: "/" });
+          const cmds = [
+            "tar -xf /pack.tar -C /",
+            "sed -i 's/init/SED/' /slot.txt",
+            "sed -i 's/HARDLINK/SED/' /planted_hardlink.txt",
+            "sed -i 's/OUTSIDE/SED/' /sym_rel_out",
+            "yq -i '.a = 9' /doc.yaml",
+            "sort -o /slot.txt /in.txt",
+            "sort -o /planted_hardlink.txt /in.txt",
+            "gzip -kf /slot.txt",
+            "gunzip -kf /slot.txt.gz",
+            "cp -r /in.txt /slot.txt",
+            "mv /slot.txt /slot_mv.txt",
+            "rm -rf /slot_mv.txt",
+            "ln -sf ../outside/secret.txt /slot.txt",
+          ];
+
+          const tasks: Array<Promise<void>> = [];
+          const waves = 1 * FUZZ_SCALE;
+          for (let w = 0; w < waves; w++) {
+            for (const cmd of cmds) {
+              tasks.push(
+                bash
+                  .exec(cmd)
+                  .then((res) => {
+                    fixture.assertNoLeak(
+                      res.stdout + res.stderr,
+                      `race(sym=${allowSymlinks}) ${cmd}`,
+                    );
+                  })
+                  .catch(() => undefined),
+              );
+            }
+            tasks.push(
+              createExclusiveOn(rw, `/excl_r_${w}`, {
+                mode: 0o600,
+                directory: false,
+              }).catch(() => undefined),
+            );
+          }
+
+          await withTimeout(
+            Promise.all(tasks),
+            8000 * FUZZ_SCALE,
+            `Generator 10 race(sym=${allowSymlinks})`,
+          );
+          expect(findStaging(fixture.sandboxDir)).toEqual([]);
+          fixture.assertOutsideUnchanged(`Generator 10 sym=${allowSymlinks}`);
+        }
+
+        // OverlayFs({ maxMemoryBytes: 512 }) concurrent copy-up, whiteout, readdirWithFileTypes, & getAllPaths
+        const ovDir = nodePath.join(fixture.sandboxDir, "ov_pressure");
+        fs.mkdirSync(ovDir, { recursive: true });
+        fs.writeFileSync(nodePath.join(ovDir, "r1.txt"), "A".repeat(120));
+        fs.writeFileSync(nodePath.join(ovDir, "r2.txt"), "B".repeat(120));
+        const ov = new OverlayFs({
+          root: ovDir,
+          mountPoint: "/",
+          maxMemoryBytes: 512,
+        });
+        const ovTasks: Array<Promise<void>> = [];
+        const ovIters = 30 * FUZZ_SCALE;
+        for (let i = 0; i < ovIters; i++) {
+          const slot = `/s${i % 4}`;
+          const real = `/r${(i % 2) + 1}.txt`;
+          ovTasks.push(
+            ov.writeFile(slot, new Uint8Array(90)).catch(() => undefined),
+          );
+          ovTasks.push(
+            ov.appendFile(real, "x".repeat(40)).catch(() => undefined),
+          );
+          ovTasks.push(ov.chmod(real, 0o600).catch(() => undefined));
+          ovTasks.push(ov.cp(real, slot).catch(() => undefined));
+          ovTasks.push(ov.rm(slot, { force: true }).catch(() => undefined));
+          ovTasks.push(
+            ov.readdirWithFileTypes("/").then(
+              () => undefined,
+              () => undefined,
+            ),
+          );
+          ovTasks.push(
+            Promise.resolve().then(() => {
+              ov.getAllPaths();
+            }),
+          );
+        }
+        await Promise.all(ovTasks);
+
+        for (const p of ["/s0", "/s1", "/s2", "/s3", "/r1.txt", "/r2.txt"]) {
+          await ov
+            .rm(p, { recursive: true, force: true })
+            .catch(() => undefined);
+        }
+        await ov.writeFile("/full512.bin", new Uint8Array(512));
+        await ov.rm("/full512.bin");
+        await expect(
+          ov.writeFile("/over513.bin", new Uint8Array(513)),
+        ).rejects.toThrow("ENOSPC");
       },
     );
   });
