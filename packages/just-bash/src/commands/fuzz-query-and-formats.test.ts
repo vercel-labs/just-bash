@@ -224,6 +224,18 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       const nullProtoCoerce = await bash.exec(`jq -n '"a" | split({a: 1})'`);
       assertCleanOutput(nullProtoCoerce.stdout, nullProtoCoerce.stderr, 8192);
 
+      // Construction-time structural DAG budget rejects exponential [., .] and
+      // {a: ., b: .} DAGs even when followed only by `| length` (no serialization).
+      const defaultBash = new Bash();
+      for (const dagCmd of [
+        `jq -n 'reduce range(22) as $i ([1]; [., .]) | length'`,
+        `jq -n 'reduce range(22) as $i ({a:1}; {a:., b:.}) | length'`,
+      ]) {
+        const dagRes = await defaultBash.exec(dagCmd);
+        expect(dagRes.exitCode, dagCmd).toBe(126);
+        expect(dagRes.stderr).toContain("query logical value size limit");
+      }
+
       // indices("") must return [] in O(1) rather than looping until V8 OOM.
       const emptyIdx = await bash.exec(`jq -n '"abc" | indices("")'`);
       expect(emptyIdx.exitCode).toBe(0);

@@ -45,6 +45,7 @@ import {
   getValueDepth,
   isTruthy,
   type QueryValue,
+  registerCompoundValue,
 } from "./value-operations.js";
 
 export type { QueryValue } from "./value-operations.js";
@@ -183,6 +184,12 @@ export function chargeQueryWork(ctx: EvalContext, count = 1): void {
     );
   }
   ctx.budget.operations += count;
+}
+
+export function maxLogicalValueNodes(ctx: EvalContext): number {
+  const maxElements = ctx.limits.maxArrayElements;
+  if (!Number.isFinite(maxElements)) return Number.POSITIVE_INFINITY;
+  return maxElements * 4;
 }
 
 export function assertQueryResultCapacity(
@@ -757,7 +764,7 @@ function evaluateNode(
     case "Array": {
       if (!ast.elements) return [[]];
       const elements = evaluate(value, ast.elements, ctx);
-      return [elements];
+      return [registerCompoundValue(elements, maxLogicalValueNodes(ctx))];
     }
 
     case "Object": {
@@ -799,6 +806,7 @@ function evaluateNode(
             for (const v of values) {
               const newObj = nullPrototypeCopy(obj);
               safeSet(newObj, k, v);
+              registerCompoundValue(newObj, maxLogicalValueNodes(ctx));
               newResults.push(newObj);
             }
           }
@@ -825,6 +833,7 @@ function evaluateNode(
             // jq: strings cannot be negated - format truncates long strings
             // jq format: "string (\"truncated...) - no closing quote when truncated
             const formatStr = (s: string) =>
+              // @banned-pattern-ignore: bounded <=5-char primitive string literal
               s.length > 5 ? `"${s.slice(0, 3)}...` : JSON.stringify(s);
             throw new Error(`string (${formatStr(v)}) cannot be negated`);
           }
@@ -1036,7 +1045,12 @@ function evaluateNode(
     }
 
     case "UpdateOp": {
-      return [applyUpdate(value, ast.path, ast.op, ast.value, ctx)];
+      return [
+        registerCompoundValue(
+          applyUpdate(value, ast.path, ast.op, ast.value, ctx),
+          maxLogicalValueNodes(ctx),
+        ),
+      ];
     }
 
     case "Reduce": {
@@ -1709,7 +1723,10 @@ function evalBinaryOp(
           }
           if (Array.isArray(l) && Array.isArray(r)) {
             assertQueryResultCapacity(ctx, l.length, r.length);
-            return [...l, ...r];
+            return registerCompoundValue(
+              [...l, ...r],
+              maxLogicalValueNodes(ctx),
+            );
           }
           if (
             l &&
@@ -1719,7 +1736,10 @@ function evalBinaryOp(
             !Array.isArray(l) &&
             !Array.isArray(r)
           ) {
-            return nullPrototypeMerge(l, r);
+            return registerCompoundValue(
+              nullPrototypeMerge(l, r),
+              maxLogicalValueNodes(ctx),
+            );
           }
           return null;
         case "-":
@@ -1741,6 +1761,7 @@ function evalBinaryOp(
             // jq: strings cannot be subtracted - format truncates long strings
             // jq format: "string (\"truncated...) - no closing quote when truncated
             const formatStr = (s: string) =>
+              // @banned-pattern-ignore: bounded <=10-char primitive string literal
               s.length > 10 ? `"${s.slice(0, 10)}...` : JSON.stringify(s);
             throw new Error(
               `string (${formatStr(l)}) and string (${formatStr(r)}) cannot be subtracted`,
@@ -1772,10 +1793,13 @@ function evalBinaryOp(
             const lObj = asQueryRecord(l);
             const rObj = asQueryRecord(r);
             if (lObj && rObj) {
-              return deepMerge(lObj, rObj, {
-                maxDepth: ctx.limits.maxDepth,
-                visit: () => chargeQueryWork(ctx),
-              });
+              return registerCompoundValue(
+                deepMerge(lObj, rObj, {
+                  maxDepth: ctx.limits.maxDepth,
+                  visit: () => chargeQueryWork(ctx),
+                }),
+                maxLogicalValueNodes(ctx),
+              );
             }
           }
           return null;

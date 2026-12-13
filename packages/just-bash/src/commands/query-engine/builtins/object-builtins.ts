@@ -358,7 +358,7 @@ export function evalObjectBuiltin(
         const n = value.trim() === "" ? Number.NaN : Number(value);
         if (Number.isNaN(n)) {
           throw new Error(
-            `${JSON.stringify(value)} cannot be parsed as a number`,
+            `${formatValueForError(value)} cannot be parsed as a number`,
           );
         }
         return [n];
@@ -372,7 +372,7 @@ export function evalObjectBuiltin(
         if (value === "true") return [true];
         if (value === "false") return [false];
         throw new Error(
-          `string (${JSON.stringify(value)}) cannot be parsed as a boolean`,
+          `string (${formatValueForError(value)}) cannot be parsed as a boolean`,
         );
       }
       const typeName =

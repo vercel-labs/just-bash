@@ -9,10 +9,11 @@ import {
   assertQueryResultCapacity,
   chargeQueryWork,
   type EvalContext,
+  maxLogicalValueNodes,
 } from "../evaluator.js";
 import type { AstNode } from "../parser.js";
 import { asQueryRecord } from "../safe-object.js";
-import type { QueryValue } from "../value-operations.js";
+import { type QueryValue, registerCompoundValue } from "../value-operations.js";
 
 type EvalFn = (
   value: QueryValue,
@@ -196,7 +197,12 @@ export function evalPathBuiltin(
       const path = validateBoundedPath(paths[0], ctx);
       const vals = evaluate(value, args[1], ctx);
       const newVal = vals[0];
-      return [setPath(value, path, newVal)];
+      return [
+        registerCompoundValue(
+          setPath(value, path, newVal),
+          maxLogicalValueNodes(ctx),
+        ),
+      ];
     }
 
     case "delpaths": {
