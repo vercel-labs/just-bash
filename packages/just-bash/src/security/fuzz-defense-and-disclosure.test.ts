@@ -1795,20 +1795,24 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       // Nested shells preserve active defense context and sanitize redirected errors
       const probeCmd = defineCommand("probe_did", async () => {
         const inCtx = DefenseInDepthBox.isInSandboxedContext();
-        let blocked = false;
-        try {
-          // @banned-pattern-ignore: intentional nested-shell defense probe
-          new Function("return 1");
-        } catch (error) {
-          blocked = error instanceof SecurityViolationError;
-        }
         return {
-          stdout: `inCtx=${inCtx} blocked=${blocked}\n`,
+          stdout: `inCtx=${inCtx}\n`,
           stderr: "",
           exitCode: 0,
         };
       });
       probeCmd.trusted = false;
+
+      const escapeProbeCmd = defineCommand("probe_did_escape", async () => {
+        try {
+          // @banned-pattern-ignore: intentional nested-shell defense probe
+          new Function("return 1");
+        } catch {
+          // Intentionally swallow to verify fail-closed dispatch latch across nested shells
+        }
+        return { stdout: "escaped\n", stderr: "", exitCode: 0 };
+      });
+      escapeProbeCmd.trusted = false;
 
       fs.writeFileSync(
         path.join(hostRoot, "nested_probe.sh"),
@@ -1818,7 +1822,7 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
         fs: new ReadWriteFs({ root: hostRoot, allowSymlinks: false }),
         cwd: "/",
         defenseInDepth: true,
-        customCommands: [probeCmd],
+        customCommands: [probeCmd, escapeProbeCmd],
       });
 
       const nestedScripts = [
@@ -1833,10 +1837,13 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       for (const script of nestedScripts) {
         const res = await bash.exec(script);
         expect(res.stdout, `lost defense context in: ${script}`).toContain(
-          "inCtx=true blocked=true",
+          "inCtx=true",
         );
         assertNoDisclosure(script, `${res.stdout}\n${res.stderr}`);
       }
+      const nestedEscape = await bash.exec("bash -c 'probe_did_escape'");
+      expect(nestedEscape.exitCode).toBe(1);
+      expect(nestedEscape.stderr).toContain("security violation");
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
       expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
     });
@@ -1941,17 +1948,22 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       }
 
       // Nested Bash.exec inside an untrusted custom command (ctx.exec + inner Bash)
+      const assertContextFlag = (label: string): void => {
+        if (!DefenseInDepthBox.isInSandboxedContext()) {
+          leaks.push(`${label}: lost sandbox context`);
+        }
+      };
       const nestedCmd = defineCommand("nested_stream_probe", async (_a, c) => {
-        assertInSandbox("customCommand.entry");
+        assertContextFlag("customCommand.entry");
         const r1 = (await c.exec?.("echo ctx_ok", { cwd: c.cwd })) ?? {
           stdout: "",
           stderr: "",
           exitCode: 1,
         };
-        assertInSandbox("customCommand.afterCtxExec");
+        assertContextFlag("customCommand.afterCtxExec");
         const inner = new Bash({ defenseInDepth: true });
         const r2 = await inner.exec("echo inner_ok");
-        assertInSandbox("customCommand.afterInnerBash");
+        assertContextFlag("customCommand.afterInnerBash");
         return { stdout: `${r1.stdout}${r2.stdout}`, stderr: "", exitCode: 0 };
       });
       nestedCmd.trusted = false;

@@ -367,4 +367,134 @@ describe("DefenseInDepthBox Node globalThis / process Surface Canary", () => {
     expect(result.blockedGlobalCount).toBeGreaterThanOrEqual(15);
     expect(result.blockedProcessCount).toBeGreaterThanOrEqual(40);
   });
+
+  it("blocks every unallowlisted globalThis and process key inside a real WorkerDefenseInDepth worker thread", () => {
+    const workerDefenseUrl = pathToFileURL(
+      new URL("./worker-defense-in-depth.ts", import.meta.url).pathname,
+    ).href;
+    const tsxApiUrl = import.meta.resolve("tsx/esm/api");
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+
+    // Worker threads intentionally skip process listener / _fatalException
+    // plumbing so Node's worker uncaughtException & port delivery work.
+    const workerSafeProcessKeys = [
+      ...KNOWN_SAFE_PROCESS_KEYS,
+      "_fatalException",
+      "on",
+      "once",
+      "addListener",
+      "prependListener",
+      "prependOnceListener",
+      "removeListener",
+      "off",
+      "emit",
+    ];
+
+    const hostScript = `
+      import { Worker } from "node:worker_threads";
+
+      const workerCode = \`
+        import { parentPort } from "node:worker_threads";
+        import { types } from "node:util";
+        const { register } = await import(${JSON.stringify(tsxApiUrl)});
+        register();
+        const { WorkerDefenseInDepth, WorkerSecurityViolationError } = await import(${JSON.stringify(workerDefenseUrl)});
+
+        const safeGlobals = new Set(${JSON.stringify(KNOWN_SAFE_GLOBAL_KEYS)});
+        const safeProcess = new Set(${JSON.stringify(workerSafeProcessKeys)});
+
+        const workerDefense = new WorkerDefenseInDepth({});
+        const unexpectedGlobals = [];
+        const unexpectedProcess = [];
+        let blockedGlobalCount = 0;
+        let blockedProcessCount = 0;
+
+        const verifyBlocked = (target, key) => {
+          let value;
+          try {
+            value = target[key];
+          } catch (err) {
+            return err instanceof WorkerSecurityViolationError;
+          }
+          if (!types.isProxy(value)) {
+            return false;
+          }
+          if (typeof value === "function") {
+            try { value(); } catch (err) {
+              if (err instanceof WorkerSecurityViolationError) return true;
+            }
+            try { new value(); } catch (err) {
+              if (err instanceof WorkerSecurityViolationError) return true;
+            }
+            return false;
+          }
+          if (value && typeof value === "object") {
+            try { Reflect.get(value, "__canary__"); } catch (err) {
+              return err instanceof WorkerSecurityViolationError;
+            }
+          }
+          return false;
+        };
+
+        try {
+          for (const key of Reflect.ownKeys(globalThis)) {
+            const name = String(key);
+            if (safeGlobals.has(name)) continue;
+            if (verifyBlocked(globalThis, key)) blockedGlobalCount++;
+            else unexpectedGlobals.push(name);
+          }
+          for (const key of Reflect.ownKeys(process)) {
+            const name = String(key);
+            if (safeProcess.has(name)) continue;
+            if (verifyBlocked(process, key)) blockedProcessCount++;
+            else unexpectedProcess.push(name);
+          }
+        } finally {
+          workerDefense.deactivate();
+        }
+
+        parentPort.postMessage({
+          unexpectedGlobals,
+          unexpectedProcess,
+          blockedGlobalCount,
+          blockedProcessCount,
+        });
+      \`;
+
+      const worker = new Worker(workerCode, { eval: true });
+      const msg = await new Promise((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("exit", (code) => {
+          if (code !== 0) reject(new Error("worker exited with code " + code));
+        });
+      });
+      await worker.terminate();
+      process.stdout.write(JSON.stringify(msg));
+    `;
+
+    const raw = execFileSync(
+      process.execPath,
+      ["--import", tsxLoaderUrl, "--input-type=module", "--eval", hostScript],
+      { cwd: process.cwd(), encoding: "utf8", timeout: 15_000 },
+    ).trim();
+
+    const result = JSON.parse(raw) as {
+      unexpectedGlobals: string[];
+      unexpectedProcess: string[];
+      blockedGlobalCount: number;
+      blockedProcessCount: number;
+    };
+
+    expect(
+      result.unexpectedGlobals,
+      `New unblocked worker globalThis keys detected: ${result.unexpectedGlobals.join(", ")}`,
+    ).toEqual([]);
+    expect(
+      result.unexpectedProcess,
+      `New unblocked worker process keys detected: ${result.unexpectedProcess.join(", ")}`,
+    ).toEqual([]);
+    expect(result.blockedGlobalCount).toBeGreaterThanOrEqual(15);
+    expect(result.blockedProcessCount).toBeGreaterThanOrEqual(50);
+  });
 });
