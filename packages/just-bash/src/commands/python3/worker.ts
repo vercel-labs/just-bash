@@ -1440,7 +1440,7 @@ sys.exit(_jb_exit_code)
     // CPython, MEMFS, and HOSTFS bootstrap are now complete. Guest Python is
     // not reachable until callMain, so activate loader denial at this exact
     // boundary rather than authorizing loader calls by their stack text.
-    activateDefense(input.protocolToken, input.env?.TZ);
+    activateDefense(input.protocolToken);
     const ret = Module.callMain([scriptPath]);
     // callMain returns the exit code, or throws ExitStatus with EXIT_RUNTIME
     const exitCode =
@@ -1464,30 +1464,20 @@ let defense: WorkerDefenseInDepth | null = null;
  * Called AFTER CPython WASM loads (WASM compilation needs unrestricted JS).
  * CPython Emscripten has no JS bridge, so fewer exclusions needed than Pyodide.
  */
-function activateDefense(protocolToken: string, tz?: string): void {
+function activateDefense(protocolToken: string): void {
   if (defense) return;
 
-  // When TZ is unset or explicitly UTC, force Date.prototype.getTimezoneOffset
-  // to 0 so Emscripten's _tzset_js does not leak the host machine's local ICU
-  // timezone offset into Python's time.timezone / time.daylight / time.tzname.
-  // Explicit non-UTC TZ values (e.g. TZ=America/New_York) remain honored.
-  const normalizedTz = tz?.trim();
-  if (
-    !normalizedTz ||
-    normalizedTz === "UTC" ||
-    normalizedTz === "UTC0" ||
-    normalizedTz === "GMT" ||
-    normalizedTz === "Etc/UTC"
-  ) {
-    try {
-      Object.defineProperty(Date.prototype, "getTimezoneOffset", {
-        value: () => 0,
-        writable: false,
-        configurable: false,
-      });
-    } catch {
-      // Best-effort if already non-configurable
-    }
+  // Always lock Date.prototype.getTimezoneOffset to 0 so Emscripten's _tzset_js
+  // can never leak the host machine's local ICU timezone offset into Python's
+  // time.timezone / time.daylight / time.tzname (even when a guest sets TZ=...).
+  try {
+    Object.defineProperty(Date.prototype, "getTimezoneOffset", {
+      value: () => 0,
+      writable: false,
+      configurable: false,
+    });
+  } catch {
+    // Best-effort if already non-configurable
   }
 
   // Degrade performance to ms precision BEFORE defense activates.

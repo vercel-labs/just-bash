@@ -12,7 +12,10 @@ import {
   type ExecutionScope,
 } from "../execution-scope.js";
 import { getFileSystemIdentity, isFileSystemIdentity } from "../fs/identity.js";
-import { sanitizeErrorMessage } from "../fs/sanitize-error.js";
+import {
+  sanitizeErrorMessage,
+  sanitizeLeakedHostDetails,
+} from "../fs/sanitize-error.js";
 import { awaitWithDefenseContext } from "../security/defense-context.js";
 import {
   DefenseInDepthBox,
@@ -1021,8 +1024,23 @@ export async function executeExternalCommand(
       ? // Trusted host-extension commands may opt in to unrestricted globals.
         await DefenseInDepthBox.runTrustedAsync(runBoundedCommand)
       : await runBoundedCommand();
+    if (!cmd.trusted) {
+      // Enforce post-command abort and stderr host-leak scrubbing across both
+      // built-in commands and untrusted customCommands.
+      ctx.executionScope?.throwIfAborted(commandName);
+      if (ctx.state.signal?.aborted) {
+        throw new ExecutionAbortedError(
+          `bash: ${commandName}: execution aborted\n`,
+        );
+      }
+    }
+    const finalStderr =
+      !cmd.trusted && commandResult.stderr
+        ? sanitizeLeakedHostDetails(commandResult.stderr)
+        : commandResult.stderr;
     return {
       ...commandResult,
+      stderr: finalStderr,
       internalStdinConsumed:
         commandResult.internalStdinConsumed ??
         (stdinAccessed ? stdin.length : 0),

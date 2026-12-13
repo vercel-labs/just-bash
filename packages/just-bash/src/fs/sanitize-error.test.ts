@@ -31,9 +31,9 @@ describe("sanitizeErrorMessage", () => {
     expect(sanitizeLeakedHostDetails(normalVirtual)).toBe(normalVirtual);
 
     const leaked =
-      "cmd: failed reading /Users/alice/secret.txt and file:///private/var/folders/x/y and C:\\Users\\bob\\key.pem\r\n    at Object.run (node:internal/modules/cjs/loader:10:5)";
+      "cmd: failed reading /Users/alice/secret.txt and /home/runner/work/secret and /workspace/app/k.env and file:///private/var/folders/x/y and C:\\Users\\bob\\key.pem\r\n    at Object.run (node:internal/modules/cjs/loader:10:5)";
     expect(sanitizeLeakedHostDetails(leaked)).toBe(
-      "cmd: failed reading <path> and <path> and <path>",
+      "cmd: failed reading <path> and <path> and <path> and <path> and <path>",
     );
   });
 });
