@@ -24,6 +24,11 @@ import {
   resolvePath,
   validatePath,
 } from "../path-utils.js";
+import {
+  registerAtomicSymlinkReplaceWriter,
+  writeFileReplacingSymlink,
+} from "../safe-write.js";
+import { getHostRoots, registerHostRootProvider } from "../sanitize-error.js";
 
 /**
  * Configuration for a mount point
@@ -78,6 +83,47 @@ export class MountableFs implements IFileSystem {
         this.mount(mountPoint, filesystem);
       }
     }
+
+    registerHostRootProvider(this, () => {
+      const roots: string[] = [];
+      for (const r of getHostRoots(this.baseFs)) {
+        roots.push(r);
+      }
+      for (const mounted of this.mounts.values()) {
+        for (const r of getHostRoots(mounted)) {
+          roots.push(r);
+        }
+      }
+      return roots;
+    });
+
+    registerAtomicSymlinkReplaceWriter(
+      this,
+      async (path, content, encoding) => {
+        validatePath(path, "write");
+        if (path.endsWith("/")) {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, write '${path}'`,
+          );
+        }
+        const normalized = normalizePath(path);
+        if (
+          this.mounts.has(normalized) ||
+          this.getChildMountPoints(normalized).length > 0
+        ) {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, write '${path}'`,
+          );
+        }
+        const { fs: targetFs, relativePath } = this.routePath(path);
+        await writeFileReplacingSymlink(
+          targetFs,
+          relativePath,
+          content,
+          encoding,
+        );
+      },
+    );
   }
 
   /**

@@ -2,6 +2,27 @@ import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { FileContent } from "./encoding.js";
 import type { BufferEncoding, IFileSystem } from "./interface.js";
 
+export type AtomicSymlinkReplaceWriter = (
+  path: string,
+  content: FileContent,
+  encoding?: BufferEncoding,
+) => Promise<void>;
+
+const atomicSymlinkReplaceWriters: WeakMap<object, AtomicSymlinkReplaceWriter> =
+  new WeakMap();
+
+/**
+ * Register a backend-specific atomic symlink-replacing write implementation
+ * (e.g. `ReadWriteFs` executing symlink check/unlink + write under a single
+ * exclusive mutation lock) without extending the public `IFileSystem` interface.
+ */
+export function registerAtomicSymlinkReplaceWriter(
+  fs: object,
+  writer: AtomicSymlinkReplaceWriter,
+): void {
+  atomicSymlinkReplaceWriters.set(fs, writer);
+}
+
 /**
  * Write a file while replacing any pre-existing symlink at `path` instead of
  * following it. Commands that materialize standalone output, extracted, or
@@ -14,6 +35,12 @@ export async function writeFileReplacingSymlink(
   content: FileContent,
   encoding?: BufferEncoding,
 ): Promise<void> {
+  const atomicWriter = atomicSymlinkReplaceWriters.get(fs);
+  if (atomicWriter) {
+    await atomicWriter(path, content, encoding);
+    return;
+  }
+
   try {
     const existing = await fs.lstat(path);
     if (existing.isSymbolicLink) {

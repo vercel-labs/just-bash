@@ -54,6 +54,7 @@ import {
   validatePath,
   validateRootDirectory,
 } from "../real-fs-utils.js";
+import { registerHostRootProvider } from "../sanitize-error.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
 const OVERLAY_PASSTHROUGH_ERRORS = [
@@ -245,6 +246,8 @@ export class OverlayFs implements IFileSystem {
     // 8.3 short paths (Windows), and root symlinks (/var -> /private/var)
     // match resolveCanonicalPath().
     this.canonicalRoot = nativeRealpathSync(this.root);
+
+    registerHostRootProvider(this, () => [this.canonicalRoot, this.root]);
 
     // Create mount point directory structure in memory layer
     this.createMountPointDirs();

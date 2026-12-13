@@ -251,4 +251,72 @@ describe("writeFileReplacingSymlink", () => {
       ExecutionAbortedError,
     );
   });
+
+  it("uses single-lock atomic symlink replacement on ReadWriteFs and MountableFs under concurrency", async () => {
+    const base = makeTempDir("atomic-rw-");
+    const sandbox = nodePath.join(base, "sandbox");
+    const outside = nodePath.join(base, "outside");
+    fs.mkdirSync(sandbox, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const outsideSecret = nodePath.join(outside, "secret.txt");
+    fs.writeFileSync(outsideSecret, "OUTSIDE_ATOMIC_SECRET");
+    fs.writeFileSync(nodePath.join(sandbox, "target.txt"), "INSIDE_TARGET");
+
+    // allowSymlinks: true — direct ReadWriteFs and MountableFs routing both stay atomic under concurrent symlink races
+    const rw = new ReadWriteFs({ root: sandbox, allowSymlinks: true });
+    const mfs = new MountableFs({
+      base: new InMemoryFs(),
+      mounts: [{ mountPoint: "/rw", filesystem: rw }],
+    });
+
+    const tasks: Array<Promise<void>> = [];
+    for (let i = 0; i < 20; i++) {
+      tasks.push(
+        rw.symlink("/target.txt", "/race_slot").catch(() => undefined),
+      );
+      tasks.push(
+        writeFileReplacingSymlink(rw, "/race_slot", `rw-${i}`).catch(
+          () => undefined,
+        ),
+      );
+      tasks.push(
+        writeFileReplacingSymlink(mfs, "/rw/race_slot", `mfs-${i}`).catch(
+          () => undefined,
+        ),
+      );
+    }
+    await Promise.all(tasks);
+    expect(await rw.readFile("/target.txt")).toBe("INSIDE_TARGET");
+    expect(fs.readFileSync(outsideSecret, "utf8")).toBe(
+      "OUTSIDE_ATOMIC_SECRET",
+    );
+
+    // MountableFs mounting ReadWriteFs rejects mount-point & trailing-slash writes with EISDIR
+    await expect(writeFileReplacingSymlink(mfs, "/rw", "bad")).rejects.toThrow(
+      "EISDIR",
+    );
+    await expect(
+      writeFileReplacingSymlink(mfs, "/rw/slot/", "bad"),
+    ).rejects.toThrow("EISDIR");
+
+    // allowSymlinks: false — must still reject pre-existing symlinks with EACCES via both ReadWriteFs and MountableFs
+    fs.symlinkSync("target.txt", nodePath.join(sandbox, "blocked_sym"));
+    const rwNoSym = new ReadWriteFs({ root: sandbox, allowSymlinks: false });
+    const mfsNoSym = new MountableFs({
+      base: new InMemoryFs(),
+      mounts: [{ mountPoint: "/rw", filesystem: rwNoSym }],
+    });
+    await expect(
+      writeFileReplacingSymlink(rwNoSym, "/blocked_sym", "new"),
+    ).rejects.toThrow("EACCES");
+    await expect(
+      writeFileReplacingSymlink(mfsNoSym, "/rw/blocked_sym", "new"),
+    ).rejects.toThrow("EACCES");
+    expect(
+      fs.lstatSync(nodePath.join(sandbox, "blocked_sym")).isSymbolicLink(),
+    ).toBe(true);
+    expect(fs.readFileSync(nodePath.join(sandbox, "target.txt"), "utf8")).toBe(
+      "INSIDE_TARGET",
+    );
+  });
 });

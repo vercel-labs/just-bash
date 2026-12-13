@@ -23,6 +23,7 @@ import {
   toBuffer,
 } from "../encoding.js";
 import type {
+  BufferEncoding,
   CpOptions,
   CreateExclusiveOptions,
   DirentEntry,
@@ -45,6 +46,8 @@ import {
   validatePath,
   validateRootDirectory,
 } from "../real-fs-utils.js";
+import { registerAtomicSymlinkReplaceWriter } from "../safe-write.js";
+import { registerHostRootProvider } from "../sanitize-error.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
 const RW_PASSTHROUGH_ERRORS = [
@@ -120,6 +123,46 @@ export class ReadWriteFs implements IFileSystem {
     // 8.3 short paths (Windows), and root symlinks (/var -> /private/var)
     // match resolveCanonicalPath() and overlapping-root lock keys.
     this.canonicalRoot = nativeRealpathSync(this.root);
+
+    registerHostRootProvider(this, () => [this.canonicalRoot, this.root]);
+    registerAtomicSymlinkReplaceWriter(this, (path, content, encoding) =>
+      this.writeFileReplacingSymlinkAtomic(path, content, encoding),
+    );
+  }
+
+  private async writeFileReplacingSymlinkAtomic(
+    path: string,
+    content: FileContent,
+    encoding?: BufferEncoding,
+  ): Promise<void> {
+    await this.withFilesystemMutation(async () => {
+      validatePath(path, "write");
+      if (path.endsWith("/")) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, write '${path}'`,
+        );
+      }
+      const realPath = this.toRealPath(path);
+      const canonicalParentEntry = this.validateParent(realPath, path);
+      try {
+        const existing = await fs.promises.lstat(canonicalParentEntry);
+        if (existing.isSymbolicLink()) {
+          if (!this.allowSymlinks) {
+            throw new Error(
+              `EACCES: permission denied, '${path}' resolves outside sandbox`,
+            );
+          }
+          await fs.promises.rm(canonicalParentEntry);
+        }
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          throw sanitizeFsError(error, "write", path, RW_PASSTHROUGH_ERRORS);
+        }
+      }
+      await this.writeFileUnlocked(path, content, encoding);
+    });
   }
 
   /**
