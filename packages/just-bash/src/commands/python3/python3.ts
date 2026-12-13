@@ -11,7 +11,7 @@
  */
 
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import type { Worker } from "node:worker_threads";
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
 import type { IFileSystem } from "../../fs/interface.js";
 import {
@@ -30,6 +30,7 @@ import type {
 } from "../../types.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 import { BridgeHandler } from "../worker-bridge/bridge-handler.js";
+import { createIsolatedWorker } from "../worker-bridge/isolated-worker.js";
 import { createSharedBuffer } from "../worker-bridge/protocol.js";
 import { WorkerRequestController } from "../worker-request-controller.js";
 import type { WorkerInput, WorkerOutput } from "./worker.js";
@@ -295,18 +296,11 @@ function processNextExecution(queueState: QueueState): void {
   // per worker lifetime, not per execution).
   let worker: Worker;
   try {
-    // Isolate the worker's Node process.env (preventing host secret and host TZ leakage).
-    const workerProcessEnv: Record<string, string> = Object.assign(
-      Object.create(null) as Record<string, string>,
-      { TZ: next.input.env.TZ ?? "UTC" },
-    );
-    worker = DefenseInDepthBox.runTrusted(
-      // @banned-pattern-ignore: constructor is immediately owned by next.controller lifecycle
-      () =>
-        new Worker(workerPath, {
-          workerData: next.input,
-          env: workerProcessEnv,
-        }),
+    worker = DefenseInDepthBox.runTrusted(() =>
+      createIsolatedWorker(workerPath, {
+        workerData: next.input,
+        tz: next.input.env.TZ,
+      }),
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
