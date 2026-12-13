@@ -16,6 +16,7 @@ import type {
   WordPart,
 } from "../ast/types.js";
 import { utf8ByteLength } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import { GlobExpander } from "../shell/glob.js";
@@ -25,7 +26,7 @@ import {
   ExecutionLimitError,
   ExitError,
 } from "./errors.js";
-import { cloneArrays } from "./helpers/array.js";
+import { beginIsolatedShellState } from "./state-transaction.js";
 
 /**
  * Check if a string exceeds the maximum allowed length.
@@ -813,26 +814,22 @@ async function expandPart(
       const savedDepth = ctx.substitutionDepth;
       ctx.substitutionDepth = currentDepth + 1;
 
+      // Isolate all mutable shell state (env, arrays, cwd, functions, options,
+      // shoptOptions, readonlyVars, namerefs, fileDescriptors, etc.) so
+      // command substitutions never leak state into the parent shell.
+      const restoreState = beginIsolatedShellState(ctx.state);
       // Command substitutions get a new BASHPID (unlike $$ which stays the same)
-      const savedBashPid = ctx.state.bashPid;
       ctx.state.bashPid = ctx.state.nextVirtualPid++;
-      // Save environment - command substitutions run in a subshell and should not
-      // modify parent environment (e.g., aliases defined inside $() should not leak)
-      const savedEnv = new Map(ctx.state.env);
-      const savedArrays = cloneArrays(ctx.state.arrays);
-      const savedCwd = ctx.state.cwd;
       // Suppress verbose mode (set -v) inside command substitutions
       // bash only prints verbose output for the main script
       const savedSuppressVerbose = ctx.state.suppressVerbose;
       ctx.state.suppressVerbose = true;
       try {
         const result = await ctx.executeScript(part.body);
-        // Restore environment but preserve exit code
         const exitCode = result.exitCode;
-        ctx.state.env = savedEnv;
-        ctx.state.arrays = savedArrays;
-        ctx.state.cwd = savedCwd;
+        restoreState();
         ctx.state.suppressVerbose = savedSuppressVerbose;
+        ctx.substitutionDepth = savedDepth;
         // Store the exit code for $?
         recordSubstitutionExit(ctx.state, exitCode);
         // Command substitution stderr should go to the shell's stderr at expansion time,
@@ -841,8 +838,6 @@ async function expandPart(
           ctx.state.expansionStderr =
             (ctx.state.expansionStderr || "") + result.stderr;
         }
-        ctx.state.bashPid = savedBashPid;
-        ctx.substitutionDepth = savedDepth;
         const output = result.stdout.replace(/\n+$/, "");
         // Check string length limit for command substitution output
         checkStringLength(
@@ -853,16 +848,11 @@ async function expandPart(
         return output;
       } catch (error) {
         // Restore environment on error as well
-        ctx.state.env = savedEnv;
-        ctx.state.arrays = savedArrays;
-        ctx.state.cwd = savedCwd;
-        ctx.state.bashPid = savedBashPid;
+        restoreState();
         ctx.substitutionDepth = savedDepth;
         ctx.state.suppressVerbose = savedSuppressVerbose;
-        // ExecutionLimitError must always propagate - these are safety limits
-        if (error instanceof ExecutionLimitError) {
-          throw error;
-        }
+        // Fatal execution/limit/security errors must always propagate
+        rethrowFatalExecutionError(error);
         if (error instanceof ExitError) {
           // Catch exit in command substitution - return output so far
           recordSubstitutionExit(ctx.state, error.exitCode);
