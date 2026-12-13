@@ -797,6 +797,10 @@ export class WorkerDefenseInDepth {
     ) {
       addProtectedProperty(globalThis, UNDICI_GLOBAL_DISPATCHER_SYMBOL);
     }
+    if (typeof process !== "undefined") {
+      addProtectedProperty(process, "stdout");
+      addProtectedProperty(process, "stderr");
+    }
 
     const isObjectLike = (value: unknown): value is object =>
       (typeof value === "object" || typeof value === "function") &&

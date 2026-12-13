@@ -705,6 +705,21 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertBlocked("Object.defineProperty(Buffer, 'poolSize')", () =>
             Object.defineProperty(Buffer, "poolSize", { value: 1024 }),
           );
+          assertBlocked("Reflect.deleteProperty(Buffer, 'poolSize')", () =>
+            Reflect.deleteProperty(Buffer, "poolSize"),
+          );
+          assertBlocked("Object.defineProperty(process, 'stdout')", () =>
+            Object.defineProperty(process, "stdout", {
+              value: null,
+              configurable: true,
+            }),
+          );
+          assertBlocked("Object.defineProperty(process, 'stderr')", () =>
+            Object.defineProperty(process, "stderr", {
+              value: null,
+              configurable: true,
+            }),
+          );
           if (
             typeof (console as unknown as Record<string, unknown>).Console ===
             "function"

@@ -1316,6 +1316,10 @@ export class DefenseInDepthBox {
     ) {
       addProtectedProperty(globalThis, UNDICI_GLOBAL_DISPATCHER_SYMBOL);
     }
+    if (typeof process !== "undefined") {
+      addProtectedProperty(process, "stdout");
+      addProtectedProperty(process, "stderr");
+    }
 
     // Guard every patched (target, prop) descriptor (Error.prepareStackTrace,
     // Function.prototype.constructor, globalThis.Function, process.*, Module.*,
