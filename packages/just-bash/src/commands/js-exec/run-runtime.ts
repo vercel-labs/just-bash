@@ -465,7 +465,7 @@ const guestSetupSource = (
     try { return JSON.stringify(value); } catch (_) { return String(value); }
   }
 
-  globalThis.env = ${serializedEnv};
+  globalThis.env = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(serializedEnv)}));
   globalThis.process = {
     argv: ${serializedArgv},
     cwd: function() { return ${serializedCwd}; },
@@ -573,7 +573,7 @@ const guestSetupSource = (
   modules.stream = globalThis[Symbol.for('jb:stream')];
   modules.string_decoder = globalThis[Symbol.for('jb:string_decoder')];
   modules.querystring = globalThis[Symbol.for('jb:querystring')];
-  var unsupported = ${JSON.stringify(UNSUPPORTED_MODULES)};
+  var unsupported = Object.assign(Object.create(null), ${JSON.stringify(UNSUPPORTED_MODULES)});
   globalThis.require = function(name) {
     name = String(name); if (name.startsWith('node:')) name = name.slice(5);
     if (Object.prototype.hasOwnProperty.call(modules, name)) return modules[name];

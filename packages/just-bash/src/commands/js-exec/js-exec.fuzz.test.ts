@@ -192,10 +192,18 @@ describe("Structured Fuzzing: js-exec Runtime Containment & Polyfill Resilience"
             assert.strictEqual(concatThrew, true);
             assert.strictEqual(url.format(null), "");
 
-            // 5. Circular assert.deepStrictEqual & 10k-entry parsers
+            // 5. Circular assert.deepStrictEqual, constructor/toString prototype-chain rejection, & 10k-entry parsers
             const ca = { x: 1 }; ca.self = ca;
             const cb = { x: 1 }; cb.self = cb;
             assert.deepStrictEqual(ca, cb);
+            assert.throws(() => assert.deepStrictEqual({ constructor: Object }, { secret: "different" }));
+            assert.throws(() => assert.deepStrictEqual({ toString: Object.prototype.toString }, { secret: "different" }));
+            assert.strictEqual(Object.getPrototypeOf(process.env), null);
+            assert.strictEqual(process.env.constructor, undefined);
+            for (const pk of ["constructor", "prototype", "__proto__", "toString", "valueOf", "hasOwnProperty"]) {
+              assert.throws(() => require(pk));
+              assert.throws(() => require("node:" + pk));
+            }
             assert.strictEqual(qs.parse("a=1&".repeat(10000)).a.length, 10000);
             assert.strictEqual(new URLSearchParams("a=1&".repeat(10000)).size, 10000);
             assert.strictEqual(util.format("%s".repeat(10000), "x").length, 19999);

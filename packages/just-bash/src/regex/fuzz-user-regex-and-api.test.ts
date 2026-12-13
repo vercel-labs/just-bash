@@ -154,14 +154,44 @@ describe("fuzz: UserRegex and ConstantRegex safety", () => {
     expect(createUserRegex("(foo)").replace("foo", "$1")).toBe("foo");
     expect(createUserRegex("foo").replace("foo", "$0")).toBe("foo");
 
-    // Named groups with prototype-sensitive names stay null-prototype
-    for (const name of ["__proto__", "constructor", "prototype", "toString"]) {
+    // Named groups with prototype-sensitive names stay null-prototype and never leak Object.prototype
+    const protoKeys = [
+      "constructor",
+      "prototype",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+      "__defineGetter__",
+      "__defineSetter__",
+      "__lookupGetter__",
+      "__lookupSetter__",
+    ];
+    const reOther = createUserRegex("(?<a>foo)", "g");
+    const crOther = new ConstantRegex(/(?<a>foo)/g);
+    for (const name of protoKeys) {
       const rn = createUserRegex(`(?P<${name}>foo)`, "g");
       expect(rn.replace("foo", `\${${name}}`)).toBe("foo");
       const ex = rn.exec("foo");
       expect(ex?.groups).toBeDefined();
       expect(Object.getPrototypeOf(ex?.groups)).toBeNull();
       expect(ex?.groups?.[name]).toBe("foo");
+      for (const ma of rn.matchAll("foo")) {
+        expect(Object.getPrototypeOf(ma.groups)).toBeNull();
+        expect(ma.groups?.[name]).toBe("foo");
+      }
+      // Undefined prototype-key group references must never interpolate Object.prototype functions
+      for (const rep of [`$<${name}>`, `\${${name}}`]) {
+        expect(reOther.replace("foo", rep)).not.toContain("[native code]");
+        expect(crOther.replace("foo", rep)).not.toContain("[native code]");
+      }
+      // Optional unmatched prototype-key named group stays undefined
+      const reOpt = createUserRegex(`(?<${name}>xyz)?foo`, "g");
+      const mOpt = reOpt.exec("foo");
+      expect(mOpt?.groups?.[name]).toBeUndefined();
+      expect(reOpt.replace("foo", `\${${name}}`)).not.toContain(
+        "[native code]",
+      );
     }
     assertObjectPrototypeClean();
 

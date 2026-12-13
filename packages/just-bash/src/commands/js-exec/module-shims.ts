@@ -140,7 +140,7 @@ var _deepEqual = function(a, b, seen) {
   var ka = Object.keys(a), kb = Object.keys(b);
   if (ka.length !== kb.length) { seen.length -= 2; return false; }
   for (var i = 0; i < ka.length; i++) {
-    if (!_deepEqual(a[ka[i]], b[ka[i]], seen)) { seen.length -= 2; return false; }
+    if (!Object.prototype.hasOwnProperty.call(b, ka[i]) || !_deepEqual(a[ka[i]], b[ka[i]], seen)) { seen.length -= 2; return false; }
   }
   seen.length -= 2;
   return true;

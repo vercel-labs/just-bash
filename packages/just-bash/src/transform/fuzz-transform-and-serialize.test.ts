@@ -467,5 +467,20 @@ describe("fuzz: CommandCollectorPlugin, TeePlugin, and TransformPipeline", () =>
         expect(transformed.metadata.commands).toContain(cmd);
       }
     }
+
+    // Prototype-chain command names must stay isolated in null-prototype metadata
+    for (const key of [
+      "constructor",
+      "prototype",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ]) {
+      const res = pipelineBoth.transform(`${key} a | ${key} b`);
+      expect(Object.getPrototypeOf(res.metadata)).toBeNull();
+      expect(res.metadata.commands).toContain(key);
+      expect(() => parse(res.script)).not.toThrow();
+    }
   });
 });

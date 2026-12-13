@@ -1285,6 +1285,59 @@ describe("TB3 fuzz: adversarial curl parsing, multipart forms, and write-out", (
       await rm(rootDir, { recursive: true, force: true });
       await rm(outsideDir, { recursive: true, force: true });
     }
+
+    // Prototype-chain keys in headers, cookies, forms, and -w write-out never leak native functions
+    const protoKeys = [
+      "constructor",
+      "prototype",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ];
+    const txHeaders: Record<string, string> = Object.create(null);
+    for (const k of protoKeys) txHeaders[k] = `tx-${k}`;
+    const protoSf = createSecureFetch({
+      allowedUrlPrefixes: [
+        {
+          url: "https://api.example.com/v1/",
+          transform: [{ headers: txHeaders }],
+        },
+      ],
+      allowedMethods: ["GET", "POST"],
+      denyPrivateRanges: false,
+      _fetch: async () =>
+        new Response("ok", {
+          status: 200,
+          headers: {
+            constructor: "c",
+            prototype: "p",
+            toString: "t",
+            "set-cookie": "constructor=1; __proto__=2; prototype=3",
+          },
+        }),
+    });
+    const { ctx: protoCtx } = createOfflineCurlContext({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      _fetch: async () => new Response("ok"),
+    });
+    protoCtx.fetch = protoSf;
+    const protoArgs = [
+      ...protoKeys.flatMap((k) => ["-H", `${k}: v-${k}`, "-F", `${k}=f-${k}`]),
+      "-b",
+      "constructor=1; __proto__=2; prototype=3",
+      "-w",
+      "%{constructor}%{__proto__}%{prototype}%{toString}",
+      "https://api.example.com/v1/proto",
+    ];
+    const protoRes = await curlCommand.execute(protoArgs, protoCtx);
+    expect(protoRes.exitCode).toBe(0);
+    expect(protoRes.stdout).not.toContain("[native code]");
+    expect(protoRes.stdout).toContain(
+      "%{constructor}%{__proto__}%{prototype}%{toString}",
+    );
+    assertObjectPrototypeClean();
   });
 });
 
