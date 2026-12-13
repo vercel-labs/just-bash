@@ -1773,5 +1773,131 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
       expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
     });
+
+    it("retains active sandbox context across Web Streams, Promise combinators, EventTarget, AbortController, and nested Bash.exec", async () => {
+      const box = DefenseInDepthBox.getInstance(true);
+      const handle = box.activate();
+      const leaks: string[] = [];
+
+      const assertInSandbox = (label: string): void => {
+        const inCtx = DefenseInDepthBox.isInSandboxedContext();
+        let envBlocked = false;
+        try {
+          void process.env.PATH;
+        } catch (error) {
+          envBlocked = error instanceof SecurityViolationError;
+        }
+        if (!inCtx || !envBlocked) {
+          leaks.push(`${label}: inCtx=${inCtx} envBlocked=${envBlocked}`);
+        }
+      };
+
+      try {
+        await handle.run(async () => {
+          await Promise.allSettled([
+            Promise.resolve().then(() => assertInSandbox("Promise.allSettled")),
+            Promise.reject(new Error("e")).catch(() =>
+              assertInSandbox("Promise.allSettled(rej)"),
+            ),
+          ]);
+          await Promise.any([
+            Promise.reject(new Error("a")),
+            Promise.resolve().then(() => {
+              assertInSandbox("Promise.any");
+              return 1;
+            }),
+          ]);
+          await Promise.race([
+            Promise.resolve().then(() => assertInSandbox("Promise.race")),
+          ]);
+
+          const rs = new ReadableStream<string>({
+            start(ctrl) {
+              assertInSandbox("ReadableStream.start");
+              ctrl.enqueue("a");
+            },
+            pull(ctrl) {
+              assertInSandbox("ReadableStream.pull");
+              ctrl.close();
+            },
+          });
+          const reader = rs.getReader();
+          while (!(await reader.read()).done) {
+            assertInSandbox("ReadableStream.read");
+          }
+
+          const ws = new WritableStream<string>({
+            write() {
+              assertInSandbox("WritableStream.write");
+            },
+            close() {
+              assertInSandbox("WritableStream.close");
+            },
+          });
+          const writer = ws.getWriter();
+          await writer.write("hi");
+          await writer.close();
+
+          const ts = new TransformStream<string, string>({
+            transform(chunk, ctrl) {
+              assertInSandbox("TransformStream.transform");
+              ctrl.enqueue(chunk);
+            },
+            flush() {
+              assertInSandbox("TransformStream.flush");
+            },
+          });
+          const piped = new ReadableStream<string>({
+            start(ctrl) {
+              ctrl.enqueue("x");
+              ctrl.close();
+            },
+          }).pipeThrough(ts);
+          const tReader = piped.getReader();
+          while (!(await tReader.read()).done) {
+            assertInSandbox("TransformStream.read");
+          }
+
+          const et = new EventTarget();
+          et.addEventListener("ping", () => assertInSandbox("EventTarget"));
+          et.dispatchEvent(new Event("ping"));
+
+          const ac = new AbortController();
+          ac.signal.addEventListener("abort", () =>
+            assertInSandbox("AbortController.abort"),
+          );
+          ac.abort();
+        });
+      } finally {
+        handle.deactivate();
+        DefenseInDepthBox.resetInstance();
+      }
+
+      // Nested Bash.exec inside an untrusted custom command (ctx.exec + inner Bash)
+      const nestedCmd = defineCommand("nested_stream_probe", async (_a, c) => {
+        assertInSandbox("customCommand.entry");
+        const r1 = (await c.exec?.("echo ctx_ok", { cwd: c.cwd })) ?? {
+          stdout: "",
+          stderr: "",
+          exitCode: 1,
+        };
+        assertInSandbox("customCommand.afterCtxExec");
+        const inner = new Bash({ defenseInDepth: true });
+        const r2 = await inner.exec("echo inner_ok");
+        assertInSandbox("customCommand.afterInnerBash");
+        return { stdout: `${r1.stdout}${r2.stdout}`, stderr: "", exitCode: 0 };
+      });
+      nestedCmd.trusted = false;
+      const outer = new Bash({
+        defenseInDepth: true,
+        customCommands: [nestedCmd],
+      });
+      const res = await outer.exec("nested_stream_probe");
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe("ctx_ok\ninner_ok\n");
+      expect(leaks).toEqual([]);
+      expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+      expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
+    });
   });
 });
