@@ -349,6 +349,23 @@ describe("just-bash CLI", () => {
       expect(result.stdout).not.toContain("no");
       expect(result.exitCode).not.toBe(0);
     });
+
+    it("rejects combined flags when -c is not last", () => {
+      const result = runCli(["-cx", "'echo hi'", "--root", tempDir]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("-c must be the last flag");
+      expect(result.exitCode).toBe(1);
+    });
+
+    it("rejects positional script file combined with empty -c ''", () => {
+      fs.writeFileSync(path.join(tempDir, "leak.sh"), "echo leaked");
+      const result = runCli(["-c", "''", "leak.sh", "--root", tempDir]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(
+        "Error: script file cannot be combined with -c\n",
+      );
+      expect(result.exitCode).toBe(1);
+    });
   });
 
   describe("stdin input", () => {
