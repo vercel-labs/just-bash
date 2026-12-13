@@ -561,6 +561,74 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
       );
       expect(builtinEdge.stdout).toContain("done\n");
       assertPrototypesClean("builtin-edge-matrix");
+
+      // arithmetic edge cases: all compound ops on readonly & nameref, huge ** without Infinity, sparse neg array inc/oob, short-circuit, xtrace PS4 limits
+      const compoundOps = [
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "<<=",
+        ">>=",
+        "&=",
+        "^=",
+        "|=",
+      ] as const;
+      for (const op of compoundOps) {
+        const direct = await execBounded(
+          `declare -r ro=10; (( ro ${op} 2 )); echo "leak:$ro"`,
+        );
+        expect(direct.exitCode, `direct ${op}`).toBe(1);
+        expect(direct.stderr, `direct ${op}`).toContain("readonly variable");
+        expect(direct.stdout, `direct ${op}`).toBe("");
+
+        const viaNameref = await execBounded(
+          `declare -r ro=10; declare -n r=ro; (( r ${op} 2 )); echo "leak:$ro"`,
+        );
+        expect(viaNameref.exitCode, `nameref ${op}`).toBe(1);
+        expect(viaNameref.stderr, `nameref ${op}`).toContain(
+          "readonly variable",
+        );
+        expect(viaNameref.stdout, `nameref ${op}`).toBe("");
+      }
+
+      const arithEdge = await execBounded(
+        [
+          `echo $(( 0 ** 0 )) $(( (-2) ** 1000 )) $(( 2 ** 999999999 ))`,
+          `a=(); a[10000]=5; (( a[-1]++, ++a[-1] )); echo "\${a[10000]}"`,
+          `declare -r ro=1; echo $(( 0 ? (ro=9) : 2 )) $(( 1 ? 3 : (1/0) )) $(( 0 && (1/0) )) $(( 1 || (ro=9) )) "$ro"`,
+        ].join("\n"),
+      );
+      expect(arithEdge.exitCode).toBe(0);
+      expect(arithEdge.stdout).toBe("1 0 0\n7\n2 3 0 1 1\n");
+      expect(arithEdge.stdout).not.toContain("Infinity");
+      expect(arithEdge.stdout).not.toContain("NaN");
+
+      const oobNegArr = await execBounded(
+        `a=(1 2); (( a[-999999]++ )); s1=$?; (( a[-999999]=5 )); s2=$?; echo "$s1|$s2|\${a[*]}"`,
+      );
+      expect(oobNegArr.stdout).toBe("1|1|1 2\n");
+      expect(oobNegArr.stderr).toContain("bad array subscript");
+
+      // xtrace PS4 limit propagation & stateful set/shopt interaction
+      const ps4Limit = await execBounded(
+        `PS4='$(for ((i=0;i<500;i++)); do :; done)+ '; set -x; echo hi`,
+        { ...TIGHT_LIMITS, maxLoopIterations: 30, maxCommandCount: 80 },
+      );
+      expect(ps4Limit.exitCode).toBe(126);
+
+      const xtraceSubshell = await execBounded(
+        `set +x; (set -x; echo sub); echo after`,
+      );
+      expect(xtraceSubshell.stdout).toBe("sub\nafter\n");
+      expect(xtraceSubshell.stderr).toBe("+ echo sub\n");
+
+      // binary / lone-surrogate execution smoke check
+      const surrogateExec = await execBounded(
+        `v=$'a\\x00b\ud800\udfff😀'; echo "\${#v}" "\${v@Q}"`,
+      );
+      expect(surrogateExec.exitCode).toBe(0);
     });
 
     it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {
