@@ -673,6 +673,30 @@ describe("Structured Fuzzing: Runtime Host Bridges, Formatters & Polyfills", () 
       const stopOut = await stoppedHandler.run(2000);
       expect(performance.now() - stopT0).toBeLessThan(200);
       expect(stopOut.stderr).toBe("");
+
+      // 6. Many small WRITE_STDOUT chunks must stay strictly O(n) via incremental byte tracking
+      const chunkSab = createSharedBuffer();
+      const chunkProto = new ProtocolBuffer(chunkSab);
+      const chunkHandler = new BridgeHandler(
+        chunkSab,
+        new InMemoryFs(),
+        "/",
+        "fuzz",
+        undefined,
+        16_384,
+      );
+      const chunkT0 = performance.now();
+      for (let i = 0; i < 4000; i++) {
+        chunkProto.setDataFromString("x");
+        await driveFrame(chunkHandler, OpCode.WRITE_STDOUT);
+      }
+      expect(performance.now() - chunkT0).toBeLessThan(500);
+      const chunkOut = (
+        chunkHandler as unknown as {
+          output: { stdout: string; stderr: string };
+        }
+      ).output;
+      expect(chunkOut.stdout.length).toBe(4000);
     });
   });
 });

@@ -348,5 +348,19 @@ describe("structured FD table, redirection, process-substitution, and isolation 
         expect(performance.now() - t0).toBeLessThan(12_000 * FUZZ_SCALE);
       },
     );
+
+    it("advances shared inherited FD read offsets across subshells, pipelines, and command substitutions", async () => {
+      const res = await execBounded(`
+        exec 3<<<$'line1\\nline2\\nline3\\nline4'
+        a=$(read -u 3 v; echo "$v")
+        b=$(read -u 3 v; echo "$v" | cat)
+        read -u 3 c | cat >/dev/null
+        read -u 3 d
+        exec 3<&-
+        echo "$a|$b|$d"
+      `);
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe("line1|line2|line4\n");
+    });
   });
 });

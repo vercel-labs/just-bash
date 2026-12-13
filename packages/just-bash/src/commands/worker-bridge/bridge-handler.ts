@@ -58,6 +58,8 @@ export class BridgeHandler {
   private running = false;
   private stopped = false;
   private output: BridgeOutput = { stdout: "", stderr: "", exitCode: 0 };
+  private stdoutBytes = 0;
+  private stderrBytes = 0;
   private outputLimitExceeded = false;
   private startTime = 0;
   private timeoutMs = 0;
@@ -484,26 +486,20 @@ export class BridgeHandler {
       return false;
     }
 
-    if (this.maxOutputSize <= 0) {
-      if (stream === "stdout") {
-        this.output.stdout += data;
-      } else {
-        this.output.stderr += data;
-      }
-      return true;
-    }
-
-    const totalBytes =
-      utf8ByteLength(this.output.stdout) + utf8ByteLength(this.output.stderr);
     const dataBytes = utf8ByteLength(data);
-    if (totalBytes + dataBytes > this.maxOutputSize) {
+    if (
+      this.maxOutputSize > 0 &&
+      this.stdoutBytes + this.stderrBytes + dataBytes > this.maxOutputSize
+    ) {
       return false;
     }
 
     if (stream === "stdout") {
       this.output.stdout += data;
+      this.stdoutBytes += dataBytes;
     } else {
       this.output.stderr += data;
+      this.stderrBytes += dataBytes;
     }
     return true;
   }
@@ -521,23 +517,25 @@ export class BridgeHandler {
 
     const msgBytes = utf8ByteLength(msg);
     const budgetForExisting = Math.max(0, this.maxOutputSize - msgBytes);
-    const stdoutBytes = utf8ByteLength(this.output.stdout);
-    const stderrBytes = utf8ByteLength(this.output.stderr);
-    if (stdoutBytes + stderrBytes > budgetForExisting) {
-      if (stderrBytes >= budgetForExisting) {
+    if (this.stdoutBytes + this.stderrBytes > budgetForExisting) {
+      if (this.stderrBytes >= budgetForExisting) {
         this.output.stdout = "";
+        this.stdoutBytes = 0;
         this.output.stderr = truncateUtf8ToBytes(
           this.output.stderr,
           budgetForExisting,
         );
+        this.stderrBytes = utf8ByteLength(this.output.stderr);
       } else {
         this.output.stdout = truncateUtf8ToBytes(
           this.output.stdout,
-          budgetForExisting - stderrBytes,
+          budgetForExisting - this.stderrBytes,
         );
+        this.stdoutBytes = utf8ByteLength(this.output.stdout);
       }
     }
     this.output.stderr += msg;
+    this.stderrBytes += msgBytes;
   }
 
   private async handleHttpRequest(): Promise<void> {

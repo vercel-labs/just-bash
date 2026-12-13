@@ -1,5 +1,16 @@
+import {
+  advanceFd,
+  type FdEntry,
+  getFdAliasMembers,
+  getFdEntry,
+} from "./fd-table.js";
 import { cloneArrays } from "./helpers/array.js";
-import type { CompletionSpec, InterpreterState, ShellArray } from "./types.js";
+import type {
+  CompletionSpec,
+  InterpreterContext,
+  InterpreterState,
+  ShellArray,
+} from "./types.js";
 
 function cloneCompletionSpec(
   spec: CompletionSpec | undefined,
@@ -85,6 +96,17 @@ function cloneLocalVarStack(
  * remain shared with the parent execution.
  */
 export function beginIsolatedShellState(state: InterpreterState): () => void {
+  // Capture parent open file descriptions so reads performed inside isolated
+  // subshells, pipelines, command substitutions, or process substitutions
+  // advance the shared inherited offset on rollback (POSIX open-file-description
+  // semantics) without leaking FD opens/closes/redirections back to the parent.
+  const stateView = { state } as InterpreterContext;
+  const parentDescriptors = new Map<number, FdEntry>();
+  for (const fd of state.fileDescriptors?.keys() ?? []) {
+    const entry = getFdEntry(stateView, fd);
+    if (entry) parentDescriptors.set(fd, entry);
+  }
+
   const saved = {
     env: state.env,
     arrays: state.arrays,
@@ -212,6 +234,29 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
   return () => {
     if (restored) return;
     restored = true;
+    const consumedDescriptors = new Map<number, number>();
+    for (const [fd, parentEntry] of parentDescriptors) {
+      const childEntry = getFdEntry(stateView, fd);
+      const consumed =
+        parentEntry.kind === "input" &&
+        childEntry?.kind === "input" &&
+        parentEntry.content.endsWith(childEntry.content)
+          ? parentEntry.content.length - childEntry.content.length
+          : parentEntry.kind === "readwrite" &&
+              childEntry?.kind === "readwrite" &&
+              parentEntry.path === childEntry.path
+            ? childEntry.position - parentEntry.position
+            : 0;
+      if (consumed <= 0) continue;
+      const sourceFd = Math.min(...getFdAliasMembers(stateView, fd));
+      consumedDescriptors.set(
+        sourceFd,
+        Math.max(consumedDescriptors.get(sourceFd) ?? 0, consumed),
+      );
+    }
     Object.assign(state, saved);
+    for (const [fd, consumed] of consumedDescriptors) {
+      advanceFd(stateView, fd, consumed);
+    }
   };
 }
