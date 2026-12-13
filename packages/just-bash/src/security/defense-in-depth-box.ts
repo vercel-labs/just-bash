@@ -533,8 +533,9 @@ export class DefenseInDepthBox {
         intrinsicProtection: this.config.processLifetimeIntrinsicHardening
           ? "process-lifetime"
           : "scoped-best-effort",
-        reason:
-          "context-aware ESM loader hooks (node:module.registerHooks) are unavailable",
+        reason: IS_BROWSER
+          ? "defense-in-depth is unavailable in browser builds (no AsyncLocalStorage)"
+          : "AsyncLocalStorage (node:async_hooks) is unavailable",
       };
     }
     return {
