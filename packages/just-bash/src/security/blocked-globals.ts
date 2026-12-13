@@ -270,6 +270,21 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.reallyExit could terminate the interpreter",
     },
     {
+      prop: "execve",
+      target: process,
+      violationType: "process_exit",
+      strategy: "throw",
+      reason:
+        "process.execve invokes execve(2) to replace the host process with an arbitrary binary",
+    },
+    {
+      prop: "assert",
+      target: process,
+      violationType: "process_binding",
+      strategy: "throw",
+      reason: "process.assert is an internal host assertion primitive",
+    },
+    {
       prop: "abort",
       target: process,
       violationType: "process_exit",

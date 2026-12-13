@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   sanitizeErrorMessage,
   sanitizeHostErrorMessage,
+  sanitizeLeakedHostDetails,
 } from "./sanitize-error.js";
 
 describe("sanitizeErrorMessage", () => {
@@ -22,5 +23,17 @@ describe("sanitizeErrorMessage", () => {
       "Failed <path> and <path> and <path> and <path> and <path>",
     );
     expect(sanitizeHostErrorMessage(input)).toBe(sanitized);
+  });
+
+  it("sanitizeLeakedHostDetails preserves virtual bash paths while scrubbing unambiguous host leaks", () => {
+    const normalVirtual =
+      "cat: /tmp/foo: No such file or directory\nls: /home/user/bar: No such file or directory\ngrep: /etc/missing: No such file or directory\n";
+    expect(sanitizeLeakedHostDetails(normalVirtual)).toBe(normalVirtual);
+
+    const leaked =
+      "cmd: failed reading /Users/alice/secret.txt and file:///private/var/folders/x/y and C:\\Users\\bob\\key.pem\r\n    at Object.run (node:internal/modules/cjs/loader:10:5)";
+    expect(sanitizeLeakedHostDetails(leaked)).toBe(
+      "cmd: failed reading <path> and <path> and <path>",
+    );
   });
 });

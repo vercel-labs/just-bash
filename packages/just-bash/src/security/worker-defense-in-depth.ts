@@ -48,6 +48,15 @@ import {
   getBlockedGlobals,
   getBlockedGlobalViolationTypes,
 } from "./blocked-globals.js";
+import {
+  ADDITIONAL_MODULE_SURFACE_PROPS,
+  getCoreProtectedConstructors,
+  getCoreProtectedPrototypes,
+  LAZY_HOST_GLOBAL_SPECS,
+  LAZY_PROCESS_PROPERTY_SPECS,
+  LEGACY_REGEXP_STATIC_PROPS,
+  UNDICI_GLOBAL_DISPATCHER_SYMBOL,
+} from "./defense-shared.js";
 import { getSafeTimestamp } from "./safe-timestamp.js";
 import type {
   DefenseInDepthConfig,
@@ -754,34 +763,8 @@ export class WorkerDefenseInDepth {
    */
   private protectPatchedDescriptors(): void {
     const protectedTargets = new Set<object>([
-      Object.prototype,
-      Function.prototype,
-      Array.prototype,
-      Error.prototype,
-      Promise.prototype,
-      Map.prototype,
-      Set.prototype,
-      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
-      RegExp.prototype,
-      String.prototype,
-      Number.prototype,
-      Boolean.prototype,
-      Symbol.prototype,
-      Date.prototype,
-      ArrayBuffer.prototype,
-      Array,
-      Map,
-      Set,
-      Promise,
-      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
-      RegExp,
-      String,
-      Number,
-      Boolean,
-      Symbol,
-      Date,
-      globalThis.Function,
-      globalThis.Error,
+      ...getCoreProtectedPrototypes(),
+      ...getCoreProtectedConstructors(),
     ]);
     for (const entry of this.originalDescriptors) {
       if (
@@ -805,9 +788,13 @@ export class WorkerDefenseInDepth {
     for (const entry of this.originalDescriptors) {
       addProtectedProperty(entry.target, entry.prop);
     }
-    const undiciDispatcherSym = Symbol.for("undici.globalDispatcher.1");
-    if (nativeGetOwnPropertyDescriptor(globalThis, undiciDispatcherSym)) {
-      addProtectedProperty(globalThis, undiciDispatcherSym);
+    if (
+      nativeGetOwnPropertyDescriptor(
+        globalThis,
+        UNDICI_GLOBAL_DISPATCHER_SYMBOL,
+      )
+    ) {
+      addProtectedProperty(globalThis, UNDICI_GLOBAL_DISPATCHER_SYMBOL);
     }
 
     const isObjectLike = (value: unknown): value is object =>
@@ -1169,13 +1156,8 @@ export class WorkerDefenseInDepth {
   ): void {
     const self = this;
     const auditMode = this.config.auditMode;
-    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
-      ["localStorage", "storage_global"],
-      ["sessionStorage", "storage_global"],
-      ["navigator", "process_report"],
-    ];
 
-    for (const [prop, violationType] of targets) {
+    for (const [prop, violationType] of LAZY_HOST_GLOBAL_SPECS) {
       if (excludeTypes.has(violationType)) continue;
       try {
         const descriptor = nativeGetOwnPropertyDescriptor(globalThis, prop);
@@ -1237,13 +1219,8 @@ export class WorkerDefenseInDepth {
     if (typeof process === "undefined") return;
     const self = this;
     const auditMode = this.config.auditMode;
-    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
-      ["stdin", "process_binding"],
-      ["finalization", "process_exception_handler"],
-      ["debugPort", "process_report"],
-    ];
 
-    for (const [prop, violationType] of targets) {
+    for (const [prop, violationType] of LAZY_PROCESS_PROPERTY_SPECS) {
       if (excludeTypes.has(violationType)) continue;
       try {
         const descriptor = nativeGetOwnPropertyDescriptor(process, prop);
@@ -1299,7 +1276,7 @@ export class WorkerDefenseInDepth {
    */
   private protectUndiciGlobalDispatcher(): void {
     try {
-      const sym = Symbol.for("undici.globalDispatcher.1");
+      const sym = UNDICI_GLOBAL_DISPATCHER_SYMBOL;
       const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
       if (
         !descriptor ||
@@ -1330,31 +1307,10 @@ export class WorkerDefenseInDepth {
   private protectLegacyRegExpStatics(): void {
     const self = this;
     const auditMode = this.config.auditMode;
-    const legacyProps = [
-      "input",
-      "$_",
-      "lastMatch",
-      "$&",
-      "lastParen",
-      "$+",
-      "leftContext",
-      "$`",
-      "rightContext",
-      "$'",
-      "$1",
-      "$2",
-      "$3",
-      "$4",
-      "$5",
-      "$6",
-      "$7",
-      "$8",
-      "$9",
-    ];
     // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
     const RegExpCtor = RegExp;
 
-    for (const prop of legacyProps) {
+    for (const prop of LEGACY_REGEXP_STATIC_PROPS) {
       try {
         const descriptor = nativeGetOwnPropertyDescriptor(RegExpCtor, prop);
         if (!descriptor?.configurable) continue;
@@ -2066,24 +2022,11 @@ export class WorkerDefenseInDepth {
   private protectAdditionalModuleSurface(): void {
     if (!nodeModuleClass) return;
     const ModuleClass = nodeModuleClass;
-    const props = [
-      "createRequire",
-      "register",
-      "registerHooks",
-      "syncBuiltinESMExports",
-      "runMain",
-      "findSourceMap",
-      "stripTypeScriptTypes",
-      "_cache",
-      "_extensions",
-      "_pathCache",
-      "globalPaths",
-    ] as const;
 
     const isBunRuntime =
       typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
-    for (const prop of props) {
+    for (const prop of ADDITIONAL_MODULE_SURFACE_PROPS) {
       try {
         // Bun's internal CJS loader reads Module._cache directly from native
         // code; wrapping it in a throwing Proxy causes a JSC SIGTRAP.
