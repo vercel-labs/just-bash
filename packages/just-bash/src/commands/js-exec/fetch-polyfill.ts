@@ -158,7 +158,7 @@ export const FETCH_POLYFILL_SOURCE = `
   });
 
   // --- URL ---
-  var urlRegex = /^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\\/\\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?([^:/?#]*)(?::([0-9]+))?)?(\\/[^?#]*)?(?:\\?([^#]*))?(?:#(.*))?$/;
+  var urlRegex = /^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\\/\\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\\[[^\\]]*\\]|[^:/?#]*)(?::([0-9]+))?)?(\\/[^?#]*)?(?:\\?([^#]*))?(?:#(.*))?$/;
 
   function URL(url, base) {
     var input = String(url);
@@ -274,6 +274,14 @@ export const FETCH_POLYFILL_SOURCE = `
       var keys = Object.keys(init._map);
       for (var i = 0; i < keys.length; i++) {
         this._map[keys[i]] = init._map[keys[i]].slice();
+      }
+    } else if (Array.isArray(init)) {
+      for (var i = 0; i < init.length; i++) {
+        var pair = init[i];
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new TypeError('Headers array entry must be a [name, value] pair');
+        }
+        this.append(pair[0], pair[1]);
       }
     } else if (typeof init === 'object') {
       var keys = Object.keys(init);

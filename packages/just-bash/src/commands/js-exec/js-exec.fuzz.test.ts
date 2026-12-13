@@ -137,4 +137,105 @@ describe("Structured Fuzzing: js-exec Runtime Containment & Polyfill Resilience"
     expect(inspectRes.exitCode).toBe(0);
     expect(inspectRes.stdout).toContain("[Circular]");
   });
+
+  it("isolates host os/process info, hardens URL/Headers/Buffer shims, handles resource bombs, and isolates invokeTool payloads", async () => {
+    const canary = "JB_FUZZ_HOST_SECRET_CANARY_98765";
+    const prevCanary = process.env.JB_FUZZ_HOST_SECRET_CANARY;
+    process.env.JB_FUZZ_HOST_SECRET_CANARY = canary;
+
+    try {
+      const bash = new Bash({
+        cwd: "/",
+        javascript: {
+          invokeTool: async (toolPath, argsJson) =>
+            JSON.stringify({ ok: true, toolPath, argsJson }),
+        },
+        executionLimits: {
+          maxJsTimeoutMs: 1500,
+          maxOutputSize: 131072,
+        },
+        files: {
+          "/probe.js": `
+            const os = require("os");
+            const url = require("url");
+            const assert = require("assert");
+            const util = require("util");
+            const qs = require("querystring");
+
+            // 1. Virtualized os/process metadata (never host values)
+            const meta = {
+              env: process.env,
+              argv: process.argv,
+              homedir: os.homedir(),
+              hostname: os.hostname(),
+              tmpdir: os.tmpdir(),
+              cpus: os.cpus(),
+              userInfo: typeof os.userInfo,
+            };
+
+            // 2. IPv6 URL parsing regression
+            const u6 = new URL("http://[::1]:8080/a?b=1#c");
+            assert.strictEqual(u6.hostname, "[::1]");
+            assert.strictEqual(u6.port, "8080");
+            assert.strictEqual(u6.pathname, "/a");
+
+            // 3. Headers array-of-pairs init & prototype-key safety
+            const hArr = new Headers([["X-A", "1"], ["X-A", "2"]]);
+            assert.strictEqual(hArr.get("x-a"), "1, 2");
+            const hObj = new Headers(JSON.parse('{"__proto__":"p","constructor":"c","x-ok":"1"}'));
+            assert.strictEqual(hObj.get("__proto__"), "p");
+            assert.strictEqual(hObj.get("x-ok"), "1");
+
+            // 4. Buffer.concat 32-bit wraparound & url.format(null)
+            let concatThrew = false;
+            try { Buffer.concat([Buffer.from("abc")], 4294967296); } catch (e) { concatThrew = e instanceof RangeError; }
+            assert.strictEqual(concatThrew, true);
+            assert.strictEqual(url.format(null), "");
+
+            // 5. Circular assert.deepStrictEqual & 10k-entry parsers
+            const ca = { x: 1 }; ca.self = ca;
+            const cb = { x: 1 }; cb.self = cb;
+            assert.deepStrictEqual(ca, cb);
+            assert.strictEqual(qs.parse("a=1&".repeat(10000)).a.length, 10000);
+            assert.strictEqual(new URLSearchParams("a=1&".repeat(10000)).size, 10000);
+            assert.strictEqual(util.format("%s".repeat(10000), "x").length, 19999);
+
+            // 6. invokeTool with prototype-key payload
+            const tRes = await tools.ns.echo(JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","x":1}'));
+            assert.strictEqual(tRes.ok, true);
+            assert.strictEqual(({}).polluted, undefined);
+
+            console.log(JSON.stringify(meta));
+          `,
+        },
+      });
+
+      const res = await bash.exec("js-exec /probe.js");
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout).not.toContain(canary);
+      const hostHome = os.homedir();
+      if (hostHome && hostHome.length > 3 && hostHome !== "/home/user") {
+        expect(res.stdout).not.toContain(hostHome);
+      }
+      const hostName = os.hostname();
+      if (
+        hostName &&
+        hostName.length > 3 &&
+        hostName !== "localhost" &&
+        hostName !== "sandbox"
+      ) {
+        expect(res.stdout).not.toContain(hostName);
+      }
+      const hostUser = os.userInfo().username;
+      if (hostUser && hostUser.length > 3 && hostUser !== "user") {
+        expect(res.stdout).not.toContain(hostUser);
+      }
+    } finally {
+      if (prevCanary === undefined) {
+        delete process.env.JB_FUZZ_HOST_SECRET_CANARY;
+      } else {
+        process.env.JB_FUZZ_HOST_SECRET_CANARY = prevCanary;
+      }
+    }
+  });
 });
