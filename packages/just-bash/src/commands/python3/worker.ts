@@ -1472,6 +1472,25 @@ let defense: WorkerDefenseInDepth | null = null;
 function activateDefense(protocolToken: string): void {
   if (defense) return;
 
+  // Remove Node's lazy undici globals before WorkerDefenseInDepth inspects
+  // globalThis so undici and its async llhttp.wasm loader never initialize
+  // inside the worker realm.
+  for (const name of [
+    "WebSocket",
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "EventSource",
+  ]) {
+    try {
+      // @banned-pattern-ignore: static allowlist of Node lazy undici globals only
+      Reflect.deleteProperty(globalThis, name);
+    } catch {
+      // leaf-catch: best-effort pre-defense removal of lazy undici globals
+    }
+  }
+
   // Always lock Date.prototype.getTimezoneOffset to 0 so Emscripten's _tzset_js
   // can never leak the host machine's local ICU timezone offset into Python's
   // time.timezone / time.daylight / time.tzname (even when a guest sets TZ=...).

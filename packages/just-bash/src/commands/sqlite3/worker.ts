@@ -132,6 +132,26 @@ async function initializeSqlJs(): Promise<SqlJsStatic> {
 
 function activateDefense(): void {
   if (defense) return;
+  // Remove Node's lazy undici globals before WorkerDefenseInDepth inspects
+  // globalThis: even Object.getOwnPropertyDescriptor(globalThis, "WebSocket" |
+  // "Headers") triggers Node 22's lazy undici loader, which schedules an async
+  // lazyllhttp() -> WebAssembly.instantiate() promise that later trips
+  // WorkerDefenseInDepth's WebAssembly block.
+  for (const name of [
+    "WebSocket",
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "EventSource",
+  ]) {
+    try {
+      // @banned-pattern-ignore: static allowlist of Node lazy undici globals only
+      Reflect.deleteProperty(globalThis, name);
+    } catch {
+      // leaf-catch: best-effort pre-defense removal of lazy undici globals
+    }
+  }
   // Violations throw synchronously and are returned through the authenticated
   // final response. Calling parentPort.postMessage from inside the loader trap
   // can itself lazily load Node internals and recursively trigger the trap.
