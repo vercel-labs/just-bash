@@ -1506,6 +1506,22 @@ function activateDefense(protocolToken: string): void {
     configurable: true,
   });
 
+  // Hide Node 22+'s host navigator getter before defense activates: CPython's
+  // _Py_emscripten_runtime() probes `typeof navigator == "object"` on startup.
+  // Defining it as non-configurable undefined avoids leaking host userAgent /
+  // hardwareConcurrency while letting Emscripten fall back cleanly without a
+  // defense violation.
+  try {
+    Object.defineProperty(globalThis, "navigator", {
+      value: undefined,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  } catch {
+    // Best-effort if already non-configurable
+  }
+
   const onViolation = wrapWasmCallback(
     "python3-worker",
     "onViolation",
