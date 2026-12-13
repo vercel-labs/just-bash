@@ -7,7 +7,9 @@
 
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { latin1FromBytes } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
+import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex } from "../../regex/index.js";
 import type {
@@ -261,7 +263,8 @@ async function hasSymlinkAncestor(
       if (stat.isSymbolicLink) {
         return true;
       }
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // Directory does not exist yet; remaining components cannot be symlinks.
       return false;
     }
@@ -389,7 +392,10 @@ async function collectFiles(
       });
     }
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "unknown error";
+    rethrowFatalExecutionError(e);
+    const msg = sanitizeErrorMessage(
+      e instanceof Error ? e.message : "unknown error",
+    );
     errors.push(`tar: ${relativePath}: ${msg}`);
   }
 
@@ -490,7 +496,10 @@ async function createTarArchive(
       archiveData = await createArchive(allEntries, archiveLimits(ctx));
     }
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "unknown error";
+    rethrowFatalExecutionError(e);
+    const msg = sanitizeErrorMessage(
+      e instanceof Error ? e.message : "unknown error",
+    );
     return {
       stdout: "",
       stderr: `tar: error creating archive: ${msg}\n`,
@@ -505,7 +514,10 @@ async function createTarArchive(
     try {
       await ctx.fs.writeFile(archivePath, archiveData);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "unknown error";
+      rethrowFatalExecutionError(e);
+      const msg = sanitizeErrorMessage(
+        e instanceof Error ? e.message : "unknown error",
+      );
       return {
         stdout: "",
         stderr: `tar: ${options.file}: ${msg}\n`,
@@ -564,7 +576,8 @@ async function appendTarArchive(
   let existingData: Uint8Array;
   try {
     existingData = await ctx.fs.readFileBuffer(archivePath);
-  } catch {
+  } catch (err) {
+    rethrowFatalExecutionError(err);
     return {
       stdout: "",
       stderr: `tar: ${options.file}: Cannot open: No such file or directory\n`,
@@ -629,7 +642,10 @@ async function appendTarArchive(
   try {
     archiveData = await createArchive(allEntries, archiveLimits(ctx));
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "unknown error";
+    rethrowFatalExecutionError(e);
+    const msg = sanitizeErrorMessage(
+      e instanceof Error ? e.message : "unknown error",
+    );
     return {
       stdout: "",
       stderr: `tar: error creating archive: ${msg}\n`,
@@ -641,7 +657,10 @@ async function appendTarArchive(
   try {
     await ctx.fs.writeFile(archivePath, archiveData);
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "unknown error";
+    rethrowFatalExecutionError(e);
+    const msg = sanitizeErrorMessage(
+      e instanceof Error ? e.message : "unknown error",
+    );
     return {
       stdout: "",
       stderr: `tar: ${options.file}: ${msg}\n`,
@@ -686,7 +705,8 @@ async function updateTarArchive(
   let existingData: Uint8Array;
   try {
     existingData = await ctx.fs.readFileBuffer(archivePath);
-  } catch {
+  } catch (err) {
+    rethrowFatalExecutionError(err);
     return {
       stdout: "",
       stderr: `tar: ${options.file}: Cannot open: No such file or directory\n`,
@@ -776,7 +796,10 @@ async function updateTarArchive(
   try {
     archiveData = await createArchive(allEntries, archiveLimits(ctx));
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "unknown error";
+    rethrowFatalExecutionError(e);
+    const msg = sanitizeErrorMessage(
+      e instanceof Error ? e.message : "unknown error",
+    );
     return {
       stdout: "",
       stderr: `tar: error creating archive: ${msg}\n`,
@@ -788,7 +811,10 @@ async function updateTarArchive(
   try {
     await ctx.fs.writeFile(archivePath, archiveData);
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "unknown error";
+    rethrowFatalExecutionError(e);
+    const msg = sanitizeErrorMessage(
+      e instanceof Error ? e.message : "unknown error",
+    );
     return {
       stdout: "",
       stderr: `tar: ${options.file}: ${msg}\n`,
@@ -818,7 +844,8 @@ async function extractTarArchive(
     const archivePath = ctx.fs.resolvePath(ctx.cwd, options.file);
     try {
       archiveData = await ctx.fs.readFileBuffer(archivePath);
-    } catch {
+    } catch (err) {
+      rethrowFatalExecutionError(err);
       return {
         stdout: "",
         stderr: `tar: ${options.file}: Cannot open: No such file or directory\n`,
@@ -975,7 +1002,8 @@ async function extractTarArchive(
             }
             await ctx.fs.rm(targetPath);
           }
-        } catch {
+        } catch (err) {
+          rethrowFatalExecutionError(err);
           // Does not exist yet
         }
         await ctx.fs.mkdir(targetPath, { recursive: true });
@@ -1000,7 +1028,8 @@ async function extractTarArchive(
               verboseOutput += `${safeName}: not overwritten, file exists\n`;
             }
             continue;
-          } catch {
+          } catch (err) {
+            rethrowFatalExecutionError(err);
             // File doesn't exist, proceed with extraction
           }
         }
@@ -1010,7 +1039,8 @@ async function extractTarArchive(
         if (parentDir) {
           try {
             await ctx.fs.mkdir(parentDir, { recursive: true });
-          } catch {
+          } catch (err) {
+            rethrowFatalExecutionError(err);
             // Ignore
           }
         }
@@ -1022,7 +1052,8 @@ async function extractTarArchive(
         if (options.preserve && entry.mode) {
           try {
             await ctx.fs.chmod(targetPath, entry.mode);
-          } catch {
+          } catch (err) {
+            rethrowFatalExecutionError(err);
             // Ignore permission errors
           }
         }
@@ -1051,7 +1082,8 @@ async function extractTarArchive(
               verboseOutput += `${safeName}: not overwritten, file exists\n`;
             }
             continue;
-          } catch {
+          } catch (err) {
+            rethrowFatalExecutionError(err);
             // Doesn't exist, proceed
           }
         }
@@ -1061,7 +1093,8 @@ async function extractTarArchive(
         if (parentDir) {
           try {
             await ctx.fs.mkdir(parentDir, { recursive: true });
-          } catch {
+          } catch (err) {
+            rethrowFatalExecutionError(err);
             // Ignore
           }
         }
@@ -1069,7 +1102,8 @@ async function extractTarArchive(
         try {
           if (isAborted(ctx)) return abortedResult();
           await ctx.fs.symlink(entry.linkTarget, targetPath);
-        } catch {
+        } catch (err) {
+          rethrowFatalExecutionError(err);
           // Symlink may already exist
         }
 
@@ -1112,7 +1146,8 @@ async function listTarArchive(
     const archivePath = ctx.fs.resolvePath(ctx.cwd, options.file);
     try {
       archiveData = await ctx.fs.readFileBuffer(archivePath);
-    } catch {
+    } catch (err) {
+      rethrowFatalExecutionError(err);
       return {
         stdout: "",
         stderr: `tar: ${options.file}: Cannot open: No such file or directory\n`,
@@ -1306,7 +1341,8 @@ export const tarCommand: RuntimeCommand = {
           .map((line) => line.trim())
           .filter((line) => line.length > 0 && !line.startsWith("#"));
         finalFiles = [...files, ...additionalFiles];
-      } catch {
+      } catch (err) {
+        rethrowFatalExecutionError(err);
         return {
           stdout: "",
           stderr: `tar: ${options.filesFrom}: Cannot open: No such file or directory\n`,
@@ -1325,7 +1361,8 @@ export const tarCommand: RuntimeCommand = {
           .map((line) => line.trim())
           .filter((line) => line.length > 0 && !line.startsWith("#"));
         options.exclude.push(...additionalExcludes);
-      } catch {
+      } catch (err) {
+        rethrowFatalExecutionError(err);
         return {
           stdout: "",
           stderr: `tar: ${options.excludeFrom}: Cannot open: No such file or directory\n`,

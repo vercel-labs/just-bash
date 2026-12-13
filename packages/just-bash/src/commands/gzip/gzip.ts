@@ -547,7 +547,8 @@ async function processFile(
       }
       return { stdout: "", stderr: "", exitCode: 1 };
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return {
       stdout: "",
       stderr: `${cmdName}: ${file}: No such file or directory\n`,
@@ -650,7 +651,8 @@ async function processFile(
             stderr: `${cmdName}: ${outputPath} already exists; not overwritten\n`,
             exitCode: 1,
           };
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // File doesn't exist, good to proceed
         }
       }
@@ -726,7 +728,8 @@ async function processFile(
             stderr: `${cmdName}: ${outputPath} already exists; not overwritten\n`,
             exitCode: 1,
           };
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // File doesn't exist, good to proceed
         }
       }
