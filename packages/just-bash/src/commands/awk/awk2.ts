@@ -7,7 +7,10 @@
 import { decodeBytesToUtf8 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { mapToRecord } from "../../helpers/env.js";
-import { ExecutionLimitError } from "../../interpreter/errors.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { ConstantRegex, createUserRegex } from "../../regex/index.js";
 import {
   assertDefenseContext,
@@ -137,9 +140,7 @@ export const awkCommand2: RuntimeCommand = {
             ctx.fs.writeFile(path, existing + content),
           );
         } catch (e) {
-          if (e instanceof SecurityViolationError) {
-            throw e;
-          }
+          rethrowFatalExecutionError(e);
           // File doesn't exist, just write
           await withDefenseContext("appendFile create", () =>
             ctx.fs.writeFile(path, content),
@@ -300,12 +301,7 @@ export const awkCommand2: RuntimeCommand = {
               ctx.fs.readFile(filePath),
             );
           } catch (e) {
-            if (
-              e instanceof SecurityViolationError ||
-              e instanceof ExecutionLimitError
-            ) {
-              throw e;
-            }
+            rethrowFatalExecutionError(e);
             return {
               stdout: "",
               stderr: `awk: ${file}: No such file or directory\n`,
@@ -335,7 +331,10 @@ export const awkCommand2: RuntimeCommand = {
         exitCode: interp.getExitCode(),
       };
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionAbortedError
+      ) {
         throw e;
       }
       // Handle errors during execution

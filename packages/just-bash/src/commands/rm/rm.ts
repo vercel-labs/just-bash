@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
@@ -61,6 +62,7 @@ export const rmCommand: RuntimeCommand = {
           stdout += `removed '${path}'\n`;
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         if (!force) {
           const message = getErrorMessage(error);
           if (message.includes("ENOENT") || message.includes("no such file")) {

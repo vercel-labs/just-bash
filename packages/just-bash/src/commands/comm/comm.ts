@@ -8,6 +8,7 @@
  */
 
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -92,7 +93,8 @@ export const commCommand: RuntimeCommand = {
       try {
         const path = ctx.fs.resolvePath(ctx.cwd, file);
         return await ctx.fs.readFile(path);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return null;
       }
     };
