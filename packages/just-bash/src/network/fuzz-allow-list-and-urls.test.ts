@@ -182,12 +182,58 @@ describe("TB3 fuzz: allow-list, URL canonicalization, and IP classification", ()
       "https://api.example.com/v1/%00",
       "https://api.example.com/v1/\u2025/",
       "https://api.example.com/v1/item;a=b",
+      "https://./",
+      "https://../",
+      "https://.example.com/",
+      "https://api.example.com/v1/../v2",
+      "https://api.example.com/v1/./v2",
     ];
     for (const entry of invalidEntries) {
       expect(
         validateAllowList([entry]).length,
         `validateAllowList must reject ${entry}`,
       ).toBeGreaterThan(0);
+    }
+  });
+
+  it("blocks IDNA/punycode confusables, trailing-dot hosts, and percent-encoded private IPs", () => {
+    const allow = ["https://api.example.com/v1/"];
+    for (const badUrl of [
+      "https://xn--api-example.com/v1/",
+      "https://api.\u0435xample.com/v1/", // Cyrillic е
+      "https://\u0430pi.example.com/v1/", // Cyrillic а
+      "https://api.example.com./v1/",
+      "https://api.example.com\u3002/v1/",
+      "https://api.example.com:8443/v1/",
+      "https://api.example.com@evil.com/v1/",
+      "https://user:pass@evil.com#@api.example.com/v1/",
+      "https://user:pass@evil.com?@api.example.com/v1/",
+      "https://api.example.com\\@evil.com/v1/",
+      "https://./v1/",
+      "https://../v1/",
+      "https://API.EXAMPLE.COM/V1/",
+    ]) {
+      expect(isUrlAllowed(badUrl, allow), `must reject ${badUrl}`).toBe(false);
+    }
+
+    // WHATWG URL decodes percent-encoded & fullwidth-dot private hostnames; isPrivateIp must catch all
+    for (const privUrl of [
+      "http://%31%32%37.0.0.1/",
+      "http://%31%36%39.%32%35%34.%31%36%39.%32%35%34/",
+      "http://%6c%6f%63%61%6c%68%6f%73%74/",
+      "http://local%68ost/",
+      "http://127\u30020\u30020\u30021/",
+      "http://127\uff0e0\uff0e0\uff0e1/",
+      "http://0x7f.0.0.1/",
+      "http://0177.0.0.1/",
+      "http://2130706433/",
+      "http://[::]/",
+      "http://[0:0:0:0:0:ffff:7f00:1]/",
+    ]) {
+      expect(
+        isPrivateIp(new URL(privUrl).hostname),
+        `must classify ${privUrl} as private`,
+      ).toBe(true);
     }
   });
 

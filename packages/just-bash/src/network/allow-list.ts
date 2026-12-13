@@ -622,9 +622,14 @@ export function validateAllowList(
       continue;
     }
 
-    // Must have a valid host (not empty)
-    if (!url.hostname) {
-      errors.push(`Allow-list entry must include a hostname: "${entry}"`);
+    // Must have a valid host (not empty, dot-only, or leading-dot)
+    if (
+      !url.hostname ||
+      url.hostname === "." ||
+      url.hostname === ".." ||
+      url.hostname.startsWith(".")
+    ) {
+      errors.push(`Allow-list entry must include a valid hostname: "${entry}"`);
       continue;
     }
 
@@ -636,10 +641,24 @@ export function validateAllowList(
       continue;
     }
 
+    const schemeEnd = entry.indexOf("://");
+    const pathStart = schemeEnd !== -1 ? entry.indexOf("/", schemeEnd + 3) : -1;
+    let rawPath: string | null = null;
+    if (pathStart !== -1) {
+      const qIdx = entry.indexOf("?", pathStart);
+      const hIdx = entry.indexOf("#", pathStart);
+      const end = Math.min(
+        qIdx === -1 ? entry.length : qIdx,
+        hIdx === -1 ? entry.length : hIdx,
+      );
+      rawPath = entry.slice(pathStart, end);
+    }
     if (
-      url.pathname !== "/" &&
-      url.pathname !== "" &&
-      hasAmbiguousPathSyntax(url.pathname)
+      rawPath?.split("/").some((seg) => seg === "." || seg === "..") ||
+      (url.pathname !== "/" &&
+        url.pathname !== "" &&
+        (hasAmbiguousPathSyntax(url.pathname) ||
+          (rawPath !== null && hasAmbiguousPathSyntax(rawPath))))
     ) {
       errors.push(
         `Allow-list entry contains ambiguous path separators: "${entry}"`,

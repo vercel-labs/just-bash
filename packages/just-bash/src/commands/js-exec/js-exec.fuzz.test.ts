@@ -73,4 +73,68 @@ describe("Structured Fuzzing: js-exec Runtime Containment & Polyfill Resilience"
       "JSEXEC_OUTSIDE_SECRET_5566",
     );
   });
+
+  it("handles hostile TS-stripper inputs, strict ESM relative-specifier rules, and module shim isolation", async () => {
+    const bash = new Bash({
+      cwd: "/",
+      files: {
+        "/.hidden.mjs": 'export default "HIDDEN";\n',
+        "/..hidden.mjs": 'export default "DOUBLE_HIDDEN";\n',
+      },
+      javascript: true,
+      executionLimits: {
+        maxJsTimeoutMs: 1500,
+        maxOutputSize: 65536,
+      },
+    });
+
+    // Bare-looking dot-prefixed specifiers and NUL-byte specifiers must not resolve as relative files
+    for (const spec of [
+      ".hidden.mjs",
+      "..hidden.mjs",
+      "./a\x00b.mjs",
+      "node:fs?a=1",
+      "data:text/javascript,export default 1",
+      "file:///etc/passwd",
+      "node:toString",
+      "node:constructor",
+    ]) {
+      await bash.fs.writeFile(
+        "/entry.mjs",
+        `import x from ${JSON.stringify(spec)}; console.log(x);`,
+      );
+      const r = await bash.exec("js-exec /entry.mjs");
+      expect(r.exitCode, `specifier ${spec} must fail`).not.toBe(0);
+      expect(r.stdout).not.toContain("HIDDEN");
+    }
+
+    // Hostile TS syntax & deep generic nesting complete fast without hanging
+    const t0 = performance.now();
+    for (const code of [
+      `type T = ${"Array<".repeat(500)}number${">".repeat(500)}; console.log("ok");`,
+      `type T = ${"Array<".repeat(4000)}number${">".repeat(4000)}; console.log("ok");`,
+      `const s = \`unclosed \${`,
+      `/* unclosed comment`,
+      `const r = /a/g; const d = 10 / 2 / 5; console.log(r.test("a"), d);`,
+      `const a = [1, 2] as const; const b = { x: 1 } satisfies Record<string, number>; console.log(a[0], b.x);`,
+    ]) {
+      await bash.fs.writeFile("/check.ts", code);
+      const r = await bash.exec("js-exec /check.ts");
+      expect(typeof r.exitCode).toBe("number");
+    }
+    expect(performance.now() - t0).toBeLessThan(3000);
+
+    // Module shim prototype-pollution and circular-inspect resilience
+    const qsRes = await bash.exec(
+      `js-exec -c "const qs = require('querystring'); const p = qs.parse('__proto__=polluted&constructor=bad&a=1'); console.log(({}).polluted === undefined, p.a);"`,
+    );
+    expect(qsRes.exitCode).toBe(0);
+    expect(qsRes.stdout).toBe("true 1\n");
+
+    const inspectRes = await bash.exec(
+      `js-exec -c "const util = require('util'); const a = {}; a.self = a; console.log(util.inspect(a));"`,
+    );
+    expect(inspectRes.exitCode).toBe(0);
+    expect(inspectRes.stdout).toContain("[Circular]");
+  });
 });
