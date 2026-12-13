@@ -11,6 +11,7 @@ import {
   stdoutAsBytes,
 } from "../encoding.js";
 import { relinquishPipelineOutput } from "../execution-scope.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { _performanceNow } from "../security/trusted-globals.js";
 import type { ExecResult } from "../types.js";
 import { BadSubstitutionError, ErrexitError, ExitError } from "./errors.js";
@@ -100,6 +101,7 @@ export async function executePipeline(
       ctx.state.commandCount = ctx.executionScope.chargeCommand();
       result = await executeCommand(command, stdin, !isFirst);
     } catch (error) {
+      rethrowFatalExecutionError(error);
       // BadSubstitutionError should fail the command but not abort the script
       if (error instanceof BadSubstitutionError) {
         result = {

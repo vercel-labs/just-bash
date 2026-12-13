@@ -21,6 +21,7 @@ import type {
   WhileNode,
 } from "../ast/types.js";
 import { utf8ByteLength } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import { matchPattern } from "./conditionals.js";
@@ -164,6 +165,7 @@ async function executeBoundedStatements(
       error.prependOutput(output.stdout, output.stderr);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     output.appendUnaccounted("", `${getErrorMessage(error)}\n`);
     return output.build(1);
   }
@@ -456,6 +458,7 @@ async function executeWhileBody(
           conditionExitCode = result.exitCode;
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         // break/continue in condition should affect THIS while loop
         if (error instanceof BreakError) {
           output.append(error.stdout, error.stderr);

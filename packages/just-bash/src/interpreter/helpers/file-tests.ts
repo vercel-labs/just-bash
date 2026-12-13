@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { InterpreterContext } from "../types.js";
 
 /**
@@ -125,7 +126,8 @@ export async function evaluateFileTest(
       try {
         const stat = await ctx.fs.lstat(path);
         return stat.isSymbolicLink;
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return false;
       }
     }
@@ -290,7 +292,8 @@ export async function evaluateBinaryFileTest(
           return leftStat.identity === rightStat.identity;
         }
         return false;
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return false;
       }
     }

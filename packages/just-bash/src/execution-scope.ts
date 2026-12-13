@@ -362,6 +362,9 @@ export class ExecutionScope {
   }
 
   throwIfAborted(site = "execution"): void {
+    if (this.poisoned) {
+      throw this.poisoned;
+    }
     if (this.signal?.aborted) {
       this.fail(new ExecutionAbortedError("", `bash: ${site} aborted\n`));
     }

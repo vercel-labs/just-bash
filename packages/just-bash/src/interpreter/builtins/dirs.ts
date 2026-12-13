@@ -6,6 +6,7 @@
  * dirs [-clpv] - Display directory stack
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { isReadonly } from "../helpers/readonly.js";
@@ -122,7 +123,8 @@ export async function handlePushd(
     if (!stat.isDirectory) {
       return failure(`bash: pushd: ${targetDir}: Not a directory\n`, 1);
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return failure(`bash: pushd: ${targetDir}: No such file or directory\n`, 1);
   }
 

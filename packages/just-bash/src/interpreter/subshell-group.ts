@@ -11,6 +11,7 @@ import type {
   SubshellNode,
 } from "../ast/types.js";
 import { ExecutionOutputAccumulator } from "../execution-output.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { Parser } from "../parser/parser.js";
 import type { ParseException } from "../parser/types.js";
 import type { ExecResult } from "../types.js";
@@ -133,6 +134,7 @@ async function executeSubshellBody(
       output.prependTo(error);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     // SubshellExitError means break/continue was called when parent had loop context
     // This exits the subshell cleanly with exit code 0
     if (error instanceof SubshellExitError) {
@@ -297,6 +299,7 @@ async function executeGroupBody(
       output.prependTo(error);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     if (
       isScopeExitError(error) ||
       error instanceof ErrexitError ||
@@ -336,7 +339,8 @@ export async function executeUserScript(
   let content: string;
   try {
     content = await ctx.fs.readFile(scriptPath);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return failure(`bash: ${scriptPath}: No such file or directory\n`, 127);
   }
 

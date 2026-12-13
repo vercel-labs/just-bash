@@ -130,7 +130,8 @@ async function executeCommandSubstitutionFromString(
   let ast: ScriptNode;
   try {
     ast = parser.parse(commandStr);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Parse error - return empty string
     return "";
   }
