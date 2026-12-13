@@ -2572,10 +2572,14 @@ export class DefenseInDepthBox {
       "globalPaths",
     ] as const;
 
+    const isBunRuntime =
+      typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+
     for (const prop of props) {
       try {
+        if (isBunRuntime && prop === "_cache") continue;
         const descriptor = nativeGetOwnPropertyDescriptor(ModuleClass, prop);
-        if (!descriptor?.configurable) continue;
+        if (!descriptor?.configurable || !("value" in descriptor)) continue;
         const original = ModuleClass[prop];
         if (original === undefined || original === null) continue;
         if (typeof original !== "function" && typeof original !== "object") {

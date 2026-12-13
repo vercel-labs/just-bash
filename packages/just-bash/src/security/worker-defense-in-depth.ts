@@ -1665,10 +1665,16 @@ export class WorkerDefenseInDepth {
       "globalPaths",
     ] as const;
 
+    const isBunRuntime =
+      typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+
     for (const prop of props) {
       try {
+        // Bun's internal CJS loader reads Module._cache directly from native
+        // code; wrapping it in a throwing Proxy causes a JSC SIGTRAP.
+        if (isBunRuntime && prop === "_cache") continue;
         const descriptor = nativeGetOwnPropertyDescriptor(ModuleClass, prop);
-        if (!descriptor?.configurable) continue;
+        if (!descriptor?.configurable || !("value" in descriptor)) continue;
         const original = ModuleClass[prop];
         if (original === undefined || original === null) continue;
         if (typeof original !== "function" && typeof original !== "object") {

@@ -12,10 +12,6 @@ import {
   DefenseInDepthBox,
   SecurityViolationError,
 } from "./defense-in-depth-box.js";
-import {
-  WorkerDefenseInDepth,
-  WorkerSecurityViolationError,
-} from "./worker-defense-in-depth.js";
 
 const FUZZ_SEED = Number.parseInt(process.env.FUZZ_SEED ?? "1337", 10);
 const FUZZ_SCALE = Math.max(
@@ -691,128 +687,102 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
     });
 
     it("enforces descriptor-mutation, Error.prepareStackTrace, and process.* parity in WorkerDefenseInDepth", () => {
-      const workerDefense = new WorkerDefenseInDepth({ enabled: true });
-      const failures: string[] = [];
-      const assertWorkerBlocked = (label: string, fn: () => unknown): void => {
-        let caught: unknown;
+      // Run in an isolated Node subprocess because WorkerDefenseInDepth
+      // intentionally freezes Reflect/JSON/Math for process lifetime.
+      const workerDefenseUrl = pathToFileURL(
+        new URL("./worker-defense-in-depth.ts", import.meta.url).pathname,
+      ).href;
+      const tsxLoaderUrl = import.meta.resolve("tsx");
+      const script = `
+        import * as nodeModule from "node:module";
+        import { WorkerDefenseInDepth, WorkerSecurityViolationError } from ${JSON.stringify(workerDefenseUrl)};
+        const workerDefense = new WorkerDefenseInDepth({ enabled: true });
+        const failures = [];
+        const assertWorkerBlocked = (label, fn) => {
+          let caught;
+          try {
+            fn();
+          } catch (error) {
+            caught = error;
+          }
+          if (!(caught instanceof WorkerSecurityViolationError)) {
+            failures.push(label + ": expected WorkerSecurityViolationError, got " + String(caught));
+          }
+        };
         try {
-          fn();
-        } catch (error) {
-          caught = error;
-        }
-        if (!(caught instanceof WorkerSecurityViolationError)) {
-          failures.push(
-            `${label}: expected WorkerSecurityViolationError, got ${String(caught)}`,
-          );
-        }
-      };
-
-      try {
-        assertWorkerBlocked("worker delete Error.prepareStackTrace", () => {
-          delete (Error as unknown as Record<string, unknown>)
-            .prepareStackTrace;
-        });
-        assertWorkerBlocked(
-          "worker Object.defineProperty(Error, prepareStackTrace)",
-          () =>
+          assertWorkerBlocked("worker delete Error.prepareStackTrace", () => {
+            delete Error.prepareStackTrace;
+          });
+          assertWorkerBlocked("worker Object.defineProperty(Error, prepareStackTrace)", () =>
             Object.defineProperty(Error, "prepareStackTrace", {
               value: () => "hijacked",
               configurable: true,
             }),
-        );
-        assertWorkerBlocked("worker Object.setPrototypeOf(Error, ...)", () =>
-          Object.setPrototypeOf(Error, Object.create(null)),
-        );
-        assertWorkerBlocked(
-          "worker Object.defineProperty(Function.prototype, constructor)",
-          () =>
+          );
+          assertWorkerBlocked("worker Object.setPrototypeOf(Error, ...)", () =>
+            Object.setPrototypeOf(Error, Object.create(null)),
+          );
+          assertWorkerBlocked("worker Object.defineProperty(Function.prototype, constructor)", () =>
             Object.defineProperty(Function.prototype, "constructor", {
               value: () => {},
               configurable: true,
             }),
-        );
-        assertWorkerBlocked(
-          "worker Reflect.defineProperty(Function.prototype, constructor)",
-          () =>
+          );
+          assertWorkerBlocked("worker Reflect.defineProperty(Function.prototype, constructor)", () =>
             Reflect.defineProperty(Function.prototype, "constructor", {
               value: () => {},
               configurable: true,
             }),
-        );
-        assertWorkerBlocked(
-          "worker Object.defineProperty(globalThis, Function)",
-          () =>
+          );
+          assertWorkerBlocked("worker Object.defineProperty(globalThis, Function)", () =>
             Object.defineProperty(globalThis, "Function", {
               value: () => {},
               configurable: true,
             }),
-        );
-        assertWorkerBlocked(
-          "worker process.execArgv",
-          () => process.execArgv[0],
-        );
-        assertWorkerBlocked("worker process.resourceUsage", () =>
-          process.resourceUsage(),
-        );
-        assertWorkerBlocked("worker process.reallyExit", () =>
-          (
-            process as unknown as { reallyExit: (n: number) => void }
-          ).reallyExit(0),
-        );
-        assertWorkerBlocked("worker process._kill", () =>
-          (
-            process as unknown as { _kill: (p: number, s: number) => void }
-          )._kill(0, 0),
-        );
-        assertWorkerBlocked("worker process.title", () => process.title);
-        assertWorkerBlocked(
-          "worker process.config",
-          () => process.config.variables,
-        );
-        assertWorkerBlocked("worker process.uptime", () => process.uptime());
-        assertWorkerBlocked(
-          "worker Object.setPrototypeOf(Error.prototype)",
-          () =>
-            Object.setPrototypeOf(
-              Error.prototype,
-              Object.getPrototypeOf(Error.prototype),
-            ),
-        );
-        if (typeof globalThis.fetch === "function") {
-          assertWorkerBlocked("worker globalThis.fetch", () =>
-            globalThis.fetch("https://example.com/"),
           );
-        }
-        if (typeof globalThis.BroadcastChannel === "function") {
-          assertWorkerBlocked(
-            "worker BroadcastChannel",
-            () => new globalThis.BroadcastChannel("w"),
+          assertWorkerBlocked("worker process.execArgv", () => process.execArgv[0]);
+          assertWorkerBlocked("worker process.resourceUsage", () => process.resourceUsage());
+          assertWorkerBlocked("worker process.reallyExit", () => process.reallyExit(0));
+          assertWorkerBlocked("worker process._kill", () => process._kill(0, 0));
+          assertWorkerBlocked("worker process.title", () => process.title);
+          assertWorkerBlocked("worker process.config", () => process.config.variables);
+          assertWorkerBlocked("worker process.uptime", () => process.uptime());
+          assertWorkerBlocked("worker Object.setPrototypeOf(Error.prototype)", () =>
+            Object.setPrototypeOf(Error.prototype, Object.getPrototypeOf(Error.prototype)),
           );
-        }
-        if (typeof globalThis.MessageChannel === "function") {
-          assertWorkerBlocked(
-            "worker MessageChannel",
-            () => new globalThis.MessageChannel(),
+          if (typeof globalThis.fetch === "function") {
+            assertWorkerBlocked("worker globalThis.fetch", () =>
+              globalThis.fetch("https://example.com/"),
+            );
+          }
+          if (typeof globalThis.BroadcastChannel === "function") {
+            assertWorkerBlocked("worker BroadcastChannel", () => new globalThis.BroadcastChannel("w"));
+          }
+          if (typeof globalThis.MessageChannel === "function") {
+            assertWorkerBlocked("worker MessageChannel", () => new globalThis.MessageChannel());
+          }
+          const workerMod = nodeModule.Module;
+          assertWorkerBlocked("worker Module.createRequire", () =>
+            workerMod.createRequire(import.meta.url),
           );
+          assertWorkerBlocked("worker Module._cache", () => Object.keys(workerMod._cache));
+          assertWorkerBlocked("worker Module._extensions", () => Object.keys(workerMod._extensions));
+        } finally {
+          workerDefense.deactivate();
         }
-        const workerMod = (
-          nodeModule as unknown as { Module: Record<string, unknown> }
-        ).Module;
-        assertWorkerBlocked("worker Module.createRequire", () =>
-          (workerMod.createRequire as (s: string) => unknown)(import.meta.url),
-        );
-        assertWorkerBlocked("worker Module._cache", () =>
-          Object.keys(workerMod._cache as object),
-        );
-        assertWorkerBlocked("worker Module._extensions", () =>
-          Object.keys(workerMod._extensions as object),
-        );
-      } finally {
-        workerDefense.deactivate();
-      }
-
-      expect(failures).toEqual([]);
-      expect(workerDefense.getStats().isActive).toBe(false);
+        process.stdout.write(JSON.stringify({ failures, isActive: workerDefense.getStats().isActive }));
+      `;
+      const out = execFileSync(
+        process.execPath,
+        ["--import", tsxLoaderUrl, "--input-type=module", "-e", script],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      const parsed = JSON.parse(out) as {
+        failures: string[];
+        isActive: boolean;
+      };
+      expect(parsed.failures).toEqual([]);
+      expect(parsed.isActive).toBe(false);
     });
 
     it.runIf(supportsContextualImportHooks)(
