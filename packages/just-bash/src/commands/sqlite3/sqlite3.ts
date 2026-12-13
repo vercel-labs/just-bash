@@ -23,9 +23,16 @@ import {
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { resolveFileIdentity } from "../../fs/traversal.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import { bindDefenseContextCallback } from "../../security/defense-context.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -889,6 +896,13 @@ export const sqlite3Command: RuntimeCommand = {
       }
     } catch (e) {
       releaseLock?.();
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionLimitError ||
+        e instanceof ExecutionAbortedError
+      ) {
+        throw e;
+      }
       const message = sanitizeErrorMessage((e as Error).message);
       return {
         stdout: "",
@@ -948,6 +962,13 @@ export const sqlite3Command: RuntimeCommand = {
           ctx.requireDefenseContext,
         );
       } catch (e) {
+        if (
+          e instanceof SecurityViolationError ||
+          e instanceof ExecutionLimitError ||
+          e instanceof ExecutionAbortedError
+        ) {
+          throw e;
+        }
         const message = sanitizeHostErrorMessage((e as Error).message);
         return {
           stdout: "",
@@ -1036,6 +1057,13 @@ export const sqlite3Command: RuntimeCommand = {
                 maxOutputSize: remainingOutput,
               });
             } catch (error) {
+              if (
+                error instanceof SecurityViolationError ||
+                error instanceof ExecutionLimitError ||
+                error instanceof ExecutionAbortedError
+              ) {
+                throw error;
+              }
               const message = sanitizeErrorMessage((error as Error).message);
               return {
                 stdout,
@@ -1062,6 +1090,13 @@ export const sqlite3Command: RuntimeCommand = {
           );
           await ctx.fs.writeFile(dbPath, result.dbBuffer);
         } catch (e) {
+          if (
+            e instanceof SecurityViolationError ||
+            e instanceof ExecutionLimitError ||
+            e instanceof ExecutionAbortedError
+          ) {
+            throw e;
+          }
           const message = sanitizeErrorMessage((e as Error).message);
           return {
             stdout,

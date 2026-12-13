@@ -16,8 +16,15 @@ import {
 } from "../../fs/sanitize-error.js";
 import { mapToRecord } from "../../helpers/env.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../../timers.js";
 import type {
   CommandExecOptions,
@@ -797,6 +804,13 @@ async function executeWithRunInner(
         value: await DefenseInDepthBox.runUntrustedAsync(operation),
       };
     } catch (error) {
+      if (
+        error instanceof SecurityViolationError ||
+        error instanceof ExecutionLimitError ||
+        error instanceof ExecutionAbortedError
+      ) {
+        throw error;
+      }
       return { ok: false, error: sanitize(getErrorMessage(error)) };
     }
   };
@@ -1162,6 +1176,13 @@ ${bootstrap}
           return moduleSource;
         });
       } catch (error) {
+        if (
+          error instanceof SecurityViolationError ||
+          error instanceof ExecutionLimitError ||
+          error instanceof ExecutionAbortedError
+        ) {
+          throw error;
+        }
         return `throw new Error(${JSON.stringify(
           sanitizeErrorMessage(getErrorMessage(error)),
         )});`;
@@ -1239,6 +1260,13 @@ ${bootstrap}
       await runPromise;
     });
   } catch (error) {
+    if (
+      error instanceof SecurityViolationError ||
+      error instanceof ExecutionLimitError ||
+      error instanceof ExecutionAbortedError
+    ) {
+      throw error;
+    }
     const message = getErrorMessage(error);
     const errorLocation =
       error instanceof Error && error.stack !== undefined

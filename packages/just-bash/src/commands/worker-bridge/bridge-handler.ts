@@ -5,6 +5,7 @@
  * requests from a worker thread via SharedArrayBuffer + Atomics.
  */
 
+import { utf8ByteLength } from "../../encoding.js";
 import { fromBuffer } from "../../fs/encoding.js";
 import type { IFileSystem } from "../../fs/interface.js";
 import {
@@ -12,8 +13,15 @@ import {
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import type { SecureFetch } from "../../network/fetch.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../../timers.js";
 import type { CommandExecOptions, ExecResult } from "../../types.js";
 import {
@@ -25,6 +33,27 @@ import {
   ProtocolBuffer,
   Status,
 } from "./protocol.js";
+
+function isFatalBridgeError(error: unknown): boolean {
+  return (
+    error instanceof SecurityViolationError ||
+    error instanceof ExecutionLimitError ||
+    error instanceof ExecutionAbortedError
+  );
+}
+
+/**
+ * Truncate a string to at most `maxBytes` UTF-8 bytes without splitting a
+ * multi-byte UTF-8 sequence or UTF-16 surrogate pair.
+ */
+function truncateUtf8ToBytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value.length === 0) return "";
+  const buf = Buffer.from(value, "utf8");
+  if (buf.byteLength <= maxBytes) return value;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
 
 export interface BridgeOutput {
   stdout: string;
@@ -217,6 +246,13 @@ export class BridgeHandler {
           this.protocol.setStatus(Status.ERROR);
       }
     } catch (e) {
+      if (isFatalBridgeError(e)) {
+        this.running = false;
+        this.protocol.setErrorCode(ErrorCode.IO_ERROR);
+        this.protocol.setStatus(Status.ERROR);
+        this.protocol.notify();
+        throw e;
+      }
       this.setErrorFromException(e);
     }
   }
@@ -423,7 +459,7 @@ export class BridgeHandler {
   }
 
   private handleExit(): void {
-    const exitCode = this.protocol.getFlags();
+    const exitCode = this.protocol.getFlags() & 0xff;
     if (!this.outputLimitExceeded) {
       this.output.exitCode = exitCode;
     } else if (this.output.exitCode === 0) {
@@ -447,8 +483,10 @@ export class BridgeHandler {
       return true;
     }
 
-    const total = this.output.stdout.length + this.output.stderr.length;
-    if (total + data.length > this.maxOutputSize) {
+    const totalBytes =
+      utf8ByteLength(this.output.stdout) + utf8ByteLength(this.output.stderr);
+    const dataBytes = utf8ByteLength(data);
+    if (totalBytes + dataBytes > this.maxOutputSize) {
       return false;
     }
 
@@ -466,33 +504,27 @@ export class BridgeHandler {
     }
 
     const fullMsg = `${this.commandName}: total output size exceeded (>${this.maxOutputSize} bytes), increase executionLimits.maxOutputSize\n`;
-    const msg =
-      fullMsg.length > this.maxOutputSize
-        ? fullMsg.slice(0, this.maxOutputSize)
-        : fullMsg;
+    const msg = truncateUtf8ToBytes(fullMsg, this.maxOutputSize);
     if (this.output.stderr.includes("total output size exceeded")) {
       return;
     }
 
-    const currentTotal = this.output.stdout.length + this.output.stderr.length;
-    const needed = currentTotal + msg.length - this.maxOutputSize;
-    if (needed > 0) {
-      if (this.output.stdout.length >= needed) {
-        this.output.stdout = this.output.stdout.slice(
-          0,
-          this.output.stdout.length - needed,
+    const msgBytes = utf8ByteLength(msg);
+    const budgetForExisting = Math.max(0, this.maxOutputSize - msgBytes);
+    const stdoutBytes = utf8ByteLength(this.output.stdout);
+    const stderrBytes = utf8ByteLength(this.output.stderr);
+    if (stdoutBytes + stderrBytes > budgetForExisting) {
+      if (stderrBytes >= budgetForExisting) {
+        this.output.stdout = "";
+        this.output.stderr = truncateUtf8ToBytes(
+          this.output.stderr,
+          budgetForExisting,
         );
       } else {
-        const remainingNeeded = needed - this.output.stdout.length;
-        this.output.stdout = "";
-        if (remainingNeeded >= this.output.stderr.length) {
-          this.output.stderr = "";
-        } else {
-          this.output.stderr = this.output.stderr.slice(
-            0,
-            this.output.stderr.length - remainingNeeded,
-          );
-        }
+        this.output.stdout = truncateUtf8ToBytes(
+          this.output.stdout,
+          budgetForExisting - stderrBytes,
+        );
       }
     }
     this.output.stderr += msg;
@@ -579,6 +611,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(response);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      if (isFatalBridgeError(e)) throw e;
       const message = sanitizeErrorMessage(
         e instanceof Error ? e.message : String(e),
       );
@@ -638,6 +671,7 @@ export class BridgeHandler {
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
       controller.abort();
+      if (isFatalBridgeError(e)) throw e;
       const message = sanitizeErrorMessage(
         e instanceof Error ? e.message : String(e),
       );
@@ -668,6 +702,7 @@ export class BridgeHandler {
       this.protocol.setResultFromString(resultJson);
       this.protocol.setStatus(Status.SUCCESS);
     } catch (e) {
+      if (isFatalBridgeError(e)) throw e;
       const message = sanitizeHostErrorMessage(
         e instanceof Error ? e.message : String(e),
       );
@@ -688,6 +723,9 @@ export class BridgeHandler {
   }
 
   private setErrorFromException(e: unknown): void {
+    if (isFatalBridgeError(e)) {
+      throw e;
+    }
     const rawMessage = e instanceof Error ? e.message : String(e);
     const message = sanitizeErrorMessage(rawMessage);
 
