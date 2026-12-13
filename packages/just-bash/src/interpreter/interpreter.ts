@@ -28,7 +28,10 @@ import {
 } from "../encoding.js";
 import { ExecutionOutputAccumulator } from "../execution-output.js";
 import type { ExecutionScope } from "../execution-scope.js";
-import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
+import {
+  isFatalExecutionError,
+  rethrowFatalExecutionError,
+} from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { mapToRecord } from "../helpers/env.js";
 import type { ExecutionLimits } from "../limits.js";
@@ -556,7 +559,11 @@ export class Interpreter {
       result = await this.executeCommandInner(node, stdin, stdinOwned);
     } catch (error) {
       await releaseProcessSubstitutions(this.ctx, procSubMark).catch(
-        () => undefined,
+        (cleanupError: unknown) => {
+          if (!isFatalExecutionError(error)) {
+            rethrowFatalExecutionError(cleanupError);
+          }
+        },
       );
       throw error;
     }

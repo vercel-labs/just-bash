@@ -138,6 +138,73 @@ function scanDirectoryForViolations(baseDir: string): {
   return { fileCount: files.length, violations };
 }
 
+function promiseCatchCallbackIsGuarded(
+  arg: ts.Expression,
+  sf: ts.SourceFile,
+): boolean {
+  const fullText = arg.getFullText(sf);
+  const text = arg.getText(sf);
+  if (fullText.includes("leaf-catch:")) {
+    return true;
+  }
+  if (text.includes("rethrowFatalExecutionError")) {
+    return true;
+  }
+  if (
+    text.includes("ExecutionLimitError") &&
+    text.includes("ExecutionAbortedError") &&
+    text.includes("SecurityViolationError")
+  ) {
+    return true;
+  }
+  if (
+    (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) &&
+    ts.isBlock(arg.body)
+  ) {
+    const stmts = arg.body.statements;
+    if (stmts.length > 0 && ts.isThrowStatement(stmts[stmts.length - 1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scanDirectoryForPromiseCatchViolations(baseDir: string): {
+  fileCount: number;
+  violations: string[];
+} {
+  const violations: string[] = [];
+  const files = walkNonTestTsFiles(baseDir);
+
+  for (const file of files) {
+    const src = fs.readFileSync(file, "utf8");
+    const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
+    const rel = path.relative(SRC_DIR, file);
+
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "catch" &&
+        node.arguments.length >= 1
+      ) {
+        const handler = node.arguments[0];
+        if (!promiseCatchCallbackIsGuarded(handler, sf)) {
+          const line =
+            sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `${rel}:${line} (.catch handler must call rethrowFatalExecutionError or carry // leaf-catch:)`,
+          );
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+
+  return { fileCount: files.length, violations };
+}
+
 describe("repository-wide catch-block hygiene", () => {
   it("rethrows fatal execution errors in every risky catch block across src/interpreter/", () => {
     const { fileCount, violations } =
@@ -146,6 +213,23 @@ describe("repository-wide catch-block hygiene", () => {
     expect(
       violations,
       `Unguarded interpreter catch blocks must call rethrowFatalExecutionError(error) first (or annotate with // leaf-catch: <reason>):\n${violations.join("\n")}`,
+    ).toEqual([]);
+  });
+
+  it("rethrows fatal execution errors in every .catch(...) handler across src/interpreter/, src/parser/, and src/shell/", () => {
+    let totalFiles = 0;
+    const allViolations: string[] = [];
+    for (const relDir of ["interpreter", "parser", "shell"] as const) {
+      const { fileCount, violations } = scanDirectoryForPromiseCatchViolations(
+        path.join(SRC_DIR, relDir),
+      );
+      totalFiles += fileCount;
+      allViolations.push(...violations);
+    }
+    expect(totalFiles).toBeGreaterThan(30);
+    expect(
+      allViolations,
+      `Unguarded .catch(...) handlers must call rethrowFatalExecutionError(error) first (or annotate with // leaf-catch: <reason>):\n${allViolations.join("\n")}`,
     ).toEqual([]);
   });
 

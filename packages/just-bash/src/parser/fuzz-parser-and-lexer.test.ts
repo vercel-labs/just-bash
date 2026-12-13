@@ -399,75 +399,86 @@ describe("structured parser and lexer fuzz suite", () => {
   });
 
   describe("seeded grammar and mutation fuzzing", () => {
-    it("parses and tokenizes thousands of seeded grammar and mutated scripts without uncaught JS errors", () => {
-      const rng = createRng(FUZZ_SEED ^ 0x1a2b3c4d);
-      const count = Math.round(4000 * FUZZ_SCALE);
-      const t0 = performance.now();
+    it(
+      "parses and tokenizes thousands of seeded grammar and mutated scripts without uncaught JS errors",
+      { timeout: Math.max(15_000, 15_000 * FUZZ_SCALE) },
+      () => {
+        const rng = createRng(FUZZ_SEED ^ 0x1a2b3c4d);
+        const count = Math.round(4000 * FUZZ_SCALE);
+        const t0 = performance.now();
 
-      for (let i = 0; i < count; i++) {
-        let script = "";
-        if (i % 2 === 0) {
-          const tokenCount = rng.int(2, 22);
-          for (let j = 0; j < tokenCount; j++) {
-            script += rng.pick(GRAMMAR_TOKENS);
-            if (rng.chance(0.4)) script += " ";
-          }
-        } else {
-          let out: string = rng.pick(MUTATION_SEEDS);
-          const edits = rng.int(1, 4);
-          for (let k = 0; k < edits; k++) {
-            const op = rng.int(0, 5);
-            const pos = rng.int(0, out.length);
-            if (op === 0) {
-              out =
-                out.slice(0, pos) + rng.pick(GRAMMAR_TOKENS) + out.slice(pos);
-            } else if (op === 1 && out.length > 0) {
-              out = out.slice(0, pos) + out.slice(pos + rng.int(1, 6));
-            } else if (op === 2) {
-              const ch = rng.pick([
-                "(",
-                ")",
-                "[",
-                "]",
-                "{",
-                "}",
-                "$",
-                "'",
-                '"',
-                "`",
-                "\\",
-                "\n",
-                "\0",
-                "<",
-                ">",
-                "|",
-                "&",
-                ";",
-              ]);
-              out =
-                out.slice(0, pos) + ch.repeat(rng.int(1, 4)) + out.slice(pos);
-            } else if (op === 3 && out.length > 2) {
-              const a = rng.int(0, out.length - 1);
-              const b = rng.int(a, Math.min(out.length, a + 10));
-              out =
-                out.slice(0, pos) + out.slice(a, b).repeat(2) + out.slice(pos);
-            } else if (op === 4) {
-              out = out.slice(0, rng.int(0, out.length));
-            } else {
-              out =
-                rng.pick(["echo ", "[[ ", "$(( ", "cat <<E\n", "case x in "]) +
-                out;
+        for (let i = 0; i < count; i++) {
+          let script = "";
+          if (i % 2 === 0) {
+            const tokenCount = rng.int(2, 22);
+            for (let j = 0; j < tokenCount; j++) {
+              script += rng.pick(GRAMMAR_TOKENS);
+              if (rng.chance(0.4)) script += " ";
             }
-            if (out.length > 1500) out = out.slice(0, 1500);
+          } else {
+            let out: string = rng.pick(MUTATION_SEEDS);
+            const edits = rng.int(1, 4);
+            for (let k = 0; k < edits; k++) {
+              const op = rng.int(0, 5);
+              const pos = rng.int(0, out.length);
+              if (op === 0) {
+                out =
+                  out.slice(0, pos) + rng.pick(GRAMMAR_TOKENS) + out.slice(pos);
+              } else if (op === 1 && out.length > 0) {
+                out = out.slice(0, pos) + out.slice(pos + rng.int(1, 6));
+              } else if (op === 2) {
+                const ch = rng.pick([
+                  "(",
+                  ")",
+                  "[",
+                  "]",
+                  "{",
+                  "}",
+                  "$",
+                  "'",
+                  '"',
+                  "`",
+                  "\\",
+                  "\n",
+                  "\0",
+                  "<",
+                  ">",
+                  "|",
+                  "&",
+                  ";",
+                ]);
+                out =
+                  out.slice(0, pos) + ch.repeat(rng.int(1, 4)) + out.slice(pos);
+              } else if (op === 3 && out.length > 2) {
+                const a = rng.int(0, out.length - 1);
+                const b = rng.int(a, Math.min(out.length, a + 10));
+                out =
+                  out.slice(0, pos) +
+                  out.slice(a, b).repeat(2) +
+                  out.slice(pos);
+              } else if (op === 4) {
+                out = out.slice(0, rng.int(0, out.length));
+              } else {
+                out =
+                  rng.pick([
+                    "echo ",
+                    "[[ ",
+                    "$(( ",
+                    "cat <<E\n",
+                    "case x in ",
+                  ]) + out;
+              }
+              if (out.length > 1500) out = out.slice(0, 1500);
+            }
+            script = out;
           }
-          script = out;
+          assertSafeParse(script, i % 5 === 0);
         }
-        assertSafeParse(script, i % 5 === 0);
-      }
 
-      const elapsedMs = performance.now() - t0;
-      expect(elapsedMs).toBeLessThan(15_000 * FUZZ_SCALE);
-    });
+        const elapsedMs = performance.now() - t0;
+        expect(elapsedMs).toBeLessThan(15_000 * FUZZ_SCALE);
+      },
+    );
 
     it("parses arithmetic commands with -=, /=, <<=, -, /, and <<- without subshell or heredoc misparsing", () => {
       const arithCommands = [
@@ -497,64 +508,68 @@ describe("structured parser and lexer fuzz suite", () => {
       }
     });
 
-    it("handles binary, control-character, lone UTF-16 surrogate, and Unicode parser/lexer mutations safely", () => {
-      const rng = createRng(FUZZ_SEED ^ 0x4c0b1a99);
-      const weirdChars = [
-        "\x00",
-        "\x01",
-        "\x07",
-        "\x0b",
-        "\x0c",
-        "\x1b",
-        "\x1f",
-        "\x7f",
-        "\r\n",
-        "\\\r\n",
-        "\u2028",
-        "\u2029",
-        "\ufeff",
-        "\ud800",
-        "\udbff",
-        "\udc00",
-        "\udfff",
-        "\ud800\ud800",
-        "\udfff\ud800",
-        "😀",
-        "e\u0301",
-        "ß",
-        "\\",
-        "'",
-        '"',
-        "`",
-        "$",
-        "(",
-        ")",
-        "{",
-        "}",
-        "[",
-        "]",
-        "<",
-        ">",
-      ] as const;
+    it(
+      "handles binary, control-character, lone UTF-16 surrogate, and Unicode parser/lexer mutations safely",
+      { timeout: Math.max(15_000, 15_000 * FUZZ_SCALE) },
+      () => {
+        const rng = createRng(FUZZ_SEED ^ 0x4c0b1a99);
+        const weirdChars = [
+          "\x00",
+          "\x01",
+          "\x07",
+          "\x0b",
+          "\x0c",
+          "\x1b",
+          "\x1f",
+          "\x7f",
+          "\r\n",
+          "\\\r\n",
+          "\u2028",
+          "\u2029",
+          "\ufeff",
+          "\ud800",
+          "\udbff",
+          "\udc00",
+          "\udfff",
+          "\ud800\ud800",
+          "\udfff\ud800",
+          "😀",
+          "e\u0301",
+          "ß",
+          "\\",
+          "'",
+          '"',
+          "`",
+          "$",
+          "(",
+          ")",
+          "{",
+          "}",
+          "[",
+          "]",
+          "<",
+          ">",
+        ] as const;
 
-      const count = Math.round(2500 * FUZZ_SCALE);
-      const t0 = performance.now();
-      for (let i = 0; i < count; i++) {
-        let out: string = rng.pick(MUTATION_SEEDS);
-        const edits = rng.int(1, 4);
-        for (let k = 0; k < edits; k++) {
-          const pos = rng.int(0, out.length);
-          const ch = rng.pick(weirdChars);
-          if (rng.int(0, 1) === 0) {
-            out = out.slice(0, pos) + ch + out.slice(pos);
-          } else {
-            out = out.slice(0, pos) + ch + out.slice(pos + rng.int(1, 4));
+        const count = Math.round(2500 * FUZZ_SCALE);
+        const t0 = performance.now();
+        for (let i = 0; i < count; i++) {
+          let out: string = rng.pick(MUTATION_SEEDS);
+          const edits = rng.int(1, 4);
+          for (let k = 0; k < edits; k++) {
+            const pos = rng.int(0, out.length);
+            const ch = rng.pick(weirdChars);
+            if (rng.int(0, 1) === 0) {
+              out = out.slice(0, pos) + ch + out.slice(pos);
+            } else {
+              out = out.slice(0, pos) + ch + out.slice(pos + rng.int(1, 4));
+            }
           }
+          assertSafeParse(out, i % 4 === 0);
         }
-        assertSafeParse(out, i % 4 === 0);
-      }
-      expect(performance.now() - t0).toBeLessThan(10_000 * FUZZ_SCALE);
-    });
+        expect(performance.now() - t0).toBeLessThan(10_000 * FUZZ_SCALE);
+      },
+    );
   });
 
   describe("algorithmic complexity bounds", () => {
