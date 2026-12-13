@@ -218,7 +218,7 @@ interface SqliteOptions {
   readonly: boolean;
   bail: boolean;
   echo: boolean;
-  cmd: string | null;
+  cmds: string[];
 }
 
 function parseArgs(args: string[]):
@@ -238,7 +238,7 @@ function parseArgs(args: string[]):
     readonly: false,
     bail: false,
     echo: false,
-    cmd: null,
+    cmds: [],
   };
 
   let database: string | null = null;
@@ -315,7 +315,7 @@ function parseArgs(args: string[]):
           exitCode: 1,
         };
       }
-      options.cmd = args[++i];
+      options.cmds.push(args[++i]);
     } else if (arg.startsWith("-")) {
       // Real sqlite3 treats --xyz as -xyz and says "unknown option: -xyz"
       const optName = arg.startsWith("--") ? arg.slice(1) : arg;
@@ -819,8 +819,9 @@ export const sqlite3Command: RuntimeCommand = {
     // Get SQL from argument or stdin. SQL is text — decode bytes to UTF-8 so
     // string literals containing multibyte characters survive intact.
     let sql = sqlArg || decodeBytesToUtf8(ctx.stdin).trim();
-    if (options.cmd) {
-      sql = options.cmd + (sql ? `; ${sql}` : "");
+    if (options.cmds.length > 0) {
+      const cmdPrefix = options.cmds.join("; ");
+      sql = cmdPrefix + (sql ? `; ${sql}` : "");
     }
     if (!sql) {
       return {
@@ -991,19 +992,33 @@ export const sqlite3Command: RuntimeCommand = {
 
       let stdout = "";
 
-      // Echo SQL if requested
+      // Echo SQL if requested (bounded by maxFormattedOutput)
       if (options.echo) {
-        stdout += `${sql}\n`;
+        const echoed = `${sql}\n`;
+        if (Buffer.byteLength(echoed, "utf8") > maxFormattedOutput) {
+          return {
+            stdout: "",
+            stderr: `sqlite3: formatted output exceeds ${maxFormattedOutput} byte limit\n`,
+            exitCode: 1,
+          };
+        }
+        stdout += echoed;
       }
 
       // Process results. Real sqlite3 reports a failed statement on stderr and
       // exits 1 whether or not -bail is set; -bail only decides whether the
       // remaining statements still run.
       let stderr = "";
+      let stderrBytes = 0;
       let hadError = false;
       for (const stmtResult of result.results) {
         if (stmtResult.type === "error") {
-          stderr += `Error: ${stmtResult.error ?? "SQL error"}\n`;
+          const line = `Error: ${stmtResult.error ?? "SQL error"}\n`;
+          const lineBytes = Buffer.byteLength(line, "utf8");
+          if (stderrBytes + lineBytes <= maxFormattedOutput) {
+            stderr += line;
+            stderrBytes += lineBytes;
+          }
           hadError = true;
           if (options.bail) break;
         } else if (stmtResult.columns && stmtResult.rows) {

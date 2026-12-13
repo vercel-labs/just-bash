@@ -478,6 +478,12 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
       let currentBody = options.body;
       const currentHeaders = options.headers;
       let credentialsStripped = false;
+      const headerBudget = { usedBytes: 0, count: 0 };
+      const maxHeaderBytes =
+        maxResponseSize > 0
+          ? Math.max(8192, Math.min(maxResponseSize, 65536))
+          : 65536;
+      const maxHeaderCount = 256;
 
       while (true) {
         throwIfAborted(combinedAbort.signal);
@@ -572,14 +578,24 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
               maxResponseSize,
               combinedAbort.signal,
               redirectChain,
+              headerBudget,
+              maxHeaderBytes,
+              maxHeaderCount,
             );
           }
 
-          // Record this hop for curl -D before discarding the body.
+          // Record this hop for curl -D before discarding the body, enforcing
+          // cumulative header size/count budgets across the entire redirect chain.
+          const hopHeaders = await readHeadersOrCancel(
+            response,
+            headerBudget,
+            maxHeaderBytes,
+            maxHeaderCount,
+          );
           redirectChain.push({
             status: response.status,
             statusText: response.statusText,
-            headers: headersToRecord(response.headers),
+            headers: hopHeaders,
           });
 
           // Do not leave a redirect body live while reviewing the next address.
@@ -645,6 +661,9 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
           maxResponseSize,
           combinedAbort.signal,
           redirectChain,
+          headerBudget,
+          maxHeaderBytes,
+          maxHeaderCount,
         );
       }
     } finally {
@@ -718,14 +737,64 @@ function buildMergedHeaders(
 }
 
 /**
- * Snapshot response headers into a null-prototype record (lowercase keys).
+ * Snapshot response headers into a null-prototype record (lowercase keys),
+ * enforcing cumulative byte and entry-count budgets across redirect hops and
+ * the final response.
  */
-function headersToRecord(headers: Headers): Record<string, string> {
+function headersToRecord(
+  headers: Headers,
+  budget?: { usedBytes: number; count: number },
+  maxHeaderBytes = 65536,
+  maxHeaderCount = 256,
+): Record<string, string> {
   const out: Record<string, string> = Object.create(null);
+  const tracker = budget ?? { usedBytes: 0, count: 0 };
   headers.forEach((value, key) => {
+    tracker.count++;
+    tracker.usedBytes += key.length + value.length + 4;
+    if (tracker.count > maxHeaderCount || tracker.usedBytes > maxHeaderBytes) {
+      throw new ResponseTooLargeError(maxHeaderBytes);
+    }
     out[key.toLowerCase()] = value;
   });
   return out;
+}
+
+/**
+ * Parse a Fetch `Content-Length` header value (which may contain comma-joined
+ * duplicate headers). Returns the largest declared length, or `null` if none
+ * is numeric.
+ */
+function parseMaxContentLength(raw: string): number | null {
+  let maxLen: number | null = null;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!/^\d+$/.test(trimmed)) continue;
+    const n = Number.parseInt(trimmed, 10);
+    if (!Number.isNaN(n) && (maxLen === null || n > maxLen)) {
+      maxLen = n;
+    }
+  }
+  return maxLen;
+}
+
+async function readHeadersOrCancel(
+  response: Response,
+  budget?: { usedBytes: number; count: number },
+  maxHeaderBytes = 65536,
+  maxHeaderCount = 256,
+): Promise<Record<string, string>> {
+  try {
+    return headersToRecord(
+      response.headers,
+      budget,
+      maxHeaderBytes,
+      maxHeaderCount,
+    );
+  } catch (error) {
+    await cancelResponseBody(response).catch(() => undefined);
+    throw error;
+  }
 }
 
 /**
@@ -737,16 +806,24 @@ async function responseToResult(
   maxResponseSize: number,
   signal?: AbortSignal,
   redirectChain?: FetchResult["redirectChain"],
+  headerBudget?: { usedBytes: number; count: number },
+  maxHeaderBytes = 65536,
+  maxHeaderCount = 256,
 ): Promise<FetchResult> {
   // Use null-prototype to prevent prototype pollution via malicious response headers
-  const headers = headersToRecord(response.headers);
+  const headers = await readHeadersOrCancel(
+    response,
+    headerBudget,
+    maxHeaderBytes,
+    maxHeaderCount,
+  );
 
-  // Fast path: check Content-Length header
+  // Fast path: check Content-Length header (including comma-joined duplicates)
   if (maxResponseSize > 0) {
     const contentLength = response.headers.get("content-length");
     if (contentLength) {
-      const size = parseInt(contentLength, 10);
-      if (!Number.isNaN(size) && size > maxResponseSize) {
+      const size = parseMaxContentLength(contentLength);
+      if (size !== null && size > maxResponseSize) {
         await cancelResponseBody(response).catch(() => undefined);
         throw new ResponseTooLargeError(maxResponseSize);
       }

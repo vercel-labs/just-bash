@@ -1145,6 +1145,73 @@ describe("TB3 fuzz: adversarial curl parsing, multipart forms, and write-out", (
       expect(hops).toBe(1);
     }
   });
+
+  it("blocks response header bombs, redirect-chain header bombs, and conflicting duplicate Content-Length headers", async () => {
+    // 1. 500 x 200B response headers rejected and body stream cancelled
+    let bombCancelled = false;
+    const hugeHeaders = new Headers();
+    for (let i = 0; i < 500; i++) hugeHeaders.set(`x-h-${i}`, "V".repeat(200));
+    const sfHeaderBomb = createSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      maxResponseSize: 1024,
+      _fetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              bombCancelled = true;
+            },
+          }),
+          { status: 200, headers: hugeHeaders },
+        ),
+    });
+    await expect(
+      sfHeaderBomb("https://api.example.com/v1/bomb"),
+    ).rejects.toThrow(ResponseTooLargeError);
+    expect(bombCancelled).toBe(true);
+
+    // 2. Cumulative redirect-chain header bomb (3 hops x 200 headers) rejected
+    let hop = 0;
+    const sfChainBomb = createSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      maxResponseSize: 1024,
+      _fetch: async () => {
+        hop++;
+        const h = new Headers();
+        for (let i = 0; i < 200; i++) h.set(`x-hop-${i}`, "H".repeat(200));
+        h.set("location", `https://api.example.com/v1/hop${hop}`);
+        return new Response("", { status: 302, headers: h });
+      },
+    });
+    await expect(
+      sfChainBomb("https://api.example.com/v1/start"),
+    ).rejects.toThrow(ResponseTooLargeError);
+
+    // 3. Conflicting duplicate Content-Length ("10, 9999999") rejected on fast path
+    let clCancelled = false;
+    const dupCl = new Headers();
+    dupCl.append("content-length", "10");
+    dupCl.append("content-length", "9999999");
+    const sfDupCl = createSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      maxResponseSize: 1024,
+      _fetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              clCancelled = true;
+            },
+          }),
+          { status: 200, headers: dupCl },
+        ),
+    });
+    await expect(sfDupCl("https://api.example.com/v1/cl")).rejects.toThrow(
+      ResponseTooLargeError,
+    );
+    expect(clCancelled).toBe(true);
+  });
 });
 
 describe("TB3 fuzz: DNS resolution, rebinding, mixed A/AAAA, and concurrent isolation", () => {

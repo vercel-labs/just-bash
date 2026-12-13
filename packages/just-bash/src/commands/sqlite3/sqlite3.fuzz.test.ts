@@ -116,4 +116,78 @@ describe("Structured Fuzzing: sqlite3 Runtime & Worker Protocol Hardening", () =
       expect(res.stderr).toContain("Malformed worker response");
     }
   });
+
+  it("handles corrupt SQLite headers, extreme CLI formatting flags, multiple -cmd flags, and NUL paths safely", async () => {
+    const baseDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "jb-sql-fuzz2-"));
+    tempDirs.push(baseDir);
+    const sandbox = nodePath.join(baseDir, "sandbox");
+    fs.mkdirSync(sandbox);
+
+    const hugePageDb = Buffer.alloc(100);
+    hugePageDb.write("SQLite format 3\0", 0);
+    hugePageDb[16] = 0x00;
+    hugePageDb[17] = 0x01;
+    hugePageDb.fill(0xff, 18);
+
+    const badBtreeDb = Buffer.alloc(4096);
+    badBtreeDb.write("SQLite format 3\0", 0);
+    badBtreeDb[16] = 0x10;
+    badBtreeDb[17] = 0x00;
+    badBtreeDb[100] = 0x0d;
+    badBtreeDb[103] = 0xff;
+    badBtreeDb[104] = 0xff;
+
+    fs.writeFileSync(nodePath.join(sandbox, "empty.db"), Buffer.alloc(0));
+    fs.writeFileSync(
+      nodePath.join(sandbox, "short.db"),
+      Buffer.from("SQLite format 3\0"),
+    );
+    fs.writeFileSync(nodePath.join(sandbox, "huge_page.db"), hugePageDb);
+    fs.writeFileSync(nodePath.join(sandbox, "bad_btree.db"), badBtreeDb);
+    fs.writeFileSync(
+      nodePath.join(sandbox, "garbage.db"),
+      Buffer.from(Array.from({ length: 512 }, (_, i) => (i * 73) & 0xff)),
+    );
+
+    const bash = new Bash({
+      fs: new ReadWriteFs({ root: sandbox, allowSymlinks: false }),
+      cwd: "/",
+      executionLimits: { maxSqliteTimeoutMs: 500, maxOutputSize: 16384 },
+    });
+
+    for (const db of [
+      "empty.db",
+      "short.db",
+      "huge_page.db",
+      "bad_btree.db",
+      "garbage.db",
+    ]) {
+      const r = await bash.exec(
+        `sqlite3 /${db} "SELECT * FROM sqlite_master;"`,
+      );
+      expect(r.stdout).not.toContain(baseDir);
+      expect(r.stderr).not.toContain(baseDir);
+    }
+
+    // Multiple -cmd flags chain in order
+    const multiCmd = await bash.exec(
+      `sqlite3 -cmd "CREATE TABLE t(x)" -cmd "INSERT INTO t VALUES(42)" :memory: "SELECT x FROM t;"`,
+    );
+    expect(multiCmd.exitCode).toBe(0);
+    expect(multiCmd.stdout).toBe("42\n");
+
+    // Extreme formatting flags and -echo stay within maxOutputSize
+    const big10k = "X".repeat(10_000);
+    for (const cmd of [
+      `sqlite3 -separator "${big10k}" :memory: "SELECT 1, 2, 3, 4;"`,
+      `sqlite3 -newline "${big10k}" :memory: "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3;"`,
+      `sqlite3 -box -nullvalue "${big10k}" :memory: "SELECT NULL, NULL, NULL;"`,
+      `sqlite3 -echo :memory: "SELECT 1 /* ${"A".repeat(20_000)} */;"`,
+      `sqlite3 $'bad\\x00db' "SELECT 1;"`,
+    ]) {
+      const r = await bash.exec(cmd);
+      expect(Buffer.byteLength(r.stdout, "utf8")).toBeLessThanOrEqual(16384);
+      expect(r.stderr).not.toContain(baseDir);
+    }
+  });
 });
