@@ -393,4 +393,79 @@ describe("fuzz: CommandCollectorPlugin, TeePlugin, and TransformPipeline", () =>
       expect(roundTripped.exitCode).toBe(orig.exitCode);
     }
   });
+
+  it("combined CommandCollectorPlugin + TeePlugin seeded fuzzer preserves parseability and execution semantics", async () => {
+    const rng = createRng(FUZZ_SEED ^ 0x5c05);
+    const pipelineBoth = new BashTransformPipeline()
+      .use(new CommandCollectorPlugin())
+      .use(new TeePlugin({ outputDir: "/tmp/tee-comb" }));
+    const pipelineReversed = new BashTransformPipeline()
+      .use(new TeePlugin({ outputDir: "/tmp/tee-comb" }))
+      .use(new CommandCollectorPlugin());
+
+    const atoms = [
+      'echo "hello"',
+      "echo 'a b'",
+      "printf '%s\\n' foo",
+      "true",
+      "false",
+      "cat",
+      "wc -c",
+      "tr a-z A-Z",
+      "echo $(echo sub)",
+      "echo $((1 + 2))",
+      "cat <<EOF\nhello world\nEOF",
+      "cat <<< 'herestr'",
+      "(echo in_sub)",
+      "{ echo in_grp; }",
+      "if true; then echo yes; else echo no; fi",
+      "for i in 1 2; do echo $i; done",
+      "case a in a) echo matched;; esac",
+    ];
+    const ops = [" | ", " && ", " || ", "; ", "\n"];
+
+    const iterations = 500 * FUZZ_SCALE;
+    for (let i = 0; i < iterations; i++) {
+      const n = rng.int(1, 4);
+      let script = "";
+      for (let j = 0; j < n; j++) {
+        if (j > 0) script += script.endsWith("EOF") ? "\n" : rng.pick(ops);
+        script += rng.pick(atoms);
+      }
+      try {
+        parse(script);
+      } catch {
+        continue;
+      }
+      const r1 = pipelineBoth.transform(script);
+      expect(() => parse(r1.script)).not.toThrow();
+      expect(() => parse(serialize(parse(r1.script)))).not.toThrow();
+      const r2 = pipelineReversed.transform(script);
+      expect(() => parse(r2.script)).not.toThrow();
+    }
+
+    for (const [script, expectedCmds] of [
+      ["echo hello | tr a-z A-Z", ["echo", "tr"]],
+      ["true | false && echo yes | cat", ["true", "false", "echo", "cat"]],
+      ["false | true || echo fallback | cat", ["false", "true", "echo", "cat"]],
+      ["cat <<EOF | tr a-z A-Z\nhello\nEOF", ["cat", "tr"]],
+      [
+        "set -o pipefail; false | true; echo pf=$?",
+        ["set", "false", "true", "echo"],
+      ],
+    ] as const) {
+      const bOrig = new Bash();
+      const bTrans = new Bash();
+      await bTrans.fs.mkdir("/tmp/tee-comb", { recursive: true });
+      const orig = await bOrig.exec(script);
+      const transformed = pipelineBoth.transform(script);
+      const trans = await bTrans.exec(transformed.script);
+      expect(trans.stdout, script).toBe(orig.stdout);
+      expect(trans.stderr, script).toBe(orig.stderr);
+      expect(trans.exitCode, script).toBe(orig.exitCode);
+      for (const cmd of expectedCmds) {
+        expect(transformed.metadata.commands).toContain(cmd);
+      }
+    }
+  });
 });

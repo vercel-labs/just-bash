@@ -1,6 +1,7 @@
 import { Bash } from "just-bash";
 import { describe, expect, it } from "vitest";
 import { createExecutor } from "./create-executor.js";
+import { parseToolArgs } from "./parse-tool-args.js";
 import {
   buildNamespaceCommands,
   camelToKebab,
@@ -272,6 +273,39 @@ describe("parseToolCliArgs", () => {
     const undefRes = await bash.exec("edge undef");
     expect(undefRes.exitCode).toBe(0);
     expect(undefRes.stdout).toBe("");
+  });
+
+  it("invokeTool returns empty string for non-JSON-serializable values, parses args as null-prototype, and honors pre-aborted signals", async () => {
+    let executedOnAbort = false;
+    const executor = await createExecutor({
+      tools: {
+        "ret.fn": { execute: () => () => 1 },
+        "ret.sym": { execute: () => Symbol("x") },
+        "ret.abort": {
+          execute: () => {
+            executedOnAbort = true;
+            return { ok: true };
+          },
+        },
+      },
+    });
+    const sig = new AbortController().signal;
+    expect(await executor.invokeTool("ret.fn", "", sig)).toBe("");
+    expect(await executor.invokeTool("ret.sym", "", sig)).toBe("");
+
+    const parsed = parseToolArgs(
+      '{"__proto__":{"polluted":"yes"},"nested":{"a":1}}',
+    ) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(parsed)).toBeNull();
+    expect(Object.getPrototypeOf(parsed.nested)).toBeNull();
+    expect("polluted" in Object.prototype).toBe(false);
+
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      executor.invokeTool("ret.abort", "{}", ac.signal),
+    ).rejects.toThrow();
+    expect(executedOnAbort).toBe(false);
   });
 });
 

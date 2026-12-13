@@ -6,11 +6,19 @@
  * Strictly offline (mocked `_fetch` transport only; zero real network or DNS calls).
  */
 
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Bash } from "../Bash.js";
 import { curlCommand } from "../commands/curl/curl.js";
 import {
   encodeCurlData,
@@ -24,7 +32,12 @@ import {
 } from "../commands/curl/response-formatting.js";
 import { EMPTY_BYTES } from "../encoding.js";
 import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../interpreter/errors.js";
 import { resolveLimits } from "../limits.js";
+import { SecurityViolationError } from "../security/defense-in-depth-box.js";
 import type { RuntimeCommandContext } from "../types.js";
 import { createSecureFetch, type SecureFetch } from "./fetch.js";
 import {
@@ -1211,6 +1224,67 @@ describe("TB3 fuzz: adversarial curl parsing, multipart forms, and write-out", (
       ResponseTooLargeError,
     );
     expect(clCancelled).toBe(true);
+  });
+
+  it("curl never swallows SecurityViolationError, ExecutionLimitError, or ExecutionAbortedError and blocks symlink writes under defenseInDepth", async () => {
+    for (const err of [
+      new SecurityViolationError("blocked", {
+        type: "eval",
+        path: "globalThis.eval",
+        message: "blocked",
+        timestamp: Date.now(),
+        executionId: "fuzz",
+      }),
+      new ExecutionLimitError("limit hit", "commands"),
+      new ExecutionAbortedError("", "aborted\n"),
+    ]) {
+      const bash = new Bash({
+        defenseInDepth: true,
+        fetch: async () => {
+          throw err;
+        },
+      });
+      const res = await bash.exec(
+        "curl -s https://api.example.com/v1/a; echo AFTER=$?",
+      );
+      expect(res.stdout).not.toContain("AFTER=");
+      expect(res.exitCode).not.toBe(0);
+    }
+
+    // ReadWriteFs(allowSymlinks: true) still blocks -o / -D / -c escaping sandbox via symlinks
+    const rootDir = await mkdtemp(join(tmpdir(), "jb-curl-did-root-"));
+    const outsideDir = await mkdtemp(join(tmpdir(), "jb-curl-did-out-"));
+    try {
+      const secret = join(outsideDir, "secret.txt");
+      await writeFile(secret, "OUTSIDE_SECRET_UNTOUCHED");
+      await symlink(secret, join(rootDir, "sym.txt"));
+
+      const sf = createSecureFetch({
+        allowedUrlPrefixes: ["https://api.example.com/v1/"],
+        denyPrivateRanges: false,
+        _fetch: async () =>
+          new Response("CLOBBERED", {
+            status: 200,
+            headers: { "set-cookie": "a=b" },
+          }),
+      });
+      const bash = new Bash({
+        fs: new ReadWriteFs({ root: rootDir, allowSymlinks: true }),
+        cwd: "/",
+        defenseInDepth: true,
+        fetch: sf,
+      });
+      for (const flag of ["-o", "-D", "-c"]) {
+        const r = await bash.exec(
+          `curl -sS ${flag} /sym.txt https://api.example.com/v1/a`,
+        );
+        expect(r.exitCode).not.toBe(0);
+        expect(await readFile(secret, "utf8")).toBe("OUTSIDE_SECRET_UNTOUCHED");
+      }
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 
