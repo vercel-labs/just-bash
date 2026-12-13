@@ -172,7 +172,8 @@ async function buildTree(
                 name: entry,
                 isDirectory: s.isDirectory && !s.isSymbolicLink,
               };
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return null;
             }
           }),
@@ -287,7 +288,8 @@ async function buildTreeRecursive(
                 name: entry,
                 isDirectory: s.isDirectory && !s.isSymbolicLink,
               };
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return null;
             }
           }),

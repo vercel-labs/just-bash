@@ -35,6 +35,7 @@ export const historyCommand: RuntimeCommand = {
     try {
       history = JSON.parse(historyStr);
     } catch {
+      // leaf-catch: JSON.parse of BASH_HISTORY env string cannot throw fatal execution errors
       history = [];
     }
 

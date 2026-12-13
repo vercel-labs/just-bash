@@ -1,11 +1,9 @@
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { FsStat } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -258,7 +256,8 @@ export const lsCommand: RuntimeCommand = {
               : "";
             stdout = appendLsOutput(ctx, stdout, `${path}${suffix}\n`);
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           stderr = appendLsOutput(
             ctx,
             stderr,
@@ -295,7 +294,8 @@ export const lsCommand: RuntimeCommand = {
         } else {
           fileOperands.push(path);
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         stderr = appendLsOutput(
           ctx,
           stderr,
@@ -437,7 +437,8 @@ async function sortNames(
             ? (stat.size ?? 0)
             : (stat.mtime ?? new Date(0)).getTime(),
         );
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         keys.set(name, 0);
       }
     }
@@ -609,7 +610,8 @@ async function listPath(
                 name: entry,
                 line: `${mode} 1 user user ${sizeStr} ${dateStr} ${entry}${suffix}\n`,
               };
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return {
                 name: entry,
                 line: `-rw-r--r-- 1 user user     0 Jan  1 00:00 ${entry}\n`,
@@ -648,7 +650,8 @@ async function listPath(
             try {
               const entryStat = await ctx.fs.lstat(entryPath);
               return `${entry}${classifySuffix(entryStat)}`;
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return entry;
             }
           }),
@@ -697,7 +700,8 @@ async function listPath(
                   isDirectory:
                     entryStat.isDirectory && !entryStat.isSymbolicLink,
                 };
-              } catch {
+              } catch (error) {
+                rethrowFatalExecutionError(error);
                 return { name: entry, isDirectory: false };
               }
             }),
@@ -772,12 +776,7 @@ async function listPath(
 
     return { stdout, stderr, exitCode };
   } catch (error) {
-    if (
-      error instanceof ExecutionLimitError ||
-      error instanceof ExecutionAbortedError
-    ) {
-      throw error;
-    }
+    rethrowFatalExecutionError(error);
     return {
       stdout: "",
       stderr: `ls: ${path}: No such file or directory\n`,

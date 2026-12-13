@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { compareFileIdentity } from "../../fs/traversal.js";
 import type {
@@ -115,7 +116,8 @@ export const lnCommand: RuntimeCommand = {
       if (force) {
         try {
           await ctx.fs.rm(linkPath, { force: true });
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           return {
             stdout: "",
             stderr: `ln: cannot remove '${linkName}': Permission denied\n`,
@@ -150,6 +152,7 @@ export const lnCommand: RuntimeCommand = {
         await ctx.fs.link(targetPath, linkPath);
       }
     } catch (e) {
+      rethrowFatalExecutionError(e);
       const err = e as Error;
       if (err.message.includes("EPERM")) {
         // Only `link` reports EPERM for a directory. `symlink` reports it on a

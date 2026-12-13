@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
@@ -179,6 +180,7 @@ export const touchCommand: RuntimeCommand = {
         const mtime = targetTime ?? new Date();
         await ctx.fs.utimes(fullPath, mtime, mtime);
       } catch (error) {
+        rethrowFatalExecutionError(error);
         stderr += `touch: cannot touch '${file}': ${sanitizeErrorMessage(getErrorMessage(error))}\n`;
         exitCode = 1;
       }

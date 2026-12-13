@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { isSameOrDescendantPath } from "../../fs/path-utils.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import {
@@ -6,10 +7,6 @@ import {
   FileTraversalBudget,
   traverseFileTree,
 } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
@@ -91,7 +88,8 @@ export const mvCommand: RuntimeCommand = {
     try {
       const stat = await ctx.fs.stat(destPath);
       destIsDir = stat.isDirectory;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // Dest doesn't exist
     }
 
@@ -143,7 +141,8 @@ export const mvCommand: RuntimeCommand = {
           try {
             await ctx.fs.lstat(targetPath);
             continue;
-          } catch {
+          } catch (error) {
+            rethrowFatalExecutionError(error);
             // Target doesn't exist, proceed with move.
           }
         }
@@ -209,12 +208,7 @@ export const mvCommand: RuntimeCommand = {
           stdout += `renamed '${src}' -> '${targetName}'\n`;
         }
       } catch (error) {
-        if (
-          error instanceof ExecutionLimitError ||
-          error instanceof ExecutionAbortedError
-        ) {
-          throw error;
-        }
+        rethrowFatalExecutionError(error);
         const message = getErrorMessage(error);
         if (message.includes("ENOENT") || message.includes("no such file")) {
           stderr += `mv: cannot stat '${src}': No such file or directory\n`;

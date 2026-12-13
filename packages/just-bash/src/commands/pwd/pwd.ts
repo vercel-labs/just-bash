@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -32,7 +33,8 @@ export const pwdCommand: RuntimeCommand = {
       // -P: resolve all symlinks to get physical path
       try {
         pwd = await ctx.fs.realpath(ctx.cwd);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // If realpath fails, fall back to current cwd
         // This matches bash behavior
       }

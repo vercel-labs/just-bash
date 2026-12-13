@@ -12,7 +12,6 @@ import {
   assertDefenseContext,
   awaitWithDefenseContext,
 } from "../../../security/defense-context.js";
-import { SecurityViolationError } from "../../../security/defense-in-depth-box.js";
 import { applyNumericBinaryOp } from "../../../shared/operators.js";
 import type {
   AwkArrayAccess,
@@ -774,9 +773,7 @@ async function evalGetlineFromCommand(
       stream = { lines, index: -1 };
       ctx.getlineCommandStreams.set(cmd, stream);
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
-        throw e;
-      }
+      rethrowFatalExecutionError(e);
       return -1; // Error running command
     }
   }
@@ -843,9 +840,7 @@ async function evalGetlineFromFile(
       stream = { lines, index: -1 };
       ctx.getlineFileStreams.set(filePath, stream);
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
-        throw e;
-      }
+      rethrowFatalExecutionError(e);
       return -1; // Error reading file
     }
   }
