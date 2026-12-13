@@ -12,7 +12,7 @@ import { utf8ByteLength } from "../../printf/escapes.js";
 import { chargeQueryWork, type EvalContext } from "../evaluator.js";
 import { coerceStringBounded, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
-import { isSafeKey, safeSet } from "../safe-object.js";
+import { isSafeKey, nullPrototype, safeSet } from "../safe-object.js";
 import type { QueryValue } from "../value-operations.js";
 
 type EvalFn = (
@@ -318,20 +318,20 @@ export function evalStringBuiltin(
           m as RegExpExecArray & { indices?: [number, number][] }
         ).indices;
         return [
-          {
+          nullPrototype({
             offset: m.index,
             length: m[0].length,
             string: m[0],
             captures: m.slice(1).map((c, i) => {
               const captureIndices = indices?.[i + 1];
-              return {
+              return nullPrototype({
                 offset: captureIndices?.[0] ?? null,
                 length: c?.length ?? 0,
                 string: c ?? "",
                 name: null,
-              };
+              });
             }),
-          },
+          }),
         ];
       } catch (error) {
         rethrowFatalExecutionError(error);

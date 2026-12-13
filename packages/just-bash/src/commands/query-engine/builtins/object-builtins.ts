@@ -542,14 +542,20 @@ export function evalObjectBuiltin(
               const strKey = String(key);
               // Defense against prototype pollution: skip dangerous keys
               if (!isSafeKey(strKey)) continue;
-              if (obj[strKey] === null || obj[strKey] === undefined) {
+              if (
+                !Object.hasOwn(obj, strKey) ||
+                obj[strKey] === null ||
+                obj[strKey] === undefined
+              ) {
                 safeSet(
                   obj,
                   strKey,
                   typeof nextKey === "number" ? [] : Object.create(null),
                 );
               }
-              current = obj[strKey] as QueryValue;
+              current = Object.hasOwn(obj, strKey)
+                ? (obj[strKey] as QueryValue)
+                : null;
             }
           }
         }

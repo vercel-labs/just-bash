@@ -132,6 +132,25 @@ describe("fuzz: xan subcommand matrix and table/diff/search/binary commands", ()
 
         // Duplicate CSV headers must not leak console.warn onto host stderr.
         expect(warnSpy).not.toHaveBeenCalled();
+
+        // Moonblade expressions and subcommand --help dispatch attempting
+        // constructor/toString/hasOwnProperty must never reach JS prototypes.
+        for (const ctorCmd of [
+          `xan map 'constructor("return 1") as x' /proto.csv`,
+          `xan map 'toString() as x' /proto.csv`,
+          `xan map 'hasOwnProperty("a") as x' /proto.csv`,
+          `xan agg 'constructor(a) as x' /proto.csv`,
+          `xan filter 'constructor == 1' /proto.csv`,
+          `xan constructor --help`,
+          `xan __proto__ --help`,
+          `xan toString --help`,
+        ]) {
+          const r = await bash.exec(ctorCmd);
+          assertCleanResult(r.stdout, r.stderr, 32_768);
+        }
+        const subHelp = await bash.exec("xan select --help");
+        expect(subHelp.exitCode).toBe(0);
+        expect(subHelp.stdout).toContain("xan select");
       } finally {
         warnSpy.mockRestore();
       }
