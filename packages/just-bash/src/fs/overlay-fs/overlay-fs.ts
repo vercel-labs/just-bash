@@ -143,8 +143,20 @@ export class OverlayFs implements IFileSystem {
   private readonly allowSymlinks: boolean;
   private readonly memory: Map<string, MemoryEntry> = new Map();
   private readonly deleted: Set<string> = new Set();
+  /** Canonical real-FS paths hidden by whiteouts (normalized for case/Unicode on APFS/Windows). */
+  private readonly deletedRealPaths: Set<string> = new Set();
   private nextMemoryIdentity = 1;
   private retainedMemoryBytes = 0;
+
+  private canonicalRealKey(realPath: string): string {
+    return process.platform === "darwin" || process.platform === "win32"
+      ? realPath.normalize("NFC").toLowerCase()
+      : realPath;
+  }
+
+  private isDeletedRealPath(canonical: string): boolean {
+    return this.deletedRealPaths.has(this.canonicalRealKey(canonical));
+  }
 
   private memoryEntryBytes(entry: MemoryEntry | undefined): number {
     if (!entry || entry.type !== "file") return 0;
@@ -428,7 +440,7 @@ export class OverlayFs implements IFileSystem {
 
     if (!this.deleted.has(dir)) {
       const canonical = this.resolveRealPathParent_(this.toRealPath(dir));
-      if (canonical) {
+      if (canonical && !this.isDeletedRealPath(canonical)) {
         let isNonDir = false;
         try {
           const stat = fs.lstatSync(canonical);
@@ -474,7 +486,7 @@ export class OverlayFs implements IFileSystem {
     // Validate only the parent directory since lstat doesn't follow the final component.
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       return false;
     }
 
@@ -557,7 +569,7 @@ export class OverlayFs implements IFileSystem {
     // Fall back to real filesystem.  Use the canonical path for I/O to
     // close the TOCTOU gap between validation and use.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, open '${path}'`);
     }
 
@@ -635,7 +647,7 @@ export class OverlayFs implements IFileSystem {
     const memEntry = this.memory.get(normalized);
     if (memEntry) return memEntry.type === "directory";
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) return false;
+    if (!canonical || this.isDeletedRealPath(canonical)) return false;
     try {
       return (await fs.promises.lstat(canonical)).isDirectory();
     } catch {
@@ -781,7 +793,7 @@ export class OverlayFs implements IFileSystem {
     // Fall back to real filesystem.  Use the canonical path for I/O to
     // close the TOCTOU gap between validation and use.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, stat '${path}'`);
     }
 
@@ -865,7 +877,7 @@ export class OverlayFs implements IFileSystem {
     // the final component, so we only need the parent to be within sandbox).
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, lstat '${path}'`);
     }
 
@@ -1008,7 +1020,7 @@ export class OverlayFs implements IFileSystem {
     // Add entries from real filesystem with file types.
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
-    if (canonical) {
+    if (canonical && !this.isDeletedRealPath(canonical)) {
       try {
         // Defense-in-depth lstat check: if the directory at `canonical` was
         // replaced with a symlink between resolveRealPath_() and readdir,
@@ -1030,8 +1042,10 @@ export class OverlayFs implements IFileSystem {
           withFileTypes: true,
         });
         for (const dirent of realEntries) {
+          const entryCanonical = nodePath.join(canonical, dirent.name);
           if (
             !deletedChildren.has(dirent.name) &&
+            !this.isDeletedRealPath(entryCanonical) &&
             !entriesMap.has(dirent.name)
           ) {
             entriesMap.set(dirent.name, {
@@ -1294,6 +1308,12 @@ export class OverlayFs implements IFileSystem {
     // to prevent unbounded growth of the deleted set.
     if (this.existsOnRealFs(normalized)) {
       this.deleted.add(normalized);
+      const realCanonical = this.resolveRealPathParent_(
+        this.toRealPath(normalized),
+      );
+      if (realCanonical) {
+        this.deletedRealPaths.add(this.canonicalRealKey(realCanonical));
+      }
     }
   }
 
@@ -1426,17 +1446,18 @@ export class OverlayFs implements IFileSystem {
 
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPath_(this.toRealPath(virtualDir));
-    if (!canonical) return;
+    if (!canonical || this.isDeletedRealPath(canonical)) return;
 
     try {
       const entries = fs.readdirSync(canonical);
       for (const entry of entries) {
         const virtualPath =
           virtualDir === "/" ? `/${entry}` : `${virtualDir}/${entry}`;
-        if (this.deleted.has(virtualPath)) continue;
+        const entryPath = nodePath.join(canonical, entry);
+        if (this.deleted.has(virtualPath) || this.isDeletedRealPath(entryPath))
+          continue;
         paths.add(virtualPath);
 
-        const entryPath = nodePath.join(canonical, entry);
         // Use lstatSync to avoid following OS symlinks that could point
         // outside the sandbox root. Symlinks are listed but not traversed.
         const stat = fs.lstatSync(entryPath);
@@ -1568,7 +1589,7 @@ export class OverlayFs implements IFileSystem {
     // symlink itself, it doesn't follow it - same pattern as lstat).
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, readlink '${path}'`);
     }
 

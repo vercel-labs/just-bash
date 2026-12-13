@@ -295,7 +295,8 @@ export function resolveCanonicalPathNoSymlinks(
       process.platform === "darwin" || process.platform === "win32";
     if (
       !isCaseInsensitivePlatform ||
-      relFromRoot.toLowerCase() !== relFromCanonical.toLowerCase()
+      relFromRoot.normalize("NFC").toLowerCase() !==
+        relFromCanonical.normalize("NFC").toLowerCase()
     ) {
       return null; // symlink was traversed
     }

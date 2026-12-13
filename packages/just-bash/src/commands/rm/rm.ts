@@ -48,8 +48,10 @@ export const rmCommand: RuntimeCommand = {
     for (const path of paths) {
       try {
         const fullPath = ctx.fs.resolvePath(ctx.cwd, path);
-        const stat = await ctx.fs.stat(fullPath);
-        if (stat.isDirectory && !recursive) {
+        // Use lstat so symlinks (including broken symlinks and symlinks to
+        // directories) are unlinked directly rather than followed.
+        const stat = await ctx.fs.lstat(fullPath);
+        if (stat.isDirectory && !stat.isSymbolicLink && !recursive) {
           stderr += `rm: cannot remove '${path}': Is a directory\n`;
           exitCode = 1;
           continue;
