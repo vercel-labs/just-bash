@@ -5,7 +5,9 @@
  * with optional gzip, bzip2, and xz compression.
  */
 
+import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { latin1FromBytes } from "../../encoding.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex } from "../../regex/index.js";
 import type {
   ExecResult,
@@ -227,6 +229,55 @@ function formatDate(date: Date): string {
 }
 
 /**
+ * Check whether any existing ancestor directory strictly between workDir and
+ * targetPath is a symbolic link, preventing extraction from traversing out of
+ * the extraction root through pre-existing or earlier-extracted symlinks.
+ */
+async function hasSymlinkAncestor(
+  fs: RuntimeCommandContext["fs"],
+  workDir: string,
+  targetPath: string,
+): Promise<boolean> {
+  const normalizedWorkDir =
+    workDir.endsWith("/") && workDir.length > 1
+      ? workDir.slice(0, -1)
+      : workDir;
+  const parentDir = targetPath.substring(0, targetPath.lastIndexOf("/"));
+  if (!parentDir || parentDir === normalizedWorkDir) {
+    return false;
+  }
+  const prefix = normalizedWorkDir === "/" ? "/" : `${normalizedWorkDir}/`;
+  if (!parentDir.startsWith(prefix)) {
+    return false;
+  }
+  const relativeParent = parentDir.slice(prefix.length);
+  const parts = relativeParent.split("/").filter((p) => p.length > 0);
+  let current = normalizedWorkDir === "/" ? "" : normalizedWorkDir;
+  for (const part of parts) {
+    current = `${current}/${part}`;
+    try {
+      const stat = await fs.lstat(current);
+      if (stat.isSymbolicLink) {
+        return true;
+      }
+    } catch {
+      // Directory does not exist yet; remaining components cannot be symlinks.
+      return false;
+    }
+  }
+  return false;
+}
+
+interface CollectBudget {
+  entries: number;
+  bytes: number;
+  maxEntries: number;
+  maxEntryBytes: number;
+  maxArchiveBytes: number;
+  limitError?: string;
+}
+
+/**
  * Collect all files from a directory recursively
  */
 async function collectFiles(
@@ -234,6 +285,7 @@ async function collectFiles(
   basePath: string,
   relativePath: string,
   exclude: string[],
+  budget?: CollectBudget,
 ): Promise<{ entries: TarCreateEntry[]; errors: string[] }> {
   const entries: TarCreateEntry[] = [];
   const errors: string[] = [];
@@ -242,16 +294,41 @@ async function collectFiles(
   if (isAborted(ctx)) {
     return { entries, errors: ["tar: operation aborted"] };
   }
+  if (budget?.limitError) {
+    return { entries, errors };
+  }
 
   try {
-    const stat = await ctx.fs.stat(fullPath);
+    // Use lstat so symlinks are archived as symlinks rather than dereferenced
+    // (matches GNU tar default without -h and avoids following symlink cycles).
+    const stat = await ctx.fs.lstat(fullPath);
     if (isAborted(ctx)) return { entries, errors: ["tar: operation aborted"] };
 
     if (matchesExclude(relativePath, exclude)) {
       return { entries, errors };
     }
 
-    if (stat.isDirectory) {
+    if (budget) {
+      if (budget.entries >= budget.maxEntries) {
+        budget.limitError = `Too many archive entries (max ${budget.maxEntries})`;
+        return { entries, errors };
+      }
+      budget.entries++;
+    }
+
+    if (stat.isSymbolicLink) {
+      // Read symlink target without dereferencing
+      const target = await ctx.fs.readlink(fullPath);
+      if (isAborted(ctx))
+        return { entries, errors: ["tar: operation aborted"] };
+      entries.push({
+        name: relativePath,
+        isSymlink: true,
+        linkTarget: target,
+        mode: stat.mode,
+        mtime: stat.mtime,
+      });
+    } else if (stat.isDirectory) {
       // Add directory entry
       entries.push({
         name: relativePath,
@@ -269,6 +346,7 @@ async function collectFiles(
       for (let i = 0; i < items.length; i += BATCH_SIZE) {
         if (isAborted(ctx))
           return { entries, errors: ["tar: operation aborted"] };
+        if (budget?.limitError) break;
         const batch = items.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
           batch.map((item) =>
@@ -277,6 +355,7 @@ async function collectFiles(
               basePath,
               relativePath ? `${relativePath}/${item}` : item,
               exclude,
+              budget,
             ),
           ),
         );
@@ -286,6 +365,17 @@ async function collectFiles(
         }
       }
     } else if (stat.isFile) {
+      if (budget) {
+        if (stat.size > budget.maxEntryBytes) {
+          budget.limitError = `Archive entry too large (max ${budget.maxEntryBytes} bytes)`;
+          return { entries, errors };
+        }
+        if (stat.size > budget.maxArchiveBytes - budget.bytes) {
+          budget.limitError = `Archive too large (max ${budget.maxArchiveBytes} bytes)`;
+          return { entries, errors };
+        }
+        budget.bytes += stat.size;
+      }
       // Read file content
       const content = await ctx.fs.readFileBuffer(fullPath);
       if (isAborted(ctx))
@@ -293,18 +383,6 @@ async function collectFiles(
       entries.push({
         name: relativePath,
         content,
-        mode: stat.mode,
-        mtime: stat.mtime,
-      });
-    } else if (stat.isSymbolicLink) {
-      // Read symlink target
-      const target = await ctx.fs.readlink(fullPath);
-      if (isAborted(ctx))
-        return { entries, errors: ["tar: operation aborted"] };
-      entries.push({
-        name: relativePath,
-        isSymlink: true,
-        linkTarget: target,
         mode: stat.mode,
         mtime: stat.mtime,
       });
@@ -337,10 +415,18 @@ async function createTarArchive(
     ? ctx.fs.resolvePath(ctx.cwd, options.directory)
     : ctx.cwd;
 
-  // Collect all entries
+  // Collect all entries with an eager budget so huge trees fail before
+  // reading unbounded file contents into memory.
   const allEntries: TarCreateEntry[] = [];
   const allErrors: string[] = [];
   let verboseOutput = "";
+  const collectBudget: CollectBudget = {
+    entries: 0,
+    bytes: 0,
+    maxEntries: ctx.limits.maxArchiveEntries,
+    maxEntryBytes: ctx.limits.maxArchiveEntryBytes,
+    maxArchiveBytes: ctx.limits.maxArchiveBytes,
+  };
 
   for (const file of files) {
     if (isAborted(ctx)) return abortedResult();
@@ -349,7 +435,15 @@ async function createTarArchive(
       workDir,
       file,
       options.exclude,
+      collectBudget,
     );
+    if (collectBudget.limitError) {
+      return {
+        stdout: "",
+        stderr: `tar: error creating archive: ${collectBudget.limitError}\n`,
+        exitCode: 2,
+      };
+    }
     allEntries.push(...entries);
     allErrors.push(...errors);
 
@@ -784,7 +878,20 @@ async function extractTarArchive(
         .filter((f) => f.length > 0);
 
   let verboseOutput = "";
-  let stdoutContent = "";
+  const maxStdoutBytes = Math.min(
+    ctx.limits.maxOutputSize,
+    ctx.limits.maxStringLength,
+  );
+  const stdoutBuilder = new BoundedStringBuilder(
+    maxStdoutBytes,
+    "tar stdout",
+    () =>
+      new ExecutionLimitError(
+        `tar: output size limit exceeded (${maxStdoutBytes} bytes)`,
+        "output_size",
+      ),
+  );
+  const textDecoder = new TextDecoder();
   const errors: string[] = [];
 
   // Create target directory if it doesn't exist (only if not extracting to stdout)
@@ -844,11 +951,32 @@ async function extractTarArchive(
     const targetPath = ctx.fs.resolvePath(workDir, safeName);
 
     try {
+      if (
+        !options.toStdout &&
+        !options.absoluteNames &&
+        (await hasSymlinkAncestor(ctx.fs, workDir, targetPath))
+      ) {
+        errors.push(`tar: ${safeName}: Cannot extract through symlink`);
+        continue;
+      }
+
       if (entry.type === "directory") {
         // Skip directories when extracting to stdout
         if (options.toStdout) continue;
 
         if (isAborted(ctx)) return abortedResult();
+        // Do not follow an existing symlink at targetPath when creating a directory
+        try {
+          const existing = await ctx.fs.lstat(targetPath);
+          if (existing.isSymbolicLink) {
+            if (options.keepOldFiles) {
+              continue;
+            }
+            await ctx.fs.rm(targetPath);
+          }
+        } catch {
+          // Does not exist yet
+        }
         await ctx.fs.mkdir(targetPath, { recursive: true });
         if (options.verbose) {
           verboseOutput += `${safeName}\n`;
@@ -856,17 +984,17 @@ async function extractTarArchive(
       } else if (entry.type === "file") {
         // Handle -O (extract to stdout)
         if (options.toStdout) {
-          stdoutContent += new TextDecoder().decode(entry.content);
+          stdoutBuilder.append(textDecoder.decode(entry.content));
           if (options.verbose) {
             verboseOutput += `${safeName}\n`;
           }
           continue;
         }
 
-        // Check -k (keep old files) - skip if file already exists
+        // Check -k (keep old files) - skip if file or symlink already exists
         if (options.keepOldFiles) {
           try {
-            await ctx.fs.stat(targetPath);
+            await ctx.fs.lstat(targetPath);
             if (options.verbose) {
               verboseOutput += `${safeName}: not overwritten, file exists\n`;
             }
@@ -887,6 +1015,16 @@ async function extractTarArchive(
         }
 
         if (isAborted(ctx)) return abortedResult();
+        // Unlink any pre-existing symlink at targetPath so writeFile cannot
+        // follow it and overwrite an arbitrary target file.
+        try {
+          const existing = await ctx.fs.lstat(targetPath);
+          if (existing.isSymbolicLink) {
+            await ctx.fs.rm(targetPath);
+          }
+        } catch {
+          // Does not exist yet
+        }
         await ctx.fs.writeFile(targetPath, entry.content);
 
         // Set permissions if preserving
@@ -917,7 +1055,7 @@ async function extractTarArchive(
         // Check -k (keep old files)
         if (options.keepOldFiles) {
           try {
-            await ctx.fs.stat(targetPath);
+            await ctx.fs.lstat(targetPath);
             if (options.verbose) {
               verboseOutput += `${safeName}: not overwritten, file exists\n`;
             }
@@ -949,6 +1087,7 @@ async function extractTarArchive(
         }
       }
     } catch (e) {
+      if (e instanceof ExecutionLimitError) throw e;
       if (isAborted(ctx)) return abortedResult();
       const msg = e instanceof Error ? e.message : "unknown error";
       errors.push(`tar: ${safeName}: ${msg}`);
@@ -960,7 +1099,11 @@ async function extractTarArchive(
   if (errors.length > 0) {
     stderr += `${errors.join("\n")}\n`;
   }
-  return { stdout: stdoutContent, stderr, exitCode: errors.length > 0 ? 2 : 0 };
+  return {
+    stdout: stdoutBuilder.build(),
+    stderr,
+    exitCode: errors.length > 0 ? 2 : 0,
+  };
 }
 
 /**

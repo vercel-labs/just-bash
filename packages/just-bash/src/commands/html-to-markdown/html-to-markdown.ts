@@ -59,6 +59,26 @@ const htmlToMarkdownHelp = {
   ],
 };
 
+const HTML_VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+// @banned-pattern-ignore: V8 call-stack invariant for opaque Domino/Turndown recursion
+const MAX_HTML_NESTING_DEPTH = 512;
+
 export const htmlToMarkdownCommand: RuntimeCommand = {
   name: "html-to-markdown",
 
@@ -169,33 +189,98 @@ export const htmlToMarkdownCommand: RuntimeCommand = {
     }
 
     let tagCount = 0;
+    let hrTagCount = 0;
+    let nestingDepth = 0;
     const maxOperations = ctx.limits.maxLoopIterations;
     for (let index = 0; index < input.length; index++) {
-      if (input.charCodeAt(index) === 60 && ++tagCount > maxOperations) {
-        throw new ExecutionLimitError(
-          `html-to-markdown: complexity limit exceeded (${maxOperations} tags)`,
-          "iterations",
-        );
+      if (input.charCodeAt(index) === 60) {
+        if (++tagCount > maxOperations) {
+          throw new ExecutionLimitError(
+            `html-to-markdown: complexity limit exceeded (${maxOperations} tags)`,
+            "iterations",
+          );
+        }
+        const nextChar = input.charCodeAt(index + 1);
+        // Skip comments (<!--), doctypes (<!...), and processing instructions (<?...)
+        if (nextChar === 33 || nextChar === 63) {
+          continue;
+        }
+        const isClosing = nextChar === 47; // '/'
+        const nameStart = isClosing ? index + 2 : index + 1;
+        let nameEnd = nameStart;
+        while (nameEnd < input.length) {
+          const code = input.charCodeAt(nameEnd);
+          const isAlphaNum =
+            (code >= 65 && code <= 90) ||
+            (code >= 97 && code <= 122) ||
+            (code >= 48 && code <= 57) ||
+            code === 45 ||
+            code === 58;
+          if (!isAlphaNum) break;
+          nameEnd++;
+        }
+        if (nameEnd === nameStart) continue;
+        const tagName = input.slice(nameStart, nameEnd).toLowerCase();
+        if (isClosing) {
+          if (nestingDepth > 0) nestingDepth--;
+          continue;
+        }
+        if (tagName === "hr") {
+          hrTagCount++;
+        }
+        if (HTML_VOID_ELEMENTS.has(tagName)) {
+          continue;
+        }
+        // Check for self-closing `/>` before next `>`
+        const tagClose = input.indexOf(">", nameEnd);
+        if (tagClose > nameEnd && input.charCodeAt(tagClose - 1) === 47) {
+          continue;
+        }
+        nestingDepth++;
+        if (nestingDepth > MAX_HTML_NESTING_DEPTH) {
+          throw new ExecutionLimitError(
+            `html-to-markdown: nesting depth limit exceeded (${MAX_HTML_NESTING_DEPTH})`,
+            "recursion",
+          );
+        }
       }
     }
     ctx.executionScope?.consumeWork(tagCount, "html-to-markdown tags");
 
     const inputSize = utf8ByteLength(input);
+    const hrSize = utf8ByteLength(hr);
     const maxOutputBytes = Math.min(
       ctx.limits.maxStringLength,
       ctx.limits.maxOutputSize,
     );
-    // Turndown is an opaque synchronous library. Reserve a conservative
-    // expansion envelope before calling it so neither its result nor the
-    // simultaneous input/result retention can cross configured ceilings.
-    const expansionFactor = 4;
-    if (inputSize > Math.floor((maxOutputBytes - 1) / expansionFactor)) {
+    if (hrSize > maxOutputBytes) {
       throw new ExecutionLimitError(
         `html-to-markdown: prospective output size limit exceeded (${maxOutputBytes} bytes)`,
         "output_size",
       );
     }
-    const prospectiveOutputBytes = inputSize * expansionFactor + 1;
+    // Turndown is an opaque synchronous library. Reserve a conservative
+    // expansion envelope before calling it so neither its result nor the
+    // simultaneous input/result retention can cross configured ceilings.
+    const expansionFactor = 4;
+    const hrPerTagBytes = hrSize + 4;
+    const hrExtraBytes =
+      hrTagCount > 0
+        ? hrTagCount > Math.floor(maxOutputBytes / hrPerTagBytes)
+          ? maxOutputBytes + 1
+          : hrTagCount * hrPerTagBytes
+        : 0;
+    if (
+      inputSize > Math.floor((maxOutputBytes - 1) / expansionFactor) ||
+      hrExtraBytes > maxOutputBytes - 1 - inputSize * expansionFactor
+    ) {
+      throw new ExecutionLimitError(
+        `html-to-markdown: prospective output size limit exceeded (${maxOutputBytes} bytes)`,
+        "output_size",
+      );
+    }
+    const prospectiveOutputBytes =
+      inputSize * expansionFactor + hrExtraBytes + 1;
     const inputLease = ctx.executionScope?.reserveBytes(
       "html input",
       inputSize,

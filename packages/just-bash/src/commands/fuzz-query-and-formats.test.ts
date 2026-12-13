@@ -1,0 +1,331 @@
+import { describe, expect, it } from "vitest";
+import { Bash } from "../Bash.js";
+
+// Deterministic Mulberry32 PRNG for reproducible fuzzing.
+const SEED = Number(process.env.FUZZ_SEED ?? 0x5eed1001);
+const SCALE = Math.max(1, Number(process.env.FUZZ_SCALE ?? 1));
+
+interface Rng {
+  next(): number;
+  int(min: number, max: number): number;
+  pick<T>(items: readonly T[]): T;
+}
+
+function createRng(seed: number): Rng {
+  let state = seed >>> 0;
+  return {
+    next(): number {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    },
+    int(min: number, max: number): number {
+      return min + Math.floor(this.next() * (max - min + 1));
+    },
+    pick<T>(items: readonly T[]): T {
+      return items[Math.floor(this.next() * items.length)];
+    },
+  };
+}
+
+const OBJECT_PROTO_BASELINE = Object.getOwnPropertyNames(Object.prototype)
+  .sort()
+  .join(",");
+const ARRAY_PROTO_BASELINE = Object.getOwnPropertyNames(Array.prototype)
+  .sort()
+  .join(",");
+
+function assertNoPrototypePollution(): void {
+  expect(Object.getOwnPropertyNames(Object.prototype).sort().join(",")).toBe(
+    OBJECT_PROTO_BASELINE,
+  );
+  expect(Object.getOwnPropertyNames(Array.prototype).sort().join(",")).toBe(
+    ARRAY_PROTO_BASELINE,
+  );
+  expect("polluted" in Object.prototype).toBe(false);
+}
+
+function assertCleanOutput(
+  stdout: string,
+  stderr: string,
+  maxOut: number,
+): void {
+  expect(stdout.length).toBeLessThanOrEqual(maxOut + 256);
+  const combined = `${stdout}\n${stderr}`;
+  expect(combined).not.toContain("[native code]");
+  expect(combined).not.toContain("Maximum call stack");
+  expect(combined).not.toContain("Invalid string length");
+  assertNoPrototypePollution();
+}
+
+function createFuzzBash(
+  files?: Record<string, string>,
+  limits?: {
+    maxStringLength?: number;
+    maxOutputSize?: number;
+    maxJqIterations?: number;
+    maxQueryDepth?: number;
+    maxArrayElements?: number;
+  },
+): Bash {
+  return new Bash({
+    files,
+    executionLimits: {
+      maxStringLength: limits?.maxStringLength ?? 32_768,
+      maxOutputSize: limits?.maxOutputSize ?? 32_768,
+      maxInputBytes: 256 * 1024,
+      maxLoopIterations: 3000,
+      maxCommandCount: 200,
+      maxJqIterations: limits?.maxJqIterations ?? 3000,
+      maxQueryDepth: limits?.maxQueryDepth ?? 1000,
+      maxArrayElements: limits?.maxArrayElements ?? 1000,
+    },
+  });
+}
+
+describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
+  describe("jq DAG, string amplification, format builtins, and recursion bounds", () => {
+    it("bounds DAG serialization and structural comparisons under small string/iteration limits", async () => {
+      const bash = createFuzzBash(undefined, {
+        maxStringLength: 8192,
+        maxOutputSize: 8192,
+        maxJqIterations: 2000,
+      });
+
+      const limitCases = [
+        `jq 'reduce range(22) as $i ([1]; [., .]) | @json | length'`,
+        `jq 'reduce range(22) as $i ([1]; [., .]) | tojson | length'`,
+        `jq 'reduce range(22) as $i ([1]; [., .]) | tostring | length'`,
+        `jq 'reduce range(22) as $i ([1]; [., .]) | [., .] | unique | length'`,
+        `jq 'reduce range(22) as $i ([1]; [., .]) | [.] - [.] | length'`,
+        `jq 'reduce range(22) as $i ([1]; [., .]) | "\\(.)" | length'`,
+        `jq 'reduce range(22) as $i ([1]; [., .]) | error(.)'`,
+        `jq '(reduce range(22) as $i ([1]; [., .])) as $a | (reduce range(22) as $i ([1]; [., .])) as $b | $a == $b'`,
+        `jq '(reduce range(22) as $i ([1]; [., .])) as $a | (reduce range(22) as $i ([1]; [., .])) as $b | $a | contains($b)'`,
+        `jq '(reduce range(22) as $i ([1]; [., .])) as $a | (reduce range(22) as $i ([1]; [., .])) as $b | [$a, $b] | sort'`,
+        `jq '(reduce range(22) as $i ([1]; [., .])) as $a | (reduce range(22) as $i ([1]; [., .])) as $b | [$a] | index([$b])'`,
+      ];
+
+      for (const cmd of limitCases) {
+        const res = await bash.exec(cmd, { stdin: "null" });
+        expect(res.exitCode).toBe(126);
+        assertCleanOutput(res.stdout, res.stderr, 8192);
+      }
+    });
+
+    it("bounds sub/gsub and @-format string amplification", async () => {
+      const bash = createFuzzBash(undefined, {
+        maxStringLength: 8192,
+        maxOutputSize: 8192,
+      });
+
+      const ampCases: Array<{ cmd: string; stdin?: string }> = [
+        {
+          cmd: `jq '("${"a".repeat(2000)}" | gsub("a"; "${"x".repeat(500)}")) | length'`,
+        },
+        {
+          cmd: `jq '("${"a".repeat(4000)}" | sub(".*"; "${"$&".repeat(10)}")) | length'`,
+        },
+        { cmd: `jq '("${'\\"'.repeat(2000)}" | @html) | length'` },
+        {
+          cmd: `jq '@sh | @sh | @sh | @sh | @sh | length'`,
+          stdin: JSON.stringify("'".repeat(200)),
+        },
+        {
+          cmd: `jq '("${"!".repeat(3000)}" | @uri) | length'`,
+        },
+        {
+          cmd: `jq '("${"a".repeat(2000)}" | @base64 | @base64 | @base64 | @base64 | @base64) | length'`,
+        },
+        {
+          cmd: `jq '[range(200)] | map("${"a".repeat(100)}") | @tsv | length'`,
+        },
+        {
+          cmd: `jq '[range(200)] | map("${'\\"'.repeat(100)}") | @csv | length'`,
+        },
+      ];
+
+      for (const tc of ampCases) {
+        const res = await bash.exec(tc.cmd, { stdin: tc.stdin ?? "null" });
+        expect(res.exitCode, tc.cmd).toBe(126);
+        assertCleanOutput(res.stdout, res.stderr, 8192);
+      }
+    });
+
+    it("rejects deep syntax nesting and infinite recursive def without stack overflow", async () => {
+      const bash = createFuzzBash();
+      const deepCases = [
+        `jq '${"(".repeat(1000)}1${")".repeat(1000)}'`,
+        `jq '${"[".repeat(1000)}1${"]".repeat(1000)}'`,
+        `jq '${"{a:".repeat(1000)}1${"}".repeat(1000)}'`,
+        `jq '${Array(1000).fill("1").join("+")}'`,
+        `jq 'def f: f; f'`,
+        `jq 'def a: b; def b: a; a'`,
+      ];
+
+      for (const cmd of deepCases) {
+        const res = await bash.exec(cmd, { stdin: "1" });
+        expect(res.exitCode).not.toBe(0);
+        assertCleanOutput(res.stdout, res.stderr, 32_768);
+      }
+
+      // Long flat pipes and commas evaluate iteratively without overflowing the stack.
+      const pipeRes = await bash.exec(
+        `jq '${Array(600).fill(".").join(" | ")}'`,
+        { stdin: "42" },
+      );
+      expect(pipeRes.exitCode).toBe(0);
+      expect(pipeRes.stdout).toBe("42\n");
+      assertCleanOutput(pipeRes.stdout, pipeRes.stderr, 32_768);
+    });
+  });
+
+  describe("yq multi-format Cartesian matrix and hostile nesting", () => {
+    const formats = ["yaml", "json", "xml", "ini", "csv", "toml"] as const;
+    const protoFixtures: Record<(typeof formats)[number], string> = {
+      yaml: "__proto__:\n  polluted: true\nconstructor:\n  prototype: 1\nsafe: ok\n",
+      json: '{"__proto__":{"polluted":true},"constructor":{"prototype":1},"safe":"ok"}',
+      xml: "<root><__proto__><polluted>true</polluted></__proto__><safe>ok</safe></root>",
+      ini: "[__proto__]\npolluted=true\n__proto__.polluted=true\n[safe]\nk=ok\n",
+      csv: "__proto__,constructor,prototype,safe\n1,2,3,ok\n",
+      toml: 'safe = "ok"\n[__proto__]\npolluted = true\n',
+    };
+
+    it("handles full 6x6 input/output format conversion matrix with prototype keys", async () => {
+      const bash = createFuzzBash();
+      for (const inFmt of formats) {
+        for (const outFmt of formats) {
+          const res = await bash.exec(`yq -p ${inFmt} -o ${outFmt} '.'`, {
+            stdin: protoFixtures[inFmt],
+          });
+          assertCleanOutput(res.stdout, res.stderr, 32_768);
+        }
+      }
+    });
+
+    it("blocks YAML flow, inline sequence, block indentation, alias, and tag attacks without stack overflow", async () => {
+      const hostileFiles: Record<string, string> = {
+        "/flow-arr.yaml": `${"[".repeat(1500)}${"]".repeat(1500)}`,
+        "/flow-obj.yaml": `${"{a:".repeat(1500)}1${"}".repeat(1500)}`,
+        "/block-seq.yaml": `${"- ".repeat(1500)}1\n`,
+        "/block-map.yaml": `${Array.from({ length: 600 }, (_, i) => `${" ".repeat(i)}a:`).join("\n")}\n${" ".repeat(600)}1\n`,
+        "/billion-laughs.yaml": [
+          "a: &a [x,x,x,x,x,x,x,x,x,x]",
+          "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]",
+          "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]",
+          "d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]",
+        ].join("\n"),
+        "/tags.yaml": "a: !!js/function 'function(){ return 1; }'\n",
+      };
+      const bash = createFuzzBash(hostileFiles);
+
+      for (const file of [
+        "/flow-arr.yaml",
+        "/flow-obj.yaml",
+        "/block-seq.yaml",
+        "/block-map.yaml",
+      ]) {
+        const res = await bash.exec(`yq '.' ${file}`);
+        expect(res.exitCode).toBe(126);
+        assertCleanOutput(res.stdout, res.stderr, 32_768);
+      }
+
+      const laughs = await bash.exec("yq '.' /billion-laughs.yaml");
+      assertCleanOutput(laughs.stdout, laughs.stderr, 32_768);
+
+      const tagRes = await bash.exec("yq '.a' /tags.yaml");
+      expect(tagRes.exitCode).toBe(0);
+      assertCleanOutput(tagRes.stdout, tagRes.stderr, 32_768);
+    });
+  });
+
+  describe("seeded randomized jq and xan Moonblade grammar fuzzing", () => {
+    it("maintains invariants across seeded jq filter combinations", async () => {
+      const rng = createRng(SEED);
+      const iterations = 60 * SCALE;
+      const bash = createFuzzBash();
+      const atoms = [
+        ".",
+        ".a",
+        ".__proto__",
+        ".constructor",
+        ".toString",
+        ".[0]",
+        ".[-1]",
+        "keys",
+        "length",
+        "type",
+        "to_entries",
+        "from_entries",
+        "unique",
+        "reverse",
+        "tostring",
+        "@json",
+        "@html",
+        "@uri",
+        "@sh",
+        "@base64",
+        'sub("a";"b")',
+        'gsub("a";"bb")',
+        'split(",")',
+        'join("-")',
+        'has("__proto__")',
+        'setpath(["__proto__"]; 1)',
+      ] as const;
+      const ops = ["|", ",", "+", "-", "==", "!=", "//"] as const;
+      const payloads = [
+        '{"a":1,"b":"a,b","__proto__":{"x":1},"constructor":"c"}',
+        '[1,2,"a",null,true,{"__proto__":1}]',
+        '"a,aa,b"',
+        "null",
+      ] as const;
+
+      const t0 = performance.now();
+      for (let i = 0; i < iterations; i++) {
+        const parts: string[] = [];
+        const len = rng.int(1, 4);
+        for (let j = 0; j < len; j++) {
+          if (j > 0) parts.push(rng.pick(ops));
+          parts.push(rng.pick(atoms));
+        }
+        const query = parts.join(" ").replace(/'/g, "'\\''");
+        const res = await bash.exec(`jq '${query}'`, {
+          stdin: rng.pick(payloads),
+        });
+        assertCleanOutput(res.stdout, res.stderr, 32_768);
+      }
+      expect(performance.now() - t0).toBeLessThan(2500 * SCALE);
+    });
+
+    it("bounds xan prototype keys and Moonblade string amplification", async () => {
+      const csv = "__proto__,constructor,prototype,a\n1,2,3,aaa\n4,5,6,bbb\n";
+      const bash = createFuzzBash(
+        {
+          "/proto.csv": csv,
+          "/amp.csv": `a\n${"a".repeat(200)}\n`,
+        },
+        { maxStringLength: 8192, maxOutputSize: 8192 },
+      );
+
+      for (const cmd of [
+        "xan headers /proto.csv",
+        "xan select __proto__,constructor /proto.csv",
+        "xan map '__proto__ + constructor as prototype' /proto.csv",
+        "xan groupby __proto__ 'count() as constructor' /proto.csv",
+        "xan stats /proto.csv",
+        "xan frequency -s __proto__ /proto.csv",
+      ]) {
+        const res = await bash.exec(cmd);
+        expect(res.exitCode).toBe(0);
+        assertCleanOutput(res.stdout, res.stderr, 8192);
+      }
+
+      const ampRes = await bash.exec(
+        `xan map 'replace(a, "a", "${"X".repeat(500)}") as b' /amp.csv`,
+      );
+      expect(ampRes.exitCode).toBe(126);
+      assertCleanOutput(ampRes.stdout, ampRes.stderr, 8192);
+    });
+  });
+});

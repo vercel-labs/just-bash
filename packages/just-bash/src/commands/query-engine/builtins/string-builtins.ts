@@ -4,9 +4,10 @@
  * Handles string manipulation functions like join, split, test, match, gsub, etc.
  */
 
+import { BoundedStringBuilder } from "../../../bounded-builder.js";
 import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
-import { createUserRegex } from "../../../regex/index.js";
+import { createUserRegex, type UserRegex } from "../../../regex/index.js";
 import { utf8ByteLength } from "../../printf/escapes.js";
 import type { EvalContext } from "../evaluator.js";
 import type { AstNode } from "../parser.js";
@@ -52,6 +53,100 @@ function countLiteralSplit(
     if (count > limit) return count;
     offset = match + separator.length;
   }
+}
+
+function appendJsReplacement(
+  output: BoundedStringBuilder,
+  replacement: string,
+  input: string,
+  match: RegExpMatchArray,
+  matchIndex: number,
+): void {
+  const matched = match[0];
+  let literalStart = 0;
+  for (let i = 0; i < replacement.length; i++) {
+    if (replacement[i] !== "$" || i + 1 >= replacement.length) continue;
+    const next = replacement[i + 1];
+    let substitution: string | null = null;
+    let advance = 1;
+
+    if (next === "$") {
+      substitution = "$";
+    } else if (next === "&") {
+      substitution = matched;
+    } else if (next === "`") {
+      substitution = input.slice(0, matchIndex);
+    } else if (next === "'") {
+      substitution = input.slice(matchIndex + matched.length);
+    } else if (next >= "0" && next <= "9") {
+      const twoDigit =
+        i + 2 < replacement.length &&
+        replacement[i + 2] >= "0" &&
+        replacement[i + 2] <= "9"
+          ? Number(replacement.slice(i + 1, i + 3))
+          : -1;
+      const oneDigit = Number(next);
+      if (twoDigit >= 1 && twoDigit < match.length) {
+        substitution = match[twoDigit] ?? "";
+        advance = 2;
+      } else if (oneDigit >= 1 && oneDigit < match.length) {
+        substitution = match[oneDigit] ?? "";
+      }
+    } else if (next === "<" && match.groups) {
+      const close = replacement.indexOf(">", i + 2);
+      if (close > i + 2) {
+        const groupName = replacement.slice(i + 2, close);
+        substitution = Object.hasOwn(match.groups, groupName)
+          ? (match.groups[groupName] ?? "")
+          : "";
+        advance = close - i;
+      }
+    }
+
+    if (substitution !== null) {
+      if (i > literalStart) {
+        output.append(replacement.slice(literalStart, i));
+      }
+      output.append(substitution);
+      i += advance;
+      literalStart = i + 1;
+    }
+  }
+  if (literalStart < replacement.length) {
+    output.append(replacement.slice(literalStart));
+  }
+}
+
+function boundedRegexReplace(
+  input: string,
+  regex: UserRegex,
+  replacement: string,
+  global: boolean,
+  maxBytes: number,
+): string {
+  const output = new BoundedStringBuilder(
+    maxBytes,
+    "query string",
+    () =>
+      new ExecutionLimitError(
+        `query string size limit exceeded (${maxBytes} bytes)`,
+        "string_length",
+      ),
+  );
+  let cursor = 0;
+  for (const match of regex.matchAll(input)) {
+    const matchIndex = match.index ?? 0;
+    if (matchIndex > cursor) {
+      output.append(input.slice(cursor, matchIndex));
+    }
+    appendJsReplacement(output, replacement, input, match, matchIndex);
+    cursor = matchIndex + match[0].length;
+    if (!global) break;
+  }
+  if (cursor < input.length) {
+    output.append(input.slice(cursor));
+  }
+  return output.build();
 }
 
 /**
@@ -247,7 +342,17 @@ export function evalStringBuiltin(
       try {
         const flags =
           args.length > 2 ? String(evaluate(value, args[2], ctx)[0]) : "";
-        return [createUserRegex(pattern, flags).replace(value, replacement)];
+        const scanFlags = flags.includes("g") ? flags : `${flags}g`;
+        const regex = createUserRegex(pattern, scanFlags);
+        return [
+          boundedRegexReplace(
+            value,
+            regex,
+            replacement,
+            false,
+            stringLimit(ctx),
+          ),
+        ];
       } catch (error) {
         rethrowFatalExecutionError(error);
         return [value];
@@ -264,8 +369,15 @@ export function evalStringBuiltin(
         const flags =
           args.length > 2 ? String(evaluate(value, args[2], ctx)[0]) : "g";
         const effectiveFlags = flags.includes("g") ? flags : `${flags}g`;
+        const regex = createUserRegex(pattern, effectiveFlags);
         return [
-          createUserRegex(pattern, effectiveFlags).replace(value, replacement),
+          boundedRegexReplace(
+            value,
+            regex,
+            replacement,
+            true,
+            stringLimit(ctx),
+          ),
         ];
       } catch (error) {
         rethrowFatalExecutionError(error);

@@ -7,6 +7,7 @@
 import { mergeToNullPrototype } from "../../../helpers/env.js";
 import { ExecutionLimitError as QueryExecutionLimitError } from "../../../interpreter/errors.js";
 import type { EvalContext } from "../evaluator.js";
+import { formatJsonValue } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
 import type { QueryValue } from "../value-operations.js";
@@ -115,10 +116,17 @@ export function evalArrayBuiltin(
 
     case "unique_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
       const seen = new Map<string, { item: QueryValue; key: QueryValue }>();
       for (const item of value) {
         const keyVal = evaluate(item, args[0], ctx)[0];
-        const keyStr = JSON.stringify(keyVal);
+        const keyStr = formatJsonValue(keyVal, maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        });
         if (!seen.has(keyStr)) {
           seen.set(keyStr, { item, key: keyVal });
         }
@@ -131,9 +139,16 @@ export function evalArrayBuiltin(
 
     case "group_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
       const groups = new Map<string, QueryValue[]>();
       for (const item of value) {
-        const key = JSON.stringify(evaluate(item, args[0], ctx)[0]);
+        const key = formatJsonValue(evaluate(item, args[0], ctx)[0], maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        });
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key)?.push(item);
       }

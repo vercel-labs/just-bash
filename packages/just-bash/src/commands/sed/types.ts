@@ -316,6 +316,8 @@ export interface SedState {
   branchRequest?: string;
   // Track total lines consumed during this execution cycle (for N command)
   linesConsumedInCycle: number;
+  // Track buffered output bytes produced within a single cycle (p/P/=/l/a/i/n)
+  bufferedOutputChars?: number;
   // Feature coverage writer for fuzzing instrumentation
   coverage?: FeatureCoverageWriter;
 }

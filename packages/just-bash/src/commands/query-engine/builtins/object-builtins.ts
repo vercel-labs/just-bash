@@ -7,6 +7,7 @@
 import { utf8ByteLength } from "../../../encoding.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
 import type { EvalContext } from "../evaluator.js";
+import { formatJsonValue } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import {
   asQueryRecord,
@@ -240,10 +241,17 @@ export function evalObjectBuiltin(
 
     case "unique":
       if (Array.isArray(value)) {
+        const maxBytes = Math.min(
+          ctx.limits.maxStringLength,
+          ctx.limits.maxOutputSize,
+        );
         const seen = new Set<string>();
         const result: QueryValue[] = [];
         for (const item of value) {
-          const key = JSON.stringify(item);
+          const key = formatJsonValue(item, maxBytes, {
+            compact: true,
+            limitKind: "string_length",
+          });
           if (!seen.has(key)) {
             seen.add(key);
             result.push(item);
@@ -255,12 +263,21 @@ export function evalObjectBuiltin(
 
     case "tojson":
     case "tojsonstream": {
-      // Check depth to avoid V8 stack overflow during JSON.stringify
+      // Check depth and bound serialization to prevent stack overflow and DAG bombs
       const maxDepth = ctx.limits.maxDepth ?? DEFAULT_MAX_JQ_DEPTH;
       if (getValueDepth(value, maxDepth + 1) > maxDepth) {
         return [null];
       }
-      return [JSON.stringify(value)];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
+      return [
+        formatJsonValue(value, maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        }),
+      ];
     }
 
     case "fromjson": {
@@ -291,9 +308,19 @@ export function evalObjectBuiltin(
       return [value];
     }
 
-    case "tostring":
+    case "tostring": {
       if (typeof value === "string") return [value];
-      return [JSON.stringify(value)];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
+      return [
+        formatJsonValue(value, maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        }),
+      ];
+    }
 
     case "tonumber":
       if (typeof value === "number") return [value];

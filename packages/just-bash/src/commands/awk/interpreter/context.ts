@@ -79,6 +79,8 @@ export interface AwkRuntimeContext {
 
   // Output buffer (stdout)
   output: string;
+  // Cumulative bytes written through file redirections (> and >>)
+  fileWriteBytes: number;
 
   // Filesystem access for getline < file and print > file
   fs?: AwkFileSystem;
@@ -182,6 +184,7 @@ export function createRuntimeContext(
     inEndBlock: false,
 
     output: "",
+    fileWriteBytes: 0,
     openedFiles: new Set(),
 
     fs,
