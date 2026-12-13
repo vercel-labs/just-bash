@@ -19,10 +19,17 @@ import {
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { mapToRecord } from "../../helpers/env.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 
 import { bindDefenseContextCallback } from "../../security/defense-context.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -603,8 +610,16 @@ async function executePython(
     }
   });
 
+  let fatalBridgeError: unknown;
   const [bridgeOutput, workerResult] = await Promise.all([
     bridgeHandler.run(timeoutMs).catch((e) => {
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionLimitError ||
+        e instanceof ExecutionAbortedError
+      ) {
+        fatalBridgeError = e;
+      }
       const bridgeError = sanitizeHostErrorMessage(getErrorMessage(e));
       return {
         stdout: "",
@@ -620,6 +635,9 @@ async function executePython(
       };
     }),
   ]);
+  if (fatalBridgeError !== undefined) {
+    throw fatalBridgeError;
+  }
 
   if (!workerResult.success && workerResult.error) {
     const workerError = sanitizeHostErrorMessage(workerResult.error);
@@ -712,6 +730,13 @@ export const python3Command: RuntimeCommand = {
         pythonCode = await ctx.fs.readFile(filePath);
         scriptPath = parsed.scriptFile;
       } catch (e) {
+        if (
+          e instanceof SecurityViolationError ||
+          e instanceof ExecutionLimitError ||
+          e instanceof ExecutionAbortedError
+        ) {
+          throw e;
+        }
         const message = sanitizeErrorMessage((e as Error).message);
         return {
           stdout: "",

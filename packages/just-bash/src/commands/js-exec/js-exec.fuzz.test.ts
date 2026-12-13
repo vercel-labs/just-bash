@@ -117,6 +117,7 @@ describe("Structured Fuzzing: js-exec Runtime Containment & Polyfill Resilience"
       `/* unclosed comment`,
       `const r = /a/g; const d = 10 / 2 / 5; console.log(r.test("a"), d);`,
       `const a = [1, 2] as const; const b = { x: 1 } satisfies Record<string, number>; console.log(a[0], b.x);`,
+      "enum ${class /* ",
     ]) {
       await bash.fs.writeFile("/check.ts", code);
       const r = await bash.exec("js-exec /check.ts");

@@ -25,6 +25,11 @@ import {
 } from "../commands/worker-bridge/protocol.js";
 import { InMemoryFs } from "../fs/in-memory-fs/in-memory-fs.js";
 import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../interpreter/errors.js";
+import { SecurityViolationError } from "./defense-in-depth-box.js";
 
 const FUZZ_SEED: number = (() => {
   const raw = process.env.FUZZ_SEED;
@@ -497,6 +502,161 @@ describe("Structured Fuzzing: Runtime Host Bridges, Formatters & Polyfills", () 
           ),
         ).not.toThrow();
       }
+    });
+  });
+
+  describe("Generator 4: SharedArrayBuffer Binary Mutation, UTF-8 Output Budget & Fatal-Error Hygiene", () => {
+    it("enforces UTF-8 byte maxOutputSize, masks EXIT codes, propagates fatal errors, and survives 1,000*FUZZ_SCALE mutated SAB frames", async () => {
+      const sab = createSharedBuffer();
+      const proto = new ProtocolBuffer(sab);
+      const uint8 = new Uint8Array(sab);
+      const driveFrame = (h: BridgeHandler, op: number) =>
+        (
+          h as unknown as { handleOperation(code: number): Promise<void> }
+        ).handleOperation(op);
+
+      // 1. Multi-byte UTF-8 cannot bypass maxOutputSize (270B CJK / 160B emoji > 100B limit)
+      for (const chunk of ["漢".repeat(90), "😀".repeat(40)]) {
+        const memFs = new InMemoryFs();
+        const h = new BridgeHandler(sab, memFs, "/", "fuzz", undefined, 100);
+        proto.setDataFromString(chunk);
+        await driveFrame(h, OpCode.WRITE_STDOUT);
+        const out = (
+          h as unknown as {
+            output: { stdout: string; stderr: string; exitCode: number };
+          }
+        ).output;
+        const totalBytes =
+          Buffer.byteLength(out.stdout, "utf8") +
+          Buffer.byteLength(out.stderr, "utf8");
+        expect(totalBytes).toBeLessThanOrEqual(100);
+        expect(out.exitCode).toBe(1);
+      }
+
+      // 2. EXIT flags are masked to 0..255
+      for (const rawExit of [-2147483648, -1, 256, 300]) {
+        const h = new BridgeHandler(
+          sab,
+          new InMemoryFs(),
+          "/",
+          "fuzz",
+          undefined,
+          1024,
+        );
+        proto.setFlags(rawExit);
+        await driveFrame(h, OpCode.EXIT);
+        const out = (h as unknown as { output: { exitCode: number } }).output;
+        expect(out.exitCode).toBeGreaterThanOrEqual(0);
+        expect(out.exitCode).toBeLessThanOrEqual(255);
+      }
+
+      // 3. Fatal security/limit/abort errors are rethrown (never swallowed)
+      for (const fatalErr of [
+        new SecurityViolationError("blocked", {
+          type: "eval",
+          path: "globalThis.eval",
+          message: "blocked",
+          timestamp: Date.now(),
+          executionId: "sab-fuzz",
+        }),
+        new ExecutionLimitError("limit", "commands"),
+        new ExecutionAbortedError("", "aborted\n"),
+      ]) {
+        const h = new BridgeHandler(
+          sab,
+          new InMemoryFs(),
+          "/",
+          "fuzz",
+          async () => {
+            throw fatalErr;
+          },
+          1024,
+        );
+        (h as unknown as { startTime: number; timeoutMs: number }).startTime =
+          Date.now();
+        (h as unknown as { startTime: number; timeoutMs: number }).timeoutMs =
+          60_000;
+        proto.setPath("https://api.example.com/v1/ok");
+        proto.setDataFromString("{}");
+        await expect(driveFrame(h, OpCode.HTTP_REQUEST)).rejects.toBe(fatalErr);
+        expect(proto.getStatus()).toBe(Status.ERROR);
+      }
+
+      // 4. 1,000 * FUZZ_SCALE mutated binary frames across all opcodes 0..255 & corrupt lengths
+      const rng = createRng(FUZZ_SEED ^ 0x5ab7);
+      const memFs = new InMemoryFs({ "/hello.txt": "hello" });
+      const h = new BridgeHandler(
+        sab,
+        memFs,
+        "/",
+        "fuzz",
+        async () => ({
+          status: 200,
+          statusText: "OK",
+          headers: Object.create(null) as Record<string, string>,
+          body: new Uint8Array([111, 107]),
+          url: "https://api.example.com/v1/ok",
+        }),
+        512,
+        async () => ({ stdout: "ok", stderr: "", exitCode: 0 }),
+        async () => '{"ok":true}',
+      );
+      (h as unknown as { startTime: number; timeoutMs: number }).startTime =
+        Date.now();
+      (h as unknown as { startTime: number; timeoutMs: number }).timeoutMs =
+        60_000;
+
+      const validOps = Object.values(OpCode).filter((o) => o !== OpCode.EXIT);
+      const edgeLens = [
+        -2147483648, -1, 0, 1, 16, 4095, 4096, 4097, 8388608, 8388609,
+        2147483647,
+      ];
+      const paths = [
+        "/hello.txt",
+        "/missing",
+        "../escape",
+        "a\x00b",
+        "https://api.example.com/v1/ok",
+        "constructor",
+        "__proto__",
+      ];
+      const payloads = [
+        "",
+        "{}",
+        "[]",
+        '{"__proto__":{"polluted":1},"constructor":"x"}',
+        '{"method":"POST","headers":["bad"]}',
+        "{broken",
+      ];
+
+      const frames = 1000 * FUZZ_SCALE;
+      for (let i = 0; i < frames; i++) {
+        const op =
+          i < 256
+            ? i === OpCode.EXIT
+              ? OpCode.NOOP
+              : i
+            : i % 3 === 0
+              ? rng.int(-5, 450)
+              : rng.pick(validOps);
+        proto.setOpCode(op as never);
+        proto.setFlags(rng.pick(edgeLens));
+        proto.setMode(rng.pick([0o644, -1, 0x7fffffff]));
+        if (i % 4 === 0) {
+          proto.setPathLength(rng.pick(edgeLens));
+          proto.setDataLength(rng.pick(edgeLens));
+        } else if (i % 7 === 0) {
+          uint8.set([0xff, 0xfe, 0x80, 0x00, 0xc0, 0xaf], 32);
+          proto.setPathLength(6);
+          uint8.set([0xff, 0xfe, 0x80, 0x00, 0xc0, 0xaf], 4128);
+          proto.setDataLength(6);
+        } else {
+          proto.setPath(rng.pick(paths));
+          proto.setDataFromString(rng.pick(payloads));
+        }
+        await driveFrame(h, op);
+      }
+      expect("polluted" in Object.prototype).toBe(false);
     });
   });
 });
