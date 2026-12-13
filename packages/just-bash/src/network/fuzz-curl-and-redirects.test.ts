@@ -983,6 +983,96 @@ describe("TB3 fuzz: adversarial curl parsing, multipart forms, and write-out", (
       await rm(outsideDir, { recursive: true, force: true });
     }
   });
+
+  it("handles curl -u Basic auth edge cases, -b/-c cross-origin cookie isolation, and rejects unsupported config/resolve flags", async () => {
+    // 1. -u Basic auth with colons, Unicode, newlines, and lone surrogates never injects CRLF
+    for (const userVal of [
+      "user:pa:ss:word",
+      "user:café😀",
+      "user:a\r\nb",
+      "user:\ud800",
+      ":",
+    ]) {
+      let seenAuth: string | null = null;
+      const { ctx } = createOfflineCurlContext({
+        allowedUrlPrefixes: ["https://api.example.com/v1/"],
+        denyPrivateRanges: false,
+        _fetch: async (_u, init) => {
+          seenAuth = extractRequestHeaders(init).authorization ?? null;
+          return new Response("ok");
+        },
+      });
+      const res = await curlCommand.execute(
+        ["-u", userVal, "https://api.example.com/v1/auth"],
+        ctx,
+      );
+      expect(res.exitCode).toBe(0);
+      expect(seenAuth).toMatch(/^Basic [A-Za-z0-9+/=]+$/);
+    }
+
+    // 2. -b cookies stripped cross-origin and prototype-key Set-Cookie does not pollute
+    const seenCookies: (string | undefined)[] = [];
+    const { ctx: ckCtx, fs: ckFs } = createOfflineCurlContext({
+      allowedUrlPrefixes: [
+        "https://a.example.com/v1/",
+        "https://b.example.com/v1/",
+      ],
+      denyPrivateRanges: false,
+      _fetch: async (u, init) => {
+        seenCookies.push(extractRequestHeaders(init).cookie);
+        if (String(u).startsWith("https://a.example.com")) {
+          return new Response("", {
+            status: 302,
+            headers: {
+              location: "https://b.example.com/v1/end",
+              "set-cookie": "__proto__=hop1",
+            },
+          });
+        }
+        return new Response("ok", {
+          status: 200,
+          headers: { "set-cookie": "__proto__=hop2; constructor=bad" },
+        });
+      },
+    });
+    const ckRes = await curlCommand.execute(
+      [
+        "-b",
+        "session=topsecret",
+        "-c",
+        "jar.txt",
+        "https://a.example.com/v1/start",
+      ],
+      ckCtx,
+    );
+    expect(ckRes.exitCode).toBe(0);
+    expect(seenCookies).toEqual(["session=topsecret", undefined]);
+    expect(await ckFs.readFile("/work/jar.txt")).toBe(
+      "__proto__=hop2; constructor=bad",
+    );
+    assertObjectPrototypeClean();
+
+    // 3. Unsupported dangerous flags (-K, --config, --resolve) fail closed without reaching transport
+    for (const args of [
+      ["-K", "/etc/passwd", "https://api.example.com/v1/ok"],
+      ["--config", "/etc/passwd", "https://api.example.com/v1/ok"],
+      [
+        "--resolve",
+        "api.example.com:443:127.0.0.1",
+        "https://api.example.com/v1/ok",
+      ],
+    ]) {
+      const transport = vi.fn(async () => new Response("unreachable"));
+      const { ctx } = createOfflineCurlContext({
+        allowedUrlPrefixes: ["https://api.example.com/v1/"],
+        denyPrivateRanges: false,
+        _fetch: transport,
+      });
+      const res = await curlCommand.execute(args, ctx);
+      expect(res.exitCode).not.toBe(0);
+      expect(transport).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("TB3 fuzz: DNS resolution, rebinding, mixed A/AAAA, and concurrent isolation", () => {

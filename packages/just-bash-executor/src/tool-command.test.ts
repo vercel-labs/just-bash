@@ -1,7 +1,11 @@
 import { Bash } from "just-bash";
 import { describe, expect, it } from "vitest";
 import { createExecutor } from "./create-executor.js";
-import { camelToKebab, parseToolCliArgs } from "./tool-command.js";
+import {
+  buildNamespaceCommands,
+  camelToKebab,
+  parseToolCliArgs,
+} from "./tool-command.js";
 import type { ExecutorConfig } from "./types.js";
 
 function javascriptWithInvokeTool(
@@ -161,6 +165,34 @@ describe("parseToolCliArgs", () => {
   it("ignores non-JSON stdin", () => {
     const result = parseToolCliArgs(["a=1"], "not json at all");
     expect(result).toEqual({ a: 1 });
+  });
+
+  it("errors on dangling --json without a value", () => {
+    expect(() => parseToolCliArgs(["--json"], "")).toThrow(
+      "Invalid --json value",
+    );
+  });
+
+  it("returns null-prototype objects and resists __proto__ keys", () => {
+    const res = parseToolCliArgs(
+      [
+        "--json",
+        '{"__proto__":{"polluted":"yes"},"constructor":"bad","ok":1}',
+        "--prototype=2",
+      ],
+      '{"__proto__":{"polluted":"stdin"}}',
+    );
+    expect(typeof res).toBe("object");
+    expect(Object.getPrototypeOf(res)).toBeNull();
+    expect("polluted" in Object.prototype).toBe(false);
+  });
+
+  it("buildNamespaceCommands skips tools with empty namespace or empty subcommand name", () => {
+    const cmds = buildNamespaceCommands(
+      [{ path: ".leading" }, { path: "trailing." }, { path: "valid.cmd" }],
+      async () => "{}",
+    );
+    expect(cmds.map((c) => c.name)).toEqual(["valid"]);
   });
 });
 

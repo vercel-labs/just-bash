@@ -53,6 +53,42 @@ export interface RegexLike {
   lastIndex: number;
 }
 
+const VALID_REGEX_FLAGS = new Set(["d", "g", "i", "m", "s", "u", "v", "y"]);
+
+/**
+ * Validate regex flags per ECMAScript rules (only known flags, no duplicates).
+ */
+function validateFlags(flags: string): void {
+  const seen = new Set<string>();
+  for (let i = 0; i < flags.length; i++) {
+    const ch = flags[i];
+    if (!VALID_REGEX_FLAGS.has(ch) || seen.has(ch)) {
+      throw new SyntaxError(
+        `Invalid flags supplied to UserRegex constructor '${flags}'`,
+      );
+    }
+    seen.add(ch);
+  }
+}
+
+/**
+ * Advance past a zero-length match without splitting an astral UTF-16
+ * surrogate pair (ECMAScript AdvanceStringIndex). Prevents both lone-surrogate
+ * corruption in RE2JS and infinite backtracking loops on `/u` native RegExps.
+ */
+function advanceZeroLengthIndex(input: string, index: number): number {
+  if (index < input.length) {
+    const first = input.charCodeAt(index);
+    if (first >= 0xd800 && first <= 0xdbff && index + 1 < input.length) {
+      const second = input.charCodeAt(index + 1);
+      if (second >= 0xdc00 && second <= 0xdfff) {
+        return index + 2;
+      }
+    }
+  }
+  return index + 1;
+}
+
 /**
  * Convert string flags to RE2JS numeric flags.
  * RE2 doesn't support the 'g' flag - we handle global matching manually.
@@ -241,13 +277,17 @@ export class UserRegex implements RegexLike {
           group = candidate;
           end++;
         }
-        if (literal.length > 0) {
-          parts.push(literal);
-          literal = "";
+        // Only substitute when at least one digit formed a valid group index;
+        // otherwise keep `$` literal so `$9` with 0 groups does not emit `$0` + `9`.
+        if (end > index + 1) {
+          if (literal.length > 0) {
+            parts.push(literal);
+            literal = "";
+          }
+          parts.push(group);
+          index = end - 1;
+          continue;
         }
-        parts.push(group);
-        index = end - 1;
-        continue;
       }
       literal += char;
     }
@@ -273,6 +313,7 @@ export class UserRegex implements RegexLike {
   }
 
   constructor(pattern: string, flags = "", limits: UserRegexLimits = {}) {
+    validateFlags(flags);
     this._pattern = pattern;
     this._flags = flags;
     this._global = flags.includes("g");
@@ -351,10 +392,23 @@ export class UserRegex implements RegexLike {
    * Returns match array with capture groups, or null if no match.
    */
   exec(input: string): RegExpExecArray | null {
+    // Normalize global lastIndex before passing to RE2JS (which throws
+    // RE2JSGroupException on negative, non-integer, NaN, or out-of-bounds indices).
+    let startPos = 0;
+    if (this._global) {
+      const raw = this._lastIndex;
+      if (Number.isNaN(raw) || raw < 0) {
+        startPos = 0;
+      } else if (!Number.isFinite(raw) || raw > input.length) {
+        this._lastIndex = 0;
+        return null;
+      } else {
+        startPos = Math.trunc(raw);
+      }
+    }
+
     const matcher = this.acquireMatcher(input);
 
-    // For global regex, start from lastIndex
-    const startPos = this._global ? this._lastIndex : 0;
     if (!matcher.find(startPos)) {
       if (this._global) {
         this._lastIndex = 0;
@@ -396,11 +450,10 @@ export class UserRegex implements RegexLike {
 
     // Update lastIndex for global regex
     if (this._global) {
-      this._lastIndex = matcher.end(0);
-      // Handle zero-length matches
-      if (matcher.start(0) === matcher.end(0)) {
-        this._lastIndex++;
-      }
+      this._lastIndex =
+        matcher.start(0) === matcher.end(0)
+          ? advanceZeroLengthIndex(input, matcher.end(0))
+          : matcher.end(0);
     }
 
     return execResult;
@@ -426,16 +479,14 @@ export class UserRegex implements RegexLike {
     const matcher = this.acquireMatcher(input);
     let pos = 0;
 
-    while (matcher.find(pos)) {
+    while (pos <= input.length && matcher.find(pos)) {
       const matchStr = matcher.group(0) ?? "";
       this.assertResultCount(matches.length + 1);
       matches.push(matchStr);
-      pos = matcher.end(0);
-      // Handle zero-length matches
-      if (matcher.start(0) === matcher.end(0)) {
-        pos++;
-      }
-      if (pos > input.length) break;
+      pos =
+        matcher.start(0) === matcher.end(0)
+          ? advanceZeroLengthIndex(input, matcher.end(0))
+          : matcher.end(0);
     }
 
     return matches.length > 0 ? (matches as RegExpMatchArray) : null;
@@ -462,7 +513,7 @@ export class UserRegex implements RegexLike {
       let position = 0;
       let count = 0;
       let parsedReplacement: (string | number)[] | null = null;
-      while (matcher.find(position)) {
+      while (position <= input.length && matcher.find(position)) {
         this.assertResultCount(++count);
         const start = matcher.start(0);
         const end = matcher.end(0);
@@ -478,8 +529,8 @@ export class UserRegex implements RegexLike {
           }
         }
         lastEnd = end;
-        position = end > start ? end : end + 1;
-        if (!this._global || position > input.length) break;
+        position = end > start ? end : advanceZeroLengthIndex(input, end);
+        if (!this._global) break;
       }
       output.append(input.slice(lastEnd));
       return output.build();
@@ -503,7 +554,7 @@ export class UserRegex implements RegexLike {
     const groupCount = this._re2.groupCount();
     const namedGroups = this._re2.namedGroups();
 
-    while (matcher.find(pos)) {
+    while (pos <= input.length && matcher.find(pos)) {
       // Add text before match
       this.assertResultCount(++matchCount);
       result.append(input.slice(lastEnd, matcher.start(0)));
@@ -540,14 +591,12 @@ export class UserRegex implements RegexLike {
       result.append(replacement(fullMatch, ...args));
 
       lastEnd = matchEnd;
-      pos = lastEnd;
-      // Handle zero-length matches
-      if (matchStart === matchEnd) {
-        pos++;
-      }
+      pos =
+        matchStart === matchEnd
+          ? advanceZeroLengthIndex(input, matchEnd)
+          : matchEnd;
 
       if (!this._global) break;
-      if (pos > input.length) break;
     }
 
     // Add remaining text
@@ -573,12 +622,20 @@ export class UserRegex implements RegexLike {
     const matcher = this._re2.matcher(input);
     let lastEnd = 0;
     let searchFrom = 0;
-    while (result.length < effectiveLimit && matcher.find(searchFrom)) {
+    while (
+      result.length < effectiveLimit &&
+      searchFrom <= input.length &&
+      matcher.find(searchFrom)
+    ) {
       this.assertResultCount(result.length + 1);
-      result.push(input.slice(lastEnd, matcher.start(0)));
-      lastEnd = matcher.end(0);
+      const matchStart = matcher.start(0);
+      const matchEnd = matcher.end(0);
+      result.push(input.slice(lastEnd, matchStart));
+      lastEnd = matchEnd;
       searchFrom =
-        matcher.end(0) > matcher.start(0) ? matcher.end(0) : matcher.end(0) + 1;
+        matchEnd > matchStart
+          ? matchEnd
+          : advanceZeroLengthIndex(input, matchEnd);
     }
     if (result.length < effectiveLimit) result.push(input.slice(lastEnd));
     return result;
@@ -615,7 +672,7 @@ export class UserRegex implements RegexLike {
     let pos = 0;
     let resultCount = 0;
 
-    while (matcher.find(pos)) {
+    while (pos <= input.length && matcher.find(pos)) {
       this.assertResultCount(++resultCount);
       // Build result array
       const result: string[] = [];
@@ -644,12 +701,10 @@ export class UserRegex implements RegexLike {
 
       yield execResult;
 
-      pos = matcher.end(0);
-      // Prevent infinite loop on zero-length matches
-      if (matcher.start(0) === matcher.end(0)) {
-        pos++;
-      }
-      if (pos > input.length) break;
+      pos =
+        matcher.start(0) === matcher.end(0)
+          ? advanceZeroLengthIndex(input, matcher.end(0))
+          : matcher.end(0);
     }
   }
 
@@ -799,7 +854,11 @@ export class ConstantRegex implements RegexLike {
     while (match !== null) {
       yield match;
       if (match[0].length === 0) {
-        this._regex.lastIndex++;
+        this._regex.lastIndex = advanceZeroLengthIndex(
+          input,
+          this._regex.lastIndex,
+        );
+        if (this._regex.lastIndex > input.length) break;
       }
       match = this._regex.exec(input);
     }
