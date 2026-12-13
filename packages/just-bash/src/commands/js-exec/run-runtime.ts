@@ -801,7 +801,12 @@ async function executeWithRunInner(
     }
   };
   const toFileData = (data: unknown): string | Uint8Array => {
-    if (typeof data === "string") return data;
+    if (typeof data === "string") {
+      if (Buffer.byteLength(data) > maxBridgePayloadBytes) {
+        throw new TypeError("File data exceeds bridge payload limit");
+      }
+      return data;
+    }
     if (!Array.isArray(data) || data.length > maxBridgePayloadBytes) {
       throw new TypeError("File data must be a bounded byte array or string");
     }
@@ -951,14 +956,43 @@ async function executeWithRunInner(
                 throw new Error(
                   "Network access not configured. Enable network in Bash options.",
                 );
+              if (typeof url !== "string") {
+                throw new TypeError("Fetch URL must be a string");
+              }
+              if (
+                init !== undefined &&
+                (init === null ||
+                  typeof init !== "object" ||
+                  Array.isArray(init))
+              ) {
+                throw new TypeError("Fetch init must be an object");
+              }
+              const safeHeaders =
+                init?.headers === undefined
+                  ? undefined
+                  : (() => {
+                      if (
+                        init.headers === null ||
+                        typeof init.headers !== "object" ||
+                        Array.isArray(init.headers)
+                      ) {
+                        throw new TypeError("Fetch headers must be an object");
+                      }
+                      const out = Object.create(null) as Record<string, string>;
+                      for (const [k, v] of Object.entries(init.headers)) {
+                        out[k] = String(v);
+                      }
+                      return out;
+                    })();
               const remaining =
                 deadline === Number.POSITIVE_INFINITY
                   ? undefined
                   : Math.max(0, deadline - Date.now());
               const response = await ctx.fetch(url, {
-                method: init?.method,
-                headers: init?.headers,
-                body: init?.body,
+                method:
+                  init?.method === undefined ? undefined : String(init.method),
+                headers: safeHeaders,
+                body: init?.body === undefined ? undefined : String(init.body),
                 ...(remaining === undefined ? {} : { timeoutMs: remaining }),
                 signal: getHostFunctionContext().abortSignal,
               });
