@@ -648,19 +648,14 @@ function formatValue(
       };
     }
     default:
-      try {
-        return {
-          value: sprintf(spec, arg),
-          parseError: false,
-          parseErrMsg: "",
-        };
-      } catch {
-        return {
-          value: "",
-          parseError: true,
-          parseErrMsg: `printf: [sprintf] unexpected placeholder\n`,
-        };
-      }
+      // Reject unknown format specifiers rather than forwarding them to
+      // sprintf-js (which implements non-POSIX JS extensions like %T/%j/%t/%v
+      // and caches arbitrary format strings).
+      return {
+        value: "",
+        parseError: true,
+        parseErrMsg: `printf: [sprintf] unexpected placeholder\n`,
+      };
   }
 }
 

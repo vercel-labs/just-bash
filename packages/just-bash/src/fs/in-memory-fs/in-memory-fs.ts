@@ -76,7 +76,7 @@ function isFileInit(
     typeof value === "object" &&
     value !== null &&
     !(value instanceof Uint8Array) &&
-    "content" in value
+    Object.hasOwn(value, "content")
   );
 }
 
