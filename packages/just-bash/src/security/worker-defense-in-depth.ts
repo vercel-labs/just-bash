@@ -660,6 +660,7 @@ export class WorkerDefenseInDepth {
     // since these methods need to read process.mainModule to find the Module class.
     if (!excludeTypes.has("module_load")) {
       this.protectModuleLoad();
+      this.protectAdditionalModuleSurface();
     }
     if (!excludeTypes.has("module_resolve_filename")) {
       this.protectModuleResolveFilename();
@@ -670,10 +671,11 @@ export class WorkerDefenseInDepth {
       this.protectProcessMainModule();
     }
 
-    // Protect process.execPath and process.argv0 (string primitives, need defineProperty)
+    // Protect process.execPath, process.argv0, and process.title (string primitives)
     if (!excludeTypes.has("process_exec_path")) {
       this.protectProcessExecPath();
       this.protectProcessArgv0();
+      this.protectProcessTitle();
     }
 
     // Protect process.connected (boolean primitive, needs defineProperty)
@@ -721,6 +723,7 @@ export class WorkerDefenseInDepth {
    * Error.prepareStackTrace, Proxy.revocable).
    */
   private protectPatchedDescriptors(): void {
+    const protectedTargets = new Set<object>([Error.prototype]);
     const protectedProperties = new Map<object, Set<PropertyKey>>();
     const addProtectedProperty = (target: object, prop: PropertyKey): void => {
       let props = protectedProperties.get(target);
@@ -804,7 +807,8 @@ export class WorkerDefenseInDepth {
           self.isActivated &&
           !self.inTrap &&
           isObjectLike(target) &&
-          mutatesProtectedProperty(prop, target, args)
+          (protectedTargets.has(target) ||
+            mutatesProtectedProperty(prop, target, args))
         ) {
           self.inTrap = true;
           try {
@@ -1486,6 +1490,64 @@ export class WorkerDefenseInDepth {
   }
 
   /**
+   * Protect process.title from being read or modified in worker context.
+   */
+  private protectProcessTitle(): void {
+    if (typeof process === "undefined") return;
+
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    try {
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
+        process,
+        "title",
+      );
+      if (!originalDescriptor?.configurable) return;
+      this.originalDescriptors.push({
+        target: process,
+        prop: "title",
+        descriptor: originalDescriptor,
+      });
+
+      let currentValue = originalDescriptor.value ?? process.title;
+
+      nativeDefineProperty(process, "title", {
+        get() {
+          const message = "process.title access is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.title",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          return currentValue;
+        },
+        set(value) {
+          const message =
+            "process.title modification is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.title",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          currentValue = value;
+        },
+        configurable: true,
+      });
+    } catch {
+      // Could not protect process.title
+    }
+  }
+
+  /**
    * Protect process.connected from being read or set in worker context.
    *
    * process.connected is a boolean primitive (not an object), so it cannot be
@@ -1581,6 +1643,65 @@ export class WorkerDefenseInDepth {
    */
   private protectModuleResolveFilename(): void {
     this.protectModuleMethod("_resolveFilename", "module_resolve_filename");
+  }
+
+  /**
+   * Protect additional Module loader/cache/hook APIs on node:module's Module class.
+   */
+  private protectAdditionalModuleSurface(): void {
+    if (!nodeModuleClass) return;
+    const ModuleClass = nodeModuleClass;
+    const props = [
+      "createRequire",
+      "register",
+      "registerHooks",
+      "syncBuiltinESMExports",
+      "runMain",
+      "findSourceMap",
+      "stripTypeScriptTypes",
+      "_cache",
+      "_extensions",
+      "_pathCache",
+      "globalPaths",
+    ] as const;
+
+    for (const prop of props) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(ModuleClass, prop);
+        if (!descriptor?.configurable) continue;
+        const original = ModuleClass[prop];
+        if (original === undefined || original === null) continue;
+        if (typeof original !== "function" && typeof original !== "object") {
+          continue;
+        }
+        const path = `Module.${prop}`;
+        const proxy =
+          typeof original === "function"
+            ? this.createBlockingProxy(
+                original as (...args: unknown[]) => unknown,
+                path,
+                "module_load",
+              )
+            : this.createBlockingObjectProxy(
+                original as object,
+                path,
+                "module_load",
+              );
+        this.originalDescriptors.push({
+          target: ModuleClass,
+          prop,
+          descriptor,
+        });
+        nativeDefineProperty(ModuleClass, prop, {
+          value: proxy,
+          writable: true,
+          enumerable: descriptor.enumerable ?? true,
+          configurable: true,
+        });
+      } catch {
+        // Best-effort for optional/runtime-specific Module properties
+      }
+    }
   }
 
   private protectModuleMethod(

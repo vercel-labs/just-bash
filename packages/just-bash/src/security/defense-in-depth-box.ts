@@ -1158,13 +1158,15 @@ export class DefenseInDepthBox {
     // since these methods need to read process.mainModule to find the Module class.
     this.protectModuleLoad();
     this.protectModuleResolveFilename();
+    this.protectAdditionalModuleSurface();
 
     // Protect process.mainModule (may be undefined in ESM but still blockable)
     this.protectProcessMainModule();
 
-    // Protect process.execPath and process.argv0 (string primitives, need defineProperty)
+    // Protect process.execPath, process.argv0, and process.title (string primitives)
     this.protectProcessExecPath();
     this.protectProcessArgv0();
+    this.protectProcessTitle();
 
     // Block Proxy.revocable to prevent bypassing Proxy constructor blocking.
     // Runs after the main loop wraps globalThis.Proxy; property operations on
@@ -1235,6 +1237,10 @@ export class DefenseInDepthBox {
       }
       props.add(prop);
     };
+
+    // Guard Error.prototype against setPrototypeOf/defineProperty mutations in
+    // both reversible and process-lifetime modes.
+    protectedTargets.add(Error.prototype);
 
     // Guard every patched (target, prop) descriptor (Error.prepareStackTrace,
     // Function.prototype.constructor, globalThis.Function, process.*, Module.*,
@@ -2078,6 +2084,76 @@ export class DefenseInDepthBox {
   }
 
   /**
+   * Protect process.title from being read or modified in sandbox context.
+   *
+   * process.title often discloses the full host Node.js binary path and is
+   * writable to spoof the host process title.
+   */
+  private protectProcessTitle(): void {
+    if (typeof process === "undefined") return;
+
+    const box = this;
+
+    try {
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
+        process,
+        "title",
+      );
+      if (!originalDescriptor?.configurable) return;
+      this.originalDescriptors.push({
+        target: process,
+        prop: "title",
+        descriptor: originalDescriptor,
+      });
+
+      let currentValue = originalDescriptor.value ?? process.title;
+
+      nativeDefineProperty(process, "title", {
+        get() {
+          if (box.shouldBlock()) {
+            const message =
+              "process.title access is blocked during script execution";
+            const violation = box.recordViolation(
+              "process_exec_path",
+              "process.title",
+              message,
+            );
+            throw new SecurityViolationError(message, violation);
+          }
+          if (box.shouldAudit()) {
+            box.recordViolation(
+              "process_exec_path",
+              "process.title",
+              "process.title accessed (audit mode)",
+            );
+          }
+          return currentValue;
+        },
+        set(value) {
+          if (box.shouldBlock()) {
+            const message =
+              "process.title modification is blocked during script execution";
+            const violation = box.recordViolation(
+              "process_exec_path",
+              "process.title",
+              message,
+            );
+            throw new SecurityViolationError(message, violation);
+          }
+          currentValue = value;
+        },
+        configurable: true,
+      });
+    } catch (e) {
+      this.patchFailures.push("process.title");
+      console.debug(
+        "[DefenseInDepthBox] Could not protect process.title:",
+        e instanceof Error ? e.message : e,
+      );
+    }
+  }
+
+  /**
    * Lock well-known Symbol properties on built-in constructors/prototypes.
    *
    * Instead of freezing entire prototypes (which breaks Node.js internals),
@@ -2472,6 +2548,67 @@ export class DefenseInDepthBox {
    */
   private protectModuleResolveFilename(): void {
     this.protectModuleMethod("_resolveFilename", "module_resolve_filename");
+  }
+
+  /**
+   * Protect additional Module loader/cache/hook APIs on node:module's Module
+   * class so sandboxed code cannot register ESM loader hooks, create a CJS
+   * require handle, inspect loaded host module caches, or inject compile hooks.
+   */
+  private protectAdditionalModuleSurface(): void {
+    if (IS_BROWSER || !nodeModuleClass) return;
+    const ModuleClass = nodeModuleClass;
+    const props = [
+      "createRequire",
+      "register",
+      "registerHooks",
+      "syncBuiltinESMExports",
+      "runMain",
+      "findSourceMap",
+      "stripTypeScriptTypes",
+      "_cache",
+      "_extensions",
+      "_pathCache",
+      "globalPaths",
+    ] as const;
+
+    for (const prop of props) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(ModuleClass, prop);
+        if (!descriptor?.configurable) continue;
+        const original = ModuleClass[prop];
+        if (original === undefined || original === null) continue;
+        if (typeof original !== "function" && typeof original !== "object") {
+          continue;
+        }
+        const path = `Module.${prop}`;
+        const proxy =
+          typeof original === "function"
+            ? this.createBlockingProxy(
+                original as (...args: unknown[]) => unknown,
+                path,
+                "module_load",
+              )
+            : this.createBlockingObjectProxy(
+                original as object,
+                path,
+                "module_load",
+              );
+        this.originalDescriptors.push({
+          target: ModuleClass,
+          prop,
+          descriptor,
+        });
+        nativeDefineProperty(ModuleClass, prop, {
+          value: proxy,
+          writable: true,
+          enumerable: descriptor.enumerable ?? true,
+          configurable: true,
+        });
+      } catch {
+        // Best-effort for optional/runtime-specific Module properties
+      }
+    }
   }
 
   private protectModuleMethod(

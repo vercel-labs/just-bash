@@ -427,6 +427,28 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertBlocked("Object.setPrototypeOf(Error, ...)", () =>
             Object.setPrototypeOf(Error, Object.create(null)),
           );
+          assertBlocked("TypeError.prepareStackTrace =", () => {
+            (
+              TypeError as unknown as Record<string, unknown>
+            ).prepareStackTrace = () => "hijacked";
+          });
+          assertBlocked("RangeError.prepareStackTrace =", () => {
+            (
+              RangeError as unknown as Record<string, unknown>
+            ).prepareStackTrace = () => "hijacked";
+          });
+          assertBlocked("Object.setPrototypeOf(Error.prototype, ...)", () =>
+            Object.setPrototypeOf(
+              Error.prototype,
+              Object.getPrototypeOf(Error.prototype),
+            ),
+          );
+          assertBlocked("Reflect.setPrototypeOf(Error.prototype, ...)", () =>
+            Reflect.setPrototypeOf(
+              Error.prototype,
+              Object.getPrototypeOf(Error.prototype),
+            ),
+          );
 
           // Reversible intrinsic and patched-property mutation guards (including function/constructor targets)
           assertBlocked("Object.defineProperty(Array, Symbol.species)", () =>
@@ -507,17 +529,132 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
             ),
           );
           assertBlocked("process.report", () => process.report.getReport());
+          assertBlocked("process.config", () => process.config.variables);
+          assertBlocked("process.uptime", () => process.uptime());
+          assertBlocked("process.title", () => process.title);
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              .getActiveResourcesInfo === "function"
+          ) {
+            assertBlocked("process.getActiveResourcesInfo", () =>
+              (
+                process as unknown as { getActiveResourcesInfo: () => unknown }
+              ).getActiveResourcesInfo(),
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              .availableMemory === "function"
+          ) {
+            assertBlocked("process.availableMemory", () =>
+              (
+                process as unknown as { availableMemory: () => unknown }
+              ).availableMemory(),
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              .setSourceMapsEnabled === "function"
+          ) {
+            assertBlocked("process.setSourceMapsEnabled", () =>
+              (
+                process as unknown as {
+                  setSourceMapsEnabled: (b: boolean) => void;
+                }
+              ).setSourceMapsEnabled(true),
+            );
+          }
+          if (
+            typeof (process as unknown as Record<string, unknown>)
+              ._debugProcess === "function"
+          ) {
+            assertBlocked("process._debugProcess", () =>
+              (
+                process as unknown as { _debugProcess: (p: number) => void }
+              )._debugProcess(0),
+            );
+          }
           assertBlocked("process.on", () => process.on("exit", () => {}));
+
+          // Direct global network and cross-context IPC vectors
+          if (typeof globalThis.fetch === "function") {
+            assertBlocked("globalThis.fetch", () =>
+              globalThis.fetch("https://example.com/"),
+            );
+          }
+          if ("WebSocket" in globalThis) {
+            assertBlocked(
+              "globalThis.WebSocket",
+              () => new globalThis.WebSocket("wss://example.com/"),
+            );
+          }
+          if (typeof globalThis.BroadcastChannel === "function") {
+            assertBlocked(
+              "globalThis.BroadcastChannel",
+              () => new globalThis.BroadcastChannel("probe"),
+            );
+          }
+          if (typeof globalThis.MessageChannel === "function") {
+            assertBlocked(
+              "globalThis.MessageChannel",
+              () => new globalThis.MessageChannel(),
+            );
+          }
 
           const modClass = (
             nodeModule as unknown as {
-              Module: Record<string, (...a: unknown[]) => unknown>;
+              Module: Record<string, unknown>;
             }
           ).Module;
-          assertBlocked("Module._load", () => modClass._load("fs"));
-          assertBlocked("Module._resolveFilename", () =>
-            modClass._resolveFilename("fs"),
+          assertBlocked("Module._load", () =>
+            (modClass._load as (s: string) => unknown)("fs"),
           );
+          assertBlocked("Module._resolveFilename", () =>
+            (modClass._resolveFilename as (s: string) => unknown)("fs"),
+          );
+          assertBlocked("Module.createRequire", () =>
+            (modClass.createRequire as (s: string) => unknown)(import.meta.url),
+          );
+          if (typeof modClass.registerHooks === "function") {
+            assertBlocked("Module.registerHooks", () =>
+              (modClass.registerHooks as (h: object) => unknown)(
+                Object.create(null),
+              ),
+            );
+          }
+          assertBlocked("Module._cache", () =>
+            Object.keys(modClass._cache as object),
+          );
+          assertBlocked("Module._extensions", () =>
+            Object.keys(modClass._extensions as object),
+          );
+          assertBlocked("Module.globalPaths", () =>
+            Object.keys(modClass.globalPaths as object),
+          );
+
+          // Async scheduling context retention (Promise.then, async/await, for-await, queueMicrotask)
+          await Promise.resolve().then(() => {
+            if (!DefenseInDepthBox.isInSandboxedContext()) {
+              failures.push("Promise.then lost sandbox context");
+            }
+          });
+          async function* asyncGen(): AsyncGenerator<boolean> {
+            await Promise.resolve();
+            yield DefenseInDepthBox.isInSandboxedContext();
+          }
+          for await (const inCtx of asyncGen()) {
+            if (!inCtx) {
+              failures.push("for-await AsyncGenerator lost sandbox context");
+            }
+          }
+          await new Promise<void>((resolve) => {
+            queueMicrotask(() => {
+              if (!DefenseInDepthBox.isInSandboxedContext()) {
+                failures.push("queueMicrotask lost sandbox context");
+              }
+              resolve();
+            });
+          });
 
           // globalThis.Error proxy compatibility inside sandboxed context
           const err = new Error("probe");
@@ -627,6 +764,49 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
             process as unknown as { _kill: (p: number, s: number) => void }
           )._kill(0, 0),
         );
+        assertWorkerBlocked("worker process.title", () => process.title);
+        assertWorkerBlocked(
+          "worker process.config",
+          () => process.config.variables,
+        );
+        assertWorkerBlocked("worker process.uptime", () => process.uptime());
+        assertWorkerBlocked(
+          "worker Object.setPrototypeOf(Error.prototype)",
+          () =>
+            Object.setPrototypeOf(
+              Error.prototype,
+              Object.getPrototypeOf(Error.prototype),
+            ),
+        );
+        if (typeof globalThis.fetch === "function") {
+          assertWorkerBlocked("worker globalThis.fetch", () =>
+            globalThis.fetch("https://example.com/"),
+          );
+        }
+        if (typeof globalThis.BroadcastChannel === "function") {
+          assertWorkerBlocked(
+            "worker BroadcastChannel",
+            () => new globalThis.BroadcastChannel("w"),
+          );
+        }
+        if (typeof globalThis.MessageChannel === "function") {
+          assertWorkerBlocked(
+            "worker MessageChannel",
+            () => new globalThis.MessageChannel(),
+          );
+        }
+        const workerMod = (
+          nodeModule as unknown as { Module: Record<string, unknown> }
+        ).Module;
+        assertWorkerBlocked("worker Module.createRequire", () =>
+          (workerMod.createRequire as (s: string) => unknown)(import.meta.url),
+        );
+        assertWorkerBlocked("worker Module._cache", () =>
+          Object.keys(workerMod._cache as object),
+        );
+        assertWorkerBlocked("worker Module._extensions", () =>
+          Object.keys(workerMod._extensions as object),
+        );
       } finally {
         workerDefense.deactivate();
       }
@@ -654,6 +834,10 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           "node:fs",
           "fs",
           "fs/promises",
+          "fs/promises?a=1",
+          "node:fs/promises#x",
+          "module?x=1",
+          "timers/promises",
           "fs?bypass=1",
           "child_process?bypass=1",
           "node:fs?bypass=1",
@@ -670,6 +854,8 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           "https://evil.example/x.mjs",
           "./x.mjs",
           "../x.mjs",
+          "re2js",
+          "guarded-fetch",
           `file://${tmpMjs}`,
           `file://localhost${tmpMjs}`,
           `FILE://${tmpMjs}`,
@@ -687,7 +873,13 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           let trustedFsOk = false;
           try {
             await handle.run(async () => {
-              for (const spec of ${JSON.stringify(specs)}) {
+              const allSpecs = [
+                ...${JSON.stringify(specs)},
+                { toString() { return "node:fs"; } },
+                { [Symbol.toPrimitive]() { return "data:text/javascript,export default 1"; } },
+                new URL(${JSON.stringify(`file://${tmpMjs}`)}),
+              ];
+              for (const spec of allSpecs) {
                 let caught;
                 try {
                   await import(spec);
@@ -695,7 +887,7 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
                   caught = err;
                 }
                 if (!(caught instanceof SecurityViolationError)) {
-                  failures.push(spec + " => " + String(caught));
+                  failures.push(String(spec) + " => " + String(caught));
                 }
               }
               await DefenseInDepthBox.runTrustedAsync(async () => {
