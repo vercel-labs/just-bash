@@ -306,6 +306,24 @@ describe("parseToolCliArgs", () => {
       executor.invokeTool("ret.abort", "{}", ac.signal),
     ).rejects.toThrow();
     expect(executedOnAbort).toBe(false);
+
+    // Unknown prototype-chain subcommands on a namespace must fail closed (never resolve Object.prototype)
+    const cleanExec = await createExecutor({
+      tools: { "clean.ok": { execute: () => ({ ok: 1 }) } },
+    });
+    const cleanBash = new Bash({ customCommands: cleanExec.commands });
+    for (const pk of [
+      "constructor",
+      "prototype",
+      "__proto__",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+    ]) {
+      const r = await cleanBash.exec(`clean ${pk}`);
+      expect(r.exitCode, `clean ${pk} must reject`).toBe(1);
+      expect(r.stderr).toContain(`unknown command "${pk}"`);
+    }
   });
 });
 
