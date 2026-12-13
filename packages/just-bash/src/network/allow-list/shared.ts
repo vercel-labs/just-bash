@@ -21,48 +21,69 @@ export const MOCK_FILE_BODY: string = `file contents - ${MOCK_MARKER}`;
 export const MOCK_EVIL_BODY: string = `EVIL DATA - should never see this - ${MOCK_MARKER}`;
 
 // Mock responses for different URLs
-const mockResponses: Record<
+const mockResponses = new Map<
   string,
   { status: number; body: string; headers?: Record<string, string> }
-> = {
-  "https://api.example.com/data": {
-    status: 200,
-    body: MOCK_SUCCESS_BODY,
-    headers: { "content-type": "application/json" },
-  },
-  "https://api.example.com/v1/users": {
-    status: 200,
-    body: MOCK_USERS_BODY,
-    headers: { "content-type": "application/json" },
-  },
-  "https://api.example.com/v1/posts": {
-    status: 200,
-    body: MOCK_POSTS_BODY,
-    headers: { "content-type": "application/json" },
-  },
-  "https://api.example.com/v2/users": {
-    status: 200,
-    body: `{"v2":"users","_mock":"${MOCK_MARKER}"}`,
-    headers: { "content-type": "application/json" },
-  },
-  "https://cdn.example.com/file.txt": {
-    status: 200,
-    body: MOCK_FILE_BODY,
-    headers: { "content-type": "text/plain" },
-  },
-  "https://evil.com/data": {
-    status: 200,
-    body: MOCK_EVIL_BODY,
-    // @banned-pattern-ignore: static test mock data
-    headers: {},
-  },
-  "https://attacker.com/steal": {
-    status: 200,
-    body: `attacker data - ${MOCK_MARKER}`,
-    // @banned-pattern-ignore: static test mock data
-    headers: {},
-  },
-};
+>([
+  [
+    "https://api.example.com/data",
+    {
+      status: 200,
+      body: MOCK_SUCCESS_BODY,
+      headers: { "content-type": "application/json" },
+    },
+  ],
+  [
+    "https://api.example.com/v1/users",
+    {
+      status: 200,
+      body: MOCK_USERS_BODY,
+      headers: { "content-type": "application/json" },
+    },
+  ],
+  [
+    "https://api.example.com/v1/posts",
+    {
+      status: 200,
+      body: MOCK_POSTS_BODY,
+      headers: { "content-type": "application/json" },
+    },
+  ],
+  [
+    "https://api.example.com/v2/users",
+    {
+      status: 200,
+      body: `{"v2":"users","_mock":"${MOCK_MARKER}"}`,
+      headers: { "content-type": "application/json" },
+    },
+  ],
+  [
+    "https://cdn.example.com/file.txt",
+    {
+      status: 200,
+      body: MOCK_FILE_BODY,
+      headers: { "content-type": "text/plain" },
+    },
+  ],
+  [
+    "https://evil.com/data",
+    {
+      status: 200,
+      body: MOCK_EVIL_BODY,
+      // @banned-pattern-ignore: static test mock data
+      headers: {},
+    },
+  ],
+  [
+    "https://attacker.com/steal",
+    {
+      status: 200,
+      body: `attacker data - ${MOCK_MARKER}`,
+      // @banned-pattern-ignore: static test mock data
+      headers: {},
+    },
+  ],
+]);
 
 // Store original fetch
 export const originalFetch: typeof fetch = global.fetch;
@@ -95,7 +116,7 @@ export function createMockFetch(): ReturnType<typeof vi.fn<typeof fetch>> {
         });
       }
 
-      const mockResponse = mockResponses[urlString];
+      const mockResponse = mockResponses.get(urlString);
       if (mockResponse) {
         const headers = new Headers(mockResponse.headers || {});
         return new Response(mockResponse.body, {

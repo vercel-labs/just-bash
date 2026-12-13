@@ -36,16 +36,19 @@ import { fileURLToPath } from "node:url";
  * @property {RegExp[]} [fileAutoSafe] - Patterns that make the containing file safe
  * @property {RegExp} [filePattern] - Optional file path regex to scope the rule
  * @property {boolean} [scanSecurity] - Run this rule in audited security modules
+ * @property {boolean} [matchTwoLines] - Test pattern against `${line}\n${nextLine}` (for wrapped multi-line declarations)
  */
 
 /** @type {BannedPattern[]} */
 const BANNED_PATTERNS = [
   {
     name: "Record<string, T> variable declaration",
-    // Match: const/let/var NAME: Record<string, or NAME = {} as Record<string,
-    // This targets actual object creation, not type annotations
+    // Match: const/let/var NAME: Record<string, (including Biome-wrapped multi-line)
+    // or NAME = {} as Record<string,
+    // Anchored on line i so matchTwoLines never double-reports on line i+1.
     pattern:
-      /(?:const|let|var)\s+\w+\s*(?::\s*Record\s*<\s*string\s*,|=\s*\{[^}]*\}\s*as\s*Record\s*<\s*string\s*,)/,
+      /^[^\n]*(?:const|let|var)\s+\w+\s*(?::\s*Record\s*<\s*(?:string\s*,|\r?\n\s*string\s*,)|=\s*\{[^}]*\}\s*as\s*Record\s*<\s*(?:string\s*,|\r?\n\s*string\s*,))/,
+    matchTwoLines: true,
     message:
       "Record<string, T> objects are vulnerable to prototype pollution when\n" +
       "accessed with user-controlled keys (e.g., obj[userInput] could access __proto__).",
@@ -1006,7 +1009,10 @@ function scanFile(filePath) {
         pattern.pattern.source,
         pattern.pattern.flags,
       );
-      if (testPattern.test(line)) {
+      const target = pattern.matchTwoLines
+        ? `${line}\n${lines[i + 1] ?? ""}`
+        : line;
+      if (testPattern.test(target)) {
         const result = isLineSafe(lines, i, pattern, filePath);
         if (!result.safe) {
           violations.push({
