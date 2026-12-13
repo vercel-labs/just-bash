@@ -71,6 +71,7 @@ import {
   BraceExpansionError,
   BreakError,
   ContinueError,
+  ControlFlowError,
   ErrexitError,
   ExecutionAbortedError,
   ExecutionLimitError,
@@ -1214,6 +1215,10 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) {
+            throw error;
+          }
           return failure(
             `bash: arithmetic expression: ${(error as Error).message}\n`,
           );
@@ -1251,6 +1256,9 @@ export class Interpreter {
           return bodyResult;
         } catch (error) {
           rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) {
+            throw error;
+          }
           const exitCode = error instanceof ArithmeticError ? 1 : 2;
           return failure(
             `bash: conditional expression: ${(error as Error).message}\n`,

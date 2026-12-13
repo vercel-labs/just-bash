@@ -163,6 +163,13 @@ export function handleMapfile(
     lineCount++;
   }
 
+  if (
+    lines.length > 0 &&
+    origin > Number.MAX_SAFE_INTEGER - (lines.length - 1)
+  ) {
+    return result("", "mapfile: invalid array origin\n", 1);
+  }
+
   const existingKeys = new Set(
     origin === 0
       ? []

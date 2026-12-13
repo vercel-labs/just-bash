@@ -1098,6 +1098,7 @@ export class Parser {
 
     let foundClosing = false;
     while (dparenDepth > 0 && !this.check(TokenType.EOF)) {
+      this.checkIterationLimit();
       // First check if we have a pending ) from a previous )) split
       if (pendingRparen) {
         pendingRparen = false;

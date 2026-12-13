@@ -20,6 +20,7 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { createUserRegex } from "../../regex/index.js";
@@ -27,12 +28,18 @@ import { evaluateArithmetic } from "../arithmetic.js";
 import {
   ArithmeticError,
   BadSubstitutionError,
+  ControlFlowError,
   ExecutionLimitError,
   ExitError,
 } from "../errors.js";
 import { getArrayElement, setArrayElement } from "../helpers/array.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
-import { getNamerefTarget, isNameref } from "../helpers/nameref.js";
+import {
+  getNamerefTarget,
+  isNameref,
+  resolveNamerefForAssignment,
+} from "../helpers/nameref.js";
+import { checkReadonlyError } from "../helpers/readonly.js";
 import { escapeRegex } from "../helpers/regex.js";
 import type { InterpreterContext } from "../types.js";
 import { patternToRegex } from "./pattern.js";
@@ -137,16 +144,54 @@ export async function handleAssignDefault(
       operation.word.parts,
       opCtx.inDoubleQuotes,
     );
+    // Resolve nameref targets before mutating so readonly targets and
+    // circular nameref chains are enforced consistently with scalar assignment.
+    let targetParameter = parameter;
+    if (
+      /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(parameter) &&
+      isNameref(ctx, parameter)
+    ) {
+      checkReadonlyError(ctx, parameter);
+      const resolved = resolveNamerefForAssignment(
+        ctx,
+        parameter,
+        defaultValue,
+      );
+      if (resolved === undefined) {
+        throw new ExitError(
+          1,
+          "",
+          `bash: ${parameter}: circular name reference\n`,
+        );
+      }
+      if (resolved === null) {
+        return defaultValue;
+      }
+      targetParameter = resolved;
+    }
     // Handle array subscript assignment (e.g., arr[0]=x)
-    const arrayMatch = parameter.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\[(.+)\]$/);
+    const arrayMatch = targetParameter.match(
+      /^([a-zA-Z_][a-zA-Z0-9_]*)\[(.+)\]$/,
+    );
     if (arrayMatch) {
       const [, arrayName, subscriptExpr] = arrayMatch;
       if (subscriptExpr === "@" || subscriptExpr === "*") {
         throw new ExitError(
           1,
           "",
-          `${ctx.state.expansionStderr || ""}bash: ${parameter}: bad array subscript\n`,
+          `${ctx.state.expansionStderr || ""}bash: ${targetParameter}: bad array subscript\n`,
         );
+      }
+      checkReadonlyError(ctx, arrayName);
+      if (ctx.state.associativeArrays?.has(arrayName)) {
+        setArrayElement(
+          ctx,
+          arrayName,
+          subscriptExpr,
+          defaultValue,
+          "associative",
+        );
+        return defaultValue;
       }
       // Evaluate subscript as arithmetic expression
       let index: number;
@@ -157,7 +202,9 @@ export async function handleAssignDefault(
           const parser = new Parser();
           const arithAst = parseArithmeticExpression(parser, subscriptExpr);
           index = await evaluateArithmetic(ctx, arithAst.expression);
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) throw error;
           const varValue = ctx.state.env.get(subscriptExpr);
           index = varValue ? Number.parseInt(varValue, 10) : 0;
         }
@@ -166,7 +213,8 @@ export async function handleAssignDefault(
       // Set array element
       setArrayElement(ctx, arrayName, index, defaultValue);
     } else {
-      ctx.state.env.set(parameter, defaultValue);
+      checkReadonlyError(ctx, targetParameter);
+      ctx.state.env.set(targetParameter, defaultValue);
     }
     return defaultValue;
   }

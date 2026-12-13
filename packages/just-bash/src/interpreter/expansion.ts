@@ -929,7 +929,9 @@ async function expandPart(
             },
           );
           if (range.expanded) {
-            results.push(...range.expanded);
+            for (const entry of range.expanded) {
+              results.push(entry);
+            }
           } else {
             return range.literal;
           }
