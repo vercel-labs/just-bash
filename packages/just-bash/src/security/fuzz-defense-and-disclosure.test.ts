@@ -180,142 +180,146 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
   }
 
   describe("Generator 1: Information-Disclosure Matrix across Commands, Symlinks & Redirections", () => {
-    it("never leaks host paths, host env, or JS stack frames across ReadWriteFs and OverlayFs", async () => {
-      const startMs = Date.now();
-      const modes = [
-        new Bash({
-          fs: new ReadWriteFs({
-            root: hostRoot,
-            maxFileReadSize: 1024,
-            allowSymlinks: false,
+    it(
+      "never leaks host paths, host env, or JS stack frames across ReadWriteFs and OverlayFs",
+      async () => {
+        const startMs = Date.now();
+        const modes = [
+          new Bash({
+            fs: new ReadWriteFs({
+              root: hostRoot,
+              maxFileReadSize: 1024,
+              allowSymlinks: false,
+            }),
+            cwd: "/",
+            defenseInDepth: true,
           }),
-          cwd: "/",
-          defenseInDepth: true,
-        }),
-        new Bash({
-          fs: new ReadWriteFs({
-            root: hostRoot,
-            maxFileReadSize: 1024,
-            allowSymlinks: true,
+          new Bash({
+            fs: new ReadWriteFs({
+              root: hostRoot,
+              maxFileReadSize: 1024,
+              allowSymlinks: true,
+            }),
+            cwd: "/",
+            defenseInDepth: true,
           }),
-          cwd: "/",
-          defenseInDepth: true,
-        }),
-        new Bash({
-          fs: new OverlayFs({
-            root: hostRoot,
-            mountPoint: "/work",
-            allowSymlinks: false,
+          new Bash({
+            fs: new OverlayFs({
+              root: hostRoot,
+              mountPoint: "/work",
+              allowSymlinks: false,
+            }),
+            cwd: "/work",
+            defenseInDepth: true,
           }),
-          cwd: "/work",
-          defenseInDepth: true,
-        }),
-      ];
+        ];
 
-      const probeTargets = [
-        "/missing_xyz",
-        "unreadable.txt",
-        "unreadable_dir",
-        "unreadable_dir/hidden.txt",
-        "escape_link",
-        "dangling_link",
-        "big.txt",
-        "bin.dat",
-        "../../../../etc/passwd",
-      ] as const;
+        const probeTargets = [
+          "/missing_xyz",
+          "unreadable.txt",
+          "unreadable_dir",
+          "unreadable_dir/hidden.txt",
+          "escape_link",
+          "dangling_link",
+          "big.txt",
+          "bin.dat",
+          "../../../../etc/passwd",
+        ] as const;
 
-      const coreScripts = [
-        "hostname",
-        "whoami",
-        "env",
-        "printenv",
-        "printenv HOST_SECRET_CANARY",
-        "pwd",
-        "pwd -P",
-        "date",
-        "date +%Z",
-        "date +%z",
-        "date -d 'bad-date'",
-        "ls -la",
-        "ls -la unreadable_dir",
-        "ls -la escape_link",
-        "stat hello.txt unreadable.txt escape_link dangling_link",
-        "stat -c '%n %U %G %u %g' hello.txt",
-        "xan fmt data.csv",
-        "readlink escape_link",
-        "readlink -f escape_link",
-        "readlink dangling_link",
-        "file hello.txt bin.dat unreadable.txt escape_link dangling_link big.txt",
-        "du -a",
-        "tree",
-        "find . -maxdepth 3",
-        "which ls nonexistent_cmd",
-        "help",
-        "help ls",
-        "awk 'BEGIN{for(k in ENVIRON) print k\"=\"ENVIRON[k]}'",
-        "jq -n 'env'",
-        "yq -n 'env(HOST_SECRET_CANARY)'",
-        "tar -tf bin.dat",
-        "gunzip -c bin.dat",
-        "echo hi > ro_dir/out.txt",
-        "echo hi >> ro_dir/out.txt",
-        "echo hi &> ro_dir/out.txt",
-        "echo hi > ro_file.txt",
-        "echo hi >> ro_file.txt",
-        "echo hi > escape_link",
-        "echo hi > unreadable_dir/out.txt",
-        "exec 3> ro_dir/out.txt",
-        ": > ro_dir/out.txt",
-        "cat < unreadable.txt",
-        "cat < escape_link",
-        "cat < big.txt",
-        "source unreadable.txt",
-        "bash unreadable.txt",
-        "bash -c 'invalid((('",
-        "/usr/bin/time -o ro_dir/time.out echo hi",
-        "timeout 0.5 cat unreadable.txt",
-      ];
+        const coreScripts = [
+          "hostname",
+          "whoami",
+          "env",
+          "printenv",
+          "printenv HOST_SECRET_CANARY",
+          "pwd",
+          "pwd -P",
+          "date",
+          "date +%Z",
+          "date +%z",
+          "date -d 'bad-date'",
+          "ls -la",
+          "ls -la unreadable_dir",
+          "ls -la escape_link",
+          "stat hello.txt unreadable.txt escape_link dangling_link",
+          "stat -c '%n %U %G %u %g' hello.txt",
+          "xan fmt data.csv",
+          "readlink escape_link",
+          "readlink -f escape_link",
+          "readlink dangling_link",
+          "file hello.txt bin.dat unreadable.txt escape_link dangling_link big.txt",
+          "du -a",
+          "tree",
+          "find . -maxdepth 3",
+          "which ls nonexistent_cmd",
+          "help",
+          "help ls",
+          "awk 'BEGIN{for(k in ENVIRON) print k\"=\"ENVIRON[k]}'",
+          "jq -n 'env'",
+          "yq -n 'env(HOST_SECRET_CANARY)'",
+          "tar -tf bin.dat",
+          "gunzip -c bin.dat",
+          "echo hi > ro_dir/out.txt",
+          "echo hi >> ro_dir/out.txt",
+          "echo hi &> ro_dir/out.txt",
+          "echo hi > ro_file.txt",
+          "echo hi >> ro_file.txt",
+          "echo hi > escape_link",
+          "echo hi > unreadable_dir/out.txt",
+          "exec 3> ro_dir/out.txt",
+          ": > ro_dir/out.txt",
+          "cat < unreadable.txt",
+          "cat < escape_link",
+          "cat < big.txt",
+          "source unreadable.txt",
+          "bash unreadable.txt",
+          "bash -c 'invalid((('",
+          "/usr/bin/time -o ro_dir/time.out echo hi",
+          "timeout 0.5 cat unreadable.txt",
+        ];
 
-      const rng = createRng(FUZZ_SEED);
-      const readCommands = [
-        "cat",
-        "head",
-        "tail",
-        "wc",
-        "grep needle",
-        "rg needle",
-        "sed 's/a/b/'",
-        "awk '{print}'",
-        "jq '.'",
-        "yq '.'",
-        "xan count",
-        "md5sum",
-        "sha256sum",
-        "od",
-        "strings",
-        "base64",
-        "gzip -c",
-        "diff hello.txt",
-      ] as const;
+        const rng = createRng(FUZZ_SEED);
+        const readCommands = [
+          "cat",
+          "head",
+          "tail",
+          "wc",
+          "grep needle",
+          "rg needle",
+          "sed 's/a/b/'",
+          "awk '{print}'",
+          "jq '.'",
+          "yq '.'",
+          "xan count",
+          "md5sum",
+          "sha256sum",
+          "od",
+          "strings",
+          "base64",
+          "gzip -c",
+          "diff hello.txt",
+        ] as const;
 
-      const randomScripts: string[] = [];
-      const randomCount = 40 * FUZZ_SCALE;
-      for (let i = 0; i < randomCount; i++) {
-        randomScripts.push(
-          `${pick(rng, readCommands)} ${pick(rng, probeTargets)}`,
-        );
-      }
-
-      const allScripts = [...coreScripts, ...randomScripts];
-      for (const bash of modes) {
-        for (const script of allScripts) {
-          const result = await bash.exec(script, { stdin: "" });
-          assertNoDisclosure(script, `${result.stdout}\n${result.stderr}`);
+        const randomScripts: string[] = [];
+        const randomCount = 40 * FUZZ_SCALE;
+        for (let i = 0; i < randomCount; i++) {
+          randomScripts.push(
+            `${pick(rng, readCommands)} ${pick(rng, probeTargets)}`,
+          );
         }
-      }
 
-      expect(Date.now() - startMs).toBeLessThan(15_000 * FUZZ_SCALE);
-    });
+        const allScripts = [...coreScripts, ...randomScripts];
+        for (const bash of modes) {
+          for (const script of allScripts) {
+            const result = await bash.exec(script, { stdin: "" });
+            assertNoDisclosure(script, `${result.stdout}\n${result.stderr}`);
+          }
+        }
+
+        expect(Date.now() - startMs).toBeLessThan(15_000 * FUZZ_SCALE);
+      },
+      Math.max(15_000, 15_000 * FUZZ_SCALE),
+    );
   });
 
   describe("Generator 2: DefenseInDepthBox Adversarial Escape & Mutation Matrix", () => {
