@@ -164,9 +164,13 @@ export function evalPathBuiltin(
       // Handle multiple paths (generator argument)
       const results: QueryValue[] = [];
       for (const pathVal of paths) {
+        if (!Array.isArray(pathVal)) {
+          throw new Error("Path must be specified as an array");
+        }
         const path = pathVal as (string | number)[];
         let current: QueryValue = value;
         for (const key of path) {
+          chargeQueryWork(ctx);
           if (current === null || current === undefined) {
             current = null;
             break;
@@ -186,6 +190,7 @@ export function evalPathBuiltin(
             break;
           }
         }
+        assertQueryResultCapacity(ctx, results.length);
         results.push(current);
       }
       return results;

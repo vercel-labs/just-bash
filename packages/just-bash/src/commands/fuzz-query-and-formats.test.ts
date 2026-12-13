@@ -213,13 +213,62 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
         assertCleanOutput(res.stdout, res.stderr, 8192);
       }
 
-      // capture() must strip prototype-polluting named capture groups, and
-      // coercing null-prototype objects in string builtins must not throw TypeError.
+      // capture() must strip prototype-polluting named capture groups,
+      // match() must return null-prototype objects compatible with ==, contains,
+      // destructuring, and JOIN, and getpath() must reject non-array paths.
       const capRes = await bash.exec(
-        `jq -n '"pwn" | capture("(?<__proto__>.*)")'`,
+        `jq -n '"pwn" | capture("(?<__proto__>.*)(?<constructor>.*)")'`,
       );
       expect(capRes.exitCode).toBe(0);
       expect(capRes.stdout.trim()).toBe("{}");
+
+      for (const matchCmd of [
+        `jq -n '("a" | match("(a)")) as { $offset } | $offset'`,
+        `jq -n '("a" | match("(a)")) == ("a" | match("(a)"))'`,
+        `jq -n '("a" | match("(a)")) | contains({"offset": 0})'`,
+        `jq -n '["offset"] | JOIN("a" | match("(a)"); .)'`,
+        `jq -n '"a" | match("(a)") | .constructor'`,
+        `jq -n '"a" | match("(a)") | .captures[0].constructor'`,
+      ]) {
+        const mRes = await bash.exec(matchCmd);
+        expect(mRes.exitCode, matchCmd).toBe(0);
+        assertCleanOutput(mRes.stdout, mRes.stderr, 8192);
+      }
+
+      for (const badGetpath of [
+        `jq -n 'getpath(123)'`,
+        `jq -n 'getpath("constructor")'`,
+      ]) {
+        const gpRes = await bash.exec(badGetpath);
+        expect(gpRes.exitCode, badGetpath).toBe(5);
+        expect(gpRes.stderr).toContain("Path must be specified as an array");
+        assertCleanOutput(gpRes.stdout, gpRes.stderr, 8192);
+      }
+
+      // Prototype-chain keys (especially constructor) must never resolve to
+      // Object.prototype / Function / Date methods across jq and yq.
+      for (const protoKey of [
+        "constructor",
+        "prototype",
+        "__proto__",
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "__defineGetter__",
+      ]) {
+        const r1 = await bash.exec(
+          `jq -n '{} | .${protoKey}, .["${protoKey}"], getpath(["${protoKey}"]), has("${protoKey}")'`,
+        );
+        expect(r1.exitCode).toBe(0);
+        expect(r1.stdout).toBe("null\nnull\nnull\nfalse\n");
+        assertCleanOutput(r1.stdout, r1.stderr, 8192);
+      }
+
+      const tomlDateRes = await bash.exec(`yq -p toml '.d as {$a} | $a'`, {
+        stdin: "d = 2024-01-01T00:00:00Z\n",
+      });
+      expect(tomlDateRes.exitCode).toBe(0);
+      assertCleanOutput(tomlDateRes.stdout, tomlDateRes.stderr, 8192);
 
       const nullProtoCoerce = await bash.exec(`jq -n '"a" | split({a: 1})'`);
       assertCleanOutput(nullProtoCoerce.stdout, nullProtoCoerce.stderr, 8192);
