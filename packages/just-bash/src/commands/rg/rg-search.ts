@@ -324,6 +324,10 @@ export async function executeSearch(
       kResetGroup,
       maxWork: ctx.limits.maxLoopIterations,
       maxMatches: ctx.limits.maxArrayElements,
+      maxOutputBytes: Math.min(
+        ctx.limits.maxOutputSize,
+        ctx.limits.maxStringLength,
+      ),
       signal: ctx.signal,
     });
 
@@ -1251,6 +1255,10 @@ async function searchFiles(
             kResetGroup,
             maxWork: ctx.limits.maxLoopIterations,
             maxMatches: ctx.limits.maxArrayElements,
+            maxOutputBytes: Math.min(
+              ctx.limits.maxOutputSize,
+              ctx.limits.maxStringLength,
+            ),
             signal: ctx.signal,
           });
 

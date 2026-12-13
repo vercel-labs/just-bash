@@ -518,6 +518,10 @@ export function formatOutput(
     }
 
     case "xml": {
+      if (value === null) {
+        serialized = "";
+        break;
+      }
       const builder = new XMLBuilder({
         ignoreAttributes: false,
         attributeNamePrefix: options.xmlAttributePrefix,
@@ -606,6 +610,12 @@ function assertExternalSerializationFits(
       continue;
     }
     const { value: current, depth, labelBytes } = frame;
+    if (depth > MAX_SAFE_YAML_NESTING_DEPTH) {
+      throw new ExecutionLimitError(
+        `query serialization depth limit exceeded (${MAX_SAFE_YAML_NESTING_DEPTH})`,
+        "recursion",
+      );
+    }
     if (typeof current === "string") {
       add(labelBytes + depth * options.indent);
       add(utf8ByteLength(current) * (depth === 0 ? 1 : escapeFactor));

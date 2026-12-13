@@ -450,9 +450,16 @@ describe("fuzz: xan subcommand matrix and table/diff/search/binary commands", ()
           cmd: "grep -A 999999999 -B 999999999 -C 999999999 -m 999999999 a",
           stdin: "a\nb\n",
         },
+        { cmd: 'grep -o ""', stdin: "abc\ndef\n" },
+        { cmd: 'grep -o "a*"', stdin: "bbb\n" },
+        { cmd: 'grep -E -o "()"', stdin: "abc\n" },
+        { cmd: 'grep -P -o "(?=a)"', stdin: "aaa\n" },
         {
           cmd: "rg -A 999999999 -B 999999999 -C 999999999 -m 999999999 Jan /sort_in",
         },
+        { cmd: 'rg -o ""', stdin: "abc\ndef\n" },
+        { cmd: 'rg -o "a*"', stdin: "bbb\n" },
+        { cmd: "diff -U 999999999 /diff_a /diff_b" },
         { cmd: "seq 1 0 10" },
         { cmd: "seq NaN Infinity" },
         { cmd: `date -d '${"next ".repeat(500)}day'` },
@@ -468,6 +475,26 @@ describe("fuzz: xan subcommand matrix and table/diff/search/binary commands", ()
         assertCleanResult(res.stdout, res.stderr, 65_536);
       }
       expect(performance.now() - t0).toBeLessThan(2000);
+
+      // rg -r replacement amplification must fail eagerly inside searchContent
+      // at maxOutputSize instead of building multi-megabyte strings.
+      const rgBash = new Bash({
+        files: { "/d.txt": `${"a".repeat(800)}\n`.repeat(10) },
+        executionLimits: {
+          maxOutputSize: 16_384,
+          maxStringLength: 16_384,
+          maxLoopIterations: 5000,
+        },
+      });
+      for (const rgCmd of [
+        `rg -r '${"$0".repeat(1500)}' '.*' /d.txt`,
+        `rg -o -r '${"$0".repeat(1500)}' '.*' /d.txt`,
+      ]) {
+        const rgRes = await rgBash.exec(rgCmd);
+        expect(rgRes.exitCode, rgCmd).toBe(126);
+        expect(rgRes.stderr).toContain("search: output size limit exceeded");
+        assertCleanResult(rgRes.stdout, rgRes.stderr, 16_384);
+      }
     });
   });
 });
