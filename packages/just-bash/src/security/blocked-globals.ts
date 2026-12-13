@@ -190,6 +190,13 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.exit could terminate the interpreter",
     },
     {
+      prop: "reallyExit",
+      target: process,
+      violationType: "process_exit",
+      strategy: "throw",
+      reason: "process.reallyExit could terminate the interpreter",
+    },
+    {
       prop: "abort",
       target: process,
       violationType: "process_exit",
@@ -202,6 +209,13 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       violationType: "process_kill",
       strategy: "throw",
       reason: "process.kill could signal other processes",
+    },
+    {
+      prop: "_kill",
+      target: process,
+      violationType: "process_kill",
+      strategy: "throw",
+      reason: "process._kill could signal other processes",
     },
 
     // Privilege escalation vectors
@@ -258,7 +272,7 @@ export function getBlockedGlobals(): BlockedGlobal[] {
     },
 
     // Information disclosure vectors
-    // Note: process.argv is an array (object) so gets an object proxy
+    // Note: process.argv and process.execArgv are arrays (objects) so get object proxies
     {
       prop: "argv",
       target: process,
@@ -266,7 +280,15 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       strategy: "throw",
       reason: "process.argv may contain secrets in CLI arguments",
     },
-    // Note: process.execPath is a string primitive, handled specially
+    {
+      prop: "execArgv",
+      target: process,
+      violationType: "process_argv",
+      strategy: "throw",
+      reason:
+        "process.execArgv may contain host paths or secrets in Node flags",
+    },
+    // Note: process.execPath and process.argv0 are string primitives, handled specially
     // in defense-in-depth-box.ts and worker-defense-in-depth.ts
 
     // Note: process.connected is a boolean primitive, handled specially
@@ -364,6 +386,14 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       violationType: "process_timing",
       strategy: "throw",
       reason: "process.memoryUsage could enable timing side-channel attacks",
+    },
+    {
+      prop: "resourceUsage",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason:
+        "process.resourceUsage could enable timing and memory side-channel attacks",
     },
     {
       prop: "hrtime",

@@ -59,6 +59,11 @@ import {
 declare const __BROWSER__: boolean | undefined;
 const IS_BROWSER = typeof __BROWSER__ !== "undefined" && __BROWSER__;
 
+// Capture native descriptor APIs before any defense patches wrap Object/Reflect
+// so patch installation and teardown never self-block.
+const nativeDefineProperty = Object.defineProperty;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+
 /**
  * Generate a random UUID. Works in both Node.js and browsers.
  */
@@ -1157,8 +1162,9 @@ export class DefenseInDepthBox {
     // Protect process.mainModule (may be undefined in ESM but still blockable)
     this.protectProcessMainModule();
 
-    // Protect process.execPath (string primitive, needs defineProperty)
+    // Protect process.execPath and process.argv0 (string primitives, need defineProperty)
     this.protectProcessExecPath();
+    this.protectProcessArgv0();
 
     // Block Proxy.revocable to prevent bypassing Proxy constructor blocking.
     // Runs after the main loop wraps globalThis.Proxy; property operations on
@@ -1189,15 +1195,14 @@ export class DefenseInDepthBox {
       );
     }
 
-    // The default path installs reversible read-only proxies. The explicit
-    // process-lifetime mode additionally freezes their underlying objects and
-    // locks well-known symbols, after every reversible critical patch has been
-    // installed and verified.
-    if (!this.config.processLifetimeIntrinsicHardening) {
-      // Capture and protect the underlying objects before their global
-      // bindings are replaced with proxies.
-      this.protectReversibleIntrinsics(permanentIntrinsicPatches);
-    }
+    // The default path installs reversible read-only proxies and guards
+    // Object/Reflect mutation entry points. Process-lifetime mode additionally
+    // freezes the underlying intrinsic objects and locks well-known symbols,
+    // after every reversible critical patch has been installed and verified.
+    this.protectReversibleIntrinsics(
+      permanentIntrinsicPatches,
+      this.config.processLifetimeIntrinsicHardening === true,
+    );
     for (const blocked of permanentIntrinsicPatches) {
       this.applyPatch(
         blocked,
@@ -1210,16 +1215,37 @@ export class DefenseInDepthBox {
   }
 
   /**
-   * Close the cached-reference assignment path without permanently freezing
-   * host globals. The global proxies protect references obtained after
-   * activation; these temporary descriptor changes protect references cached
-   * before activation. Configurability is deliberately retained so teardown
-   * can restore the host realm byte-for-byte.
+   * Close the cached-reference assignment path and prevent Object/Reflect
+   * descriptor mutation from bypassing active defense patches.
+   *
+   * Configurability is deliberately retained so teardown can restore the host
+   * realm byte-for-byte when process-lifetime hardening is not opted in.
    */
-  private protectReversibleIntrinsics(blockedGlobals: BlockedGlobal[]): void {
+  private protectReversibleIntrinsics(
+    blockedGlobals: BlockedGlobal[],
+    processLifetimeMode = false,
+  ): void {
     const protectedTargets = new Set<object>();
+    const protectedProperties = new Map<object, Set<PropertyKey>>();
+    const addProtectedProperty = (target: object, prop: PropertyKey): void => {
+      let props = protectedProperties.get(target);
+      if (!props) {
+        props = new Set<PropertyKey>();
+        protectedProperties.set(target, props);
+      }
+      props.add(prop);
+    };
+
+    // Guard every patched (target, prop) descriptor (Error.prepareStackTrace,
+    // Function.prototype.constructor, globalThis.Function, process.*, Module.*,
+    // Promise.prototype.then, Proxy.revocable, etc.) against redefinition via
+    // Object.defineProperty / Reflect.defineProperty / Object.defineProperties.
+    for (const entry of this.originalDescriptors) {
+      addProtectedProperty(entry.target, entry.prop);
+    }
+
     const protect = (target: object, prop: PropertyKey): void => {
-      const descriptor = Object.getOwnPropertyDescriptor(target, prop);
+      const descriptor = nativeGetOwnPropertyDescriptor(target, prop);
       if (
         !descriptor ||
         !("value" in descriptor) ||
@@ -1229,57 +1255,103 @@ export class DefenseInDepthBox {
         return;
       }
       this.temporaryIntrinsicDescriptors.push({ target, prop, descriptor });
-      Object.defineProperty(target, prop, { ...descriptor, writable: false });
+      nativeDefineProperty(target, prop, { ...descriptor, writable: false });
     };
 
-    for (const { target, prop } of blockedGlobals) {
-      const intrinsic = (target as Record<string, unknown>)[prop];
-      if (typeof intrinsic !== "object" || intrinsic === null) continue;
-      protectedTargets.add(intrinsic);
-      for (const key of Reflect.ownKeys(intrinsic)) protect(intrinsic, key);
+    if (!processLifetimeMode) {
+      for (const { target, prop } of blockedGlobals) {
+        const intrinsic = (target as Record<string, unknown>)[prop];
+        if (typeof intrinsic !== "object" || intrinsic === null) continue;
+        protectedTargets.add(intrinsic);
+        for (const key of Reflect.ownKeys(intrinsic)) protect(intrinsic, key);
+      }
+
+      const symbolProperties: Array<[object, symbol]> = [];
+      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+      for (const ctor of [Array, Map, Set, RegExp, Promise]) {
+        symbolProperties.push([ctor, Symbol.species]);
+      }
+      for (const proto of [
+        Array.prototype,
+        String.prototype,
+        Map.prototype,
+        Set.prototype,
+      ]) {
+        symbolProperties.push([proto, Symbol.iterator]);
+      }
+      symbolProperties.push(
+        [Symbol.prototype, Symbol.toPrimitive],
+        [Date.prototype, Symbol.toPrimitive],
+        [Function.prototype, Symbol.hasInstance],
+        [Array.prototype, Symbol.unscopables],
+      );
+      for (const sym of [
+        Symbol.match,
+        Symbol.matchAll,
+        Symbol.replace,
+        Symbol.search,
+        Symbol.split,
+      ]) {
+        // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+        symbolProperties.push([RegExp.prototype, sym]);
+      }
+      for (const proto of [
+        Map.prototype,
+        Set.prototype,
+        Promise.prototype,
+        ArrayBuffer.prototype,
+      ]) {
+        symbolProperties.push([proto, Symbol.toStringTag]);
+      }
+      for (const [target, prop] of symbolProperties) {
+        protectedTargets.add(target);
+        protect(target, prop);
+      }
     }
 
-    const symbolProperties: Array<[object, symbol]> = [];
-    // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
-    for (const ctor of [Array, Map, Set, RegExp, Promise]) {
-      symbolProperties.push([ctor, Symbol.species]);
-    }
-    for (const proto of [
-      Array.prototype,
-      String.prototype,
-      Map.prototype,
-      Set.prototype,
-    ]) {
-      symbolProperties.push([proto, Symbol.iterator]);
-    }
-    symbolProperties.push(
-      [Symbol.prototype, Symbol.toPrimitive],
-      [Date.prototype, Symbol.toPrimitive],
-      [Function.prototype, Symbol.hasInstance],
-      [Array.prototype, Symbol.unscopables],
-    );
-    for (const sym of [
-      Symbol.match,
-      Symbol.matchAll,
-      Symbol.replace,
-      Symbol.search,
-      Symbol.split,
-    ]) {
-      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
-      symbolProperties.push([RegExp.prototype, sym]);
-    }
-    for (const proto of [
-      Map.prototype,
-      Set.prototype,
-      Promise.prototype,
-      ArrayBuffer.prototype,
-    ]) {
-      symbolProperties.push([proto, Symbol.toStringTag]);
-    }
-    for (const [target, prop] of symbolProperties) {
-      protectedTargets.add(target);
-      protect(target, prop);
-    }
+    const isObjectLike = (value: unknown): value is object =>
+      (typeof value === "object" || typeof value === "function") &&
+      value !== null;
+
+    const mutatesProtectedProperty = (
+      ownerOp: string,
+      prop: string,
+      target: object,
+      args: unknown[],
+    ): boolean => {
+      const props = protectedProperties.get(target);
+      if (!props) return false;
+      if (
+        prop === "defineProperty" ||
+        prop === "deleteProperty" ||
+        prop === "set"
+      ) {
+        return props.has(args[1] as PropertyKey);
+      }
+      if (prop === "defineProperties") {
+        const descriptors = args[1];
+        return (
+          isObjectLike(descriptors) &&
+          Reflect.ownKeys(descriptors).some((key) => props.has(key))
+        );
+      }
+      if (prop === "assign") {
+        for (let i = 1; i < args.length; i++) {
+          const source = args[i];
+          if (
+            isObjectLike(source) &&
+            Reflect.ownKeys(source).some((key) => props.has(key))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (prop === "setPrototypeOf") {
+        return ownerOp === "Object" || ownerOp === "Reflect";
+      }
+      return false;
+    };
 
     // Cached Object/Reflect references resolve methods from the original
     // intrinsic, bypassing the global proxy. Wrap the mutation entry points
@@ -1289,8 +1361,9 @@ export class DefenseInDepthBox {
       owner: object,
       prop: string,
       operation: string,
+      recordForRestore: boolean,
     ): void => {
-      const descriptor = Object.getOwnPropertyDescriptor(owner, prop);
+      const descriptor = nativeGetOwnPropertyDescriptor(owner, prop);
       if (
         !descriptor ||
         !("value" in descriptor) ||
@@ -1299,15 +1372,17 @@ export class DefenseInDepthBox {
       ) {
         return;
       }
+      addProtectedProperty(owner, prop);
       const original = descriptor.value as (...args: unknown[]) => unknown;
       const box = this;
       const guarded = function (this: unknown, ...args: unknown[]): unknown {
         const target = args[0];
         if (
+          box.isActive() &&
           box.shouldBlock() &&
-          typeof target === "object" &&
-          target !== null &&
-          protectedTargets.has(target)
+          isObjectLike(target) &&
+          (protectedTargets.has(target) ||
+            mutatesProtectedProperty(operation, prop, target, args))
         ) {
           const path = `${operation}.${prop}`;
           const message = `${path} is blocked for protected intrinsics during script execution`;
@@ -1320,12 +1395,14 @@ export class DefenseInDepthBox {
         }
         return Reflect.apply(original, this, args);
       };
-      this.temporaryIntrinsicDescriptors.push({
-        target: owner,
-        prop,
-        descriptor,
-      });
-      Object.defineProperty(owner, prop, {
+      if (recordForRestore) {
+        this.temporaryIntrinsicDescriptors.push({
+          target: owner,
+          prop,
+          descriptor,
+        });
+      }
+      nativeDefineProperty(owner, prop, {
         ...descriptor,
         value: guarded,
         writable: false,
@@ -1341,7 +1418,7 @@ export class DefenseInDepthBox {
       "seal",
       "setPrototypeOf",
     ]) {
-      wrapMutationMethod(Object, prop, "Object");
+      wrapMutationMethod(Object, prop, "Object", true);
     }
     for (const prop of [
       "defineProperty",
@@ -1350,7 +1427,10 @@ export class DefenseInDepthBox {
       "set",
       "setPrototypeOf",
     ]) {
-      wrapMutationMethod(Reflect, prop, "Reflect");
+      // In process-lifetime mode Reflect is frozen right after this, so its
+      // descriptors cannot be restored on deactivate; the wrapper still
+      // becomes a transparent pass-through once refCount drops to 0.
+      wrapMutationMethod(Reflect, prop, "Reflect", !processLifetimeMode);
     }
   }
 
@@ -1455,28 +1535,33 @@ export class DefenseInDepthBox {
     const box = this;
 
     try {
-      const originalDescriptor = Object.getOwnPropertyDescriptor(
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
         Error,
         "prepareStackTrace",
       );
-      this.originalDescriptors.push({
-        target: Error,
-        prop: "prepareStackTrace",
-        descriptor: originalDescriptor,
-      });
+      const nonConfigurable =
+        this.config.processLifetimeIntrinsicHardening === true;
+      if (!nonConfigurable) {
+        this.originalDescriptors.push({
+          target: Error,
+          prop: "prepareStackTrace",
+          descriptor: originalDescriptor,
+        });
+      }
 
       let currentValue = originalDescriptor?.value;
 
-      Object.defineProperty(Error, "prepareStackTrace", {
+      nativeDefineProperty(Error, "prepareStackTrace", {
         get() {
           // Always allow reading (V8 needs this internally)
           return currentValue;
         },
         set(value) {
-          if (box.shouldBlock()) {
+          const activeBox = DefenseInDepthBox.instance;
+          if (activeBox?.isActive() && activeBox.shouldBlock()) {
             const message =
               "Error.prepareStackTrace modification is blocked during script execution";
-            const violation = box.recordViolation(
+            const violation = activeBox.recordViolation(
               "error_prepare_stack_trace",
               "Error.prepareStackTrace",
               message,
@@ -1484,8 +1569,8 @@ export class DefenseInDepthBox {
             throw new SecurityViolationError(message, violation);
           }
           // Record in audit mode
-          if (box.shouldAudit()) {
-            box.recordViolation(
+          if (activeBox?.isActive() && activeBox.shouldAudit()) {
+            activeBox.recordViolation(
               "error_prepare_stack_trace",
               "Error.prepareStackTrace",
               "Error.prepareStackTrace set (audit mode)",
@@ -1493,8 +1578,73 @@ export class DefenseInDepthBox {
           }
           currentValue = value;
         },
-        configurable: true,
+        configurable: !nonConfigurable,
       });
+
+      // Also wrap globalThis.Error with a reversible proxy whose deleteProperty
+      // trap blocks `delete Error.prepareStackTrace` (the JS `delete` operator
+      // invokes [[Delete]] directly, bypassing Reflect.deleteProperty).
+      const errorGlobalDescriptor = nativeGetOwnPropertyDescriptor(
+        globalThis,
+        "Error",
+      );
+      if (
+        errorGlobalDescriptor?.configurable &&
+        typeof errorGlobalDescriptor.value === "function"
+      ) {
+        const OriginalError = errorGlobalDescriptor.value as ErrorConstructor;
+        this.originalDescriptors.push({
+          target: globalThis,
+          prop: "Error",
+          descriptor: errorGlobalDescriptor,
+        });
+        // @banned-pattern-ignore: intentional Proxy usage for reversible security blocking
+        const errorProxy = new Proxy(OriginalError, {
+          deleteProperty(target, prop) {
+            if (prop === "prepareStackTrace" && box.shouldBlock()) {
+              const message =
+                "Error.prepareStackTrace deletion is blocked during script execution";
+              const violation = box.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            return Reflect.deleteProperty(target, prop);
+          },
+          defineProperty(target, prop, descriptor) {
+            if (prop === "prepareStackTrace" && box.shouldBlock()) {
+              const message =
+                "Error.prepareStackTrace modification is blocked during script execution";
+              const violation = box.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            return Reflect.defineProperty(target, prop, descriptor);
+          },
+          setPrototypeOf(target, proto) {
+            if (box.shouldBlock()) {
+              const message =
+                "Error setPrototypeOf is blocked during script execution";
+              const violation = box.recordViolation(
+                "prototype_mutation",
+                "Error",
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            return Reflect.setPrototypeOf(target, proto);
+          },
+        });
+        nativeDefineProperty(globalThis, "Error", {
+          ...errorGlobalDescriptor,
+          value: errorProxy,
+        });
+      }
     } catch (e) {
       this.patchFailures.push("Error.prepareStackTrace");
       console.debug(
@@ -1854,6 +2004,80 @@ export class DefenseInDepthBox {
   }
 
   /**
+   * Protect process.argv0 from being read or set in sandbox context.
+   *
+   * process.argv0 is a string primitive that often contains the full host
+   * runtime binary path (same disclosure surface as process.execPath).
+   */
+  private protectProcessArgv0(): void {
+    if (typeof process === "undefined") return;
+
+    const box = this;
+
+    try {
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
+        process,
+        "argv0",
+      );
+      if (!originalDescriptor?.configurable) return;
+      this.originalDescriptors.push({
+        target: process,
+        prop: "argv0",
+        descriptor: originalDescriptor,
+      });
+
+      const currentValue = originalDescriptor.value ?? process.argv0;
+
+      nativeDefineProperty(process, "argv0", {
+        get() {
+          if (box.shouldBlock()) {
+            const message =
+              "process.argv0 access is blocked during script execution";
+            const violation = box.recordViolation(
+              "process_exec_path",
+              "process.argv0",
+              message,
+            );
+            throw new SecurityViolationError(message, violation);
+          }
+          if (box.shouldAudit()) {
+            box.recordViolation(
+              "process_exec_path",
+              "process.argv0",
+              "process.argv0 accessed (audit mode)",
+            );
+          }
+          return currentValue;
+        },
+        set(value) {
+          if (box.shouldBlock()) {
+            const message =
+              "process.argv0 modification is blocked during script execution";
+            const violation = box.recordViolation(
+              "process_exec_path",
+              "process.argv0",
+              message,
+            );
+            throw new SecurityViolationError(message, violation);
+          }
+          nativeDefineProperty(process, "argv0", {
+            value,
+            writable: true,
+            configurable: true,
+          });
+        },
+        configurable: true,
+      });
+    } catch (e) {
+      this.patchFailures.push("process.argv0");
+      console.debug(
+        "[DefenseInDepthBox] Could not protect process.argv0:",
+        e instanceof Error ? e.message : e,
+      );
+    }
+  }
+
+  /**
    * Lock well-known Symbol properties on built-in constructors/prototypes.
    *
    * Instead of freezing entire prototypes (which breaks Node.js internals),
@@ -2043,24 +2267,44 @@ export class DefenseInDepthBox {
         }
       }
 
+      // Match WHATWG URL preprocessing: strip leading/trailing C0 controls and
+      // spaces, and remove ASCII tab/CR/LF anywhere in the specifier.
+      const normalizeUrlSpecifier = (value: string): string =>
+        value
+          .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
+          .replace(/[\t\r\n]/g, "");
+
+      const getNormalizedScheme = (value: string): string | null => {
+        const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(value);
+        return match ? match[1].toLowerCase() : null;
+      };
+
+      const isFileOrPathSpecifier = (
+        trimmed: string,
+        scheme: string | null,
+      ): boolean =>
+        scheme === "file" ||
+        trimmed.startsWith("./") ||
+        trimmed.startsWith("../") ||
+        trimmed.startsWith("/");
+
       const isNodeBuiltinSpecifier = (specifier: string): boolean => {
-        // Non-bare/URL specifiers are resolved through other defenses.
+        const trimmed = normalizeUrlSpecifier(specifier);
+        const scheme = getNormalizedScheme(trimmed);
+
+        // Non-node URL schemes and explicit path specifiers are handled separately.
         if (
-          specifier.startsWith("./") ||
-          specifier.startsWith("../") ||
-          specifier.startsWith("/") ||
-          specifier.startsWith("file:") ||
-          specifier.startsWith("data:") ||
-          specifier.startsWith("blob:") ||
-          specifier.startsWith("http:") ||
-          specifier.startsWith("https:")
+          (scheme !== null && scheme !== "node") ||
+          trimmed.startsWith("./") ||
+          trimmed.startsWith("../") ||
+          trimmed.startsWith("/")
         ) {
           return false;
         }
 
-        const normalized = specifier.startsWith("node:")
-          ? specifier.slice("node:".length)
-          : specifier;
+        const withoutScheme =
+          scheme === "node" ? trimmed.slice("node:".length) : trimmed;
+        const normalized = withoutScheme.split(/[?#]/, 1)[0];
 
         if (!normalized) return false;
         if (typeof mod.isBuiltin === "function" && mod.isBuiltin(normalized)) {
@@ -2090,22 +2334,30 @@ export class DefenseInDepthBox {
           resolve(specifier, context, nextResolve) {
             const box = DefenseInDepthBox.instance;
             if (!box) return nextResolve(specifier, context);
-            if (
-              (specifier.startsWith("data:") ||
-                specifier.startsWith("blob:")) &&
-              box.shouldBlock()
-            ) {
-              const path = `import(${specifier.startsWith("data:") ? "data:" : "blob:"})`;
+
+            const trimmed = normalizeUrlSpecifier(specifier);
+            const scheme = getNormalizedScheme(trimmed);
+
+            if (scheme === "data" || scheme === "blob") {
+              const path = `import(${scheme}:)`;
               // @banned-pattern-ignore: authorization uses the exact loader specifier and ALS capability, not a diagnostic
-              const message = `dynamic import of ${specifier.startsWith("data:") ? "data:" : "blob:"} URLs is blocked by defense-in-depth`;
-              const violation = box.recordViolation(
-                "dynamic_import_builtin",
-                path,
-                message,
-              );
-              throw new SecurityViolationError(message, violation);
-            }
-            if (isNodeBuiltinSpecifier(specifier)) {
+              const message = `dynamic import of ${scheme}: URLs is blocked by defense-in-depth`;
+              if (box.shouldBlock()) {
+                const violation = box.recordViolation(
+                  "dynamic_import_builtin",
+                  path,
+                  message,
+                );
+                throw new SecurityViolationError(message, violation);
+              }
+              if (shouldRecordAuditViolation(box)) {
+                box.recordViolation(
+                  "dynamic_import_builtin",
+                  path,
+                  `dynamic import of ${scheme}: URLs called (audit mode)`,
+                );
+              }
+            } else if (isNodeBuiltinSpecifier(trimmed)) {
               const path = `import(${specifier})`;
               const message = `dynamic import of Node.js builtin '${specifier}' is blocked during script execution`;
               if (box.shouldBlock()) {
@@ -2123,8 +2375,52 @@ export class DefenseInDepthBox {
                   `dynamic import of Node.js builtin '${specifier}' called (audit mode)`,
                 );
               }
+            } else if (isFileOrPathSpecifier(trimmed, scheme)) {
+              const path = `import(${specifier})`;
+              const message = `dynamic import of file specifier '${specifier}' is blocked during script execution`;
+              if (box.shouldBlock()) {
+                const violation = box.recordViolation(
+                  "dynamic_import_builtin",
+                  path,
+                  message,
+                );
+                throw new SecurityViolationError(message, violation);
+              }
+              if (shouldRecordAuditViolation(box)) {
+                box.recordViolation(
+                  "dynamic_import_builtin",
+                  path,
+                  `dynamic import of file specifier '${specifier}' called (audit mode)`,
+                );
+              }
             }
-            return nextResolve(specifier, context);
+
+            const resolved = nextResolve(specifier, context);
+            if (resolved?.url) {
+              const resolvedTrimmed = normalizeUrlSpecifier(resolved.url);
+              const resolvedScheme = getNormalizedScheme(resolvedTrimmed);
+              if (
+                resolvedScheme === "data" ||
+                resolvedScheme === "blob" ||
+                resolvedScheme === "node" ||
+                resolvedScheme === "file"
+              ) {
+                const path = `import(${specifier})`;
+                const message =
+                  resolvedScheme === "node"
+                    ? `dynamic import of Node.js builtin '${specifier}' is blocked during script execution`
+                    : `dynamic import of ${resolvedScheme}: URLs is blocked by defense-in-depth`;
+                if (box.shouldBlock()) {
+                  const violation = box.recordViolation(
+                    "dynamic_import_builtin",
+                    path,
+                    message,
+                  );
+                  throw new SecurityViolationError(message, violation);
+                }
+              }
+            }
+            return resolved;
           },
         });
         DefenseInDepthBox.importHooksRegistered = true;
@@ -2378,7 +2674,7 @@ export class DefenseInDepthBox {
       const { target, prop, descriptor } =
         this.temporaryIntrinsicDescriptors[i];
       try {
-        Object.defineProperty(target, prop, descriptor);
+        nativeDefineProperty(target, prop, descriptor);
       } catch (e) {
         console.debug(
           `[DefenseInDepthBox] Could not restore temporary intrinsic ${String(prop)}:`,
@@ -2394,7 +2690,7 @@ export class DefenseInDepthBox {
 
       try {
         if (descriptor) {
-          Object.defineProperty(target, prop, descriptor);
+          nativeDefineProperty(target, prop, descriptor);
         } else {
           // Property didn't exist originally, delete it
           delete (target as Record<string, unknown>)[prop];

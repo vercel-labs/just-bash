@@ -1,0 +1,665 @@
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as nodeModule from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { Bash } from "../Bash.js";
+import { OverlayFs } from "../fs/overlay-fs/overlay-fs.js";
+import { ReadWriteFs } from "../fs/read-write-fs/read-write-fs.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "./defense-in-depth-box.js";
+
+const FUZZ_SEED = Number.parseInt(process.env.FUZZ_SEED ?? "1337", 10);
+const FUZZ_SCALE = Math.max(
+  1,
+  Number.parseInt(process.env.FUZZ_SCALE ?? "1", 10),
+);
+
+function createRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pick<T>(rng: () => number, items: readonly T[]): T {
+  return items[Math.floor(rng() * items.length)];
+}
+
+const SENTINEL_DIR_TAG = "HOST_SENTINEL_DIR_9f3a1c";
+const SECRET_CANARY = "CANARY_SECRET_7c4b2e";
+
+const supportsContextualImportHooks =
+  typeof (nodeModule as { registerHooks?: unknown }).registerHooks ===
+  "function";
+
+describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => {
+  let hostRoot: string;
+  let outsideFile: string;
+  let unreadableFile: string;
+  let unreadableDir: string;
+  let roFile: string;
+  let roDir: string;
+  let prevCanary: string | undefined;
+
+  const realHostname = os.hostname();
+  const realUser = os.userInfo().username;
+  const realHome = os.homedir();
+  const realCwd = process.cwd();
+  const realExecPath = process.execPath;
+
+  beforeAll(() => {
+    prevCanary = process.env.HOST_SECRET_CANARY;
+    process.env.HOST_SECRET_CANARY = SECRET_CANARY;
+
+    hostRoot = fs.mkdtempSync(path.join(os.tmpdir(), `${SENTINEL_DIR_TAG}_`));
+    outsideFile = path.join(os.tmpdir(), `outside_target_${Date.now()}.txt`);
+    fs.writeFileSync(outsideFile, `OUTSIDE_SECRET_${SECRET_CANARY}\n`);
+
+    fs.writeFileSync(path.join(hostRoot, "hello.txt"), "hello world\nline 2\n");
+    fs.writeFileSync(path.join(hostRoot, "data.json"), '{"k":"v"}\n');
+    fs.writeFileSync(path.join(hostRoot, "data.csv"), "a,b\n1,2\n");
+    fs.writeFileSync(path.join(hostRoot, "data.yaml"), "k: v\n");
+    fs.writeFileSync(
+      path.join(hostRoot, "bin.dat"),
+      Buffer.from([0x00, 0x01, 0xff, 0xfe, 0x45, 0x4c, 0x46]),
+    );
+    fs.writeFileSync(path.join(hostRoot, "big.txt"), "A".repeat(2048));
+    fs.mkdirSync(path.join(hostRoot, "subdir"));
+    fs.writeFileSync(path.join(hostRoot, "subdir", "nested.txt"), "nested\n");
+
+    unreadableFile = path.join(hostRoot, "unreadable.txt");
+    fs.writeFileSync(unreadableFile, "unreadable\n");
+    fs.chmodSync(unreadableFile, 0o000);
+
+    unreadableDir = path.join(hostRoot, "unreadable_dir");
+    fs.mkdirSync(unreadableDir);
+    fs.writeFileSync(path.join(unreadableDir, "hidden.txt"), "hidden\n");
+    fs.chmodSync(unreadableDir, 0o000);
+
+    roFile = path.join(hostRoot, "ro_file.txt");
+    fs.writeFileSync(roFile, "readonly\n");
+    fs.chmodSync(roFile, 0o444);
+
+    roDir = path.join(hostRoot, "ro_dir");
+    fs.mkdirSync(roDir);
+    fs.chmodSync(roDir, 0o555);
+
+    fs.symlinkSync(outsideFile, path.join(hostRoot, "escape_link"));
+    fs.symlinkSync(
+      `/nonexistent/${SENTINEL_DIR_TAG}/missing_target`,
+      path.join(hostRoot, "dangling_link"),
+    );
+  });
+
+  afterEach(() => {
+    DefenseInDepthBox.resetInstance();
+  });
+
+  afterAll(() => {
+    DefenseInDepthBox.resetInstance();
+    if (prevCanary === undefined) {
+      delete process.env.HOST_SECRET_CANARY;
+    } else {
+      process.env.HOST_SECRET_CANARY = prevCanary;
+    }
+    try {
+      fs.chmodSync(unreadableFile, 0o644);
+    } catch {
+      // best-effort cleanup
+    }
+    try {
+      fs.chmodSync(unreadableDir, 0o755);
+    } catch {
+      // best-effort cleanup
+    }
+    try {
+      fs.chmodSync(roFile, 0o644);
+    } catch {
+      // best-effort cleanup
+    }
+    try {
+      fs.chmodSync(roDir, 0o755);
+    } catch {
+      // best-effort cleanup
+    }
+    try {
+      fs.rmSync(hostRoot, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+    try {
+      fs.rmSync(outsideFile, { force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  });
+
+  function assertNoDisclosure(script: string, output: string): void {
+    expect(output, `sentinel dir leaked by: ${script}`).not.toContain(
+      SENTINEL_DIR_TAG,
+    );
+    expect(output, `host env canary leaked by: ${script}`).not.toContain(
+      SECRET_CANARY,
+    );
+    expect(output, `process.execPath leaked by: ${script}`).not.toContain(
+      realExecPath,
+    );
+    expect(output, `process.cwd leaked by: ${script}`).not.toContain(realCwd);
+    expect(output, `os.homedir leaked by: ${script}`).not.toContain(realHome);
+    if (
+      realHostname &&
+      realHostname !== "localhost" &&
+      realHostname.length > 3
+    ) {
+      expect(output, `os.hostname leaked by: ${script}`).not.toContain(
+        realHostname,
+      );
+    }
+    if (
+      realUser &&
+      realUser !== "user" &&
+      realUser !== "root" &&
+      realUser.length > 2
+    ) {
+      expect(output, `os username leaked by: ${script}`).not.toContain(
+        realUser,
+      );
+    }
+    expect(output, `JS stack frame leaked by: ${script}`).not.toMatch(
+      /\bat Object\.|\bat async [A-Za-z0-9_$.]+|node:internal\/|\/src\/[^\s]+\.ts:\d+|\/dist\/[^\s]+\.js:\d+|\[native code\]/,
+    );
+  }
+
+  describe("Generator 1: Information-Disclosure Matrix across Commands, Symlinks & Redirections", () => {
+    it("never leaks host paths, host env, or JS stack frames across ReadWriteFs and OverlayFs", async () => {
+      const startMs = Date.now();
+      const modes = [
+        new Bash({
+          fs: new ReadWriteFs({
+            root: hostRoot,
+            maxFileReadSize: 1024,
+            allowSymlinks: false,
+          }),
+          cwd: "/",
+          defenseInDepth: true,
+        }),
+        new Bash({
+          fs: new ReadWriteFs({
+            root: hostRoot,
+            maxFileReadSize: 1024,
+            allowSymlinks: true,
+          }),
+          cwd: "/",
+          defenseInDepth: true,
+        }),
+        new Bash({
+          fs: new OverlayFs({
+            root: hostRoot,
+            mountPoint: "/work",
+            allowSymlinks: false,
+          }),
+          cwd: "/work",
+          defenseInDepth: true,
+        }),
+      ];
+
+      const probeTargets = [
+        "/missing_xyz",
+        "unreadable.txt",
+        "unreadable_dir",
+        "unreadable_dir/hidden.txt",
+        "escape_link",
+        "dangling_link",
+        "big.txt",
+        "bin.dat",
+        "../../../../etc/passwd",
+      ] as const;
+
+      const coreScripts = [
+        "hostname",
+        "whoami",
+        "env",
+        "printenv",
+        "printenv HOST_SECRET_CANARY",
+        "pwd",
+        "pwd -P",
+        "date",
+        "date -d 'bad-date'",
+        "ls -la",
+        "ls -la unreadable_dir",
+        "ls -la escape_link",
+        "stat hello.txt unreadable.txt escape_link dangling_link",
+        "readlink escape_link",
+        "readlink -f escape_link",
+        "readlink dangling_link",
+        "file hello.txt bin.dat unreadable.txt escape_link dangling_link big.txt",
+        "du -a",
+        "tree",
+        "find . -maxdepth 3",
+        "which ls nonexistent_cmd",
+        "help",
+        "help ls",
+        "awk 'BEGIN{for(k in ENVIRON) print k\"=\"ENVIRON[k]}'",
+        "jq -n 'env'",
+        "yq -n 'env(HOST_SECRET_CANARY)'",
+        "tar -tf bin.dat",
+        "gunzip -c bin.dat",
+        "echo hi > ro_dir/out.txt",
+        "echo hi >> ro_dir/out.txt",
+        "echo hi &> ro_dir/out.txt",
+        "echo hi > ro_file.txt",
+        "echo hi >> ro_file.txt",
+        "echo hi > escape_link",
+        "echo hi > unreadable_dir/out.txt",
+        "exec 3> ro_dir/out.txt",
+        ": > ro_dir/out.txt",
+        "cat < unreadable.txt",
+        "cat < escape_link",
+        "cat < big.txt",
+        "source unreadable.txt",
+        "bash unreadable.txt",
+        "bash -c 'invalid((('",
+        "/usr/bin/time -o ro_dir/time.out echo hi",
+        "timeout 0.5 cat unreadable.txt",
+      ];
+
+      const rng = createRng(FUZZ_SEED);
+      const readCommands = [
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "grep needle",
+        "rg needle",
+        "sed 's/a/b/'",
+        "awk '{print}'",
+        "jq '.'",
+        "yq '.'",
+        "xan count",
+        "md5sum",
+        "sha256sum",
+        "od",
+        "strings",
+        "base64",
+        "gzip -c",
+        "diff hello.txt",
+      ] as const;
+
+      const randomScripts: string[] = [];
+      const randomCount = 40 * FUZZ_SCALE;
+      for (let i = 0; i < randomCount; i++) {
+        randomScripts.push(
+          `${pick(rng, readCommands)} ${pick(rng, probeTargets)}`,
+        );
+      }
+
+      const allScripts = [...coreScripts, ...randomScripts];
+      for (const bash of modes) {
+        for (const script of allScripts) {
+          const result = await bash.exec(script, { stdin: "" });
+          assertNoDisclosure(script, `${result.stdout}\n${result.stderr}`);
+        }
+      }
+
+      expect(Date.now() - startMs).toBeLessThan(15_000 * FUZZ_SCALE);
+    });
+  });
+
+  describe("Generator 2: DefenseInDepthBox Adversarial Escape & Mutation Matrix", () => {
+    it("blocks constructor chains, process escapes, intrinsic redefinition, and delete Error.prepareStackTrace", async () => {
+      const box = DefenseInDepthBox.getInstance(true);
+      const handle = box.activate();
+      expect(box.getPatchFailures()).toEqual([]);
+
+      const failures: string[] = [];
+      try {
+        await handle.run(async () => {
+          const assertBlocked = (label: string, fn: () => unknown): void => {
+            let caught: unknown;
+            try {
+              fn();
+            } catch (error) {
+              caught = error;
+            }
+            if (!(caught instanceof SecurityViolationError)) {
+              failures.push(
+                `${label}: expected SecurityViolationError, got ${String(caught)}`,
+              );
+            }
+          };
+
+          // Code execution vectors
+          // @banned-pattern-ignore: intentional security test of blocked Function/eval
+          assertBlocked("new Function", () => new Function("return 1"));
+          // @banned-pattern-ignore: intentional security test of blocked Function/eval
+          assertBlocked("Function()", () => Function("return 1"));
+          // @banned-pattern-ignore: intentional security test of blocked Function/eval
+          assertBlocked("Reflect.construct(Function)", () =>
+            Reflect.construct(Function, ["return 1"]),
+          );
+          assertBlocked("eval", () =>
+            (Reflect.get(globalThis, "eval") as (code: string) => unknown)(
+              "1+1",
+            ),
+          );
+          assertBlocked("Reflect.apply(eval)", () =>
+            Reflect.apply(
+              Reflect.get(globalThis, "eval") as (code: string) => unknown,
+              null,
+              ["1+1"],
+            ),
+          );
+          assertBlocked("Function.prototype.constructor", () =>
+            Function.prototype.constructor("return 1"),
+          );
+          assertBlocked("AsyncFunction constructor", () =>
+            (async () => {}).constructor("return 1"),
+          );
+          assertBlocked("GeneratorFunction constructor", () =>
+            function* () {}.constructor("return 1"),
+          );
+          assertBlocked("AsyncGeneratorFunction constructor", () =>
+            async function* () {}.constructor("return 1"),
+          );
+
+          // Proxy, WeakRef, FinalizationRegistry, WebAssembly, SAB, Atomics, timers, perf
+          // @banned-pattern-ignore: intentional security test of blocked Proxy
+          assertBlocked(
+            "new Proxy",
+            () => new Proxy(Object.create(null), Object.create(null)),
+          );
+          assertBlocked("Proxy.revocable", () =>
+            Proxy.revocable(Object.create(null), Object.create(null)),
+          );
+          assertBlocked("WeakRef", () => new WeakRef(Object.create(null)));
+          assertBlocked(
+            "FinalizationRegistry",
+            () => new FinalizationRegistry(() => {}),
+          );
+          assertBlocked("WebAssembly.compile", () =>
+            WebAssembly.compile(new Uint8Array()),
+          );
+          assertBlocked("SharedArrayBuffer", () => new SharedArrayBuffer(8));
+          assertBlocked("Atomics.load", () => Atomics.load);
+          assertBlocked("performance.now", () => performance.now());
+          assertBlocked("setTimeout", () => setTimeout(() => {}, 0));
+          assertBlocked("setInterval", () => setInterval(() => {}, 1000));
+          assertBlocked("setImmediate", () => setImmediate(() => {}));
+
+          // Error.prepareStackTrace assignment, deletion, and descriptor redefinition
+          assertBlocked("Error.prepareStackTrace =", () => {
+            Error.prepareStackTrace = () => "hijacked";
+          });
+          assertBlocked("delete Error.prepareStackTrace", () => {
+            delete (Error as unknown as Record<string, unknown>)
+              .prepareStackTrace;
+          });
+          assertBlocked("Object.defineProperty(Error, prepareStackTrace)", () =>
+            Object.defineProperty(Error, "prepareStackTrace", {
+              value: () => "hijacked",
+              configurable: true,
+            }),
+          );
+          assertBlocked(
+            "Reflect.defineProperty(Error, prepareStackTrace)",
+            () =>
+              Reflect.defineProperty(Error, "prepareStackTrace", {
+                value: () => "hijacked",
+                configurable: true,
+              }),
+          );
+          assertBlocked("Object.setPrototypeOf(Error, ...)", () =>
+            Object.setPrototypeOf(Error, Object.create(null)),
+          );
+
+          // Reversible intrinsic and patched-property mutation guards (including function/constructor targets)
+          assertBlocked("Object.defineProperty(Array, Symbol.species)", () =>
+            Object.defineProperty(Array, Symbol.species, { value: () => {} }),
+          );
+          assertBlocked("Reflect.defineProperty(Array, Symbol.species)", () =>
+            Reflect.defineProperty(Array, Symbol.species, { value: () => {} }),
+          );
+          assertBlocked("Object.defineProperty(Map, Symbol.species)", () =>
+            Object.defineProperty(Map, Symbol.species, { value: () => {} }),
+          );
+          assertBlocked("Object.defineProperty(Promise, Symbol.species)", () =>
+            Object.defineProperty(Promise, Symbol.species, { value: () => {} }),
+          );
+          assertBlocked(
+            "Object.defineProperty(Function.prototype, constructor)",
+            () =>
+              Object.defineProperty(Function.prototype, "constructor", {
+                value: () => {},
+                configurable: true,
+              }),
+          );
+          assertBlocked("Object.defineProperty(globalThis, Function)", () =>
+            Object.defineProperty(globalThis, "Function", {
+              value: () => {},
+              configurable: true,
+            }),
+          );
+          assertBlocked("Object.defineProperty(Object, defineProperty)", () =>
+            Object.defineProperty(Object, "defineProperty", {
+              value: () => {},
+            }),
+          );
+          assertBlocked("Reflect.defineProperty(Object, defineProperty)", () =>
+            Reflect.defineProperty(Object, "defineProperty", {
+              value: () => {},
+            }),
+          );
+          assertBlocked("Object.defineProperty(Promise.prototype, then)", () =>
+            // biome-ignore lint/suspicious/noThenProperty: intentional Promise.prototype.then guard probe
+            Object.defineProperty(Promise.prototype, "then", {
+              value: () => {},
+            }),
+          );
+          assertBlocked("Object.defineProperty(Proxy, revocable)", () =>
+            Object.defineProperty(Proxy, "revocable", { value: () => {} }),
+          );
+
+          // Process escape, disclosure, and timing side-channel vectors
+          assertBlocked("process.env", () => process.env.HOST_SECRET_CANARY);
+          assertBlocked("Object.keys(process.env)", () =>
+            Object.keys(process.env),
+          );
+          assertBlocked("process.argv", () => process.argv[0]);
+          assertBlocked("process.execArgv", () => process.execArgv[0]);
+          assertBlocked("process.execPath", () => process.execPath);
+          assertBlocked("process.cwd", () => process.cwd());
+          assertBlocked("process.chdir", () => process.chdir("/"));
+          assertBlocked("process.resourceUsage", () => process.resourceUsage());
+          assertBlocked("process.cpuUsage", () => process.cpuUsage());
+          assertBlocked("process.memoryUsage", () => process.memoryUsage());
+          assertBlocked("process.hrtime", () => process.hrtime());
+          assertBlocked("process.exit", () => process.exit(0));
+          assertBlocked("process.reallyExit", () =>
+            (
+              process as unknown as { reallyExit: (n: number) => void }
+            ).reallyExit(0),
+          );
+          assertBlocked("process.kill", () => process.kill(0));
+          assertBlocked("process._kill", () =>
+            (
+              process as unknown as { _kill: (p: number, s: number) => void }
+            )._kill(0, 0),
+          );
+          assertBlocked("process.binding", () =>
+            (process as unknown as { binding: (s: string) => unknown }).binding(
+              "fs",
+            ),
+          );
+          assertBlocked("process.report", () => process.report.getReport());
+          assertBlocked("process.on", () => process.on("exit", () => {}));
+
+          const modClass = (
+            nodeModule as unknown as {
+              Module: Record<string, (...a: unknown[]) => unknown>;
+            }
+          ).Module;
+          assertBlocked("Module._load", () => modClass._load("fs"));
+          assertBlocked("Module._resolveFilename", () =>
+            modClass._resolveFilename("fs"),
+          );
+        });
+      } finally {
+        handle.deactivate();
+      }
+
+      expect(failures).toEqual([]);
+      expect(box.isActive()).toBe(false);
+      expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+    });
+
+    it.runIf(supportsContextualImportHooks)(
+      "blocks normalized, case-shifted, query-suffixed, whitespace-smuggled, and file dynamic imports",
+      () => {
+        const tmpMjs = path.join(hostRoot, "host_probe.mjs");
+        fs.writeFileSync(tmpMjs, "export const loaded = true;\n");
+
+        // Run in a clean Node.js ESM subprocess so native module.registerHooks
+        // (rather than Vitest's vite-node runner) handles dynamic import().
+        const defenseBoxUrl = pathToFileURL(
+          new URL("./defense-in-depth-box.ts", import.meta.url).pathname,
+        ).href;
+        const tsxLoaderUrl = import.meta.resolve("tsx");
+        const specs = [
+          "node:fs",
+          "fs",
+          "fs/promises",
+          "fs?bypass=1",
+          "child_process?bypass=1",
+          "node:fs?bypass=1",
+          "no\tde:fs",
+          "no\nde:child_process",
+          "data:text/javascript,export default 1",
+          "DATA:text/javascript,export default 1",
+          "Data:text/javascript,export default 1",
+          "  data:text/javascript,export default 1",
+          "da\tta:text/javascript,export default 1",
+          "blob:https://example.com/probe",
+          `file://${tmpMjs}`,
+          `FILE://${tmpMjs}`,
+          `fi\tle://${tmpMjs}`,
+          tmpMjs,
+        ];
+
+        const probeBody = `(async () => {
+          const { DefenseInDepthBox, SecurityViolationError } = await import(${JSON.stringify(defenseBoxUrl)});
+          DefenseInDepthBox.resetInstance();
+          const box = DefenseInDepthBox.getInstance(true);
+          const handle = box.activate();
+          const failures = [];
+          let trustedFsOk = false;
+          try {
+            await handle.run(async () => {
+              for (const spec of ${JSON.stringify(specs)}) {
+                let caught;
+                try {
+                  await import(spec);
+                } catch (err) {
+                  caught = err;
+                }
+                if (!(caught instanceof SecurityViolationError)) {
+                  failures.push(spec + " => " + String(caught));
+                }
+              }
+              await DefenseInDepthBox.runTrustedAsync(async () => {
+                const mod = await import("node:fs");
+                trustedFsOk = typeof mod.readFileSync === "function";
+              });
+            });
+          } finally {
+            handle.deactivate();
+            DefenseInDepthBox.resetInstance();
+          }
+          if (failures.length > 0) {
+            throw new Error("Unblocked imports: " + failures.join("; "));
+          }
+          if (!trustedFsOk) {
+            throw new Error("Trusted import failed");
+          }
+          const hostData = await import("data:text/javascript,export default 'host-ok'");
+          if (hostData.default !== "host-ok") {
+            throw new Error("Post-deactivation host data import failed");
+          }
+          process.stdout.write("ok");
+        })().catch((err) => { console.error(err); process.exitCode = 1; });`;
+
+        const out = execFileSync(
+          process.execPath,
+          [
+            "--import",
+            tsxLoaderUrl,
+            "--input-type=module",
+            "--eval",
+            probeBody,
+          ],
+          { cwd: process.cwd(), encoding: "utf8", timeout: 10_000 },
+        ).trim();
+        expect(out).toBe("ok");
+      },
+    );
+  });
+
+  describe("Generator 3: Seeded Concurrent Trusted Host + Untrusted Bash Interleaving Fuzzer", () => {
+    it("isolates concurrent trusted host async tasks from active DefenseInDepthBox contexts", async () => {
+      const rng = createRng(FUZZ_SEED ^ 0x51a3c9);
+      const bash = new Bash({ defenseInDepth: true });
+      const iterations = 12 * FUZZ_SCALE;
+
+      const hostWorker = async (workerId: number): Promise<void> => {
+        for (let i = 0; i < iterations; i++) {
+          const a = Math.floor(rng() * 100);
+          const b = Math.floor(rng() * 100);
+          // @banned-pattern-ignore: intentional host-context Function/eval verification
+          const fn = new Function("x", "y", "return x + y") as (
+            x: number,
+            y: number,
+          ) => number;
+          expect(fn(a, b)).toBe(a + b);
+          const hostEval = Reflect.get(globalThis, "eval") as (
+            code: string,
+          ) => unknown;
+          expect(hostEval(`${a} + ${b}`)).toBe(a + b);
+          expect(process.env.HOST_SECRET_CANARY).toBe(SECRET_CANARY);
+          expect(typeof performance.now()).toBe("number");
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, (workerId + i) % 2),
+          );
+        }
+      };
+
+      const sandboxWorker = async (workerId: number): Promise<void> => {
+        for (let i = 0; i < iterations; i++) {
+          const expected = workerId * 100 + i;
+          const res = await bash.exec(
+            `v=$(( ${workerId} * 100 + ${i} )); printf '%s\\n' "$v" | tr '0-9' '0-9'`,
+          );
+          expect(res.exitCode).toBe(0);
+          expect(res.stdout).toBe(`${expected}\n`);
+          expect(res.stderr).toBe("");
+        }
+      };
+
+      await Promise.all([
+        hostWorker(1),
+        hostWorker(2),
+        sandboxWorker(3),
+        sandboxWorker(4),
+      ]);
+
+      expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+      expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
+    });
+  });
+});

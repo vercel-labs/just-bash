@@ -232,6 +232,14 @@ const getDupSource = (
 const PATH_ERROR_REASONS = new Map([
   ["ENOENT", "No such file or directory"],
   ["ENOTDIR", "Not a directory"],
+  ["EACCES", "Permission denied"],
+  ["EPERM", "Operation not permitted"],
+  ["EROFS", "Read-only file system"],
+  ["EISDIR", "Is a directory"],
+  ["ELOOP", "Too many levels of symbolic links"],
+  ["ENAMETOOLONG", "File name too long"],
+  ["ENOSPC", "No space left on device"],
+  ["EFBIG", "File too large"],
 ]);
 
 async function openOutputEntry(

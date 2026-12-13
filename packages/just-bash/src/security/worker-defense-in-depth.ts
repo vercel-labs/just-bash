@@ -946,6 +946,59 @@ export class WorkerDefenseInDepth {
         },
         configurable: true,
       });
+
+      const errorGlobalDescriptor = Object.getOwnPropertyDescriptor(
+        globalThis,
+        "Error",
+      );
+      if (
+        errorGlobalDescriptor?.configurable &&
+        typeof errorGlobalDescriptor.value === "function"
+      ) {
+        const OriginalError = errorGlobalDescriptor.value as ErrorConstructor;
+        this.originalDescriptors.push({
+          target: globalThis,
+          prop: "Error",
+          descriptor: errorGlobalDescriptor,
+        });
+        // @banned-pattern-ignore: intentional Proxy usage for reversible security blocking
+        const errorProxy = new this.originalProxy(OriginalError, {
+          deleteProperty(target, prop) {
+            if (prop === "prepareStackTrace") {
+              const message =
+                "Error.prepareStackTrace deletion is blocked in worker context";
+              const violation = self.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            }
+            return Reflect.deleteProperty(target, prop);
+          },
+          defineProperty(target, prop, descriptor) {
+            if (prop === "prepareStackTrace") {
+              const message =
+                "Error.prepareStackTrace modification is blocked in worker context";
+              const violation = self.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            }
+            return Reflect.defineProperty(target, prop, descriptor);
+          },
+        });
+        Object.defineProperty(globalThis, "Error", {
+          ...errorGlobalDescriptor,
+          value: errorProxy,
+        });
+      }
     } catch {
       // Could not protect Error.prepareStackTrace
     }
