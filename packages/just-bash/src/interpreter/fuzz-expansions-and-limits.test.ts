@@ -391,6 +391,106 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
         assertPrototypesClean(`proto-matrix:${key}`);
       }
     });
+
+    it("prevents constructor and prototype-chain access across awk, sed, printf, builtins, and hostile env records", async () => {
+      const keys = [
+        "constructor",
+        "__proto__",
+        "prototype",
+        "toString",
+        "valueOf",
+        "hasOwnProperty",
+        "__defineGetter__",
+        "isPrototypeOf",
+      ] as const;
+
+      const suspicious =
+        /\[native code\]|\[Function|function Object\(|function Function\(|\[object Object\]|TypeError/i;
+
+      // 1. AWK function calls, arrays, ENVIRON, -v, user functions, split
+      const awkLines: string[] = [];
+      for (const k of keys) {
+        awkLines.push(
+          `awk 'BEGIN { print "<" ${k}() "|" ${k}("return 1") "|" a["${k}"] "|" ("${k}" in a) "|" ENVIRON["${k}"] ">" }'`,
+          `awk 'BEGIN { a["${k}"]=42; print a["${k}"], ("${k}" in a); delete a["${k}"]; print ("${k}" in a) }'`,
+          `awk -v ${k}=77 'BEGIN { print ${k} }'`,
+          `awk 'function ${k}(x) { return x+1 } BEGIN { print ${k}(41) }'`,
+          `awk 'BEGIN { split("p q", ${k}, " "); print ${k}[1], ${k}[2] }'`,
+        );
+      }
+      const awkRes = await execBounded(awkLines.join("\n"), {
+        ...TIGHT_LIMITS,
+        maxCommandCount: 400,
+        maxOutputSize: 16384,
+      });
+      expect(awkRes.exitCode).toBe(0);
+      expect(awkRes.stdout).not.toMatch(suspicious);
+      expect(awkRes.stderr).not.toMatch(suspicious);
+
+      // 2. sed labels named after prototype keys (:label, b, t, T, and undefined label)
+      const sedLines: string[] = [];
+      for (const k of keys) {
+        sedLines.push(
+          `printf 'a\\n' | sed 's/a/b/; t ${k}; s/b/FAIL/; :${k}'`,
+          `printf 'a\\n' | sed 's/z/y/; T ${k}; s/a/FAIL/; :${k}'`,
+          `printf 'a\\n' | sed 'b ${k}' 2>/dev/null || true`,
+        );
+      }
+      const sedRes = await execBounded(sedLines.join("\n"), {
+        ...TIGHT_LIMITS,
+        maxCommandCount: 400,
+        maxOutputSize: 16384,
+      });
+      expect(sedRes.exitCode).toBe(0);
+      expect(sedRes.stdout).not.toContain("FAIL");
+      expect(sedRes.stdout).not.toMatch(suspicious);
+      expect(sedRes.stderr).not.toMatch(suspicious);
+
+      // 3. Builtins, shopt/set/test -o, printf %(constructor)s, and hostile env JSON
+      const builtinLines: string[] = [
+        `printf '%(constructor)s\\n' x 2>/dev/null || true`,
+        `printf '%(constructor.constructor)s\\n' x 2>/dev/null || true`,
+      ];
+      for (const k of keys) {
+        builtinLines.push(
+          `builtin ${k} 2>/dev/null || true`,
+          `command -v ${k} >/dev/null 2>&1 || true`,
+          `type ${k} >/dev/null 2>&1 || true`,
+          `help ${k} >/dev/null 2>&1 || true`,
+          `shopt -s ${k} 2>/dev/null || true`,
+          `shopt -o ${k} 2>/dev/null || true`,
+          `set -o ${k} 2>/dev/null || true`,
+          `[[ -o ${k} ]] && echo LEAK_OPT || true`,
+          `test -o ${k} && echo LEAK_TESTOPT || true`,
+          `compgen -A ${k} a >/dev/null 2>&1 || true`,
+          `complete -A ${k} foo >/dev/null 2>&1 || true`,
+          `declare -A m; [[ -v m[${k}] ]] && echo LEAK_ASSOC || true`,
+        );
+      }
+      const builtinRes = await execBounded(builtinLines.join("\n"), {
+        ...TIGHT_LIMITS,
+        maxCommandCount: 500,
+        maxOutputSize: 16384,
+      });
+      expect(builtinRes.stdout).not.toContain("LEAK_");
+      expect(builtinRes.stdout).not.toMatch(suspicious);
+      expect(builtinRes.stderr).not.toMatch(suspicious);
+
+      const hostileEnv = JSON.parse(
+        '{"__proto__":"evil","constructor":"bad","toString":"nope"}',
+      ) as Record<string, string>;
+      const envBash = new Bash({
+        env: hostileEnv,
+        executionLimits: TIGHT_LIMITS,
+      });
+      const envRes = await envBash.exec(
+        `echo "$constructor|$__proto__|$toString"; awk 'BEGIN { print ENVIRON["constructor"], ENVIRON["__proto__"] }'`,
+      );
+      expect(envRes.exitCode).toBe(0);
+      expect(envRes.stdout).toBe("bad|evil|nope\nbad evil\n");
+      expect(Object.getPrototypeOf(envRes.env)).toBeNull();
+      assertPrototypesClean("constructor-prototype-chain-matrix");
+    });
   });
 
   describe("execution limits and seeded randomized interpreter fuzzing", () => {
