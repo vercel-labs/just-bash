@@ -257,6 +257,12 @@ export class InMemoryFs implements IFileSystem {
   ): void {
     validatePath(path, "write");
     const normalized = normalizePath(path);
+    const existing = this.data.get(normalized);
+    if (existing?.type === "directory") {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     this.ensureParentDirs(normalized);
 
     // Store content - convert to Uint8Array for internal storage
@@ -738,7 +744,7 @@ export class InMemoryFs implements IFileSystem {
     // Follow symlinks to get to the actual directory
     const seen = new Set<string>();
     while (entry && entry.type === "symlink") {
-      if (seen.has(normalized)) {
+      if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
         throw new Error(
           `ELOOP: too many levels of symbolic links, scandir '${path}'`,
         );
@@ -784,6 +790,9 @@ export class InMemoryFs implements IFileSystem {
   async rm(path: string, options?: RmOptions): Promise<void> {
     validatePath(path, "rm");
     const normalized = normalizePath(path);
+    if (normalized === "/") {
+      throw new Error(`EACCES: permission denied, rm '${path}'`);
+    }
     const entry = this.data.get(normalized);
 
     if (!entry) {
@@ -837,9 +846,10 @@ export class InMemoryFs implements IFileSystem {
         this.setEntry(destNorm, { ...srcEntry });
       }
     } else if (srcEntry.type === "symlink") {
-      // Copy the symlink itself (not its target)
+      // Copy the symlink itself (not its target). Use setEntry so overwriting
+      // an existing file properly releases its retained quota bytes.
       this.ensureParentDirs(destNorm);
-      this.data.set(destNorm, { ...srcEntry });
+      this.setEntry(destNorm, { ...srcEntry });
     } else if (srcEntry.type === "directory") {
       if (!options?.recursive) {
         throw new Error(`EISDIR: is a directory, cp '${src}'`);
@@ -917,6 +927,7 @@ export class InMemoryFs implements IFileSystem {
 
   // Create a symbolic link
   async symlink(target: string, linkPath: string): Promise<void> {
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     const normalized = normalizePath(linkPath);
 
@@ -925,7 +936,7 @@ export class InMemoryFs implements IFileSystem {
     }
 
     this.ensureParentDirs(normalized);
-    this.data.set(normalized, {
+    this.setEntry(normalized, {
       type: "symlink",
       target,
       mode: SYMLINK_MODE,

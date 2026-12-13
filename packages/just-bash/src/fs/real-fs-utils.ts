@@ -159,10 +159,13 @@ export function resolvePathComponentsWithinRoot(
       continue;
     }
     if (seg === "..") {
-      current = nodePath.dirname(current);
+      // On POSIX, traversing `..` out of a non-existent directory fails with
+      // ENOENT rather than lexically collapsing to the parent. Fail closed so
+      // broken symlinks such as `missing/../target` cannot resolve to `target`.
       if (missingDepth > 0) {
-        missingDepth--;
+        return null;
       }
+      current = nodePath.dirname(current);
       continue;
     }
     const next = nodePath.join(current, seg);
@@ -411,7 +414,17 @@ export function sanitizeFsError(
   passthroughPatterns: readonly string[],
 ): never {
   const err = e as NodeJS.ErrnoException;
-  if (err.path === undefined) {
+  // Only pass through our own constructed Error instances (which have neither
+  // `.path` nor `.code` and are not TypeError/RangeError). Node.js errors such
+  // as ERR_INVALID_ARG_VALUE have `.path === undefined` while embedding real
+  // host paths in `.message`, so passing them through based on substring match
+  // alone would leak host paths.
+  if (
+    err.path === undefined &&
+    err.code === undefined &&
+    !(e instanceof TypeError) &&
+    !(e instanceof RangeError)
+  ) {
     for (const pat of passthroughPatterns) {
       if (err.message?.includes(pat)) {
         throw e;

@@ -136,6 +136,7 @@ export class MountableFs implements IFileSystem {
    * Rejects paths containing . or .. segments.
    */
   private validateMountPath(mountPoint: string): void {
+    validatePath(mountPoint, "mount");
     const segments = mountPoint.split("/");
     for (const segment of segments) {
       if (segment === "." || segment === "..") {
@@ -251,6 +252,16 @@ export class MountableFs implements IFileSystem {
     content: FileContent,
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
+    validatePath(path, "write");
+    const normalized = normalizePath(path);
+    if (
+      this.mounts.has(normalized) ||
+      this.getChildMountPoints(normalized).length > 0
+    ) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const { fs, relativePath } = this.routePath(path);
     return fs.writeFile(relativePath, content, options);
   }
@@ -260,11 +271,24 @@ export class MountableFs implements IFileSystem {
     content: FileContent,
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
+    validatePath(path, "append");
+    const normalized = normalizePath(path);
+    if (
+      this.mounts.has(normalized) ||
+      this.getChildMountPoints(normalized).length > 0
+    ) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const { fs, relativePath } = this.routePath(path);
     return fs.appendFile(relativePath, content, options);
   }
 
   async exists(path: string): Promise<boolean> {
+    if (path.includes("\0")) {
+      return false;
+    }
     const normalized = normalizePath(path);
 
     // Check if this is exactly a mount point
@@ -520,15 +544,20 @@ export class MountableFs implements IFileSystem {
   }
 
   async cp(src: string, dest: string, options?: CpOptions): Promise<void> {
-    const srcStat = await this.stat(src);
+    validatePath(src, "cp");
+    validatePath(dest, "cp");
+    const srcStat = await this.lstat(src);
     if (srcStat.isDirectory && isSameOrDescendantPath(src, dest)) {
       throw new Error(`EINVAL: cannot copy '${src}' into itself, '${dest}'`);
     }
     const srcRoute = this.routePath(src);
     const destRoute = this.routePath(dest);
 
-    // If same filesystem, delegate directly
-    if (srcRoute.fs === destRoute.fs) {
+    // If same filesystem and source does not contain nested mount points, delegate directly
+    if (
+      srcRoute.fs === destRoute.fs &&
+      this.getChildMountPoints(src).length === 0
+    ) {
       return srcRoute.fs.cp(
         srcRoute.relativePath,
         destRoute.relativePath,
@@ -536,20 +565,30 @@ export class MountableFs implements IFileSystem {
       );
     }
 
-    // Cross-mount copy
+    // Cross-mount copy (or directory containing mount points)
     return this.crossMountCopy(src, dest, options);
   }
 
   async mv(src: string, dest: string): Promise<void> {
+    validatePath(src, "mv");
+    validatePath(dest, "mv");
     const normalized = normalizePath(src);
-    const srcStat = await this.stat(src);
-    if (srcStat.isDirectory && isSameOrDescendantPath(src, dest)) {
-      throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
-    }
+    const normalizedDest = normalizePath(dest);
 
-    // Cannot move mount points
+    // Cannot move mount points or directories containing mount points
     if (this.mounts.has(normalized)) {
       throw new Error(`EBUSY: mount point, cannot move '${src}'`);
+    }
+    if (this.getChildMountPoints(normalized).length > 0) {
+      throw new Error(`EBUSY: contains mount points, cannot move '${src}'`);
+    }
+    if (this.mounts.has(normalizedDest)) {
+      throw new Error(`EBUSY: mount point, cannot overwrite '${dest}'`);
+    }
+
+    const srcStat = await this.lstat(src);
+    if (srcStat.isDirectory && isSameOrDescendantPath(src, dest)) {
+      throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
     }
 
     const srcRoute = this.routePath(src);
@@ -614,6 +653,12 @@ export class MountableFs implements IFileSystem {
   }
 
   async symlink(target: string, linkPath: string): Promise<void> {
+    validatePath(target, "symlink");
+    validatePath(linkPath, "symlink");
+    const normalized = normalizePath(linkPath);
+    if (this.mounts.has(normalized)) {
+      throw new Error(`EEXIST: file already exists, symlink '${linkPath}'`);
+    }
     const { fs, relativePath } = this.routePath(linkPath);
     return fs.symlink(target, relativePath);
   }
@@ -645,12 +690,22 @@ export class MountableFs implements IFileSystem {
    * This is equivalent to POSIX realpath().
    */
   async realpath(path: string): Promise<string> {
+    validatePath(path, "realpath");
     const normalized = normalizePath(path);
 
     // Check if this is exactly a mount point
     if (this.mounts.has(normalized)) {
       // Mount point itself - return the mount point path
       return normalized;
+    }
+
+    // Check if this is a virtual parent directory of mount points
+    if (this.getChildMountPoints(normalized).length > 0) {
+      try {
+        return await this.baseFs.realpath(normalized);
+      } catch {
+        return normalized;
+      }
     }
 
     // Route to the appropriate filesystem

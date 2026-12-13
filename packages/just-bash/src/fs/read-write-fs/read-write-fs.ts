@@ -577,7 +577,7 @@ export class ReadWriteFs implements IFileSystem {
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
     }
-    if (!fh) throw new Error(`EEXIST: replacement write '${canonical}'`);
+    if (!fh) throw new Error("EEXIST: replacement write failed");
     const tempHandle = fh;
     const tempIdentity = await tempHandle.stat();
     let committed = false;
@@ -1033,31 +1033,38 @@ export class ReadWriteFs implements IFileSystem {
       throw new Error(`EINVAL: cannot copy '${src}' into itself, '${dest}'`);
     }
     if (!srcStat.isDirectory()) {
+      let destEntryStat: fs.Stats | null = null;
       try {
         const destEntry = this.validateParent(destReal, dest);
-        const destEntryStat = await fs.promises.lstat(destEntry);
-        if (
-          srcStat.dev === destEntryStat.dev &&
-          srcStat.ino === destEntryStat.ino
-        ) {
-          throw new Error(
-            `EINVAL: cannot copy '${src}' onto itself, '${dest}'`,
-          );
-        }
+        destEntryStat = await fs.promises.lstat(destEntry);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.sanitizeError(e, dest, "cp");
+        }
+      }
+      if (
+        destEntryStat &&
+        srcStat.dev === destEntryStat.dev &&
+        srcStat.ino === destEntryStat.ino
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
       }
     }
     if (srcStat.isFile()) {
+      let destStat: fs.Stats | null = null;
       try {
-        const destStat = await fs.promises.stat(destCanonical);
-        if (srcStat.dev === destStat.dev && srcStat.ino === destStat.ino) {
-          throw new Error(
-            `EINVAL: cannot copy '${src}' onto itself, '${dest}'`,
-          );
-        }
+        destStat = await fs.promises.stat(destCanonical);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.sanitizeError(e, dest, "cp");
+        }
+      }
+      if (
+        destStat &&
+        srcStat.dev === destStat.dev &&
+        srcStat.ino === destStat.ino
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
       }
     }
 
@@ -1284,24 +1291,27 @@ export class ReadWriteFs implements IFileSystem {
     rawTarget: string,
     virtualSource: string,
   ): Promise<string> {
-    const resolvedTarget = nodePath.resolve(rawTarget);
-    const canonicalTarget = await fs.promises.realpath(resolvedTarget);
-    const canonicalTargetParent = await fs.promises.realpath(
-      nodePath.dirname(resolvedTarget),
-    );
-    const preservedTarget = nodePath.join(
-      canonicalTargetParent,
-      nodePath.basename(resolvedTarget),
-    );
-    if (
-      !isPathWithinRoot(canonicalTarget, this.canonicalRoot) ||
-      !isPathWithinRoot(preservedTarget, this.canonicalRoot)
-    ) {
+    const canonicalTarget = resolveCanonicalPath(rawTarget, this.canonicalRoot);
+    if (canonicalTarget === null) {
       throw new Error(
         `EACCES: permission denied, cp '${virtualSource}' contains an unsafe symlink`,
       );
     }
-    const relative = preservedTarget.slice(this.canonicalRoot.length);
+    const base = nodePath.basename(rawTarget);
+    if (base && base !== "." && base !== "..") {
+      const canonicalParent = resolveCanonicalPath(
+        nodePath.dirname(rawTarget),
+        this.canonicalRoot,
+      );
+      if (canonicalParent !== null) {
+        const preservedTarget = nodePath.join(canonicalParent, base);
+        if (isPathWithinRoot(preservedTarget, this.canonicalRoot)) {
+          const relative = preservedTarget.slice(this.canonicalRoot.length);
+          return relative || "/";
+        }
+      }
+    }
+    const relative = canonicalTarget.slice(this.canonicalRoot.length);
     return relative || "/";
   }
 
@@ -1380,6 +1390,21 @@ export class ReadWriteFs implements IFileSystem {
     // targets BEFORE rename so an escaping tree is never exposed on disk and
     // existing destinations are not overwritten before rejection.
     try {
+      if (!this.allowSymlinks) {
+        if (sourceStat.isSymbolicLink()) {
+          throw new Error(`EACCES: permission denied, '${src}' is a symlink`);
+        }
+        try {
+          const existingDestStat = await fs.promises.lstat(destCanonical);
+          if (existingDestStat.isSymbolicLink()) {
+            throw new Error(
+              `EACCES: permission denied, '${dest}' is a symlink`,
+            );
+          }
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        }
+      }
       if (sourceStat.isSymbolicLink()) {
         // Validate the complete projected symlink at destCanonical so its own
         // hop is counted against MAX_SYMLINK_RESOLUTIONS and `symlink/..`
@@ -1674,6 +1699,9 @@ export class ReadWriteFs implements IFileSystem {
         : entryPath;
       const stat = fs.lstatSync(entryPath);
       if (stat.isSymbolicLink()) {
+        if (!this.allowSymlinks) {
+          return true;
+        }
         const resolved = projection
           ? resolvePathComponentsWithinRoot(
               projectedEntryPath,
@@ -1811,6 +1839,7 @@ export class ReadWriteFs implements IFileSystem {
     if (!this.allowSymlinks) {
       throw new Error(`EPERM: operation not permitted, symlink '${linkPath}'`);
     }
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     const realLinkPath = this.toRealPath(linkPath);
     // Validate that the link path's parent stays within sandbox
@@ -1917,15 +1946,15 @@ export class ReadWriteFs implements IFileSystem {
       const normalizedVirtual = normalizePath(path);
       const linkDir = nodePath.dirname(normalizedVirtual);
 
-      // Resolve the raw target to an absolute real path
-      const resolvedRealTarget = nodePath.isAbsolute(rawTarget)
-        ? rawTarget
-        : nodePath.resolve(nodePath.dirname(canonical), rawTarget);
-      const canonicalTarget = await fs.promises
-        .realpath(resolvedRealTarget)
-        .catch(() => resolvedRealTarget);
+      // Resolve the symlink using component-by-component / native realpath
+      // resolution so chained `symlink/..` segments cannot be lexically
+      // collapsed into an in-root spelling.
+      const canonicalTarget = resolveCanonicalPath(
+        canonical,
+        this.canonicalRoot,
+      );
 
-      if (isPathWithinRoot(canonicalTarget, this.canonicalRoot)) {
+      if (canonicalTarget !== null) {
         // Within root - compute virtual target path and return as relative
         const virtualTarget =
           canonicalTarget.slice(this.canonicalRoot.length) || "/";

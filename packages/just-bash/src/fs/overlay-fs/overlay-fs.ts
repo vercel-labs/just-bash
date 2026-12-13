@@ -55,7 +55,13 @@ import {
 } from "../real-fs-utils.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
-const OVERLAY_PASSTHROUGH_ERRORS = ["ELOOP", "EFBIG", "EPERM"] as const;
+const OVERLAY_PASSTHROUGH_ERRORS = [
+  "ELOOP",
+  "EFBIG",
+  "EPERM",
+  "EACCES",
+  "EISDIR",
+] as const;
 
 interface MemoryFileEntry {
   type: "file";
@@ -465,8 +471,8 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "open");
     const normalized = normalizePath(path);
 
-    // Detect symlink loops
-    if (seen.has(normalized)) {
+    // Detect symlink loops and enforce POSIX symlink depth limit
+    if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
       throw new Error(
         `ELOOP: too many levels of symbolic links, open '${path}'`,
       );
@@ -535,6 +541,9 @@ export class OverlayFs implements IFileSystem {
           `EISDIR: illegal operation on a directory, read '${path}'`,
         );
       }
+      if (!stat.isFile()) {
+        throw new Error(`EACCES: cannot read special file '${path}'`);
+      }
       if (this.maxFileReadSize > 0 && stat.size > this.maxFileReadSize) {
         throw new Error(
           `EFBIG: file too large, read '${path}' (${stat.size} bytes, max ${this.maxFileReadSize})`,
@@ -543,11 +552,30 @@ export class OverlayFs implements IFileSystem {
       // Use O_NOFOLLOW (when symlinks disabled) to prevent TOCTOU: if the
       // file at `canonical` is swapped for a symlink between lstat and read,
       // O_NOFOLLOW makes the open fail instead of following the symlink.
-      const flags = this.allowSymlinks
-        ? fs.constants.O_RDONLY
-        : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+      // Use O_NONBLOCK so a FIFO/special file never blocks a libuv worker.
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NONBLOCK ?? 0) |
+        (this.allowSymlinks ? 0 : fs.constants.O_NOFOLLOW);
       const fh = await fs.promises.open(canonical, flags);
       try {
+        const openedStat = await fh.stat();
+        if (openedStat.isDirectory()) {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, read '${path}'`,
+          );
+        }
+        if (!openedStat.isFile()) {
+          throw new Error(`EACCES: cannot read special file '${path}'`);
+        }
+        if (
+          this.maxFileReadSize > 0 &&
+          openedStat.size > this.maxFileReadSize
+        ) {
+          throw new Error(
+            `EFBIG: file too large, read '${path}' (${openedStat.size} bytes, max ${this.maxFileReadSize})`,
+          );
+        }
         const content = await fh.readFile();
         return new Uint8Array(content);
       } finally {
@@ -566,6 +594,19 @@ export class OverlayFs implements IFileSystem {
     }
   }
 
+  private async isExistingDirectory(normalized: string): Promise<boolean> {
+    if (this.deleted.has(normalized)) return false;
+    const memEntry = this.memory.get(normalized);
+    if (memEntry) return memEntry.type === "directory";
+    const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
+    if (!canonical) return false;
+    try {
+      return (await fs.promises.lstat(canonical)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
   async writeFile(
     path: string,
     content: FileContent,
@@ -574,6 +615,11 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "write");
     this.assertWritable(`write '${path}'`);
     const normalized = normalizePath(path);
+    if (await this.isExistingDirectory(normalized)) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     this.ensureParentDirs(normalized);
 
     const encoding = getEncoding(options);
@@ -596,6 +642,11 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "append");
     this.assertWritable(`append '${path}'`);
     const normalized = normalizePath(path);
+    if (await this.isExistingDirectory(normalized)) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const encoding = getEncoding(options);
     const newBuffer = toBuffer(content, encoding);
 
@@ -614,7 +665,16 @@ export class OverlayFs implements IFileSystem {
     let existingBuffer: Uint8Array;
     try {
       existingBuffer = await this.readFileBuffer(normalized);
-    } catch {
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (
+        msg.includes("EISDIR") ||
+        msg.includes("EACCES") ||
+        msg.includes("EFBIG") ||
+        msg.includes("ELOOP")
+      ) {
+        throw e;
+      }
       existingBuffer = new Uint8Array(0);
     }
 
@@ -640,8 +700,8 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "stat");
     const normalized = normalizePath(path);
 
-    // Detect symlink loops
-    if (seen.has(normalized)) {
+    // Detect symlink loops and enforce POSIX symlink depth limit
+    if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
       throw new Error(
         `ELOOP: too many levels of symbolic links, stat '${path}'`,
       );
@@ -836,6 +896,10 @@ export class OverlayFs implements IFileSystem {
       if (!options?.recursive) {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
+      const existingStat = await this.stat(normalized).catch(() => null);
+      if (!existingStat?.isDirectory) {
+        throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
+      }
       return;
     }
 
@@ -967,15 +1031,15 @@ export class OverlayFs implements IFileSystem {
   private async resolveForReaddir(
     path: string,
     followedSymlink = false,
+    seen: Set<string> = new Set(),
   ): Promise<{ normalized: string; outsideOverlay: boolean }> {
     let normalized = normalizePath(path);
-    const seen = new Set<string>();
     let didFollowSymlink = followedSymlink;
 
     // Check memory layer first
     let entry = this.memory.get(normalized);
     while (entry && entry.type === "symlink") {
-      if (seen.has(normalized)) {
+      if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
         throw new Error(
           `ELOOP: too many levels of symbolic links, scandir '${path}'`,
         );
@@ -1012,10 +1076,16 @@ export class OverlayFs implements IFileSystem {
         if (!this.allowSymlinks) {
           return { normalized, outsideOverlay: true };
         }
+        if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
+          throw new Error(
+            `ELOOP: too many levels of symbolic links, scandir '${path}'`,
+          );
+        }
+        seen.add(normalized);
         const rawTarget = await fs.promises.readlink(canonical);
         const virtualTarget = this.realTargetToVirtual(normalized, rawTarget);
         const resolvedTarget = this.resolveSymlink(normalized, virtualTarget);
-        return this.resolveForReaddir(resolvedTarget, true);
+        return this.resolveForReaddir(resolvedTarget, true, seen);
       }
       // Path exists on real filesystem
       return { normalized, outsideOverlay: false };
@@ -1141,16 +1211,21 @@ export class OverlayFs implements IFileSystem {
     this.assertWritable(`rm '${path}'`);
     const normalized = normalizePath(path);
 
+    if (normalized === "/") {
+      throw new Error(`EACCES: permission denied, rm '${path}'`);
+    }
+
     const exists = await this.existsInOverlay(normalized);
     if (!exists) {
       if (options?.force) return;
       throw new Error(`ENOENT: no such file or directory, rm '${path}'`);
     }
 
-    // Check if it's a directory
+    // Deletion is entry-oriented: inspect with lstat so symlinks to
+    // directories are unlinked rather than followed and recursively emptied.
     try {
-      const stat = await this.stat(normalized);
-      if (stat.isDirectory) {
+      const stat = await this.lstat(normalized);
+      if (stat.isDirectory && !stat.isSymbolicLink) {
         const children = await this.readdir(normalized);
         if (children.length > 0) {
           if (!options?.recursive) {
@@ -1165,14 +1240,14 @@ export class OverlayFs implements IFileSystem {
       }
     } catch (e) {
       // Re-throw ENOTEMPTY and other intentional errors.
-      // Only swallow errors from stat/readdir failing (e.g., ENOENT on real-fs).
+      // Only swallow errors from lstat/readdir failing (e.g., ENOENT on real-fs).
       if (
         e instanceof Error &&
         (e.message.includes("ENOTEMPTY") || e.message.includes("EISDIR"))
       ) {
         throw e;
       }
-      // If stat fails, we'll just mark it as deleted
+      // If lstat fails, we'll just mark it as deleted
     }
 
     // Remove from memory layer
@@ -1214,9 +1289,39 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
     }
 
-    const srcStat = await this.stat(srcNorm);
+    const srcStat = await this.lstat(srcNorm);
 
-    if (srcStat.isFile) {
+    if (srcStat.isSymbolicLink) {
+      if (!this.allowSymlinks) {
+        throw new Error(
+          `EACCES: permission denied, cp '${src}' contains a symlink`,
+        );
+      }
+      // Validate symlink target does not escape the real-FS sandbox before copying.
+      const memEntry = this.memory.get(srcNorm);
+      if (!memEntry) {
+        const realPath = this.toRealPath(srcNorm);
+        if (!this.resolveRealPath_(realPath)) {
+          throw new Error(
+            `EACCES: permission denied, cp '${src}' contains an unsafe symlink`,
+          );
+        }
+      }
+      if (await this.isExistingDirectory(destNorm)) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, cp '${dest}'`,
+        );
+      }
+      const target = await this.readlink(srcNorm);
+      this.ensureParentDirs(destNorm);
+      this.setMemoryEntry(destNorm, {
+        type: "symlink",
+        target,
+        mode: SYMLINK_MODE,
+        mtime: new Date(),
+      });
+      this.deleted.delete(destNorm);
+    } else if (srcStat.isFile) {
       const content = await this.readFileBuffer(srcNorm);
       await this.writeFile(destNorm, content);
     } else if (srcStat.isDirectory) {
@@ -1234,11 +1339,28 @@ export class OverlayFs implements IFileSystem {
           destNorm === "/" ? `/${child}` : `${destNorm}/${child}`;
         await this.cp(srcChild, destChild, options);
       }
+    } else {
+      throw new Error(`EINVAL: unsupported file type, cp '${src}'`);
     }
   }
 
   async mv(src: string, dest: string): Promise<void> {
+    validatePath(src, "mv");
+    validatePath(dest, "mv");
     this.assertWritable(`mv '${dest}'`);
+    const srcNorm = normalizePath(src);
+    const destNorm = normalizePath(dest);
+    const srcExists = await this.existsInOverlay(srcNorm);
+    if (!srcExists) {
+      throw new Error(`ENOENT: no such file or directory, mv '${src}'`);
+    }
+    if (srcNorm === destNorm) {
+      return;
+    }
+    const srcStat = await this.lstat(srcNorm);
+    if (srcStat.isDirectory && isSameOrDescendantPath(srcNorm, destNorm)) {
+      throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
+    }
     await this.cp(src, dest, { recursive: true });
     await this.rm(src, { recursive: true });
   }
@@ -1258,7 +1380,7 @@ export class OverlayFs implements IFileSystem {
     }
 
     // Add paths from real filesystem (this is a sync operation, be careful)
-    this.scanRealFs("/", paths);
+    this.scanRealFs(this.mountPoint, paths);
 
     return Array.from(paths);
   }
@@ -1331,6 +1453,7 @@ export class OverlayFs implements IFileSystem {
     if (!this.allowSymlinks) {
       throw new Error(`EPERM: operation not permitted, symlink '${linkPath}'`);
     }
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     this.assertWritable(`symlink '${linkPath}'`);
     const normalized = normalizePath(linkPath);
@@ -1448,6 +1571,7 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "realpath");
     const normalized = normalizePath(path);
     const seen = new Set<string>();
+    let totalHops = 0;
 
     // Helper to resolve symlinks iteratively
     const resolveAll = async (p: string): Promise<string> => {
@@ -1473,13 +1597,12 @@ export class OverlayFs implements IFileSystem {
 
         // Check memory layer first
         let entry = this.memory.get(resolved);
-        let loopCount = 0;
         const maxLoops = MAX_SYMLINK_DEPTH;
 
-        while (entry && entry.type === "symlink" && loopCount < maxLoops) {
+        while (entry && entry.type === "symlink" && totalHops < maxLoops) {
           seen.add(resolved);
           resolved = this.resolveSymlink(resolved, entry.target);
-          loopCount++;
+          totalHops++;
 
           if (seen.has(resolved)) {
             throw new Error(
@@ -1496,7 +1619,7 @@ export class OverlayFs implements IFileSystem {
           entry = this.memory.get(resolved);
         }
 
-        if (loopCount >= maxLoops) {
+        if (totalHops >= maxLoops) {
           throw new Error(
             `ELOOP: too many levels of symbolic links, realpath '${path}'`,
           );
@@ -1514,6 +1637,11 @@ export class OverlayFs implements IFileSystem {
                 if (!this.allowSymlinks) {
                   throw new Error(
                     `ENOENT: no such file or directory, realpath '${path}'`,
+                  );
+                }
+                if (++totalHops > maxLoops) {
+                  throw new Error(
+                    `ELOOP: too many levels of symbolic links, realpath '${path}'`,
                   );
                 }
                 const rawTarget = await fs.promises.readlink(canonical);
