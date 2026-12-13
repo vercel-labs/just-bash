@@ -59,6 +59,9 @@ if (typeof __BROWSER__ !== "undefined" && __BROWSER__) {
  */
 const BODYLESS_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
+/** RFC 7230 HTTP method token (no whitespace, control chars, or separators). */
+const HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 /**
  * Redirect status codes
  */
@@ -171,7 +174,12 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
     throw new RangeError("maxRedirects must be a non-negative safe integer");
   }
   const maxRedirects = config.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs =
+    config.timeoutMs !== undefined &&
+    Number.isFinite(config.timeoutMs) &&
+    config.timeoutMs > 0
+      ? config.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
   const maxResponseSize = config.maxResponseSize ?? DEFAULT_MAX_RESPONSE_SIZE;
   const allowedMethods = config.dangerouslyAllowFullInternetAccess
     ? ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]
@@ -283,6 +291,25 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
   }
 
   /**
+   * Enforces http/https protocol even when full internet access is enabled or
+   * the Node guarded-fetch transport is unavailable (e.g. browser build).
+   */
+  function checkProtocolAllowed(url: string): void {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new NetworkAccessDeniedError(url, "invalid URL");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new NetworkAccessDeniedError(
+        url,
+        "only http and https protocols are allowed",
+      );
+    }
+  }
+
+  /**
    * Checks if a URL is allowed by the path-prefix allow-list.
    *
    * guarded-fetch only allowlists by hostname, so the path-scoped portion of
@@ -323,14 +350,18 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
 
   /**
    * Checks if an HTTP method is allowed by the configuration.
-   * @throws MethodNotAllowedError if the method is not allowed
+   * @throws MethodNotAllowedError if the method is invalid or not allowed
    */
   function checkMethodAllowed(method: string): void {
+    const upperMethod = method.toUpperCase();
+    if (!HTTP_METHOD_TOKEN_RE.test(upperMethod)) {
+      throw new MethodNotAllowedError(upperMethod, allowedMethods);
+    }
+
     if (config.dangerouslyAllowFullInternetAccess) {
       return;
     }
 
-    const upperMethod = method.toUpperCase();
     if (!allowedMethods.includes(upperMethod as HttpMethod)) {
       throw new MethodNotAllowedError(upperMethod, allowedMethods);
     }
@@ -405,9 +436,11 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
     const requestMaxRedirects = options.maxRedirects ?? maxRedirects;
     const effectiveMaxRedirects = Math.min(maxRedirects, requestMaxRedirects);
 
-    // Use per-request timeout if specified, but cap at global timeout
+    // Use per-request timeout if specified and valid, capped at global timeout
     const effectiveTimeout =
-      options.timeoutMs !== undefined
+      options.timeoutMs !== undefined &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
         ? Math.min(options.timeoutMs, timeoutMs)
         : timeoutMs;
     const timeoutController = new AbortController();
@@ -426,6 +459,7 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
     try {
       // Keep preflight inside finally so rejected requests clean up.
       checkPathAllowed(url);
+      checkProtocolAllowed(url);
       checkPrivateLiteral(url);
       checkMethodAllowed(method);
 
@@ -455,6 +489,7 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
                 ? new Headers(userHeaders)
                 : new Headers(userHeaders);
             h.delete("authorization");
+            h.delete("proxy-authorization");
             h.delete("cookie");
             userHeaders = h;
           }
@@ -544,16 +579,23 @@ export function createSecureFetch(config: NetworkConfig): SecureFetch {
             headers: headersToRecord(response.headers),
           });
 
-          const redirectUrl = new URL(location, currentUrl).href;
           // Do not leave a redirect body live while reviewing the next address.
           await awaitWithSignal(
             cancelResponseBody(response),
             combinedAbort.signal,
           );
 
-          // Re-check path-prefix allow-list and private literal for the hop.
+          let redirectUrl: string;
+          try {
+            redirectUrl = new URL(location, currentUrl).href;
+          } catch {
+            throw new RedirectNotAllowedError(location);
+          }
+
+          // Re-check path-prefix allow-list, protocol, and private literal for the hop.
           try {
             checkPathAllowed(redirectUrl);
+            checkProtocolAllowed(redirectUrl);
             checkPrivateLiteral(redirectUrl);
           } catch (error) {
             if (combinedAbort.signal?.aborted) {
@@ -702,6 +744,7 @@ async function responseToResult(
     if (contentLength) {
       const size = parseInt(contentLength, 10);
       if (!Number.isNaN(size) && size > maxResponseSize) {
+        await cancelResponseBody(response).catch(() => undefined);
         throw new ResponseTooLargeError(maxResponseSize);
       }
     }
