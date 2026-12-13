@@ -24,7 +24,7 @@
     "command": "jq -n --arg x",
     "files": {},
     "stdout": "",
-    "stderr": "jq: --arg takes two parameters (e.g. --arg varname value)\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq\n",
+    "stderr": "jq: --arg takes two parameters (e.g. --arg varname value)\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.org\n",
     "exitCode": 2
   },
   "3d56250c54eee7c9": {
@@ -52,7 +52,7 @@
     "command": "jq -n --argjson x notjson '$x'",
     "files": {},
     "stdout": "",
-    "stderr": "jq: invalid JSON text passed to --argjson\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq\n",
+    "stderr": "jq: invalid JSON text passed to --argjson\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.org\n",
     "exitCode": 2
   },
   "80bd68420f7f1861": {

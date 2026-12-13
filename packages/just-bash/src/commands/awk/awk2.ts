@@ -374,7 +374,8 @@ function createFieldSepRegex(
   if (regexMetachars.test(sep)) {
     try {
       return createUserRegex(sep);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return createUserRegex(escapeForRegex(sep));
     }
   }

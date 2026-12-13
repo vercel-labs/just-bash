@@ -14,10 +14,12 @@ import { ExecutionLimitError } from "../interpreter/errors.js";
 
 const DEFAULT_MAX_REGEX_RESULTS = 1_000_000;
 const DEFAULT_MAX_REGEX_OUTPUT_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_REGEX_PATTERN_LENGTH: number = 16 * 1024;
 
 export interface UserRegexLimits {
   maxResults?: number;
   maxOutputBytes?: number;
+  maxPatternLength?: number;
   signal?: AbortSignal;
 }
 
@@ -70,18 +72,25 @@ function convertFlags(flags: string): number {
 }
 
 /**
- * Translate a JavaScript regex pattern to RE2-compatible syntax.
- * Uses RE2JS.translateRegExp to handle syntax differences.
+ * Translate JavaScript Unicode/control escapes; RE2 owns the remaining syntax.
+ * Translating the whole pattern would turn unsupported escapes (such as \8, \9,
+ * \Z, \u, \c1) into literals. Escaped backslashes and quoted RE2 literals must
+ * stay untouched.
  */
 function translatePattern(pattern: string): string {
-  return RE2JS.translateRegExp(pattern);
+  return pattern.replace(
+    /\\Q[\s\S]*?(?:\\E|$)|\\(?:(u(?:\{[0-9a-fA-F]+\}|[0-9a-fA-F]{4})|c[A-Za-z])|[\s\S])/g,
+    (token, translated: string | undefined) =>
+      translated === undefined ? token : RE2JS.translateRegExp(token),
+  );
 }
 
 // Only the immutable compiled RE2JS is shared; per-call state (lastIndex, the
 // reusable Matcher, result limits, AbortSignal) stays on each UserRegex.
 // Keyed on the numeric RE2 flags because `g` and `d` are handled by UserRegex.
-// Patterns are user-controlled and unbounded in length, so oversized ones are
-// compiled but not retained — the cache holds at most 256 KiB of pattern source.
+// Oversized patterns (above COMPILED_CACHE_MAX_PATTERN_LENGTH, up to
+// maxPatternLength) are compiled but not retained — the cache holds at most
+// 256 KiB of pattern source.
 const COMPILED_CACHE_MAX = 256;
 const COMPILED_CACHE_MAX_PATTERN_LENGTH = 1024;
 const compiledCache = new Map<string, RE2JS>();
@@ -123,12 +132,12 @@ export class UserRegex implements RegexLike {
   private _nativeRegex: RegExp | null = null;
   // Reusable RE2 Matcher to avoid per-call allocation in tight grep loops.
   // Matcher allocation dominates regex.test/exec cost when called once per line
-  // across thousands of lines. We mutate charSequence in-place (not resetMatcherInput,
-  // which is broken in re2js 1.2.1 — see acquireMatcher).
+  // across thousands of lines. The public resetMatcherInput API replaces its input.
   private _matcher: ReturnType<RE2JS["matcher"]> | null = null;
   private _matcherInput: string | null = null;
   private readonly maxResults: number;
   private readonly maxOutputBytes: number;
+  private readonly maxPatternLength: number;
   private readonly signal?: AbortSignal;
 
   private assertResultCount(count: number): void {
@@ -198,19 +207,11 @@ export class UserRegex implements RegexLike {
       return this._matcher;
     }
     if (this._matcherInput !== input) {
-      // Swap the cached Utf16MatcherInput's charSequence in-place to avoid
-      // allocating a new Matcher per call. RE2JS's resetMatcherInput is not
-      // safe with raw strings (the constructor wraps strings via
-      // MatcherInput.utf16, but resetMatcherInput assigns its argument
-      // directly and then calls .length() as a method, which throws on a
-      // raw string). MatcherInput is not exported, so we mutate the existing
-      // wrapper's charSequence field — Matcher.reset() reads matcherInput.length()
-      // afterwards, so the new length is picked up correctly.
-      // biome-ignore lint/suspicious/noExplicitAny: reaching into re2js internals
-      (this._matcher as any).matcherInput.charSequence = input;
+      this._matcher.resetMatcherInput(input);
       this._matcherInput = input;
+    } else {
+      this._matcher.reset();
     }
-    this._matcher.reset();
     return this._matcher;
   }
 
@@ -223,14 +224,24 @@ export class UserRegex implements RegexLike {
     this.maxResults = limits.maxResults ?? DEFAULT_MAX_REGEX_RESULTS;
     this.maxOutputBytes =
       limits.maxOutputBytes ?? DEFAULT_MAX_REGEX_OUTPUT_BYTES;
+    this.maxPatternLength =
+      limits.maxPatternLength ?? DEFAULT_MAX_REGEX_PATTERN_LENGTH;
     this.signal = limits.signal;
     if (
       !Number.isSafeInteger(this.maxResults) ||
       this.maxResults < 0 ||
       !Number.isSafeInteger(this.maxOutputBytes) ||
-      this.maxOutputBytes < 0
+      this.maxOutputBytes < 0 ||
+      !Number.isSafeInteger(this.maxPatternLength) ||
+      this.maxPatternLength < 0
     ) {
       throw new Error("invalid regular expression limits");
+    }
+    if (pattern.length > this.maxPatternLength) {
+      throw new ExecutionLimitError(
+        `regular expression pattern length limit exceeded (${this.maxPatternLength})`,
+        "string_length",
+      );
     }
 
     try {

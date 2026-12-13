@@ -251,28 +251,42 @@ export function globignorePatternToRegex(pattern: string): RegexLike {
 }
 
 /**
- * Find the matching closing parenthesis, handling nesting
+ * Build a map from opening '(' index to matching closing ')' index in O(n),
+ * skipping escaped characters and \x00QUOTE_START\x00...\x00QUOTE_END\x00 spans.
  */
-export function findMatchingParen(pattern: string, openIdx: number): number {
-  let depth = 1;
-  let i = openIdx + 1;
-  while (i < pattern.length && depth > 0) {
+export function buildMatchingParenMap(pattern: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const stack: number[] = [];
+  let inQuotedSection = false;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern.slice(i, i + 13) === "\x00QUOTE_START\x00") {
+      inQuotedSection = true;
+      i += 12;
+      continue;
+    }
+    if (pattern.slice(i, i + 11) === "\x00QUOTE_END\x00") {
+      inQuotedSection = false;
+      i += 10;
+      continue;
+    }
+    if (inQuotedSection) {
+      continue;
+    }
     const c = pattern[i];
     if (c === "\\") {
-      i += 2; // Skip escaped char
+      i++;
       continue;
     }
     if (c === "(") {
-      depth++;
-    } else if (c === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
+      stack.push(i);
+    } else if (c === ")" && stack.length > 0) {
+      const openIdx = stack.pop();
+      if (openIdx !== undefined) {
+        map.set(openIdx, i);
       }
     }
-    i++;
   }
-  return -1;
+  return map;
 }
 
 /**
