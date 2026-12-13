@@ -241,11 +241,17 @@ export async function evaluateBinaryFileTest(
   const leftPath = resolvePath(ctx, left);
   const rightPath = resolvePath(ctx, right);
 
+  const statOrNull = (filePath: string) =>
+    ctx.fs.stat(filePath).catch((error: unknown) => {
+      rethrowFatalExecutionError(error);
+      return null;
+    });
+
   switch (operator) {
     case "-nt": {
       const [leftStat, rightStat] = await Promise.all([
-        ctx.fs.stat(leftPath).catch(() => null),
-        ctx.fs.stat(rightPath).catch(() => null),
+        statOrNull(leftPath),
+        statOrNull(rightPath),
       ]);
       return (
         leftStat !== null &&
@@ -256,8 +262,8 @@ export async function evaluateBinaryFileTest(
     case "-ot": {
       // left is older than right
       const [leftStat, rightStat] = await Promise.all([
-        ctx.fs.stat(leftPath).catch(() => null),
-        ctx.fs.stat(rightPath).catch(() => null),
+        statOrNull(leftPath),
+        statOrNull(rightPath),
       ]);
       return (
         rightStat !== null &&

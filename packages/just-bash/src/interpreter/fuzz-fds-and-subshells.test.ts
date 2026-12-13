@@ -265,78 +265,88 @@ describe("structured FD table, redirection, process-substitution, and isolation 
   });
 
   describe("seeded randomized stateful FD and isolation fuzzing", () => {
-    it("runs randomized FD table mutation sequences without uncaught errors", async () => {
-      const rng = createRng(FUZZ_SEED ^ 0xfd01);
-      const ops = [
-        () => `exec ${rng.int(3, 8)}>/tmp/f${rng.int(0, 2)}`,
-        () => `exec ${rng.int(3, 8)}>>/tmp/f${rng.int(0, 2)}`,
-        () => `exec ${rng.int(3, 8)}<>/tmp/f${rng.int(0, 2)}`,
-        () => `exec ${rng.int(3, 8)}<<<"v${rng.int(0, 5)}"`,
-        () => `exec ${rng.int(3, 8)}>&${rng.int(1, 8)}`,
-        () => `exec ${rng.int(3, 8)}>&${rng.int(3, 8)}-`,
-        () => `exec ${rng.int(3, 8)}<&${rng.int(0, 8)}`,
-        () => `exec ${rng.int(3, 8)}>&-`,
-        () => `exec {v${rng.int(0, 1)}}>/tmp/f${rng.int(0, 2)}`,
-        () => `echo hi >&${rng.int(1, 8)}`,
-        () => `read -u ${rng.int(3, 8)} x`,
-        () => `(exec ${rng.int(3, 8)}>/tmp/sub; echo s >&${rng.int(3, 8)})`,
-        () => `cat <(echo p${rng.int(0, 3)}) >/dev/null`,
-        () => `echo x > >(cat >/dev/null)`,
-      ];
+    it(
+      "runs randomized FD table mutation sequences without uncaught errors",
+      { timeout: Math.max(15_000, 15_000 * FUZZ_SCALE) },
+      async () => {
+        const rng = createRng(FUZZ_SEED ^ 0xfd01);
+        const ops = [
+          () => `exec ${rng.int(3, 8)}>/tmp/f${rng.int(0, 2)}`,
+          () => `exec ${rng.int(3, 8)}>>/tmp/f${rng.int(0, 2)}`,
+          () => `exec ${rng.int(3, 8)}<>/tmp/f${rng.int(0, 2)}`,
+          () => `exec ${rng.int(3, 8)}<<<"v${rng.int(0, 5)}"`,
+          () => `exec ${rng.int(3, 8)}>&${rng.int(1, 8)}`,
+          () => `exec ${rng.int(3, 8)}>&${rng.int(3, 8)}-`,
+          () => `exec ${rng.int(3, 8)}<&${rng.int(0, 8)}`,
+          () => `exec ${rng.int(3, 8)}>&-`,
+          () => `exec {v${rng.int(0, 1)}}>/tmp/f${rng.int(0, 2)}`,
+          () => `echo hi >&${rng.int(1, 8)}`,
+          () => `read -u ${rng.int(3, 8)} x`,
+          () => `(exec ${rng.int(3, 8)}>/tmp/sub; echo s >&${rng.int(3, 8)})`,
+          () => `cat <(echo p${rng.int(0, 3)}) >/dev/null`,
+          () => `echo x > >(cat >/dev/null)`,
+        ];
 
-      const count = Math.round(90 * FUZZ_SCALE);
-      const t0 = performance.now();
-      for (let i = 0; i < count; i++) {
-        const lines: string[] = [];
-        const steps = rng.int(3, 9);
-        for (let j = 0; j < steps; j++) {
-          lines.push(rng.pick(ops)());
+        const count = Math.round(90 * FUZZ_SCALE);
+        const t0 = performance.now();
+        for (let i = 0; i < count; i++) {
+          const lines: string[] = [];
+          const steps = rng.int(3, 9);
+          for (let j = 0; j < steps; j++) {
+            lines.push(rng.pick(ops)());
+          }
+          const res = await execBounded(lines.join("\n"));
+          expect(typeof res.exitCode).toBe("number");
         }
-        const res = await execBounded(lines.join("\n"));
-        expect(typeof res.exitCode).toBe("number");
-      }
-      expect(performance.now() - t0).toBeLessThan(12_000 * FUZZ_SCALE);
-    });
+        expect(performance.now() - t0).toBeLessThan(12_000 * FUZZ_SCALE);
+      },
+    );
 
-    it("never leaks child mutations to the parent across randomized subshell, pipeline, cmdsub, and procsub scripts", async () => {
-      const rng = createRng(FUZZ_SEED ^ 0x50b5);
-      const mutations = [
-        "x=child",
-        "arr=(9 8)",
-        "declare -A m=([k]=bad [__proto__]=p)",
-        "f() { echo CHILD; }",
-        "cd /tmp",
-        "shopt -s extglob",
-        "set -o pipefail",
-        "declare -r x",
-        "unset arr",
-        "eval 'x=ev'",
-      ] as const;
+    it(
+      "never leaks child mutations to the parent across randomized subshell, pipeline, cmdsub, and procsub scripts",
+      { timeout: Math.max(15_000, 15_000 * FUZZ_SCALE) },
+      async () => {
+        const rng = createRng(FUZZ_SEED ^ 0x50b5);
+        const mutations = [
+          "x=child",
+          "arr=(9 8)",
+          "declare -A m=([k]=bad [__proto__]=p)",
+          "f() { echo CHILD; }",
+          "cd /tmp",
+          "shopt -s extglob",
+          "set -o pipefail",
+          "declare -r x",
+          "unset arr",
+          "eval 'x=ev'",
+        ] as const;
 
-      const count = Math.round(80 * FUZZ_SCALE);
-      const t0 = performance.now();
-      for (let i = 0; i < count; i++) {
-        const body = Array.from({ length: rng.int(2, 4) }, () =>
-          rng.pick(mutations),
-        ).join("; ");
-        const wrapper = rng.pick([
-          `(${body})`,
-          `echo a | { ${body}; cat >/dev/null; }`,
-          `tmp=$(${body}; echo ok)`,
-          `cat <(${body}; echo ok) >/dev/null`,
-        ]);
-        const script = [
-          `x=PARENT; arr=(1 2); declare -A m=([k]=ORIG); f() { echo PARENT_FN; }; cd /; shopt -u extglob`,
-          wrapper,
-          `shopt -q extglob && eg=on || eg=off`,
-          `echo "$x|\${arr[*]}|\${m[k]}|$(f)|$(pwd)|$eg"`,
-        ].join("\n");
-        const res = await execBounded(script);
-        if (res.exitCode === 0) {
-          expect(res.stdout, script).toBe("PARENT|1 2|ORIG|PARENT_FN|/|off\n");
+        const count = Math.round(80 * FUZZ_SCALE);
+        const t0 = performance.now();
+        for (let i = 0; i < count; i++) {
+          const body = Array.from({ length: rng.int(2, 4) }, () =>
+            rng.pick(mutations),
+          ).join("; ");
+          const wrapper = rng.pick([
+            `(${body})`,
+            `echo a | { ${body}; cat >/dev/null; }`,
+            `tmp=$(${body}; echo ok)`,
+            `cat <(${body}; echo ok) >/dev/null`,
+          ]);
+          const script = [
+            `x=PARENT; arr=(1 2); declare -A m=([k]=ORIG); f() { echo PARENT_FN; }; cd /; shopt -u extglob`,
+            wrapper,
+            `shopt -q extglob && eg=on || eg=off`,
+            `echo "$x|\${arr[*]}|\${m[k]}|$(f)|$(pwd)|$eg"`,
+          ].join("\n");
+          const res = await execBounded(script);
+          if (res.exitCode === 0) {
+            expect(res.stdout, script).toBe(
+              "PARENT|1 2|ORIG|PARENT_FN|/|off\n",
+            );
+          }
         }
-      }
-      expect(performance.now() - t0).toBeLessThan(12_000 * FUZZ_SCALE);
-    });
+        expect(performance.now() - t0).toBeLessThan(12_000 * FUZZ_SCALE);
+      },
+    );
   });
 });

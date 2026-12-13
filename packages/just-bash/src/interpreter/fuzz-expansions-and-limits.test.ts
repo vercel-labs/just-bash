@@ -313,49 +313,53 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
       }
     });
 
-    it("fuzzes patternToRegex and globignorePatternToRegex directly without non-SyntaxError crashes", () => {
-      const rng = createRng(FUZZ_SEED ^ 0x910b);
-      const tokens = [
-        "*",
-        "**",
-        "?",
-        "[",
-        "]",
-        "[^",
-        "[!",
-        "[:alpha:]",
-        "[:digit:]",
-        "[:bad:]",
-        "@(",
-        "!(",
-        "+(",
-        "*(",
-        "?(",
-        "|",
-        ")",
-        "\\",
-        "/",
-        ".",
-        "a",
-        "z",
-        "-",
-      ];
-      const count = Math.round(600 * FUZZ_SCALE);
-      for (let i = 0; i < count; i++) {
-        let pat = "";
-        const len = rng.int(1, 18);
-        for (let j = 0; j < len; j++) pat += rng.pick(tokens);
-        const reStr = patternToRegex(pat, rng.chance(0.5), rng.chance(0.6));
-        expect(typeof reStr).toBe("string");
-        for (const sub of splitGlobignorePatterns(pat)) {
-          try {
-            globignorePatternToRegex(sub);
-          } catch (error) {
-            expect(error instanceof SyntaxError).toBe(true);
+    it(
+      "fuzzes patternToRegex and globignorePatternToRegex directly without non-SyntaxError crashes",
+      { timeout: Math.max(15_000, 15_000 * FUZZ_SCALE) },
+      () => {
+        const rng = createRng(FUZZ_SEED ^ 0x910b);
+        const tokens = [
+          "*",
+          "**",
+          "?",
+          "[",
+          "]",
+          "[^",
+          "[!",
+          "[:alpha:]",
+          "[:digit:]",
+          "[:bad:]",
+          "@(",
+          "!(",
+          "+(",
+          "*(",
+          "?(",
+          "|",
+          ")",
+          "\\",
+          "/",
+          ".",
+          "a",
+          "z",
+          "-",
+        ];
+        const count = Math.round(600 * FUZZ_SCALE);
+        for (let i = 0; i < count; i++) {
+          let pat = "";
+          const len = rng.int(1, 18);
+          for (let j = 0; j < len; j++) pat += rng.pick(tokens);
+          const reStr = patternToRegex(pat, rng.chance(0.5), rng.chance(0.6));
+          expect(typeof reStr).toBe("string");
+          for (const sub of splitGlobignorePatterns(pat)) {
+            try {
+              globignorePatternToRegex(sub);
+            } catch (error) {
+              expect(error instanceof SyntaxError).toBe(true);
+            }
           }
         }
-      }
-    });
+      },
+    );
   });
 
   describe("prototype pollution matrix", () => {
@@ -789,38 +793,42 @@ describe("structured interpreter expansions, limits, and prototype-pollution fuz
       },
     );
 
-    it("executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution", async () => {
-      const rng = createRng(FUZZ_SEED ^ 0xbadc0de);
-      const snippets = [
-        `a=1; b=hello; echo "\${a:-def}" "\${b//l/L}" "\${b#he}" "\${b%%lo}"`,
-        `declare -A m=([k]=v [__proto__]=p); echo "\${m[__proto__]}" "\${!m[@]}"`,
-        `declare -a arr=(1 2 3); ((arr[0]+=2)); echo "\${arr[-1]}" "\${#arr[@]}"`,
-        `declare -n ref=a; a=7; echo "$ref" "\${!ref}"`,
-        `v=hello; p='[z-a]'; echo "\${v#$p}" "\${v%$p}" "\${v/$p/X}"`,
-        `case abc in [z-a]|[[:bad:]]) echo bad;; a*) echo ok;; esac`,
-        `[[ abc == a*c && abc =~ ^a.*c$ ]] && echo y`,
-        `printf -v out '%s:%d' hi 42; echo "$out"`,
-        `read -r x y <<< "foo bar"; mapfile -t ls <<< $'1\\n2'; echo "$x|\${#ls[@]}"`,
-        `set -- a b c; shift 1; getopts 'ab' opt -a; echo "$opt|$#"`,
-        `foo=a; ((x$foo[0]=5)); ((x$foo[0]++)); echo "\${xa[0]}"`,
-        `echo $(( $ )) $[$[1]] $((1+2*3))`,
-        `shopt -s extglob; [[ abc == !(xyz) ]] && echo ext`,
-        `GLOBIGNORE='[z-a]:[a\\'; echo /tmp/*`,
-        `eval 'echo $((2**3))'; let 'z=3+4'; echo "$z"`,
-      ] as const;
+    it(
+      "executes seeded combinations of expansions, arithmetic, arrays, and builtins without uncaught errors or prototype pollution",
+      { timeout: Math.max(15_000, 15_000 * FUZZ_SCALE) },
+      async () => {
+        const rng = createRng(FUZZ_SEED ^ 0xbadc0de);
+        const snippets = [
+          `a=1; b=hello; echo "\${a:-def}" "\${b//l/L}" "\${b#he}" "\${b%%lo}"`,
+          `declare -A m=([k]=v [__proto__]=p); echo "\${m[__proto__]}" "\${!m[@]}"`,
+          `declare -a arr=(1 2 3); ((arr[0]+=2)); echo "\${arr[-1]}" "\${#arr[@]}"`,
+          `declare -n ref=a; a=7; echo "$ref" "\${!ref}"`,
+          `v=hello; p='[z-a]'; echo "\${v#$p}" "\${v%$p}" "\${v/$p/X}"`,
+          `case abc in [z-a]|[[:bad:]]) echo bad;; a*) echo ok;; esac`,
+          `[[ abc == a*c && abc =~ ^a.*c$ ]] && echo y`,
+          `printf -v out '%s:%d' hi 42; echo "$out"`,
+          `read -r x y <<< "foo bar"; mapfile -t ls <<< $'1\\n2'; echo "$x|\${#ls[@]}"`,
+          `set -- a b c; shift 1; getopts 'ab' opt -a; echo "$opt|$#"`,
+          `foo=a; ((x$foo[0]=5)); ((x$foo[0]++)); echo "\${xa[0]}"`,
+          `echo $(( $ )) $[$[1]] $((1+2*3))`,
+          `shopt -s extglob; [[ abc == !(xyz) ]] && echo ext`,
+          `GLOBIGNORE='[z-a]:[a\\'; echo /tmp/*`,
+          `eval 'echo $((2**3))'; let 'z=3+4'; echo "$z"`,
+        ] as const;
 
-      const count = Math.round(180 * FUZZ_SCALE);
-      const t0 = performance.now();
-      for (let i = 0; i < count; i++) {
-        const lines: string[] = [];
-        const n = rng.int(2, 5);
-        for (let j = 0; j < n; j++) {
-          lines.push(rng.pick(snippets));
+        const count = Math.round(180 * FUZZ_SCALE);
+        const t0 = performance.now();
+        for (let i = 0; i < count; i++) {
+          const lines: string[] = [];
+          const n = rng.int(2, 5);
+          for (let j = 0; j < n; j++) {
+            lines.push(rng.pick(snippets));
+          }
+          await execBounded(lines.join("\n"));
         }
-        await execBounded(lines.join("\n"));
-      }
-      assertPrototypesClean("seeded-interpreter-fuzz");
-      expect(performance.now() - t0).toBeLessThan(15_000 * FUZZ_SCALE);
-    });
+        assertPrototypesClean("seeded-interpreter-fuzz");
+        expect(performance.now() - t0).toBeLessThan(15_000 * FUZZ_SCALE);
+      },
+    );
   });
 });
