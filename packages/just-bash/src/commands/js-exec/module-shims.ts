@@ -116,6 +116,7 @@ var _urlMod = {
   format: function(obj) {
     if (typeof obj === 'string') return obj;
     if (obj instanceof URL) return obj.href;
+    if (!obj || typeof obj !== 'object') return '';
     var auth = obj.auth ? obj.auth + '@' : '';
     var host = obj.host || ((obj.hostname || '') + (obj.port ? ':' + obj.port : ''));
     return (obj.protocol ? obj.protocol + '//' : '') + auth + host +
@@ -499,7 +500,9 @@ Buffer.concat = function(list, totalLength) {
     totalLength = 0;
     for (var i = 0; i < list.length; i++) totalLength += list[i].length;
   } else {
-    totalLength = totalLength < 0 ? 0 : totalLength | 0;
+    if (typeof totalLength !== 'number' || !Number.isFinite(totalLength) || !Number.isInteger(totalLength) || totalLength < 0) {
+      throw new RangeError('The value of "totalLength" is out of range.');
+    }
   }
   var result = new Uint8Array(totalLength);
   var offset = 0;

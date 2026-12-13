@@ -1073,6 +1073,78 @@ describe("TB3 fuzz: adversarial curl parsing, multipart forms, and write-out", (
       expect(transport).not.toHaveBeenCalled();
     }
   });
+
+  it("createSecureFetch browser-fallback handles transport throws, pre-aborted signals, stream errors, and SSRF redirects", async () => {
+    // Transport throw propagates as Error
+    const sfThrow = createSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      _fetch: async () => {
+        throw new Error("transport exploded");
+      },
+    });
+    await expect(sfThrow("https://api.example.com/v1/ok")).rejects.toThrow(
+      "transport exploded",
+    );
+
+    // Pre-aborted signal fails without invoking transport
+    const abortTransport = vi.fn(async () => new Response("ok"));
+    const sfAbort = createSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      _fetch: abortTransport,
+    });
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      sfAbort("https://api.example.com/v1/ok", { signal: ac.signal }),
+    ).rejects.toThrow();
+    expect(abortTransport).not.toHaveBeenCalled();
+
+    // Mid-stream ReadableStream error fails closed
+    const sfBadStream = createSecureFetch({
+      allowedUrlPrefixes: ["https://api.example.com/v1/"],
+      denyPrivateRanges: false,
+      _fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error("stream broke"));
+            },
+          }),
+        ),
+    });
+    await expect(sfBadStream("https://api.example.com/v1/ok")).rejects.toThrow(
+      "stream broke",
+    );
+
+    // Redirects to obfuscated private IP literals under dangerouslyAllowFullInternetAccess are blocked preflight
+    for (const target of [
+      "http://%31%32%37.0.0.1/secret",
+      "http://127\u30020\u30020\u30021/secret",
+      "http://[::ffff:127.0.0.1]/secret",
+      "http://[64:ff9b::10.0.0.1]/secret",
+      "http://localhost./secret",
+    ]) {
+      let hops = 0;
+      const sf = createSecureFetch({
+        dangerouslyAllowFullInternetAccess: true,
+        denyPrivateRanges: true,
+        _fetch: async () => {
+          hops++;
+          if (hops === 1) {
+            return new Response("", {
+              status: 302,
+              headers: { location: target },
+            });
+          }
+          return new Response("LEAKED");
+        },
+      });
+      await expect(sf("https://93.184.216.34/start")).rejects.toThrow();
+      expect(hops).toBe(1);
+    }
+  });
 });
 
 describe("TB3 fuzz: DNS resolution, rebinding, mixed A/AAAA, and concurrent isolation", () => {

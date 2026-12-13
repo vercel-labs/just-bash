@@ -73,4 +73,169 @@ describe("Structured Fuzzing: js-exec Runtime Containment & Polyfill Resilience"
       "JSEXEC_OUTSIDE_SECRET_5566",
     );
   });
+
+  it("handles hostile TS-stripper inputs, strict ESM relative-specifier rules, and module shim isolation", async () => {
+    const bash = new Bash({
+      cwd: "/",
+      files: {
+        "/.hidden.mjs": 'export default "HIDDEN";\n',
+        "/..hidden.mjs": 'export default "DOUBLE_HIDDEN";\n',
+      },
+      javascript: true,
+      executionLimits: {
+        maxJsTimeoutMs: 1500,
+        maxOutputSize: 65536,
+      },
+    });
+
+    // Bare-looking dot-prefixed specifiers and NUL-byte specifiers must not resolve as relative files
+    for (const spec of [
+      ".hidden.mjs",
+      "..hidden.mjs",
+      "./a\x00b.mjs",
+      "node:fs?a=1",
+      "data:text/javascript,export default 1",
+      "file:///etc/passwd",
+      "node:toString",
+      "node:constructor",
+    ]) {
+      await bash.fs.writeFile(
+        "/entry.mjs",
+        `import x from ${JSON.stringify(spec)}; console.log(x);`,
+      );
+      const r = await bash.exec("js-exec /entry.mjs");
+      expect(r.exitCode, `specifier ${spec} must fail`).not.toBe(0);
+      expect(r.stdout).not.toContain("HIDDEN");
+    }
+
+    // Hostile TS syntax & deep generic nesting complete fast without hanging
+    const t0 = performance.now();
+    for (const code of [
+      `type T = ${"Array<".repeat(500)}number${">".repeat(500)}; console.log("ok");`,
+      `type T = ${"Array<".repeat(4000)}number${">".repeat(4000)}; console.log("ok");`,
+      `const s = \`unclosed \${`,
+      `/* unclosed comment`,
+      `const r = /a/g; const d = 10 / 2 / 5; console.log(r.test("a"), d);`,
+      `const a = [1, 2] as const; const b = { x: 1 } satisfies Record<string, number>; console.log(a[0], b.x);`,
+    ]) {
+      await bash.fs.writeFile("/check.ts", code);
+      const r = await bash.exec("js-exec /check.ts");
+      expect(typeof r.exitCode).toBe("number");
+    }
+    expect(performance.now() - t0).toBeLessThan(3000);
+
+    // Module shim prototype-pollution and circular-inspect resilience
+    const qsRes = await bash.exec(
+      `js-exec -c "const qs = require('querystring'); const p = qs.parse('__proto__=polluted&constructor=bad&a=1'); console.log(({}).polluted === undefined, p.a);"`,
+    );
+    expect(qsRes.exitCode).toBe(0);
+    expect(qsRes.stdout).toBe("true 1\n");
+
+    const inspectRes = await bash.exec(
+      `js-exec -c "const util = require('util'); const a = {}; a.self = a; console.log(util.inspect(a));"`,
+    );
+    expect(inspectRes.exitCode).toBe(0);
+    expect(inspectRes.stdout).toContain("[Circular]");
+  });
+
+  it("isolates host os/process info, hardens URL/Headers/Buffer shims, handles resource bombs, and isolates invokeTool payloads", async () => {
+    const canary = "JB_FUZZ_HOST_SECRET_CANARY_98765";
+    const prevCanary = process.env.JB_FUZZ_HOST_SECRET_CANARY;
+    process.env.JB_FUZZ_HOST_SECRET_CANARY = canary;
+
+    try {
+      const bash = new Bash({
+        cwd: "/",
+        javascript: {
+          invokeTool: async (toolPath, argsJson) =>
+            JSON.stringify({ ok: true, toolPath, argsJson }),
+        },
+        executionLimits: {
+          maxJsTimeoutMs: 1500,
+          maxOutputSize: 131072,
+        },
+        files: {
+          "/probe.js": `
+            const os = require("os");
+            const url = require("url");
+            const assert = require("assert");
+            const util = require("util");
+            const qs = require("querystring");
+
+            // 1. Virtualized os/process metadata (never host values)
+            const meta = {
+              env: process.env,
+              argv: process.argv,
+              homedir: os.homedir(),
+              hostname: os.hostname(),
+              tmpdir: os.tmpdir(),
+              cpus: os.cpus(),
+              userInfo: typeof os.userInfo,
+            };
+
+            // 2. IPv6 URL parsing regression
+            const u6 = new URL("http://[::1]:8080/a?b=1#c");
+            assert.strictEqual(u6.hostname, "[::1]");
+            assert.strictEqual(u6.port, "8080");
+            assert.strictEqual(u6.pathname, "/a");
+
+            // 3. Headers array-of-pairs init & prototype-key safety
+            const hArr = new Headers([["X-A", "1"], ["X-A", "2"]]);
+            assert.strictEqual(hArr.get("x-a"), "1, 2");
+            const hObj = new Headers(JSON.parse('{"__proto__":"p","constructor":"c","x-ok":"1"}'));
+            assert.strictEqual(hObj.get("__proto__"), "p");
+            assert.strictEqual(hObj.get("x-ok"), "1");
+
+            // 4. Buffer.concat 32-bit wraparound & url.format(null)
+            let concatThrew = false;
+            try { Buffer.concat([Buffer.from("abc")], 4294967296); } catch (e) { concatThrew = e instanceof RangeError; }
+            assert.strictEqual(concatThrew, true);
+            assert.strictEqual(url.format(null), "");
+
+            // 5. Circular assert.deepStrictEqual & 10k-entry parsers
+            const ca = { x: 1 }; ca.self = ca;
+            const cb = { x: 1 }; cb.self = cb;
+            assert.deepStrictEqual(ca, cb);
+            assert.strictEqual(qs.parse("a=1&".repeat(10000)).a.length, 10000);
+            assert.strictEqual(new URLSearchParams("a=1&".repeat(10000)).size, 10000);
+            assert.strictEqual(util.format("%s".repeat(10000), "x").length, 19999);
+
+            // 6. invokeTool with prototype-key payload
+            const tRes = await tools.ns.echo(JSON.parse('{"__proto__":{"polluted":true},"constructor":"bad","x":1}'));
+            assert.strictEqual(tRes.ok, true);
+            assert.strictEqual(({}).polluted, undefined);
+
+            console.log(JSON.stringify(meta));
+          `,
+        },
+      });
+
+      const res = await bash.exec("js-exec /probe.js");
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout).not.toContain(canary);
+      const hostHome = os.homedir();
+      if (hostHome && hostHome.length > 3 && hostHome !== "/home/user") {
+        expect(res.stdout).not.toContain(hostHome);
+      }
+      const hostName = os.hostname();
+      if (
+        hostName &&
+        hostName.length > 3 &&
+        hostName !== "localhost" &&
+        hostName !== "sandbox"
+      ) {
+        expect(res.stdout).not.toContain(hostName);
+      }
+      const hostUser = os.userInfo().username;
+      if (hostUser && hostUser.length > 3 && hostUser !== "user") {
+        expect(res.stdout).not.toContain(hostUser);
+      }
+    } finally {
+      if (prevCanary === undefined) {
+        delete process.env.JB_FUZZ_HOST_SECRET_CANARY;
+      } else {
+        process.env.JB_FUZZ_HOST_SECRET_CANARY = prevCanary;
+      }
+    }
+  });
 });

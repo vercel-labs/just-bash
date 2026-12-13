@@ -145,7 +145,11 @@ class VirtualShell {
     // Handle shell built-ins that need special treatment
     if (trimmed === "exit" || trimmed.startsWith("exit ")) {
       const parts = trimmed.split(/\s+/);
-      const exitCode = parts[1] ? parseInt(parts[1], 10) : 0;
+      let exitCode = 0;
+      if (parts[1] !== undefined) {
+        const parsed = Number.parseInt(parts[1], 10);
+        exitCode = Number.isNaN(parsed) ? 2 : parsed & 0xff;
+      }
       console.log("exit");
       process.exit(exitCode);
     }
@@ -228,13 +232,32 @@ function parseArgs(): ShellOptions {
   const options: ShellOptions = {}; // Network disabled by default
 
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--cwd" && args[i + 1]) {
+    if (args[i] === "--cwd") {
+      if (i + 1 >= args.length) {
+        console.error("Error: --cwd requires a directory argument");
+        process.exit(1);
+      }
       options.cwd = args[++i];
-    } else if (args[i] === "--files" && args[i + 1]) {
+    } else if (args[i] === "--files") {
+      if (i + 1 >= args.length) {
+        console.error("Error: --files requires a JSON file path argument");
+        process.exit(1);
+      }
       const filePath = args[++i];
       try {
         const content = fs.readFileSync(filePath, "utf-8");
-        options.files = JSON.parse(content);
+        const parsed: unknown = JSON.parse(content);
+        if (
+          parsed === null ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed)
+        ) {
+          console.error(
+            `Error: --files JSON in ${filePath} must be a plain object mapping filenames to strings`,
+          );
+          process.exit(1);
+        }
+        options.files = parsed as Record<string, string>;
       } catch (error) {
         console.error(`Error reading files from ${filePath}:`, error);
         process.exit(1);

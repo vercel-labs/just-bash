@@ -1107,7 +1107,14 @@ ${bootstrap}
         UNSUPPORTED_MODULES[bare] !== undefined
       )
         return `just-bash:builtin:${bare}`;
-      if (!specifier.startsWith(".") && !specifier.startsWith("/"))
+      if (
+        specifier.includes("\0") ||
+        (specifier !== "." &&
+          specifier !== ".." &&
+          !specifier.startsWith("./") &&
+          !specifier.startsWith("../") &&
+          !specifier.startsWith("/"))
+      )
         return `just-bash:missing:${specifier}`;
       const importerPath =
         importer === "<entry>" || importer.startsWith("just-bash:")

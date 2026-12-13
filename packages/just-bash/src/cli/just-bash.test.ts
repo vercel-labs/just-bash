@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -472,6 +472,48 @@ describe("just-bash CLI", () => {
         "/nonexistent/path/12345",
       ]);
       expect(result.exitCode).toBe(1);
+    });
+  });
+
+  describe("virtual shell CLI argument validation", () => {
+    const SHELL_BIN = path.resolve(__dirname, "../../dist/bin/shell/shell.js");
+
+    it("rejects dangling --cwd and --files flags without values", () => {
+      for (const flag of ["--cwd", "--files"]) {
+        const res = spawnSync("node", [SHELL_BIN, flag], {
+          cwd: tempDir,
+          input: "pwd\n",
+          encoding: "utf-8",
+        });
+        expect(res.status, `expected error for dangling ${flag}`).toBe(1);
+      }
+    });
+
+    it("rejects non-object JSON in --files", () => {
+      for (const [name, content] of [
+        ["str.json", '"hello"'],
+        ["arr.json", '["a","b"]'],
+        ["null.json", "null"],
+        ["num.json", "123"],
+      ]) {
+        const filePath = path.join(tempDir, name);
+        fs.writeFileSync(filePath, content);
+        const res = spawnSync("node", [SHELL_BIN, "--files", filePath], {
+          cwd: tempDir,
+          input: "ls /\n",
+          encoding: "utf-8",
+        });
+        expect(res.status, `expected error for ${name}`).toBe(1);
+      }
+    });
+
+    it("exits with code 2 on non-numeric exit argument", () => {
+      const res = spawnSync("node", [SHELL_BIN], {
+        cwd: tempDir,
+        input: "exit abc\n",
+        encoding: "utf-8",
+      });
+      expect(res.status).toBe(2);
     });
   });
 });

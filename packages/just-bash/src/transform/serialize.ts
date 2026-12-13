@@ -185,10 +185,32 @@ function serializeWordParts(
   inDoubleQuotes: boolean,
 ): string {
   if (parts.length === 0) return "";
+  // Track whether an unclosed `Glob` `[` bracket is open in this word so that
+  // a matching closing `Literal("]")` (e.g. `[[ -v assoc["empty"] ]]`) is not
+  // backslash-escaped into `\]`, which breaks conditional bracket parsing.
+  const closesOpenBracket: boolean[] = new Array(parts.length).fill(false);
+  if (!inDoubleQuotes) {
+    let bracketDepth = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.type === "Glob") {
+        for (const ch of p.pattern) {
+          if (ch === "[") bracketDepth++;
+          else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+        }
+      } else if (p.type === "Literal" && bracketDepth > 0 && p.value === "]") {
+        closesOpenBracket[i] = true;
+        bracketDepth--;
+      }
+    }
+  }
+
   const rendered: string[] = new Array(parts.length);
   for (let i = parts.length - 1; i >= 0; i--) {
     const part = parts[i];
-    if (
+    if (closesOpenBracket[i]) {
+      rendered[i] = "]";
+    } else if (
       part.type === "ParameterExpansion" &&
       !part.operation &&
       i + 1 < parts.length &&
@@ -220,14 +242,8 @@ function serializeWordPart(part: WordPart, inDoubleQuotes: boolean): string {
       return `\\${part.value}`;
     case "ParameterExpansion":
       return serializeParameterExpansion(part);
-    case "CommandSubstitution": {
-      const inner = serializeBody(part.body.statements);
-      const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
-      if (part.legacy) {
-        return `\`${bodyStr}\``;
-      }
-      return `$(${bodyStr})`;
-    }
+    case "CommandSubstitution":
+      return serializeCommandSubstitution(part, inDoubleQuotes);
     case "ArithmeticExpansion":
       return `$((${serializeArithExpr(part.expression.expression)}))`;
     case "ProcessSubstitution": {
@@ -346,14 +362,8 @@ function serializeHeredocPart(part: WordPart, quoted: boolean): string {
       return `\\${part.value}`;
     case "ParameterExpansion":
       return serializeParameterExpansion(part);
-    case "CommandSubstitution": {
-      const inner = serializeBody(part.body.statements);
-      const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
-      if (part.legacy) {
-        return `\`${bodyStr}\``;
-      }
-      return `$(${bodyStr})`;
-    }
+    case "CommandSubstitution":
+      return serializeCommandSubstitution(part, false);
     case "ArithmeticExpansion":
       return `$((${serializeArithExpr(part.expression.expression)}))`;
     default:
@@ -361,6 +371,29 @@ function serializeHeredocPart(part: WordPart, quoted: boolean): string {
       // and expansions. For any other part type, fall back to unquoted.
       return serializeWordPart(part, false);
   }
+}
+
+function serializeCommandSubstitution(
+  part: Extract<WordPart, { type: "CommandSubstitution" }>,
+  inDoubleQuotes: boolean,
+): string {
+  const inner = serializeBody(part.body.statements);
+  const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
+  if (part.legacy) {
+    // Legacy backticks unescape `\\`, `` \` ``, `\$`, and (inside double
+    // quotes) `\"` before parsing the inner command. Re-escape `\` and `` ` ``
+    // (plus `"` in double quotes) so round-tripping preserves the exact AST.
+    const escaped = inDoubleQuotes
+      ? bodyStr.replace(/[\\`"]/g, "\\$&")
+      : bodyStr.replace(/[\\`]/g, "\\$&");
+    return `\`${escaped}\``;
+  }
+  // Separate `$(` from a leading `(` (e.g. a nested subshell) so it is not
+  // reparsed as an arithmetic expansion `$((...))`.
+  if (bodyStr.startsWith("(")) {
+    return `$( ${bodyStr} )`;
+  }
+  return `$(${bodyStr})`;
 }
 
 function serializeParameterExpansion(node: ParameterExpansionPart): string {
@@ -606,7 +639,10 @@ function serializeSubshell(
 ): string {
   const inner = serializeBody(node.body);
   const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
-  return `(${bodyStr})${serializeRedirections(node.redirections, pendingHeredocs)}`;
+  // Separate nested subshells `( ( ... ) )` with spaces so they are not
+  // reparsed as arithmetic commands `(( ... ))`.
+  const wrapped = bodyStr.startsWith("(") ? `( ${bodyStr} )` : `(${bodyStr})`;
+  return `${wrapped}${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
 function serializeGroup(node: GroupNode, pendingHeredocs: string[]): string {
@@ -706,7 +742,9 @@ function serializeArithExpr(expr: ArithExpr): string {
     case "ArithDoubleSubscript":
       return `${expr.array}[${serializeArithExpr(expr.index)}]`;
     case "ArithNumberSubscript":
-      return `${expr.number}[${expr.errorToken}]`;
+      return expr.errorToken.startsWith("[")
+        ? `${expr.number}${expr.errorToken}`
+        : `${expr.number}[${expr.errorToken}]`;
     case "ArithSyntaxError":
       return expr.errorToken;
     case "ArithSingleQuote":

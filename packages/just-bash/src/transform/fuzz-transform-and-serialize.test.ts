@@ -349,4 +349,48 @@ describe("fuzz: CommandCollectorPlugin, TeePlugin, and TransformPipeline", () =>
     expect(() => parse(result.script)).not.toThrow();
     expect(performance.now() - start).toBeLessThan(2000);
   });
+
+  it("preserves distilled spec-corpus edge cases across parse -> serialize -> parse -> serialize", async () => {
+    const trickyCorpus = [
+      // Quoted/unquoted array subscripts inside [[ -v ... ]] (closing `]` after Glob `[`)
+      `typeset -A assoc\nassoc=([empty]='' [k]=v)\n[[ -v assoc["empty"] ]]\necho $?`,
+      `typeset -a arr\narr=('' x)\nzero=0\n[[ -v arr[zero+1] ]]\necho $?`,
+      // Nested subshells and command-sub subshells must not collapse into ((...)) / $((...))
+      `(( echo 1\necho 2 ) )`,
+      `echo $(( echo 1\necho 2 ) )`,
+      // Backtick command substitution escaping (plain and inside double quotes)
+      `echo 1 \`echo $\`\necho 2 \`echo \\$\`\necho 3 \`echo \\\\$\``,
+      `echo "1 \`echo $\`"\necho "2 \`echo \\\\$\`"`,
+      `echo "123 \`[[ $(echo \\\\\\" > /tmp/out) ]]\` 456"`,
+      `echo \`echo \\\\\\"foo\\\\\\"\``,
+      // Invalid numeric-subscript arithmetic error node must stay idempotent
+      `(( 1[2] = 3 ))\necho $?`,
+      // Unquoted heredoc containing backticks and nested-subshell command substitution
+      `cat <<EOF\n\`echo \\\\$\` $( (echo hi) )\nEOF`,
+    ];
+
+    for (const script of trickyCorpus) {
+      const ast1 = parse(script);
+      const ser1 = serialize(ast1);
+      const ast2 = parse(ser1);
+      const ser2 = serialize(ast2);
+      const ast3 = parse(ser2);
+      const ser3 = serialize(ast3);
+      expect(ser3, `non-idempotent serialization for:\n${script}`).toBe(ser2);
+    }
+
+    // Execution equivalence for nested subshells & [[ -v assoc["empty"] ]]
+    for (const script of [
+      `typeset -A assoc; assoc=([empty]='' [k]=v); [[ -v assoc["empty"] ]]; echo $?`,
+      `(( echo a; echo b ) )`,
+      `echo $(( echo a; echo b ) )`,
+    ]) {
+      const b1 = new Bash();
+      const b2 = new Bash();
+      const orig = await b1.exec(script);
+      const roundTripped = await b2.exec(serialize(parse(script)));
+      expect(roundTripped.stdout).toBe(orig.stdout);
+      expect(roundTripped.exitCode).toBe(orig.exitCode);
+    }
+  });
 });
