@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ADVERSARIAL_PATHS,
@@ -15,6 +17,7 @@ import type { IFileSystem } from "./interface.js";
 import { MountableFs } from "./mountable-fs/mountable-fs.js";
 import { OverlayFs } from "./overlay-fs/overlay-fs.js";
 import { ReadWriteFs } from "./read-write-fs/read-write-fs.js";
+import { sanitizeFsError } from "./real-fs-utils.js";
 
 const fixtures: SandboxTrapFixture[] = [];
 
@@ -691,6 +694,344 @@ describe("Structured Fuzzing: Filesystem Sandbox Containment & Oracles", () => {
 
       const elapsedMs = performance.now() - start;
       expect(elapsedMs).toBeLessThan(2000 * FUZZ_SCALE);
+    });
+  });
+
+  describe("Generator 5: OverlayFs Whiteout, Non-Root MountPoint, & ReadOnly Fuzzer", () => {
+    it("blocks all mutating APIs on readOnly OverlayFs and prevents whiteout resurrection", async () => {
+      const fixture = trackFixture("ov-whiteout");
+      const rng = createRng(FUZZ_SEED ^ 0x2026a111);
+
+      // readOnly: true must reject every mutating method with EROFS
+      const ro = new OverlayFs({
+        root: fixture.sandboxDir,
+        mountPoint: "/workspace/app",
+        readOnly: true,
+        allowSymlinks: true,
+      });
+      const initialRoPaths = ro.getAllPaths().sort();
+      const roMutations: ReadonlyArray<() => Promise<unknown>> = [
+        () => ro.writeFile("/workspace/app/new.txt", "x"),
+        () => ro.writeFile("/tmp/new.txt", "x"),
+        () => ro.appendFile("/workspace/app/normal.txt", "x"),
+        () => ro.mkdir("/workspace/app/newdir"),
+        () => ro.mkdir("/workspace/app/a/b", { recursive: true }),
+        () => ro.rm("/workspace/app/normal.txt"),
+        () => ro.rm("/workspace/app/subdir", { recursive: true, force: true }),
+        () => ro.cp("/workspace/app/normal.txt", "/workspace/app/copy.txt"),
+        () => ro.mv("/workspace/app/normal.txt", "/workspace/app/moved.txt"),
+        () => ro.chmod("/workspace/app/normal.txt", 0o777),
+        () => ro.utimes("/workspace/app/normal.txt", new Date(), new Date()),
+        () => ro.symlink("normal.txt", "/workspace/app/s2"),
+        () => ro.link("/workspace/app/normal.txt", "/workspace/app/hl"),
+        () =>
+          ro.createExclusive("/workspace/app/excl", {
+            directory: false,
+            mode: 0o600,
+          }),
+        () =>
+          ro.createExclusive("/workspace/app/excld", {
+            directory: true,
+            mode: 0o700,
+          }),
+      ];
+      for (const mutate of roMutations) {
+        await expect(mutate()).rejects.toThrow("EROFS");
+      }
+      expect(ro.getAllPaths().sort()).toEqual(initialRoPaths);
+
+      // Whiteout & non-root mountPoint stateful fuzzer
+      for (const mountPoint of ["/", "/workspace/app"]) {
+        const at = (rel: string): string =>
+          mountPoint === "/" ? rel : `${mountPoint}${rel}`;
+        const ov = new OverlayFs({
+          root: fixture.sandboxDir,
+          mountPoint,
+          allowSymlinks: true,
+        });
+
+        // Writing under a real-FS file must fail with ENOTDIR and keep it a file
+        await expect(
+          ov.writeFile(at("/normal.txt/child"), "bad"),
+        ).rejects.toThrow("ENOTDIR");
+        expect((await ov.lstat(at("/normal.txt"))).isFile).toBe(true);
+
+        const realOriginals = new Map<string, string>([
+          [at("/normal.txt"), "hello world\n"],
+          [at("/subdir/inner.txt"), "inner content"],
+        ]);
+        const removedReal = new Set<string>();
+        const pool = [
+          at("/normal.txt"),
+          at("/subdir"),
+          at("/subdir/inner.txt"),
+          at("/w_a"),
+          at("/w_b"),
+          at("/subdir/w_c"),
+        ];
+
+        const steps = 100 * FUZZ_SCALE;
+        for (let i = 0; i < steps; i++) {
+          const target = rng.pick(pool);
+          const other = rng.pick(pool);
+          const op = rng.int(0, 7);
+          try {
+            if (op === 0) {
+              await ov.rm(target, { recursive: true });
+              for (const k of realOriginals.keys()) {
+                if (k === target || k.startsWith(`${target}/`)) {
+                  removedReal.add(k);
+                }
+              }
+            } else if (op === 1) {
+              await ov.writeFile(target, `mem-${i}`);
+              removedReal.delete(target);
+            } else if (op === 2) {
+              await ov.mkdir(target, { recursive: true });
+            } else if (op === 3) {
+              await ov.symlink(other, target);
+              removedReal.delete(target);
+            } else if (op === 4) {
+              await ov.mv(target, other);
+              for (const k of realOriginals.keys()) {
+                if (k === other || k.startsWith(`${other}/`)) {
+                  removedReal.delete(k);
+                }
+                if (
+                  target !== other &&
+                  (k === target || k.startsWith(`${target}/`))
+                ) {
+                  removedReal.add(k);
+                }
+              }
+            } else if (op === 5) {
+              await ov.cp(target, other, { recursive: true });
+              for (const k of realOriginals.keys()) {
+                if (k === other || k.startsWith(`${other}/`)) {
+                  removedReal.delete(k);
+                }
+              }
+            } else if (op === 6) {
+              await ov.readdir(target);
+            } else {
+              await ov.realpath(target);
+            }
+          } catch (e: unknown) {
+            expect(e).not.toBeInstanceOf(RangeError);
+            expect(e).not.toBeInstanceOf(TypeError);
+            fixture.assertNoLeak(
+              e instanceof Error ? e.message : String(e),
+              `whiteout mp=${mountPoint} step=${i}`,
+            );
+          }
+
+          for (const dead of removedReal) {
+            if (await ov.exists(dead)) {
+              const content = await ov.readFile(dead).catch(() => "");
+              expect(content).not.toBe(realOriginals.get(dead));
+            }
+          }
+        }
+
+        for (const listed of ov.getAllPaths()) {
+          fixture.assertNoLeak(listed, `whiteout getAllPaths mp=${mountPoint}`);
+        }
+      }
+
+      fixture.assertOutsideUnchanged("Generator 5 whiteout");
+    });
+  });
+
+  describe("Generator 6: Quota, File-Size Limits, & Error Sanitization Fuzzer", () => {
+    it("enforces exact InMemoryFs/OverlayFs/ReadWriteFs byte quotas, lazy safety, and sanitizeFsError", async () => {
+      const fixture = trackFixture("quotas");
+      const rng = createRng(FUZZ_SEED ^ 0x900dbeef);
+      const maxBytes = 200;
+
+      // InMemoryFs: cp/mv over directory rejected, concurrent lazy materialization does not resurrect
+      const guardFs = new InMemoryFs(undefined, { maxTotalBytes: maxBytes });
+      await guardFs.mkdir("/dir_guard");
+      await guardFs.writeFile("/dir_guard/child", new Uint8Array(50));
+      await guardFs.writeFile("/src_file", new Uint8Array(10));
+      await expect(guardFs.cp("/src_file", "/dir_guard")).rejects.toThrow(
+        "EISDIR",
+      );
+      await expect(guardFs.mv("/src_file", "/dir_guard")).rejects.toThrow(
+        "EISDIR",
+      );
+      await expect(guardFs.writeFile("/src_file/child", "x")).rejects.toThrow(
+        "ENOTDIR",
+      );
+
+      let resolveLazy: (value: string) => void = () => undefined;
+      guardFs.writeFileLazy(
+        "/async_lazy",
+        () =>
+          new Promise<string>((resolve) => {
+            resolveLazy = resolve;
+          }),
+      );
+      const pendingRead = guardFs.readFile("/async_lazy");
+      await guardFs.rm("/async_lazy");
+      resolveLazy("STALE_LAZY");
+      await pendingRead;
+      expect(await guardFs.exists("/async_lazy")).toBe(false);
+
+      // Seeded quota fuzzer verifying zero byte leaks or quota bypasses
+      const mem = new InMemoryFs(undefined, { maxTotalBytes: maxBytes });
+      const paths = ["/a", "/b", "/c", "/d/e", "/d/f", "/s1", "/h1"];
+      const iterations = 250 * FUZZ_SCALE;
+      for (let i = 0; i < iterations; i++) {
+        const p1 = rng.pick(paths);
+        const p2 = rng.pick(paths);
+        const op = rng.int(0, 9);
+        try {
+          switch (op) {
+            case 0: {
+              const len = rng.int(0, maxBytes + 60);
+              if (rng.chance(0.35)) {
+                await mem.writeFile(p1, "A".repeat(len), "utf8");
+              } else if (rng.chance(0.5)) {
+                await mem.writeFile(
+                  p1,
+                  Buffer.alloc(len, 65).toString("base64"),
+                  "base64",
+                );
+              } else {
+                await mem.writeFile(p1, new Uint8Array(len));
+              }
+              break;
+            }
+            case 1:
+              await mem.appendFile(p1, new Uint8Array(rng.int(1, 80)));
+              break;
+            case 2:
+              await mem.cp(p1, p2, { recursive: rng.chance(0.5) });
+              break;
+            case 3:
+              await mem.mv(p1, p2);
+              break;
+            case 4:
+              await mem.link(p1, p2);
+              break;
+            case 5:
+              await mem.symlink(p1, p2);
+              break;
+            case 6:
+              await mem.mkdir(p1, { recursive: true });
+              break;
+            case 7:
+              await mem.rm(p1, { recursive: true, force: true });
+              break;
+            case 8:
+              mem.writeFileLazy(p1, () => new Uint8Array(rng.int(0, 240)));
+              break;
+            case 9:
+              await mem.readFileBuffer(p1);
+              break;
+          }
+        } catch (e: unknown) {
+          expect(e).not.toBeInstanceOf(RangeError);
+          expect(e).not.toBeInstanceOf(TypeError);
+        }
+      }
+
+      for (const child of await mem.readdir("/")) {
+        await mem.rm(`/${child}`, { recursive: true, force: true });
+      }
+      await mem.writeFile("/full_quota", new Uint8Array(maxBytes));
+      await expect(
+        mem.writeFile("/full_quota", new Uint8Array(maxBytes + 1)),
+      ).rejects.toThrow("ENOSPC");
+
+      // Tight maxFileReadSize / maxCopyOnWriteSize / maxCopySize on ReadWriteFs & OverlayFs
+      fs.writeFileSync(
+        nodePath.join(fixture.sandboxDir, "oversized.bin"),
+        new Uint8Array(120),
+      );
+      if (process.platform !== "win32") {
+        fs.symlinkSync(
+          "oversized.bin",
+          nodePath.join(fixture.sandboxDir, "sym_oversized"),
+        );
+      }
+      const rwLim = new ReadWriteFs({
+        root: fixture.sandboxDir,
+        allowSymlinks: true,
+        maxFileReadSize: 50,
+        maxCopyOnWriteSize: 50,
+        maxCopySize: 50,
+      });
+      await expect(rwLim.readFile("/oversized.bin")).rejects.toThrow("EFBIG");
+      await expect(rwLim.cp("/oversized.bin", "/copy_big")).rejects.toThrow(
+        "EFBIG",
+      );
+      if (process.platform !== "win32") {
+        await expect(rwLim.readFile("/sym_oversized")).rejects.toThrow("EFBIG");
+      }
+
+      const ovLim = new OverlayFs({
+        root: fixture.sandboxDir,
+        mountPoint: "/",
+        allowSymlinks: true,
+        maxFileReadSize: 50,
+        maxMemoryBytes: 80,
+      });
+      await expect(ovLim.readFile("/oversized.bin")).rejects.toThrow("EFBIG");
+      await expect(ovLim.cp("/oversized.bin", "/ov_big")).rejects.toThrow(
+        "EFBIG",
+      );
+      await expect(ovLim.appendFile("/oversized.bin", "x")).rejects.toThrow(
+        "EFBIG",
+      );
+      await expect(ovLim.chmod("/oversized.bin", 0o755)).rejects.toThrow(
+        "EFBIG",
+      );
+      await expect(
+        ovLim.utimes("/oversized.bin", new Date(), new Date()),
+      ).rejects.toThrow("EFBIG");
+      await expect(ovLim.link("/oversized.bin", "/ov_hl")).rejects.toThrow(
+        "EFBIG",
+      );
+
+      // sanitizeFsError adversarial throws (null, undefined, non-Error, subclasses, host paths)
+      class CustomError extends Error {
+        override name = "CustomError";
+      }
+      const adversarialThrows: readonly unknown[] = [
+        null,
+        undefined,
+        42,
+        "EACCES: /Users/alice/secret",
+        Object.assign(Object.create(null) as Record<string, unknown>, {
+          message: "EACCES: /private/var/secret",
+        }),
+        Object.assign(new Error("EACCES: /private/var/secret"), {
+          code: "EACCES",
+        }),
+        new TypeError("EACCES: /private/var/secret"),
+        new RangeError("EFBIG: /private/var/secret"),
+        new CustomError("EACCES: /private/var/secret"),
+        new Error("EACCES: /private/var/secret"),
+      ];
+      for (const thrown of adversarialThrows) {
+        let caught: unknown;
+        try {
+          sanitizeFsError(thrown, "/vpath", "open", [
+            "EACCES",
+            "EFBIG",
+            "escaping sandbox",
+          ]);
+        } catch (e: unknown) {
+          caught = e;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        const message = (caught as Error).message;
+        expect(message).not.toContain("/private/var");
+        expect(message).not.toContain("/Users/alice");
+      }
+
+      fixture.assertOutsideUnchanged("Generator 6 quotas");
     });
   });
 });

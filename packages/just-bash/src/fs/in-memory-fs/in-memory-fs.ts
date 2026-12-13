@@ -238,14 +238,20 @@ export class InMemoryFs implements IFileSystem {
     const dir = dirname(path);
     if (dir === "/") return;
 
-    if (!this.data.has(dir)) {
-      this.ensureParentDirs(dir);
-      this.data.set(dir, {
-        type: "directory",
-        mode: DEFAULT_DIR_MODE,
-        mtime: new Date(),
-      });
+    const existing = this.data.get(dir);
+    if (existing) {
+      if (existing.type === "file") {
+        throw new Error(`ENOTDIR: not a directory, mkdir '${dir}'`);
+      }
+      return;
     }
+
+    this.ensureParentDirs(dir);
+    this.data.set(dir, {
+      type: "directory",
+      mode: DEFAULT_DIR_MODE,
+      mtime: new Date(),
+    });
   }
 
   // Sync method for writing files
@@ -323,6 +329,16 @@ export class InMemoryFs implements IFileSystem {
       mode: entry.mode,
       mtime: entry.mtime,
     };
+    // If the lazy entry was deleted or replaced while the async provider was
+    // running, do not resurrect or clobber the newer filesystem state.
+    if (this.data.get(path) !== entry) {
+      if (buffer.byteLength > this.maxTotalBytes) {
+        throw new Error(
+          `ENOSPC: in-memory filesystem byte limit exceeded (${this.maxTotalBytes} bytes)`,
+        );
+      }
+      return materialized;
+    }
     this.assertCanAllocate(path, buffer.byteLength);
     this.setEntry(path, materialized);
     return materialized;
@@ -828,6 +844,11 @@ export class InMemoryFs implements IFileSystem {
     }
 
     if (srcEntry.type === "file") {
+      if (this.data.get(destNorm)?.type === "directory") {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, cp '${dest}'`,
+        );
+      }
       this.ensureParentDirs(destNorm);
       // Deep copy: create a new Uint8Array to avoid sharing the buffer reference
       if ("content" in srcEntry) {
@@ -846,6 +867,11 @@ export class InMemoryFs implements IFileSystem {
         this.setEntry(destNorm, { ...srcEntry });
       }
     } else if (srcEntry.type === "symlink") {
+      if (this.data.get(destNorm)?.type === "directory") {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, cp '${dest}'`,
+        );
+      }
       // Copy the symlink itself (not its target). Use setEntry so overwriting
       // an existing file properly releases its retained quota bytes.
       this.ensureParentDirs(destNorm);
@@ -895,6 +921,9 @@ export class InMemoryFs implements IFileSystem {
       return;
     }
 
+    if (this.data.get(destNorm)?.type === "directory") {
+      throw new Error(`EISDIR: illegal operation on a directory, mv '${dest}'`);
+    }
     this.ensureParentDirs(destNorm);
     // Reuse the same body while the old path still retains it. The accounting
     // helper therefore sees an existing reference and a rename never needs

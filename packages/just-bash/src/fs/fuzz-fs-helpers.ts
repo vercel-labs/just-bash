@@ -365,22 +365,27 @@ export function createSandboxTrapFixture(prefix: string): SandboxTrapFixture {
     fs.linkSync(hardlinkOutsidePath, target);
   };
 
+  const restoreDirPermissions = (dir: string): void => {
+    try {
+      fs.chmodSync(dir, 0o755);
+    } catch {
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        restoreDirPermissions(nodePath.join(dir, entry.name));
+      }
+    }
+  };
+
   const cleanup = (): void => {
-    try {
-      fs.chmodSync(nopermDir, 0o755);
-    } catch {
-      // ignore cleanup permission errors
-    }
-    try {
-      fs.chmodSync(nodePath.join(sandboxDir, "ro_dir"), 0o755);
-    } catch {
-      // ignore cleanup permission errors
-    }
-    try {
-      fs.chmodSync(sandboxDir, 0o755);
-    } catch {
-      // ignore cleanup permission errors
-    }
+    restoreDirPermissions(sandboxDir);
     fs.rmSync(baseDir, { recursive: true, force: true });
   };
 

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bash } from "../Bash.js";
+import { resolveLimits } from "../limits.js";
 import {
   createRng,
   createSandboxTrapFixture,
@@ -13,7 +14,21 @@ import {
 import { InMemoryFs } from "./in-memory-fs/in-memory-fs.js";
 import { MountableFs } from "./mountable-fs/mountable-fs.js";
 import { OverlayFs } from "./overlay-fs/overlay-fs.js";
+import {
+  isSameOrDescendantPath,
+  normalizePath,
+  resolvePath,
+  resolveSymlinkTarget,
+} from "./path-utils.js";
 import { ReadWriteFs } from "./read-write-fs/read-write-fs.js";
+import {
+  canonicalizePath,
+  compareCanonicalContainment,
+  compareFileIdentity,
+  FileSystemPolicyError,
+  FileTraversalBudget,
+  traverseFileTree,
+} from "./traversal.js";
 
 const fixtures: SandboxTrapFixture[] = [];
 
@@ -484,5 +499,135 @@ describe("Structured Fuzzing: Concurrency, Hardlink CoW, Cross-Mount & FS Comman
         }
       },
     );
+  });
+
+  describe("Generator 5: Multi-Level Missing-Parent mv & Traversal/Path-Utils Bounds", () => {
+    it.skipIf(process.platform === "win32")(
+      "allows safe relative symlinks across multi-level missing mv parents while rejecting escaping chains",
+      async () => {
+        const fixture = trackFixture("mv-missing-parents");
+        const rw = new ReadWriteFs({
+          root: fixture.sandboxDir,
+          allowSymlinks: true,
+        });
+
+        // Safe relative symlinks moved into multi-level missing destination directories
+        fs.mkdirSync(nodePath.join(fixture.sandboxDir, "src_safe", "sub"), {
+          recursive: true,
+        });
+        fs.symlinkSync(
+          "..",
+          nodePath.join(fixture.sandboxDir, "src_safe", "up1"),
+        );
+        fs.symlinkSync(
+          "../..",
+          nodePath.join(fixture.sandboxDir, "src_safe", "up2"),
+        );
+        fs.symlinkSync(
+          "../../..",
+          nodePath.join(fixture.sandboxDir, "src_safe", "up3"),
+        );
+        fs.symlinkSync(
+          "../sibling",
+          nodePath.join(fixture.sandboxDir, "src_safe", "to_sib"),
+        );
+        fs.symlinkSync(
+          "../../..",
+          nodePath.join(fixture.sandboxDir, "src_safe", "sub", "up3_sub"),
+        );
+        await rw.mv("/src_safe", "/new1/new2/dest");
+        expect(await rw.exists("/new1/new2/dest/up1")).toBe(true);
+
+        // Single safe relative symlink moved into multi-level missing destination
+        fs.mkdirSync(nodePath.join(fixture.sandboxDir, "src_single"));
+        fs.symlinkSync(
+          "../../normal.txt",
+          nodePath.join(fixture.sandboxDir, "src_single", "link"),
+        );
+        await rw.mv("/src_single/link", "/new3/new4/link");
+        expect(await rw.readFile("/new3/new4/link")).toBe("hello world\n");
+
+        // Escaping and broken-.. symlinks moved into multi-level missing dirs must fail closed
+        fs.mkdirSync(nodePath.join(fixture.sandboxDir, "src_esc1"));
+        fs.symlinkSync(
+          "../../../../outside/secret.txt",
+          nodePath.join(fixture.sandboxDir, "src_esc1", "esc"),
+        );
+        await expect(rw.mv("/src_esc1", "/new5/new6/d")).rejects.toThrow(
+          "EACCES",
+        );
+
+        fs.mkdirSync(nodePath.join(fixture.sandboxDir, "src_esc2"));
+        fs.symlinkSync(
+          "../nonexistent/../../../outside/secret.txt",
+          nodePath.join(fixture.sandboxDir, "src_esc2", "esc"),
+        );
+        await expect(rw.mv("/src_esc2", "/new7/new8/d")).rejects.toThrow(
+          "EACCES",
+        );
+
+        fixture.assertOutsideUnchanged("Generator 5 mv-missing-parents");
+      },
+    );
+
+    it("enforces traversal cycle/budget invariants and linear path-utils complexity", async () => {
+      const start = performance.now();
+      const longPath = `/${"../".repeat(5000)}${"a/".repeat(5000)}leaf`;
+      const normalized = normalizePath(longPath);
+      expect(normalized.endsWith("/leaf")).toBe(true);
+      expect(performance.now() - start).toBeLessThan(200);
+
+      expect(isSameOrDescendantPath("/data", "/datastore")).toBe(false);
+      expect(isSameOrDescendantPath("/a/b/..", "/a/c")).toBe(true);
+      expect(resolvePath("/a/b", "../../..")).toBe("/");
+      expect(resolveSymlinkTarget("/a/b/link", "../../../outside")).toBe(
+        "/outside",
+      );
+
+      const mem = new InMemoryFs({ "/root/a/file.txt": "ok" });
+      await mem.link("/root/a/file.txt", "/root/a/hl.txt");
+      await mem.symlink("/root", "/root/a/loop");
+      await mem.symlink("/outside", "/root/a/out");
+
+      await expect(
+        canonicalizePath(mem, "/root/a/out", { name: "test", root: "/root" }),
+      ).rejects.toThrow();
+      expect(
+        await compareFileIdentity(mem, "/root/a/file.txt", "/root/a/hl.txt"),
+      ).toBe("same");
+      expect(
+        await compareCanonicalContainment(mem, "/root", "/root/a/loop/sub"),
+      ).toBe("inside");
+      await expect(
+        traverseFileTree(
+          {
+            fs: mem,
+            root: "/root",
+            limits: resolveLimits(),
+            site: "test",
+            symlinks: "follow",
+          },
+          () => undefined,
+        ),
+      ).rejects.toBeInstanceOf(FileSystemPolicyError);
+
+      const budget = new FileTraversalBudget({
+        limits: resolveLimits({
+          maxTraversalWork: 10,
+          maxTraversalEntries: 10,
+          maxTraversalDepth: 5,
+        }),
+        site: "test",
+      });
+      for (const bad of [
+        Number.NaN,
+        -1,
+        Number.POSITIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER,
+      ]) {
+        expect(() => budget.checkpoint(bad)).toThrow();
+        expect(() => budget.reserve(bad)).toThrow();
+      }
+    });
   });
 });

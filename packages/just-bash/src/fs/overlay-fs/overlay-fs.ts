@@ -276,13 +276,19 @@ export class OverlayFs implements IFileSystem {
     let current = "";
     for (const part of parts) {
       current += `/${part}`;
-      if (!this.memory.has(current)) {
+      const existing = this.memory.get(current);
+      if (existing) {
+        if (existing.type === "file") {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${current}'`);
+        }
+      } else {
         this.setMemoryEntry(current, {
           type: "directory",
           mode: DEFAULT_DIR_MODE,
           mtime: new Date(),
         });
       }
+      this.deleted.delete(current);
     }
   }
 
@@ -291,6 +297,12 @@ export class OverlayFs implements IFileSystem {
    */
   writeFileSync(path: string, content: string | Uint8Array): void {
     const normalized = normalizePath(path);
+    const existing = this.memory.get(normalized);
+    if (existing?.type === "directory") {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     // Ensure parent directories exist
     const parent = this.getDirname(normalized);
     if (parent !== "/") {
@@ -306,6 +318,7 @@ export class OverlayFs implements IFileSystem {
       mode: DEFAULT_FILE_MODE,
       mtime: new Date(),
     });
+    this.deleted.delete(normalized);
   }
 
   private getDirname(path: string): string {
@@ -404,14 +417,37 @@ export class OverlayFs implements IFileSystem {
     const dir = dirname(path);
     if (dir === "/") return;
 
-    if (!this.memory.has(dir)) {
-      this.ensureParentDirs(dir);
-      this.setMemoryEntry(dir, {
-        type: "directory",
-        mode: DEFAULT_DIR_MODE,
-        mtime: new Date(),
-      });
+    const existingMem = this.memory.get(dir);
+    if (existingMem) {
+      if (existingMem.type === "file") {
+        throw new Error(`ENOTDIR: not a directory, mkdir '${dir}'`);
+      }
+      this.deleted.delete(dir);
+      return;
     }
+
+    if (!this.deleted.has(dir)) {
+      const canonical = this.resolveRealPathParent_(this.toRealPath(dir));
+      if (canonical) {
+        let isNonDir = false;
+        try {
+          const stat = fs.lstatSync(canonical);
+          isNonDir = stat.isFile();
+        } catch (e) {
+          isNonDir = (e as NodeJS.ErrnoException).code === "ENOTDIR";
+        }
+        if (isNonDir) {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${dir}'`);
+        }
+      }
+    }
+
+    this.ensureParentDirs(dir);
+    this.setMemoryEntry(dir, {
+      type: "directory",
+      mode: DEFAULT_DIR_MODE,
+      mtime: new Date(),
+    });
     // Remove from deleted set if it was there
     this.deleted.delete(dir);
   }

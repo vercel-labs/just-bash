@@ -12,6 +12,7 @@
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
+import { sanitizeErrorMessage } from "./sanitize-error.js";
 
 // Re-export path utilities used by callers that import from real-fs-utils.
 export {
@@ -413,24 +414,33 @@ export function sanitizeFsError(
   operation: string,
   passthroughPatterns: readonly string[],
 ): never {
-  const err = e as NodeJS.ErrnoException;
-  // Only pass through our own constructed Error instances (which have neither
-  // `.path` nor `.code` and are not TypeError/RangeError). Node.js errors such
-  // as ERR_INVALID_ARG_VALUE have `.path === undefined` while embedding real
-  // host paths in `.message`, so passing them through based on substring match
-  // alone would leak host paths.
-  if (
-    err.path === undefined &&
-    err.code === undefined &&
-    !(e instanceof TypeError) &&
-    !(e instanceof RangeError)
-  ) {
-    for (const pat of passthroughPatterns) {
-      if (err.message?.includes(pat)) {
-        throw e;
+  // Only pass through plain Error instances constructed by our own FS gates
+  // (never Node.js ErrnoExceptions, Error subclasses such as TypeError, or
+  // non-Error values), and sanitize any real OS paths defensively.
+  if (e instanceof Error) {
+    const err = e as NodeJS.ErrnoException;
+    if (
+      Object.getPrototypeOf(e) === Error.prototype &&
+      err.path === undefined &&
+      err.code === undefined
+    ) {
+      for (const pat of passthroughPatterns) {
+        if (err.message.includes(pat)) {
+          const sanitized = sanitizeErrorMessage(err.message);
+          if (sanitized !== err.message) {
+            throw new Error(sanitized);
+          }
+          throw e;
+        }
       }
     }
+    const code = typeof err.code === "string" && err.code ? err.code : "EIO";
+    throw new Error(`${code}: ${operation} '${virtualPath}'`);
   }
-  const code = err.code || "EIO";
+  const rawCode =
+    typeof e === "object" && e !== null && "code" in e
+      ? (e as { code?: unknown }).code
+      : undefined;
+  const code = typeof rawCode === "string" && rawCode ? rawCode : "EIO";
   throw new Error(`${code}: ${operation} '${virtualPath}'`);
 }
