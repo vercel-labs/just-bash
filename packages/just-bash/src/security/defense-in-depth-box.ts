@@ -296,6 +296,7 @@ function configsEqual(
  */
 export class DefenseInDepthBox {
   private static instance: DefenseInDepthBox | null = null;
+  private static errorPrepareStackTraceLocked = false;
   private static importHooksRegistered = false;
   /**
    * Tracks active trusted scopes per executionId.
@@ -1668,45 +1669,50 @@ export class DefenseInDepthBox {
       );
       const nonConfigurable =
         this.config.processLifetimeIntrinsicHardening === true;
-      if (!nonConfigurable) {
-        this.originalDescriptors.push({
-          target: Error,
-          prop: "prepareStackTrace",
-          descriptor: originalDescriptor,
+      if (!DefenseInDepthBox.errorPrepareStackTraceLocked) {
+        if (!nonConfigurable) {
+          this.originalDescriptors.push({
+            target: Error,
+            prop: "prepareStackTrace",
+            descriptor: originalDescriptor,
+          });
+        }
+
+        let currentValue = originalDescriptor?.value;
+
+        nativeDefineProperty(Error, "prepareStackTrace", {
+          get() {
+            // Always allow reading (V8 needs this internally)
+            return currentValue;
+          },
+          set(value) {
+            const activeBox = DefenseInDepthBox.instance;
+            if (activeBox?.isActive() && activeBox.shouldBlock()) {
+              const message =
+                "Error.prepareStackTrace modification is blocked during script execution";
+              const violation = activeBox.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              throw new SecurityViolationError(message, violation);
+            }
+            // Record in audit mode
+            if (activeBox?.isActive() && activeBox.shouldAudit()) {
+              activeBox.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                "Error.prepareStackTrace set (audit mode)",
+              );
+            }
+            currentValue = value;
+          },
+          configurable: !nonConfigurable,
         });
+        if (nonConfigurable) {
+          DefenseInDepthBox.errorPrepareStackTraceLocked = true;
+        }
       }
-
-      let currentValue = originalDescriptor?.value;
-
-      nativeDefineProperty(Error, "prepareStackTrace", {
-        get() {
-          // Always allow reading (V8 needs this internally)
-          return currentValue;
-        },
-        set(value) {
-          const activeBox = DefenseInDepthBox.instance;
-          if (activeBox?.isActive() && activeBox.shouldBlock()) {
-            const message =
-              "Error.prepareStackTrace modification is blocked during script execution";
-            const violation = activeBox.recordViolation(
-              "error_prepare_stack_trace",
-              "Error.prepareStackTrace",
-              message,
-            );
-            throw new SecurityViolationError(message, violation);
-          }
-          // Record in audit mode
-          if (activeBox?.isActive() && activeBox.shouldAudit()) {
-            activeBox.recordViolation(
-              "error_prepare_stack_trace",
-              "Error.prepareStackTrace",
-              "Error.prepareStackTrace set (audit mode)",
-            );
-          }
-          currentValue = value;
-        },
-        configurable: !nonConfigurable,
-      });
 
       // Also wrap globalThis.Error with a reversible proxy whose deleteProperty
       // trap blocks `delete Error.prepareStackTrace` (the JS `delete` operator

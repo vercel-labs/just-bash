@@ -91,23 +91,102 @@ export const UNDICI_GLOBAL_DISPATCHER_SYMBOL: symbol = Symbol.for(
  * freeze/seal/preventExtensions, and Object.prototype.__proto__ setter abuse.
  */
 export function getCoreProtectedPrototypes(): readonly object[] {
-  return [
+  const protos: object[] = [
     Object.prototype,
     Function.prototype,
     Array.prototype,
     Error.prototype,
+    TypeError.prototype,
+    RangeError.prototype,
+    SyntaxError.prototype,
+    ReferenceError.prototype,
+    URIError.prototype,
+    EvalError.prototype,
+    AggregateError.prototype,
     Promise.prototype,
     Map.prototype,
     Set.prototype,
+    WeakMap.prototype,
+    WeakSet.prototype,
     // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
     RegExp.prototype,
     String.prototype,
     Number.prototype,
     Boolean.prototype,
     Symbol.prototype,
+    BigInt.prototype,
     Date.prototype,
     ArrayBuffer.prototype,
+    DataView.prototype,
+    Uint8Array.prototype,
+    Int8Array.prototype,
+    Uint16Array.prototype,
+    Int16Array.prototype,
+    Uint32Array.prototype,
+    Int32Array.prototype,
+    Float32Array.prototype,
+    Float64Array.prototype,
+    Uint8ClampedArray.prototype,
+    BigInt64Array.prototype,
+    BigUint64Array.prototype,
   ];
+
+  // %TypedArray%.prototype
+  const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+  if (typedArrayProto && typeof typedArrayProto === "object") {
+    protos.push(typedArrayProto);
+  }
+
+  // %IteratorPrototype% (Node 22+ ES2025 Iterator Helpers)
+  const arrayIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+  const iterProto = arrayIterProto
+    ? Object.getPrototypeOf(arrayIterProto)
+    : null;
+  if (iterProto && typeof iterProto === "object") {
+    protos.push(iterProto);
+  }
+
+  // %AsyncIteratorPrototype%
+  const asyncGenProto = Object.getPrototypeOf((async function* () {})());
+  const asyncGenSuper = asyncGenProto
+    ? Object.getPrototypeOf(asyncGenProto)
+    : null;
+  const asyncIterProto = asyncGenSuper
+    ? Object.getPrototypeOf(asyncGenSuper)
+    : null;
+  if (asyncIterProto && typeof asyncIterProto === "object") {
+    protos.push(asyncIterProto);
+  }
+
+  if (typeof Buffer === "function" && Buffer.prototype) {
+    protos.push(Buffer.prototype);
+  }
+
+  for (const ctorName of [
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "AbortSignal",
+    "AbortController",
+    "EventTarget",
+    "TextEncoder",
+    "TextDecoder",
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+  ] as const) {
+    const ctor = (globalThis as Record<string, unknown>)[ctorName];
+    if (
+      typeof ctor === "function" &&
+      "prototype" in ctor &&
+      ctor.prototype &&
+      typeof ctor.prototype === "object"
+    ) {
+      protos.push(ctor.prototype);
+    }
+  }
+
+  return protos;
 }
 
 /**
@@ -115,10 +194,12 @@ export function getCoreProtectedPrototypes(): readonly object[] {
  * redefinition and freeze/seal/preventExtensions DoS.
  */
 export function getCoreProtectedConstructors(): readonly object[] {
-  return [
+  const ctors: object[] = [
     Array,
     Map,
     Set,
+    WeakMap,
+    WeakSet,
     Promise,
     // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
     RegExp,
@@ -126,10 +207,44 @@ export function getCoreProtectedConstructors(): readonly object[] {
     Number,
     Boolean,
     Symbol,
+    BigInt,
     Date,
+    DataView,
+    Uint8Array,
+    TypeError,
+    RangeError,
+    SyntaxError,
+    ReferenceError,
+    URIError,
+    EvalError,
+    AggregateError,
     globalThis.Function,
     globalThis.Error,
   ];
+
+  const typedArrayCtor = Object.getPrototypeOf(Uint8Array);
+  if (typeof typedArrayCtor === "function") {
+    ctors.push(typedArrayCtor);
+  }
+
+  for (const ctorName of [
+    "Headers",
+    "AbortSignal",
+    "AbortController",
+    "EventTarget",
+    "TextEncoder",
+    "TextDecoder",
+    "ReadableStream",
+    "WritableStream",
+    "TransformStream",
+  ] as const) {
+    const ctor = (globalThis as Record<string, unknown>)[ctorName];
+    if (typeof ctor === "function") {
+      ctors.push(ctor);
+    }
+  }
+
+  return ctors;
 }
 
 /**

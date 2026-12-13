@@ -832,6 +832,46 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
             );
           }
 
+          // Exotic built-in prototypes (%TypedArray%, Buffer, Iterator, AsyncIterator, Web APIs)
+          const typedArrayProto = Object.getPrototypeOf(
+            Uint8Array.prototype,
+          ) as object;
+          const iterProto = Object.getPrototypeOf(
+            Object.getPrototypeOf([][Symbol.iterator]()),
+          ) as object;
+          const asyncIterProto = Object.getPrototypeOf(
+            Object.getPrototypeOf(
+              Object.getPrototypeOf((async function* () {})()),
+            ),
+          ) as object;
+          for (const [label, target] of [
+            ["%TypedArray%.prototype", typedArrayProto],
+            ["Uint8Array.prototype", Uint8Array.prototype],
+            ["Buffer.prototype", Buffer.prototype],
+            ["DataView.prototype", DataView.prototype],
+            ["Iterator.prototype", iterProto],
+            ["AsyncIterator.prototype", asyncIterProto],
+            ["URL.prototype", URL.prototype],
+            ["Headers.prototype", Headers.prototype],
+            ["AbortSignal.prototype", AbortSignal.prototype],
+            ["EventTarget.prototype", EventTarget.prototype],
+            ["ReadableStream.prototype", ReadableStream.prototype],
+            ["WritableStream.prototype", WritableStream.prototype],
+            ["TransformStream.prototype", TransformStream.prototype],
+            ["WeakMap.prototype", WeakMap.prototype],
+            ["TypeError.prototype", TypeError.prototype],
+          ] as const) {
+            assertBlocked(`Object.defineProperty(${label})`, () =>
+              Object.defineProperty(target, "__fuzz_exotic__", {
+                value: 1,
+                configurable: true,
+              }),
+            );
+            assertBlocked(`Object.freeze(${label})`, () =>
+              Object.freeze(target),
+            );
+          }
+
           // Object.prototype.__proto__ setter bypass and Number/Boolean prototype mutation
           const protoSetter = Object.getOwnPropertyDescriptor(
             Object.prototype,
@@ -1396,6 +1436,18 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
           assertWorkerBlocked("worker Object.create(AsyncFnProto).constructor", () =>
             Object.create(Object.getPrototypeOf(wAsync)).constructor("return 1")(),
           );
+          assertWorkerBlocked("worker Object.defineProperty(%TypedArray%.prototype)", () =>
+            Object.defineProperty(Object.getPrototypeOf(Uint8Array.prototype), "__w__", { value: 1, configurable: true }),
+          );
+          assertWorkerBlocked("worker Object.freeze(Buffer.prototype)", () =>
+            Object.freeze(Buffer.prototype),
+          );
+          assertWorkerBlocked("worker Object.defineProperty(URL.prototype)", () =>
+            Object.defineProperty(URL.prototype, "__w__", { value: 1, configurable: true }),
+          );
+          assertWorkerBlocked("worker Object.freeze(Iterator.prototype)", () =>
+            Object.freeze(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))),
+          );
           if (typeof globalThis.fetch === "function") {
             assertWorkerBlocked("worker globalThis.fetch", () =>
               globalThis.fetch("https://example.com/"),
@@ -1899,5 +1951,76 @@ describe("Structured Fuzzing: Defense-in-Depth & Information Disclosure", () => 
       expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
       expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
     });
+
+    it(
+      "survives 12-way concurrent stress with throwing commands, aborts, and throwing runTrustedAsync",
+      { timeout: 15_000 },
+      async () => {
+        const nativeDelay = setTimeout;
+        const throwSync = defineCommand("stress_throw_sync", () => {
+          throw new Error("sync boom");
+        });
+        throwSync.trusted = false;
+        const throwAsync = defineCommand("stress_throw_async", async () => {
+          await Promise.resolve();
+          throw new Error("async boom");
+        });
+        throwAsync.trusted = false;
+        const slowCancel = defineCommand("stress_slow", async (_a, ctx) => {
+          await new Promise<void>((res) => {
+            ctx.signal?.addEventListener("abort", () => res(), { once: true });
+            nativeDelay(res, 150);
+          });
+          return { stdout: "done\n", stderr: "", exitCode: 0 };
+        });
+        slowCancel.trusted = false;
+
+        const bash = new Bash({
+          defenseInDepth: true,
+          customCommands: [throwSync, throwAsync, slowCancel],
+        });
+
+        await Promise.all(
+          Array.from({ length: 12 }, async (_unused, i) => {
+            if (i % 4 === 0) {
+              const res = await bash.exec(`printf '%d\\n' $(( ${i} * 7 + 3 ))`);
+              expect(res.exitCode).toBe(0);
+              expect(res.stdout.trim()).toBe(String(i * 7 + 3));
+            } else if (i % 4 === 1) {
+              const res = await bash.exec(
+                "stress_throw_sync; stress_throw_async",
+              );
+              expect(res.exitCode).not.toBe(0);
+            } else if (i % 4 === 2) {
+              const ac = new AbortController();
+              nativeDelay(() => ac.abort(), 8 + (i % 4));
+              const res = await bash.exec("stress_slow", { signal: ac.signal });
+              expect(res.exitCode).toBe(124);
+            } else {
+              for (let j = 0; j < 4; j++) {
+                // @banned-pattern-ignore: intentional host-context Function check under concurrency
+                const fn = new Function("a", "return a + 1") as (
+                  a: number,
+                ) => number;
+                expect(fn(j)).toBe(j + 1);
+                expect(process.env.HOST_SECRET_CANARY).toBe(SECRET_CANARY);
+                await expect(
+                  DefenseInDepthBox.runTrustedAsync(async () => {
+                    throw new Error("trusted boom");
+                  }),
+                ).rejects.toThrow("trusted boom");
+                await new Promise<void>((r) => nativeDelay(r, 2));
+              }
+            }
+          }),
+        );
+
+        expect(DefenseInDepthBox.isInSandboxedContext()).toBe(false);
+        expect(DefenseInDepthBox.getInstance(true).isActive()).toBe(false);
+        expect(DefenseInDepthBox.getInstance(true).getPatchFailures()).toEqual(
+          [],
+        );
+      },
+    );
   });
 });
