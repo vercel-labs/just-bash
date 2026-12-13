@@ -21,6 +21,7 @@ import initSqlJs, {
   type Statement,
 } from "sql.js";
 import { sanitizeHostErrorMessage } from "../../fs/sanitize-error.js";
+import { isBlockedWorkerModuleRequest } from "../../security/defense-shared.js";
 import {
   WorkerDefenseInDepth,
   type WorkerDefenseStats,
@@ -46,43 +47,8 @@ try {
   ) {
     const originalLoad = NodeModule._load;
     const originalResolveFilename = NodeModule._resolveFilename;
-    const blockedModules = new Set([
-      "async_hooks",
-      "child_process",
-      "cluster",
-      "dgram",
-      "diagnostics_channel",
-      "dns",
-      "http",
-      "http2",
-      "https",
-      "inspector",
-      "module",
-      "net",
-      "perf_hooks",
-      "readline",
-      "repl",
-      "tls",
-      "trace_events",
-      "v8",
-      "vm",
-      "worker_threads",
-    ]);
-    const isBlockedWorkerRequest = (request: unknown): boolean => {
-      if (typeof request !== "string") return false;
-      const cleaned = request
-        .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
-        .replace(/[\t\r\n]/g, "")
-        .toLowerCase();
-      const withoutPrefix = cleaned.startsWith("node:")
-        ? cleaned.slice(5)
-        : cleaned;
-      const withoutQuery = withoutPrefix.split(/[?#]/, 1)[0] ?? "";
-      const base = withoutQuery.split("/", 1)[0] ?? "";
-      return blockedModules.has(withoutQuery) || blockedModules.has(base);
-    };
     NodeModule._load = function (request: string, ...rest: unknown[]) {
-      if (isBlockedWorkerRequest(request)) {
+      if (isBlockedWorkerModuleRequest(request)) {
         throw new Error(
           `[Defense-in-depth] require('${request}') is blocked in worker context`,
         );
@@ -93,7 +59,7 @@ try {
       request: string,
       ...rest: unknown[]
     ) {
-      if (isBlockedWorkerRequest(request)) {
+      if (isBlockedWorkerModuleRequest(request)) {
         throw new Error(
           `[Defense-in-depth] resolving '${request}' is blocked in worker context`,
         );

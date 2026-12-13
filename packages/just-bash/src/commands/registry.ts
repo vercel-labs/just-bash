@@ -2,6 +2,8 @@
 // Each command has an explicit loader function for bundler compatibility (Next.js, etc.)
 
 import { raceCancellation } from "../abort-signals.js";
+import { sanitizeLeakedHostDetails } from "../fs/sanitize-error.js";
+import { ExecutionAbortedError } from "../interpreter/errors.js";
 import { DefenseInDepthBox } from "../security/defense-in-depth-box.js";
 import type {
   ExecResult,
@@ -599,7 +601,28 @@ function createLazyCommand(def: LazyCommandDef): RuntimeCommand {
         emitFlagCoverage(ctx.coverage, def.name, args);
       }
 
-      return cmd.execute(args, ctx);
+      const result = await cmd.execute(args, ctx);
+
+      // Post-command abort guard: a command that swallowed cancellation must
+      // not silently return a normal ExecResult.
+      ctx.executionScope?.throwIfAborted(def.name);
+      if (ctx.signal?.aborted) {
+        throw new ExecutionAbortedError(
+          `bash: ${def.name}: execution aborted\n`,
+        );
+      }
+
+      // Dispatch-boundary stderr scrubbing for unambiguous host leaks (JS stack
+      // frames, node:internal/, file://, macOS/Windows host roots) with zero
+      // allocations on normal virtual bash stderr.
+      if (result.stderr) {
+        const sanitizedStderr = sanitizeLeakedHostDetails(result.stderr);
+        if (sanitizedStderr !== result.stderr) {
+          return { ...result, stderr: sanitizedStderr };
+        }
+      }
+
+      return result;
     },
   };
 }

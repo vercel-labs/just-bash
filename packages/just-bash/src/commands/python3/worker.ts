@@ -14,6 +14,7 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { sanitizeHostErrorMessage } from "../../fs/sanitize-error.js";
+import { isBlockedWorkerModuleRequest } from "../../security/defense-shared.js";
 import {
   WorkerDefenseInDepth,
   type WorkerDefenseStats,
@@ -92,43 +93,8 @@ try {
   ) {
     const originalLoad = NodeModule._load;
     const originalResolveFilename = NodeModule._resolveFilename;
-    const blockedModules = new Set([
-      "async_hooks",
-      "child_process",
-      "cluster",
-      "dgram",
-      "diagnostics_channel",
-      "dns",
-      "http",
-      "http2",
-      "https",
-      "inspector",
-      "module",
-      "net",
-      "perf_hooks",
-      "readline",
-      "repl",
-      "tls",
-      "trace_events",
-      "v8",
-      "vm",
-      "worker_threads",
-    ]);
-    const isBlockedWorkerRequest = (request: unknown): boolean => {
-      if (typeof request !== "string") return false;
-      const cleaned = request
-        .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "")
-        .replace(/[\t\r\n]/g, "")
-        .toLowerCase();
-      const withoutPrefix = cleaned.startsWith("node:")
-        ? cleaned.slice(5)
-        : cleaned;
-      const withoutQuery = withoutPrefix.split(/[?#]/, 1)[0] ?? "";
-      const base = withoutQuery.split("/", 1)[0] ?? "";
-      return blockedModules.has(withoutQuery) || blockedModules.has(base);
-    };
     NodeModule._load = function (request: string, ...rest: unknown[]) {
-      if (isBlockedWorkerRequest(request)) {
+      if (isBlockedWorkerModuleRequest(request)) {
         throw new Error(
           `[Defense-in-depth] require('${request}') is blocked in worker context`,
         );
@@ -139,7 +105,7 @@ try {
       request: string,
       ...rest: unknown[]
     ) {
-      if (isBlockedWorkerRequest(request)) {
+      if (isBlockedWorkerModuleRequest(request)) {
         throw new Error(
           `[Defense-in-depth] resolving '${request}' is blocked in worker context`,
         );
@@ -1474,7 +1440,7 @@ sys.exit(_jb_exit_code)
     // CPython, MEMFS, and HOSTFS bootstrap are now complete. Guest Python is
     // not reachable until callMain, so activate loader denial at this exact
     // boundary rather than authorizing loader calls by their stack text.
-    activateDefense(input.protocolToken);
+    activateDefense(input.protocolToken, input.env?.TZ);
     const ret = Module.callMain([scriptPath]);
     // callMain returns the exit code, or throws ExitStatus with EXIT_RUNTIME
     const exitCode =
@@ -1498,8 +1464,31 @@ let defense: WorkerDefenseInDepth | null = null;
  * Called AFTER CPython WASM loads (WASM compilation needs unrestricted JS).
  * CPython Emscripten has no JS bridge, so fewer exclusions needed than Pyodide.
  */
-function activateDefense(protocolToken: string): void {
+function activateDefense(protocolToken: string, tz?: string): void {
   if (defense) return;
+
+  // When TZ is unset or explicitly UTC, force Date.prototype.getTimezoneOffset
+  // to 0 so Emscripten's _tzset_js does not leak the host machine's local ICU
+  // timezone offset into Python's time.timezone / time.daylight / time.tzname.
+  // Explicit non-UTC TZ values (e.g. TZ=America/New_York) remain honored.
+  const normalizedTz = tz?.trim();
+  if (
+    !normalizedTz ||
+    normalizedTz === "UTC" ||
+    normalizedTz === "UTC0" ||
+    normalizedTz === "GMT" ||
+    normalizedTz === "Etc/UTC"
+  ) {
+    try {
+      Object.defineProperty(Date.prototype, "getTimezoneOffset", {
+        value: () => 0,
+        writable: false,
+        configurable: false,
+      });
+    } catch {
+      // Best-effort if already non-configurable
+    }
+  }
 
   // Degrade performance to ms precision BEFORE defense activates.
   // Emscripten's _emscripten_get_now() needs a working timer, but

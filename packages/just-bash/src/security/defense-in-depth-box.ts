@@ -37,6 +37,15 @@ import {
   getBlockedGlobals,
   getBlockedGlobalViolationTypes,
 } from "./blocked-globals.js";
+import {
+  ADDITIONAL_MODULE_SURFACE_PROPS,
+  getCoreProtectedConstructors,
+  getCoreProtectedPrototypes,
+  LAZY_HOST_GLOBAL_SPECS,
+  LAZY_PROCESS_PROPERTY_SPECS,
+  LEGACY_REGEXP_STATIC_PROPS,
+  UNDICI_GLOBAL_DISPATCHER_SYMBOL,
+} from "./defense-shared.js";
 import { getSafeTimestamp } from "./safe-timestamp.js";
 import type {
   DefenseInDepthConfig,
@@ -1280,40 +1289,13 @@ export class DefenseInDepthBox {
       props.add(prop);
     };
 
-    // Guard core built-in prototypes against setPrototypeOf, defineProperty,
-    // and Object.prototype.__proto__ setter mutations in both reversible and
-    // process-lifetime modes.
-    for (const proto of [
-      Object.prototype,
-      Function.prototype,
-      Array.prototype,
-      Error.prototype,
-      Promise.prototype,
-      Map.prototype,
-      Set.prototype,
-      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
-      RegExp.prototype,
-      String.prototype,
-      Number.prototype,
-      Boolean.prototype,
-      Symbol.prototype,
-      Date.prototype,
-      ArrayBuffer.prototype,
-      Array,
-      Map,
-      Set,
-      Promise,
-      // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
-      RegExp,
-      String,
-      Number,
-      Boolean,
-      Symbol,
-      Date,
-      globalThis.Function,
-      globalThis.Error,
+    // Guard core built-in prototypes and constructors against setPrototypeOf,
+    // defineProperty, freeze/seal/preventExtensions, and __proto__ mutations.
+    for (const target of [
+      ...getCoreProtectedPrototypes(),
+      ...getCoreProtectedConstructors(),
     ]) {
-      protectedTargets.add(proto);
+      protectedTargets.add(target);
     }
     for (const entry of this.originalDescriptors) {
       if (
@@ -1324,9 +1306,13 @@ export class DefenseInDepthBox {
         protectedTargets.add(entry.descriptor.value);
       }
     }
-    const undiciDispatcherSym = Symbol.for("undici.globalDispatcher.1");
-    if (nativeGetOwnPropertyDescriptor(globalThis, undiciDispatcherSym)) {
-      addProtectedProperty(globalThis, undiciDispatcherSym);
+    if (
+      nativeGetOwnPropertyDescriptor(
+        globalThis,
+        UNDICI_GLOBAL_DISPATCHER_SYMBOL,
+      )
+    ) {
+      addProtectedProperty(globalThis, UNDICI_GLOBAL_DISPATCHER_SYMBOL);
     }
 
     // Guard every patched (target, prop) descriptor (Error.prepareStackTrace,
@@ -2492,13 +2478,8 @@ export class DefenseInDepthBox {
     excludedViolationTypes: Set<SecurityViolationType>,
   ): void {
     const box = this;
-    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
-      ["localStorage", "storage_global"],
-      ["sessionStorage", "storage_global"],
-      ["navigator", "process_report"],
-    ];
 
-    for (const [prop, violationType] of targets) {
+    for (const [prop, violationType] of LAZY_HOST_GLOBAL_SPECS) {
       if (excludedViolationTypes.has(violationType)) continue;
       try {
         const descriptor = nativeGetOwnPropertyDescriptor(globalThis, prop);
@@ -2566,13 +2547,8 @@ export class DefenseInDepthBox {
   ): void {
     if (typeof process === "undefined") return;
     const box = this;
-    const targets: ReadonlyArray<readonly [string, SecurityViolationType]> = [
-      ["stdin", "process_binding"],
-      ["finalization", "process_exception_handler"],
-      ["debugPort", "process_report"],
-    ];
 
-    for (const [prop, violationType] of targets) {
+    for (const [prop, violationType] of LAZY_PROCESS_PROPERTY_SPECS) {
       if (excludedViolationTypes.has(violationType)) continue;
       try {
         const descriptor = nativeGetOwnPropertyDescriptor(process, prop);
@@ -2636,7 +2612,7 @@ export class DefenseInDepthBox {
    */
   private protectUndiciGlobalDispatcher(): void {
     try {
-      const sym = Symbol.for("undici.globalDispatcher.1");
+      const sym = UNDICI_GLOBAL_DISPATCHER_SYMBOL;
       const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
       if (
         !descriptor ||
@@ -2668,31 +2644,10 @@ export class DefenseInDepthBox {
    */
   private protectLegacyRegExpStatics(): void {
     const box = this;
-    const legacyProps = [
-      "input",
-      "$_",
-      "lastMatch",
-      "$&",
-      "lastParen",
-      "$+",
-      "leftContext",
-      "$`",
-      "rightContext",
-      "$'",
-      "$1",
-      "$2",
-      "$3",
-      "$4",
-      "$5",
-      "$6",
-      "$7",
-      "$8",
-      "$9",
-    ];
     // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
     const RegExpCtor = RegExp;
 
-    for (const prop of legacyProps) {
+    for (const prop of LEGACY_REGEXP_STATIC_PROPS) {
       try {
         const descriptor = nativeGetOwnPropertyDescriptor(RegExpCtor, prop);
         if (!descriptor?.configurable) continue;
@@ -3007,24 +2962,11 @@ export class DefenseInDepthBox {
   private protectAdditionalModuleSurface(): void {
     if (IS_BROWSER || !nodeModuleClass) return;
     const ModuleClass = nodeModuleClass;
-    const props = [
-      "createRequire",
-      "register",
-      "registerHooks",
-      "syncBuiltinESMExports",
-      "runMain",
-      "findSourceMap",
-      "stripTypeScriptTypes",
-      "_cache",
-      "_extensions",
-      "_pathCache",
-      "globalPaths",
-    ] as const;
 
     const isBunRuntime =
       typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
-    for (const prop of props) {
+    for (const prop of ADDITIONAL_MODULE_SURFACE_PROPS) {
       try {
         if (isBunRuntime && prop === "_cache") continue;
         const descriptor = nativeGetOwnPropertyDescriptor(ModuleClass, prop);
