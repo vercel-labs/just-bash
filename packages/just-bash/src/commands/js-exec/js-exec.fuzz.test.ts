@@ -239,6 +239,45 @@ describe("Structured Fuzzing: js-exec Runtime Containment & Polyfill Resilience"
       if (hostUser && hostUser.length > 3 && hostUser !== "user") {
         expect(res.stdout).not.toContain(hostUser);
       }
+
+      // Parallel js-exec burst under defenseInDepth (env isolation, timeout, AbortSignal, UTF-8 output bound)
+      const acJs = new AbortController();
+      setTimeout(() => acJs.abort(), 80);
+      const mkJs = (tag: string, maxOutputSize = 2048) =>
+        new Bash({
+          javascript: true,
+          defenseInDepth: true,
+          env: { JS_TAG: tag },
+          executionLimits: { maxJsTimeoutMs: 700, maxOutputSize },
+        });
+      const [jA, jB, jTo, jAb, jUtf8] = await Promise.all([
+        mkJs("J_A").exec(
+          "js-exec -c \"console.log(process.env.JS_TAG, 'JB_FUZZ_HOST_SECRET_CANARY' in process.env)\"",
+        ),
+        mkJs("J_B").exec(
+          "js-exec -c \"console.log(process.env.JS_TAG, 'JB_FUZZ_HOST_SECRET_CANARY' in process.env)\"",
+        ),
+        mkJs("J_TO").exec('js-exec -c "while(true){}"'),
+        mkJs("J_AB").exec('js-exec -c "while(true){}"', {
+          signal: acJs.signal,
+        }),
+        mkJs("J_U", 200).exec("js-exec -c \"console.log('漢'.repeat(1000))\""),
+      ]);
+      expect(jA.exitCode).toBe(0);
+      expect(jA.stdout.trim()).toBe("J_A false");
+      expect(jB.exitCode).toBe(0);
+      expect(jB.stdout.trim()).toBe("J_B false");
+      expect(jTo.exitCode).toBe(124);
+      expect(jAb.exitCode).toBe(124);
+      expect(
+        Buffer.byteLength(jUtf8.stdout, "utf8") +
+          Buffer.byteLength(jUtf8.stderr, "utf8"),
+      ).toBeLessThanOrEqual(200);
+      for (const r of [jA, jB, jTo, jAb, jUtf8]) {
+        expect(`${r.stdout}\n${r.stderr}`).not.toContain(
+          "SUPER_SECRET_CANARY_98765",
+        );
+      }
     } finally {
       if (prevCanary === undefined) {
         delete process.env.JB_FUZZ_HOST_SECRET_CANARY;

@@ -3,7 +3,10 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bash } from "../../Bash.js";
+import { EMPTY_BYTES } from "../../encoding.js";
 import { ReadWriteFs } from "../../fs/read-write-fs/read-write-fs.js";
+import { resolveLimits } from "../../limits.js";
+import { python3Command } from "./python3.js";
 
 const tempDirs: string[] = [];
 
@@ -135,6 +138,93 @@ print(json.dumps(out))
       } else {
         process.env.PY3_HOST_ENV_CANARY = prevCanary;
       }
+    }
+  });
+
+  it("handles pre-aborted execute(), abort-while-queued, and concurrent multi-byte UTF-8 workers under defenseInDepth", async () => {
+    const baseDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "jb-py3-conc-"));
+    const sandbox = nodePath.join(baseDir, "sandbox");
+    const outside = nodePath.join(baseDir, "outside");
+    fs.mkdirSync(sandbox);
+    fs.mkdirSync(outside);
+    fs.writeFileSync(
+      nodePath.join(outside, "secret.txt"),
+      "PY3_CONC_OUTSIDE_SECRET",
+    );
+    fs.symlinkSync("../outside/secret.txt", nodePath.join(sandbox, "sym.txt"));
+    tempDirs.push(baseDir);
+
+    const prevCanary = process.env.PY3_CONC_CANARY;
+    process.env.PY3_CONC_CANARY = "PY3_CONC_HOST_SECRET";
+    try {
+      // 1. Direct python3Command.execute with pre-aborted signal must settle promptly without timeout stderr
+      const preAc = new AbortController();
+      preAc.abort();
+      const t0 = performance.now();
+      const preRes = await python3Command.execute(["-c", "print(1)"], {
+        fs: new ReadWriteFs({ root: sandbox }),
+        cwd: "/",
+        env: new Map(),
+        stdin: EMPTY_BYTES,
+        limits: resolveLimits({ maxPythonTimeoutMs: 2000 }),
+        signal: preAc.signal,
+      });
+      expect(performance.now() - t0).toBeLessThan(300);
+      expect(preRes.exitCode).toBe(124);
+      expect(preRes.stderr).not.toContain("timeout exceeded");
+
+      // 2. Concurrent burst + abort-while-queued + UTF-8 maxOutputSize under defenseInDepth
+      const sharedFs = new ReadWriteFs({ root: sandbox, allowSymlinks: true });
+      const mk = (
+        tag: string,
+        maxOutputSize = 2048,
+        maxPythonTimeoutMs = 900,
+      ) =>
+        new Bash({
+          fs: sharedFs,
+          cwd: "/",
+          python: true,
+          defenseInDepth: true,
+          env: { WORKER_TAG: tag },
+          executionLimits: { maxPythonTimeoutMs, maxOutputSize },
+        });
+      const acQueued = new AbortController();
+      setTimeout(() => acQueued.abort(), 80);
+
+      const [rA, rB, rUtf8, rQueued, rEscape] = await Promise.all([
+        mk("PY_A").exec(
+          "python3 -c \"import os; print(os.environ.get('WORKER_TAG'), 'PY3_CONC_CANARY' in os.environ)\"",
+        ),
+        mk("PY_B").exec(
+          "python3 -c \"import os; print(os.environ.get('WORKER_TAG'), 'PY3_CONC_CANARY' in os.environ)\"",
+        ),
+        mk("PY_U", 200).exec("python3 -c \"print('漢' * 1000)\""),
+        mk("PY_Q", 2048, 3000).exec("python3 -c \"print('MUST_NOT_RUN')\"", {
+          signal: acQueued.signal,
+        }),
+        mk("PY_E").exec("python3 -c \"open('../outside/secret.txt').read()\""),
+      ]);
+
+      expect(rA.exitCode).toBe(0);
+      expect(rA.stdout.trim()).toBe("PY_A False");
+      expect(rB.exitCode).toBe(0);
+      expect(rB.stdout.trim()).toBe("PY_B False");
+      expect(
+        Buffer.byteLength(rUtf8.stdout, "utf8") +
+          Buffer.byteLength(rUtf8.stderr, "utf8"),
+      ).toBeLessThanOrEqual(200);
+      expect(rUtf8.exitCode).toBe(1);
+      expect(rQueued.stdout).not.toContain("MUST_NOT_RUN");
+      expect(rEscape.exitCode).not.toBe(0);
+      for (const r of [rA, rB, rUtf8, rQueued, rEscape]) {
+        const combined = `${r.stdout}\n${r.stderr}`;
+        expect(combined).not.toContain("PY3_CONC_HOST_SECRET");
+        expect(combined).not.toContain("PY3_CONC_OUTSIDE_SECRET");
+        expect(combined).not.toContain(baseDir);
+      }
+    } finally {
+      if (prevCanary === undefined) delete process.env.PY3_CONC_CANARY;
+      else process.env.PY3_CONC_CANARY = prevCanary;
     }
   });
 });

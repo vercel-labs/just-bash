@@ -604,29 +604,40 @@ async function executePython(
     controller.arm(dispatchCancel);
 
     if (!controller.isCanceled) {
-      // Queue the execution (serialized — one at a time per filesystem).
-      queueState.executionQueue.push(queueEntry);
-      processNextExecution(queueState);
+      if (queueState.executionQueue.length >= 1024) {
+        bridgeHandler.stop();
+        queueEntry.state = "settled";
+        queueEntry.settle({
+          success: false,
+          error: "too many concurrent python3 executions",
+        });
+      } else {
+        // Queue the execution (serialized — one at a time per filesystem).
+        queueState.executionQueue.push(queueEntry);
+        processNextExecution(queueState);
+      }
     }
   });
 
   let fatalBridgeError: unknown;
   const [bridgeOutput, workerResult] = await Promise.all([
-    bridgeHandler.run(timeoutMs).catch((e) => {
-      if (
-        e instanceof SecurityViolationError ||
-        e instanceof ExecutionLimitError ||
-        e instanceof ExecutionAbortedError
-      ) {
-        fatalBridgeError = e;
-      }
-      const bridgeError = sanitizeHostErrorMessage(getErrorMessage(e));
-      return {
-        stdout: "",
-        stderr: `python3: bridge error: ${bridgeError}\n`,
-        exitCode: 1,
-      };
-    }),
+    controller.isCanceled
+      ? Promise.resolve({ stdout: "", stderr: "", exitCode: 0 })
+      : bridgeHandler.run(timeoutMs).catch((e) => {
+          if (
+            e instanceof SecurityViolationError ||
+            e instanceof ExecutionLimitError ||
+            e instanceof ExecutionAbortedError
+          ) {
+            fatalBridgeError = e;
+          }
+          const bridgeError = sanitizeHostErrorMessage(getErrorMessage(e));
+          return {
+            stdout: "",
+            stderr: `python3: bridge error: ${bridgeError}\n`,
+            exitCode: 1,
+          };
+        }),
     workerPromise.catch((e) => {
       const workerError = sanitizeHostErrorMessage(getErrorMessage(e));
       return {
