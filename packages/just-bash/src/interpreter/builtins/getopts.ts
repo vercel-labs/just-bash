@@ -15,7 +15,7 @@
  */
 
 import type { ExecResult } from "../../types.js";
-import { checkReadonlyError } from "../helpers/readonly.js";
+import { checkNamerefReadonlyError } from "../helpers/readonly.js";
 import { failure } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -34,10 +34,10 @@ export function handleGetopts(
   // Check if variable name is valid (must be a valid identifier)
   const invalidVarName = !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName);
   if (!invalidVarName) {
-    checkReadonlyError(ctx, varName, "getopts");
+    checkNamerefReadonlyError(ctx, varName, "getopts");
   }
-  checkReadonlyError(ctx, "OPTARG", "getopts");
-  checkReadonlyError(ctx, "OPTIND", "getopts");
+  checkNamerefReadonlyError(ctx, "OPTARG", "getopts");
+  checkNamerefReadonlyError(ctx, "OPTIND", "getopts");
 
   // Determine if silent mode (optstring starts with ':')
   const silentMode = optstring.startsWith(":");

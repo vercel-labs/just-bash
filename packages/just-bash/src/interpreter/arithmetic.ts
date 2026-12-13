@@ -40,7 +40,7 @@ import {
   hasArray,
   setArrayElement,
 } from "./helpers/array.js";
-import { checkReadonlyError } from "./helpers/readonly.js";
+import { checkNamerefReadonlyError } from "./helpers/readonly.js";
 import type { InterpreterContext } from "./types.js";
 
 /**
@@ -414,7 +414,7 @@ async function expandBracedContent(
     case "=": {
       const useDefault = isUnset || (checkEmpty && isEmpty);
       if (useDefault) {
-        checkReadonlyError(ctx, varName);
+        checkNamerefReadonlyError(ctx, varName);
         if (utf8ByteLength(defaultValue) > ctx.limits.maxStringLength) {
           throw new ExecutionLimitError(
             `arithmetic expansion: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
@@ -700,7 +700,7 @@ async function evaluateArithmeticInternal(
       if (expr.operator === "++" || expr.operator === "--") {
         if (expr.operand.type === "ArithVariable") {
           const name = expr.operand.name;
-          checkReadonlyError(ctx, name);
+          checkNamerefReadonlyError(ctx, name);
           const current =
             Number.parseInt(await getVariable(ctx, name), 10) || 0;
           const newValue = expr.operator === "++" ? current + 1 : current - 1;
@@ -710,7 +710,7 @@ async function evaluateArithmeticInternal(
         if (expr.operand.type === "ArithArrayElement") {
           // Handle array element increment/decrement: a[0]++, ++a[0], etc.
           const arrayName = expr.operand.array;
-          checkReadonlyError(ctx, arrayName);
+          checkNamerefReadonlyError(ctx, arrayName);
           const isAssoc = ctx.state.associativeArrays?.has(arrayName);
           let elementKey: string;
 
@@ -765,7 +765,7 @@ async function evaluateArithmeticInternal(
             );
           }
           if (varName && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
-            checkReadonlyError(ctx, varName);
+            checkNamerefReadonlyError(ctx, varName);
             const current =
               Number.parseInt(ctx.state.env.get(varName) || "0", 10) || 0;
             const newValue = expr.operator === "++" ? current + 1 : current - 1;
@@ -791,7 +791,7 @@ async function evaluateArithmeticInternal(
               : expr.operand.nameExpr.name;
           }
           if (varName && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
-            checkReadonlyError(ctx, varName);
+            checkNamerefReadonlyError(ctx, varName);
             const index = await evaluate(expr.operand.subscript);
             const isAssoc = ctx.state.associativeArrays?.has(varName);
             const current =
@@ -871,7 +871,7 @@ async function evaluateArithmeticInternal(
         }
       }
 
-      checkReadonlyError(ctx, name);
+      checkNamerefReadonlyError(ctx, name);
       const currentValue =
         arrayKey === undefined
           ? ctx.state.env.get(envKey)
@@ -936,7 +936,7 @@ async function evaluateArithmeticInternal(
       if (!varName || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
         return 0; // Invalid variable name
       }
-      checkReadonlyError(ctx, varName);
+      checkNamerefReadonlyError(ctx, varName);
       if (expr.subscript) {
         const index = await evaluate(expr.subscript);
         const isAssoc = ctx.state.associativeArrays?.has(varName);

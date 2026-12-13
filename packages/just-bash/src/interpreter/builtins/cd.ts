@@ -3,6 +3,7 @@
  */
 
 import type { ExecResult } from "../../types.js";
+import { isReadonly } from "../helpers/readonly.js";
 import { failure, success } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -135,8 +136,12 @@ export async function handleCd(
 
   ctx.state.previousDir = ctx.state.cwd;
   ctx.state.cwd = newDir;
-  ctx.state.env.set("PWD", ctx.state.cwd);
-  ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  if (!isReadonly(ctx, "PWD")) {
+    ctx.state.env.set("PWD", ctx.state.cwd);
+  }
+  if (!isReadonly(ctx, "OLDPWD")) {
+    ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  }
 
   // cd - prints the new directory
   // An empty OLDPWD keeps cwd unchanged and cd - prints an empty line.
