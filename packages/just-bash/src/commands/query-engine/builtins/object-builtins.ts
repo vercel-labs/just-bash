@@ -5,6 +5,7 @@
  */
 
 import { utf8ByteLength } from "../../../encoding.js";
+import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
 import {
   assertQueryResultCapacity,
@@ -331,7 +332,7 @@ export function evalObjectBuiltin(
             }),
           ];
         } catch (error) {
-          if (error instanceof ExecutionLimitError) throw error;
+          rethrowFatalExecutionError(error);
           throw new Error(`Invalid JSON: ${value}`);
         }
       }

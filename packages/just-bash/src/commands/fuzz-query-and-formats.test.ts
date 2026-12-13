@@ -224,16 +224,30 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       const nullProtoCoerce = await bash.exec(`jq -n '"a" | split({a: 1})'`);
       assertCleanOutput(nullProtoCoerce.stdout, nullProtoCoerce.stderr, 8192);
 
-      // Construction-time structural DAG budget rejects exponential [., .] and
-      // {a: ., b: .} DAGs even when followed only by `| length` (no serialization).
+      // Construction-time structural DAG budget rejects exponential DAGs across
+      // literals and every compound-producing builtin, and try/catch/? never
+      // swallows ExecutionLimitError.
       const defaultBash = new Bash();
       for (const dagCmd of [
         `jq -n 'reduce range(22) as $i ([1]; [., .]) | length'`,
         `jq -n 'reduce range(22) as $i ({a:1}; {a:., b:.}) | length'`,
+        `jq -n 'reduce range(22) as $i ([1]; . as $x | [0, 1] | map($x)) | length'`,
+        `jq -n 'reduce range(22) as $i ({a:1}; . as $x | {a:0, b:0} | map_values($x)) | length'`,
+        `jq -n 'reduce range(22) as $i ({a:1}; . as $x | INDEX("a", "b"; .; $x)) | length'`,
+        `jq -n 'reduce range(22) as $i ([1]; . as $x | ["a", "a"] | JOIN({"a":$x}; .)) | length'`,
+        `jq -n 'reduce range(22) as $i ([1]; . as $x | [[$x], [$x]] | transpose) | length'`,
+        `jq -n 'reduce range(22) as $i ([1]; . as $x | [$x, $x] | group_by(1)) | length'`,
+        `jq -n 'reduce range(22) as $i ([1]; . as $x | [{}, {}] | walk(if type == "object" then $x else . end)) | length'`,
+        `jq -n 'reduce range(22) as $i ([1]; . as $x | fromstream([[0], $x], [[1], $x])) | length'`,
+        `jq -n 'try (reduce range(22) as $i ([1]; [., .])) catch "swallowed"'`,
+        `jq -n '(reduce range(22) as $i ([1]; [., .]))?'`,
       ]) {
         const dagRes = await defaultBash.exec(dagCmd);
         expect(dagRes.exitCode, dagCmd).toBe(126);
-        expect(dagRes.stderr).toContain("query logical value size limit");
+        expect(dagRes.stdout, dagCmd).not.toContain("swallowed");
+        expect(dagRes.stderr, dagCmd).toContain(
+          "query logical value size limit",
+        );
       }
 
       // indices("") must return [] in O(1) rather than looping until V8 OOM.

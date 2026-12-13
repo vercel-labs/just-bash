@@ -18,46 +18,8 @@ export type QueryValue = unknown;
 const logicalSizeCache = new WeakMap<object, number>();
 
 /**
- * Estimate the logical tree node count of a QueryValue in O(1) for primitives
- * and previously registered containers.
- */
-function getLogicalSize(value: QueryValue): number {
-  if (value === null || typeof value !== "object") {
-    return 1;
-  }
-  const cached = logicalSizeCache.get(value);
-  if (cached !== undefined) {
-    return cached;
-  }
-  if (Array.isArray(value)) {
-    let size = 1;
-    for (let i = 0; i < value.length; i++) {
-      const child = value[i];
-      size +=
-        child !== null && typeof child === "object"
-          ? (logicalSizeCache.get(child) ?? 1)
-          : 1;
-    }
-    logicalSizeCache.set(value, size);
-    return size;
-  }
-  const record = asQueryRecord(value);
-  if (!record) return 1;
-  const keys = Object.keys(record);
-  let size = 1;
-  for (let i = 0; i < keys.length; i++) {
-    const child = record[keys[i]];
-    size +=
-      child !== null && typeof child === "object"
-        ? (logicalSizeCache.get(child) ?? 1)
-        : 1;
-  }
-  logicalSizeCache.set(value, size);
-  return size;
-}
-
-/**
- * Register a newly constructed array/object's logical tree size and reject
+ * Register a newly constructed array/object's logical tree size (walking any
+ * uncached intermediate containers iteratively in post-order) and reject
  * exponential shared-reference DAG amplification at construction time.
  */
 export function registerCompoundValue<T>(value: T, maxLogicalNodes: number): T {
@@ -67,32 +29,99 @@ export function registerCompoundValue<T>(value: T, maxLogicalNodes: number): T {
   if (!Number.isFinite(maxLogicalNodes)) {
     return value;
   }
-  let size = 1;
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      size += getLogicalSize(value[i]);
-      if (size > maxLogicalNodes) {
+  const existing = logicalSizeCache.get(value as object);
+  if (existing !== undefined) {
+    if (existing > maxLogicalNodes) {
+      throw new ExecutionLimitError(
+        `query logical value size limit exceeded (${maxLogicalNodes})`,
+        "array_elements",
+      );
+    }
+    return value;
+  }
+
+  interface SizeFrame {
+    node: object;
+    children: QueryValue[];
+    index: number;
+    size: number;
+  }
+
+  const getChildren = (node: object): QueryValue[] => {
+    if (Array.isArray(node)) return node;
+    const record = asQueryRecord(node);
+    if (!record) return [];
+    const keys = Object.keys(record);
+    const out: QueryValue[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      out.push(record[keys[i]]);
+    }
+    return out;
+  };
+
+  const active = new WeakSet<object>();
+  const stack: SizeFrame[] = [
+    {
+      node: value as object,
+      children: getChildren(value as object),
+      index: 0,
+      size: 1,
+    },
+  ];
+  active.add(value as object);
+
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (top.index < top.children.length) {
+      const child = top.children[top.index++];
+      if (child === null || typeof child !== "object") {
+        top.size += 1;
+      } else {
+        const cached = logicalSizeCache.get(child);
+        if (cached !== undefined) {
+          top.size += cached;
+        } else if (active.has(child)) {
+          top.size += 1;
+        } else {
+          active.add(child);
+          stack.push({
+            node: child,
+            children: getChildren(child),
+            index: 0,
+            size: 1,
+          });
+          continue;
+        }
+      }
+      if (top.size > maxLogicalNodes) {
         throw new ExecutionLimitError(
           `query logical value size limit exceeded (${maxLogicalNodes})`,
           "array_elements",
         );
       }
-    }
-  } else {
-    const record = asQueryRecord(value);
-    if (!record) return value;
-    const keys = Object.keys(record);
-    for (let i = 0; i < keys.length; i++) {
-      size += getLogicalSize(record[keys[i]]);
-      if (size > maxLogicalNodes) {
+    } else {
+      active.delete(top.node);
+      if (top.size > maxLogicalNodes) {
         throw new ExecutionLimitError(
           `query logical value size limit exceeded (${maxLogicalNodes})`,
           "array_elements",
         );
+      }
+      logicalSizeCache.set(top.node, top.size);
+      stack.pop();
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1];
+        parent.size += top.size;
+        if (parent.size > maxLogicalNodes) {
+          throw new ExecutionLimitError(
+            `query logical value size limit exceeded (${maxLogicalNodes})`,
+            "array_elements",
+          );
+        }
       }
     }
   }
-  logicalSizeCache.set(value as object, size);
+
   return value;
 }
 
