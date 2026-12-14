@@ -189,7 +189,7 @@ const MAX_SAFE_YAML_NESTING_DEPTH = 256;
 /**
  * Bound YAML nesting depth across flow collections (`[`, `{`), inline block
  * sequences (`- - - ...`), and increasing block indentation levels before
- * invoking the yaml library, whose recursive parser can otherwise overflow
+ * invoking the recursive YAML parser, which can otherwise overflow
  * V8's call stack on adversarial deeply nested inputs.
  */
 function assertYamlNestingDepth(
@@ -207,102 +207,69 @@ function assertYamlNestingDepth(
     );
   };
 
-  let flowDepth = 0;
-  let quote: "'" | '"' | null = null;
   const indentStack: number[] = [];
-  let lineStart = 0;
-
-  while (lineStart < input.length) {
-    let lineEnd = input.indexOf("\n", lineStart);
-    if (lineEnd === -1) lineEnd = input.length;
-
-    // Track block indentation & inline block-sequence nesting when outside
-    // quoted strings and flow collections.
-    if (quote === null && flowDepth === 0) {
-      let col = lineStart;
-      while (col < lineEnd && input[col] === " ") col++;
-      if (col < lineEnd && input[col] !== "#" && input[col] !== "\r") {
-        const indent = col - lineStart;
-        while (
-          indentStack.length > 0 &&
-          indentStack[indentStack.length - 1] >= indent
-        ) {
-          indentStack.pop();
-        }
-        indentStack.push(indent);
-        if (indentStack.length > maxDepth) {
-          throwDepth();
-        }
-
-        // Count chained inline block-sequence / explicit-key indicators on one line
-        // (e.g., `- - - - ...` or `? - ? - ...`).
-        let inlineDepth = 0;
-        let scan = col;
-        while (scan < lineEnd) {
-          const ch = input[scan];
-          const next = scan + 1 < lineEnd ? input[scan + 1] : "";
-          if (
-            (ch === "-" || ch === "?" || ch === ":") &&
-            (next === " " || next === "\t" || next === "" || next === "\r")
-          ) {
-            inlineDepth++;
-            if (indentStack.length + inlineDepth > maxDepth) {
-              throwDepth();
-            }
-            scan++;
-            while (
-              scan < lineEnd &&
-              (input[scan] === " " || input[scan] === "\t")
-            ) {
-              scan++;
-            }
-          } else {
-            break;
-          }
-        }
-      }
-    }
-
-    // Track flow collection nesting `[` / `{` on this line, respecting quotes & comments.
-    for (let i = lineStart; i < lineEnd; i++) {
-      const ch = input[i];
-      if (quote !== null) {
-        if (quote === '"' && ch === "\\") {
-          i++;
-          continue;
-        }
-        if (
-          quote === "'" &&
-          ch === "'" &&
-          i + 1 < lineEnd &&
-          input[i + 1] === "'"
-        ) {
-          i++;
-          continue;
-        }
-        if (ch === quote) {
-          quote = null;
-        }
+  let flowDepth = 0;
+  let indent = 0;
+  let inlineDepth: number | null = 0;
+  let blockScalar = false;
+  const tokens = new YAML.Lexer().lex(input);
+  for (const token of tokens) {
+    const type = YAML.CST.tokenType(token);
+    if (type === "block-scalar-header") blockScalar = true;
+    if (type === "scalar") {
+      // The next lexeme is the entire plain or block scalar, not syntax.
+      tokens.next();
+      if (blockScalar) {
+        blockScalar = false;
         continue;
       }
-      if (ch === "'" || ch === '"') {
-        quote = ch;
-        continue;
-      }
-      if (ch === "#") {
-        break;
-      }
-      if (ch === "[" || ch === "{") {
-        flowDepth++;
-        if (indentStack.length + flowDepth > maxDepth) {
-          throwDepth();
-        }
-      } else if (ch === "]" || ch === "}") {
-        if (flowDepth > 0) flowDepth--;
-      }
+    }
+    if (type === "newline") {
+      indent = 0;
+      inlineDepth = 0;
+      continue;
+    }
+    if (type === "space") {
+      if (inlineDepth === 0) indent += token.length;
+      continue;
+    }
+    if (type === "doc-mode" || type === "comment") continue;
+    if (type === "flow-error-end") {
+      flowDepth = 0;
+      continue;
     }
 
-    lineStart = lineEnd + 1;
+    if (inlineDepth === 0 && flowDepth === 0) {
+      while (
+        indentStack.length > 0 &&
+        indentStack[indentStack.length - 1] >= indent
+      ) {
+        indentStack.pop();
+      }
+      indentStack.push(indent);
+      if (indentStack.length > maxDepth) throwDepth();
+    }
+
+    if (type === "flow-seq-start" || type === "flow-map-start") {
+      flowDepth++;
+      if (indentStack.length + flowDepth > maxDepth) throwDepth();
+    } else if (type === "flow-seq-end" || type === "flow-map-end") {
+      if (flowDepth > 0) flowDepth--;
+    }
+
+    // Count only leading chains of block indicators, e.g. `- -` or `? -`.
+    if (
+      flowDepth === 0 &&
+      inlineDepth !== null &&
+      (type === "seq-item-ind" ||
+        type === "explicit-key-ind" ||
+        type === "map-value-ind")
+    ) {
+      inlineDepth++;
+      if (indentStack.length + inlineDepth > maxDepth) throwDepth();
+    } else {
+      inlineDepth = null;
+    }
   }
 }
 
