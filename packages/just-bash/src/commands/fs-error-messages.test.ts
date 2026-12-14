@@ -83,11 +83,32 @@ describe("a failed file operation is reported by its errno", () => {
     ["ENOTDIR", "Not a directory"],
     ["EIO", "Input/output error"],
     ["EPERM", "Operation not permitted"],
+    ["EFBIG", "File too large"],
   ])("prints %s as %s", async (code, message) => {
     const result = await shell(withCode("failed", code)).exec(
       "cat private/notes.txt",
     );
     expect(result.stderr).toBe(`cat: private/notes.txt: ${message}\n`);
+  });
+
+  it("prints the error's own message for an errno it does not name", async () => {
+    const result = await shell(
+      withCode("quota exceeded for this workspace", "EDQUOT"),
+    ).exec("cat private/notes.txt");
+    expect(result.stderr).toBe(
+      "cat: private/notes.txt: quota exceeded for this workspace\n",
+    );
+  });
+
+  it("prints a too-large file from OverlayFs as File too large", async () => {
+    const result = await shell(
+      new Error(
+        "EFBIG: file too large, read '/home/user/private/notes.txt' (2048 bytes, max 1024)",
+      ),
+    ).exec("cat private/notes.txt; grep x private/notes.txt");
+    expect(result.stderr).toBe(
+      "cat: private/notes.txt: File too large\ngrep: private/notes.txt: File too large\n",
+    );
   });
 
   it("still calls an error with no errno a missing file", async () => {

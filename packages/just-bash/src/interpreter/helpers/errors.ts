@@ -34,6 +34,7 @@ export function getErrorCode(error: unknown): string | undefined {
  */
 const FS_ERROR_MESSAGES = new Map<string, string>([
   ["EACCES", "Permission denied"],
+  ["EFBIG", "File too large"],
   ["EIO", "Input/output error"],
   ["EISDIR", "Is a directory"],
   ["ELOOP", "Too many levels of symbolic links"],
@@ -44,13 +45,16 @@ const FS_ERROR_MESSAGES = new Map<string, string>([
 ]);
 
 /**
- * The message a command prints for a failed file operation, from the error's
- * errno. An error with no errno this table knows reads as a missing file.
+ * The message a command prints for a failed file operation: the coreutils
+ * text for an errno this table knows, and the error's own message for one it
+ * does not, so a filesystem an embedder supplies can explain its own failures.
+ * An error with no errno reads as a missing file.
  */
 export function describeFsError(error: unknown): string {
   const code = getErrorCode(error);
+  if (code === undefined) return "No such file or directory";
+  const message = error instanceof Error ? error.message : "";
   return (
-    (code !== undefined && FS_ERROR_MESSAGES.get(code)) ||
-    "No such file or directory"
+    FS_ERROR_MESSAGES.get(code) ?? (message || "No such file or directory")
   );
 }
