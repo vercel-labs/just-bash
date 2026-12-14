@@ -35,6 +35,9 @@ export function breToEre(pattern: string): string {
   let result = "";
   let i = 0;
   let inBracket = false;
+  // Length of `result` right after the last group open or alternation, where a
+  // BRE ^ is still an anchor
+  let branchStart = 0;
 
   while (i < pattern.length) {
     // Handle bracket expressions - copy contents mostly verbatim
@@ -132,11 +135,13 @@ export function breToEre(pattern: string): string {
         // BRE escaped chars that become special in ERE
         if (next === "+" || next === "?" || next === "|") {
           result += next; // Remove backslash to make it special
+          if (next === "|") branchStart = result.length;
           i += 2;
           continue;
         }
         if (next === "(" || next === ")") {
           result += next; // Remove backslash for grouping
+          if (next === "(") branchStart = result.length;
           i += 2;
           continue;
         }
@@ -182,11 +187,11 @@ export function breToEre(pattern: string): string {
     }
 
     // Handle ^ anchor: In BRE, ^ is only an anchor at the start of the pattern
-    // or immediately after \( (which becomes ( in ERE). When ^ appears
+    // or immediately after \( or \| (which become ( and | in ERE). When ^ appears
     // elsewhere, it should be treated as a literal character.
     if (pattern[i] === "^") {
-      // Check if we're at the start of result OR after an opening group paren
-      const isAnchor = result === "" || result.endsWith("(");
+      // Check if we're at the start of result OR after a group open / alternation
+      const isAnchor = result === "" || result.length === branchStart;
       if (!isAnchor) {
         result += "\\^"; // Escape to make it literal in ERE
         i++;
