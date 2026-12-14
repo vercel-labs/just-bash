@@ -554,4 +554,37 @@ describe("tool namespace commands", () => {
     await expect(invocation).rejects.toMatchObject({ name: "AbortError" });
     expect(observedAbort).toBe(true);
   });
+
+  it("converts nested JSON values in parseToolCliArgs to null-prototype objects", () => {
+    const fromFlag = parseToolCliArgs(
+      ['--nested={"__proto__":{"polluted":true},"inner":{"a":1}}'],
+      "",
+    ) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(fromFlag)).toBeNull();
+    expect(Object.getPrototypeOf(fromFlag.nested)).toBeNull();
+    expect(
+      Object.getPrototypeOf((fromFlag.nested as Record<string, unknown>).inner),
+    ).toBeNull();
+
+    const fromJsonFlag = parseToolCliArgs(
+      ["--json", '{"nested":{"b":2}}'],
+      "",
+    ) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(fromJsonFlag.nested)).toBeNull();
+
+    const fromStdin = parseToolCliArgs([], '{"nested":{"c":3}}') as Record<
+      string,
+      unknown
+    >;
+    expect(Object.getPrototypeOf(fromStdin.nested)).toBeNull();
+
+    const fromPositional = parseToolCliArgs(
+      ['{"nested":{"d":4}}'],
+      "",
+    ) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(fromPositional.nested)).toBeNull();
+    expect((Object.prototype as Record<string, unknown>).polluted).toBe(
+      undefined,
+    );
+  });
 });

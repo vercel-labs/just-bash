@@ -7,6 +7,7 @@
 import { utf8ByteLength } from "../../../encoding.js";
 import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
+import { safeJsonParse } from "../../../utils/json.js";
 import {
   assertQueryResultCapacity,
   chargeQueryWork,
@@ -14,12 +15,7 @@ import {
 } from "../evaluator.js";
 import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
-import {
-  asQueryRecord,
-  isSafeKey,
-  safeSet,
-  sanitizeParsedData,
-} from "../safe-object.js";
+import { asQueryRecord, isSafeKey, safeSet } from "../safe-object.js";
 import { getValueDepth, type QueryValue } from "../value-operations.js";
 
 // Default max depth for nested structures
@@ -326,7 +322,7 @@ export function evalObjectBuiltin(
         }
         try {
           return [
-            sanitizeParsedData(JSON.parse(value), {
+            safeJsonParse(value, {
               maxDepth: ctx.limits.maxDepth,
               maxElements: ctx.limits.maxArrayElements,
             }),

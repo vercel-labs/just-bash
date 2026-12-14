@@ -856,5 +856,30 @@ describe("fuzz: text processors, html-to-markdown, and binary archives", () => {
         expect(performance.now() - t0).toBeLessThan(2000 * SCALE);
       },
     );
+
+    it("bounds history and alias output against hostile BASH_HISTORY and BASH_ALIAS_* env vars", async () => {
+      const fakeHistory = new Bash({
+        defenseInDepth: true,
+        executionLimits: { maxOutputSize: 1024, maxStringLength: 16_384 },
+      });
+      const fakeRes = await fakeHistory.exec(
+        `BASH_HISTORY='{"length":100000000}' history`,
+      );
+      expect(fakeRes.exitCode).toBe(0);
+      expect(fakeRes.stdout).toBe("");
+
+      const hugeAliases: Record<string, string> = {};
+      for (let i = 0; i < 60; i++) {
+        hugeAliases[`BASH_ALIAS_k${i}`] = "a".repeat(40);
+      }
+      const aliasBash = new Bash({
+        defenseInDepth: true,
+        env: hugeAliases,
+        executionLimits: { maxOutputSize: 512, maxStringLength: 16_384 },
+      });
+      const aliasRes = await aliasBash.exec("alias");
+      expect(aliasRes.exitCode).toBe(126);
+      expect(aliasRes.stderr).toContain("alias:");
+    });
   });
 });

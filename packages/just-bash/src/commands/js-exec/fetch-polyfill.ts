@@ -384,6 +384,7 @@ export const FETCH_POLYFILL_SOURCE = `
   Response.prototype.json = function() {
     this.bodyUsed = true;
     try {
+      // @banned-pattern-ignore: QuickJS guest runtime string, not host Node execution
       return Promise.resolve(JSON.parse(this.body));
     } catch (e) {
       return Promise.reject(e);

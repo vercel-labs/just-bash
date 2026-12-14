@@ -13,6 +13,7 @@ import * as readline from "node:readline";
 import { Bash } from "../Bash.js";
 import { OverlayFs } from "../fs/overlay-fs/overlay-fs.js";
 import { getErrorMessage } from "../interpreter/helpers/errors.js";
+import { safeJsonParseObject } from "../utils/json.js";
 
 // ANSI colors
 const colors = {
@@ -246,12 +247,8 @@ function parseArgs(): ShellOptions {
       const filePath = args[++i];
       try {
         const content = fs.readFileSync(filePath, "utf-8");
-        const parsed: unknown = JSON.parse(content);
-        if (
-          parsed === null ||
-          typeof parsed !== "object" ||
-          Array.isArray(parsed)
-        ) {
+        const parsed = safeJsonParseObject(content);
+        if (!parsed) {
           console.error(
             `Error: --files JSON in ${filePath} must be a plain object mapping filenames to strings`,
           );

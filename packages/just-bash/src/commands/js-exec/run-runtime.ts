@@ -473,6 +473,7 @@ const guestSetupSource = (
     try { return JSON.stringify(value); } catch (_) { return String(value); }
   }
 
+  // @banned-pattern-ignore: QuickJS guest runtime string, not host Node execution
   globalThis.env = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(serializedEnv)}));
   globalThis.process = {
     argv: ${serializedArgv},
@@ -607,6 +608,7 @@ const guestSetupSource = (
       apply: function(_target, _this, args) {
         var argsJson = args.length ? JSON.stringify(args[0]) : '';
         var value = unwrap(host.invokeTool(path.join('.'), argsJson || ''));
+        // @banned-pattern-ignore: QuickJS guest runtime string, not host Node execution
         return value ? JSON.parse(value) : undefined;
       }
     });

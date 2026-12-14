@@ -12,6 +12,7 @@ import YAML from "yaml";
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { utf8ByteLength } from "../../encoding.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { safeJsonParse } from "../../utils/json.js";
 import type { QueryValue } from "../query-engine/index.js";
 import { formatJsonValue } from "../query-engine/json-output.js";
 import {
@@ -329,9 +330,7 @@ export function parseInput(
       );
 
     case "json":
-      // SECURITY: JSON.parse returns plain objects — sanitizeParsedData converts
-      // them to null-prototype objects at the boundary.
-      return sanitize(JSON.parse(trimmed));
+      return safeJsonParse(trimmed, limits);
 
     case "xml": {
       const parser = new XMLParser({
@@ -479,7 +478,7 @@ export function extractFrontMatter(
       const jsonContent = trimmed.slice(3, endMatch.index + 3);
       const remaining = trimmed.slice(endMatch.index + 3 + endMatch[0].length);
       return {
-        frontMatter: sanitizeParsedData(JSON.parse(jsonContent), limits),
+        frontMatter: safeJsonParse(jsonContent, limits),
         content: remaining,
       };
     }

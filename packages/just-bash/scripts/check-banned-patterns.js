@@ -817,6 +817,21 @@ const BANNED_PATTERNS = [
       "Route nested execution through InterpreterContext.execFn",
     ],
   },
+  {
+    name: "Raw JSON.parse() call outside safeJsonParse wrapper",
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bJSON\.parse\s*\(/,
+    filePattern:
+      /src\/(?!utils\/json\.ts$)(?!comparison-tests\/)(?!.*\.test\.ts$).*\.ts$/,
+    scanSecurity: true,
+    message:
+      "Raw JSON.parse() returns `any` (bypassing TypeScript shape checks, enabling\n" +
+      'fake array-like `{ "length": 1e8 }` DoS bugs) and creates prototypal objects\n' +
+      "without input length, nesting depth, or element bounds.",
+    solutions: [
+      "Use safeJsonParse(), safeJsonParseObject(), or safeJsonParseArray() from src/utils/json.ts",
+      "Always validate the parsed shape (e.g. safeJsonParseArray/safeJsonParseObject)",
+    ],
+  },
 ];
 
 // A suppression must state a concrete reason. Merely placing the token in a

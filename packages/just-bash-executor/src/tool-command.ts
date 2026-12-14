@@ -17,6 +17,7 @@ import {
   decodeBytesToUtf8,
   type ExecResult,
 } from "just-bash";
+import { safeJsonParse, safeJsonParseObject } from "./parse-tool-args.js";
 
 // ── Naming ──────────────────────────────────────────────────────
 
@@ -44,7 +45,7 @@ const HELP_SENTINEL: unique symbol = Symbol("help");
 function coerceValue(raw: string): unknown {
   if (raw === "") return "";
   try {
-    return JSON.parse(raw);
+    return safeJsonParse(raw);
   } catch {
     return raw;
   }
@@ -82,8 +83,8 @@ export function parseToolCliArgs(
   const trimmedStdin = stdin.trim();
   if (trimmedStdin) {
     try {
-      const parsed = JSON.parse(trimmedStdin);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const parsed = safeJsonParseObject(trimmedStdin);
+      if (parsed) {
         Object.assign(result, parsed);
       }
     } catch {
@@ -110,7 +111,7 @@ export function parseToolCliArgs(
 
   if (jsonFlagValue !== undefined) {
     try {
-      const parsed = JSON.parse(jsonFlagValue);
+      const parsed = safeJsonParse(jsonFlagValue);
       result = Object.assign(
         Object.create(null) as Record<string, unknown>,
         result,
@@ -160,7 +161,7 @@ export function parseToolCliArgs(
     // Single positional arg that looks like JSON object
     if (remainingArgs.length === 1 && arg.startsWith("{")) {
       try {
-        const parsed = JSON.parse(arg);
+        const parsed = safeJsonParse(arg);
         Object.assign(result, assertJsonObject(parsed, "positional JSON"));
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);

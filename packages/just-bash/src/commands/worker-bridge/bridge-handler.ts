@@ -21,6 +21,7 @@ import type { SecureFetch } from "../../network/fetch.js";
 import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../../timers.js";
 import type { CommandExecOptions, ExecResult } from "../../types.js";
+import { safeJsonParseObject } from "../../utils/json.js";
 import {
   ErrorCode,
   type ErrorCodeType,
@@ -559,8 +560,8 @@ export class BridgeHandler {
         body?: unknown;
       };
       if (requestJson) {
-        const parsed: unknown = JSON.parse(requestJson);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        const parsed = safeJsonParseObject(requestJson);
+        if (!parsed) {
           throw new TypeError("Invalid HTTP request payload");
         }
         request = parsed as {
@@ -653,8 +654,8 @@ export class BridgeHandler {
         signal: controller.signal,
       };
       if (dataStr) {
-        const parsed: unknown = JSON.parse(dataStr);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        const parsed = safeJsonParseObject(dataStr);
+        if (!parsed) {
           throw new TypeError("Invalid exec payload");
         }
         const execPayload = parsed as { stdin?: unknown; args?: unknown };

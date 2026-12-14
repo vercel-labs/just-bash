@@ -23,6 +23,7 @@ import {
   sanitizeUnknownError,
   wrapWasmCallback,
 } from "../../security/wasm-callback.js";
+import { safeJsonParseObject } from "../../utils/json.js";
 import { SyncBackend } from "../worker-bridge/sync-backend.js";
 
 export interface WorkerInput {
@@ -1057,11 +1058,21 @@ function createHTTPFS(backend: SyncBackend, FS: EmscriptenFS) {
         if (stream.hostModified && stream.hostContent) {
           const reqJson = decoder.decode(stream.hostContent);
           try {
-            const req = JSON.parse(reqJson);
+            const req = safeJsonParseObject(reqJson);
+            if (!req || typeof req.url !== "string") {
+              throw new TypeError("Invalid HTTP request payload");
+            }
+            const rawHeaders = req.headers;
+            const headers =
+              rawHeaders &&
+              typeof rawHeaders === "object" &&
+              !Array.isArray(rawHeaders)
+                ? (rawHeaders as Record<string, string>)
+                : undefined;
             const result = backend.httpRequest(req.url, {
-              method: req.method || "GET",
-              headers: req.headers || undefined,
-              body: req.body || undefined,
+              method: typeof req.method === "string" ? req.method : "GET",
+              headers,
+              body: typeof req.body === "string" ? req.body : undefined,
             });
             lastResponse = encoder.encode(JSON.stringify(result));
           } catch (e) {

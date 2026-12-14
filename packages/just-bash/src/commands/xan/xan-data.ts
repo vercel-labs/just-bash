@@ -9,8 +9,8 @@ import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
+import { safeJsonParseArray } from "../../utils/json.js";
 import { formatJsonValue } from "../query-engine/json-output.js";
-import { sanitizeParsedData } from "../query-engine/safe-object.js";
 import type { QueryValue } from "../query-engine/value-operations.js";
 import {
   type CsvData,
@@ -650,11 +650,11 @@ async function cmdFromJson(
         "string_length",
       );
     }
-    const data = sanitizeParsedData(JSON.parse(input.trim()), {
+    const data = safeJsonParseArray(input.trim(), {
       maxDepth: ctx.limits.maxQueryDepth,
       maxElements: ctx.limits.maxQueryElements,
     });
-    if (!Array.isArray(data)) {
+    if (!data) {
       return {
         stdout: "",
         stderr: "xan from: JSON input must be an array\n",
