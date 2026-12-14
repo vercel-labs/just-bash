@@ -308,8 +308,8 @@ class SedParser {
   ): { command: SedCommand | null; error?: string } {
     this.advance();
 
-    const source = token.source || "";
-    const dest = token.dest || "";
+    const source = Array.from(token.source ?? "");
+    const dest = Array.from(token.dest ?? "");
 
     if (source.length !== dest.length) {
       return {
@@ -318,14 +318,11 @@ class SedParser {
       };
     }
 
-    return {
-      command: {
-        type: "transliterate",
-        address,
-        source,
-        dest,
-      },
-    };
+    const map = new Map<string, string>();
+    for (let i = 0; i < source.length; i++) {
+      if (!map.has(source[i])) map.set(source[i], dest[i]);
+    }
+    return { command: { type: "transliterate", address, map } };
   }
 
   private parseTextCommand(

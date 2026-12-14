@@ -862,37 +862,13 @@ function executeCommand(
   }
 }
 
-const transliterateMaps = new WeakMap<
-  TransliterateCommand,
-  Map<string, string>
->();
-
-function getTransliterateMap(cmd: TransliterateCommand): Map<string, string> {
-  let map = transliterateMaps.get(cmd);
-  if (map) return map;
-
-  map = new Map<string, string>();
-  const sourceChars = Array.from(cmd.source);
-  const destChars = Array.from(cmd.dest);
-  const pairCount = Math.min(sourceChars.length, destChars.length);
-  for (let i = 0; i < pairCount; i++) {
-    const ch = sourceChars[i];
-    if (!map.has(ch)) {
-      map.set(ch, destChars[i]);
-    }
-  }
-  transliterateMaps.set(cmd, map);
-  return map;
-}
-
 function executeTransliterate(
   input: string,
   cmd: TransliterateCommand,
 ): string {
-  const map = getTransliterateMap(cmd);
   let result = "";
   for (const ch of input) {
-    result += map.get(ch) ?? ch;
+    result += cmd.map.get(ch) ?? ch;
   }
   return result;
 }
