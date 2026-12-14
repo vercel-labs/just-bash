@@ -1419,7 +1419,12 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
     }
 
-    const srcStat = await this.lstat(srcNorm);
+    // Plain cp follows the source link in its original directory. Recursive
+    // copies (including mv) preserve the directory entry itself.
+    const srcStat =
+      this.allowSymlinks && !options?.recursive
+        ? await this.stat(srcNorm)
+        : await this.lstat(srcNorm);
 
     if (srcStat.isSymbolicLink) {
       if (!this.allowSymlinks) {

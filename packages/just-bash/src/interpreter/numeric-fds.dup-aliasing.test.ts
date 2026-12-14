@@ -4,6 +4,38 @@ import { Bash } from "../Bash.js";
 const FOUR_LINES = "printf 'l1\\nl2\\nl3\\nl4\\n' > /tmp/dup.txt";
 const OTHER_FILE = "printf 'g1\\ng2\\ng3\\n' > /tmp/dup2.txt";
 
+describe("inherited open file descriptions", () => {
+  it.each([
+    [
+      "replacement leaves inherited input alone",
+      'exec 3<<<first; (exec 3</dev/null); read -r -u3 x; echo "$?:$x"',
+      "0:first\n",
+    ],
+    [
+      "closing after a read preserves the shared offset",
+      `exec 3<<<$'first\\nsecond'; (read -r -u3 x; exec 3<&-); read -r -u3 x; echo "$?:$x"`,
+      "0:second\n",
+    ],
+    [
+      "nested reads through a duplicate survive replacement",
+      `exec 3<<<$'first\\nsecond'; (exec 4<&3; exec 3<<<other; (read -r -u4 x)); read -r -u3 x; echo "$?:$x"`,
+      "0:second\n",
+    ],
+    [
+      "writes share both content and offset",
+      "printf abc >f; exec 3<>f; (printf X >&3); printf Y >&3; cat f",
+      "XYc",
+    ],
+  ])("%s", async (_, script, expected) => {
+    const { stdout, stderr, exitCode } = await new Bash().exec(script);
+    expect({ stdout, stderr, exitCode }).toStrictEqual({
+      stdout: expected,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 /**
  * `N<&M` duplicates the descriptor, not the file: both names refer to one
  * open file description and therefore share a single read offset. Reading
