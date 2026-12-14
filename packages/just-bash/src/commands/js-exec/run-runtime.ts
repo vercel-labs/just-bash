@@ -5,6 +5,7 @@ import {
   getHostFunctionContext,
   RunAbortedError,
   RunBridgeLimitError,
+  RunCpuTimeoutError,
   RunError,
   type RunModuleLoader,
   RunTimeoutError,
@@ -401,7 +402,8 @@ const guestConfigurationBytesWithinLimit = (
 };
 
 const formatGuestError = (
-  error: unknown,
+  error: RunError,
+  location: GuestSourceLocation | undefined,
   options: RunJsOptions,
   sourceLineOffset: number,
 ): string => {
@@ -409,16 +411,9 @@ const formatGuestError = (
   if (/^[A-Za-z_$][\w$]* is not defined$/u.test(message)) {
     message = `'${message.slice(0, message.indexOf(" "))}'${message.slice(message.indexOf(" "))}`;
   }
-  if (
-    error instanceof Error &&
-    error.name === "SyntaxError" &&
-    message === "Unexpected token '}'"
-  ) {
+  if (error.name === "SyntaxError" && message === "Unexpected token '}'") {
     message = "expecting ')'";
   }
-  if (!(error instanceof Error) || error.stack === undefined) return message;
-
-  const location = parseGuestSourceLocation(error.stack);
   if (location === undefined) return message;
 
   let { column, file, functionName, line } = location;
@@ -691,9 +686,7 @@ async function executeWithRunInner(
   deadline: number,
   deadlineSignal: AbortSignal,
 ): Promise<ExecResult> {
-  // run accounts for the SharedArrayBuffer inside the invocation budget and
-  // adds framing space to host-function arguments. Leave bounded headroom
-  // while preserving the existing 64 MiB QuickJS heap limit.
+  // Leave room for framing within run's synchronous bridge memory budget.
   const maxBridgePayloadBytes = Math.min(
     ctx.limits.maxWorkerMessageBytes,
     RUN_SYNC_BRIDGE_PAYLOAD_BYTES,
@@ -1228,27 +1221,17 @@ ${bootstrap}
       appendDiagnostic(
         `js-exec: ${error instanceof RunTimeoutError || deadlineSignal.aborted ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
       );
-    } else {
+    } else if (
+      RunError.isInstance(error) &&
+      error.code === "RUN_USER_SOURCE_ERROR"
+    ) {
       output.exitCode = 1;
-      const isGuestError =
-        RunError.isInstance(error) && error.code === "RUN_ERROR";
-      const guestMessage = isGuestError
-        ? formatGuestError(error, options, sourceLineOffset)
-        : sanitizeHostErrorMessage(message);
-      const isGuestPrimitive =
-        isGuestError &&
-        error instanceof Error &&
-        error.stack?.includes("(<run-worker>)") === true &&
-        parseGuestSourceLocation(error.stack) === undefined;
       appendDiagnostic(
-        !isGuestError
-          ? `js-exec: ${guestMessage}\n`
-          : isGuestPrimitive
-            ? `${guestMessage}\n`
-            : guestMessage === message
-              ? `js-exec: ${sanitizeHostErrorMessage(message)}\n`
-              : `${guestMessage}\n`,
+        `${formatGuestError(error, errorLocation, options, sourceLineOffset)}\n`,
       );
+    } else {
+      output.exitCode = error instanceof RunCpuTimeoutError ? 124 : 1;
+      appendDiagnostic(`js-exec: ${sanitizeHostErrorMessage(message)}\n`);
     }
   }
   if (bridgeLimitExceeded) reportBridgeLimit();
