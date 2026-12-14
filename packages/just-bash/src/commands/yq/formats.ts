@@ -266,7 +266,8 @@ function assertYamlNestingDepth(
         type === "map-value-ind")
     ) {
       inlineDepth++;
-      if (indentStack.length + inlineDepth > maxDepth) throwDepth();
+      // The indentation stack already counts the first indicator on this line.
+      if (indentStack.length + inlineDepth - 1 > maxDepth) throwDepth();
     } else {
       inlineDepth = null;
     }
