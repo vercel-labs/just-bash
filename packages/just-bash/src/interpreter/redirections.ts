@@ -33,11 +33,13 @@ import {
 } from "./expansion.js";
 import {
   closeFd,
+  createFdGroup,
   dupFd,
+  encodeFdEntry,
   type FdEntry,
+  type FdGroup,
   type FdSnapshot,
   FIRST_USER_FD,
-  getFdAliasMembers,
   getFdEntry,
   isFdOpen,
   moveFd,
@@ -122,9 +124,8 @@ function getFileEncoding(content: string): "binary" | "utf8" {
 }
 
 type PreparedDupSource = {
-  kind: "entry";
   entry: FdEntry;
-  descriptors: number[];
+  group?: FdGroup;
 };
 
 type RedirectSink =
@@ -247,13 +248,13 @@ const getDupSource = (
     return entry.kind === "input" ||
       entry.kind === "readwrite" ||
       entry.kind === "dup-in"
-      ? { kind: "entry", entry, descriptors: getFdAliasMembers(ctx, sourceFd) }
+      ? { entry, group: ctx.state.fdAliases?.get(sourceFd) }
       : null;
   }
   return entry.kind === "output" ||
     entry.kind === "readwrite" ||
     entry.kind === "dup-out"
-    ? { kind: "entry", entry, descriptors: getFdAliasMembers(ctx, sourceFd) }
+    ? { entry, group: ctx.state.fdAliases?.get(sourceFd) }
     : null;
 };
 
@@ -407,11 +408,13 @@ async function prepareRedirectionsWithState(
   inheritedStdin: string,
   transaction: RedirectionTransactionState,
 ): Promise<PreparedRedirections> {
-  const standardRoute = (fd: number, fallback: FdEntry): FdEntry =>
-    ctx.state.closedStandardFds?.has(fd)
+  const standardRoute = (fd: number, fallback: FdEntry): PreparedDupSource => ({
+    entry: ctx.state.closedStandardFds?.has(fd)
       ? { kind: "closed" }
-      : (getFdEntry(ctx, fd) ?? fallback);
-  const standardRoutes = new Map<number, FdEntry>([
+      : (getFdEntry(ctx, fd) ?? fallback),
+    group: ctx.state.fdAliases?.get(fd),
+  });
+  const standardRoutes = new Map<number, PreparedDupSource>([
     [0, standardRoute(0, { kind: "dup-in", sourceFd: 0 })],
     [1, standardRoute(1, { kind: "dup-out", sourceFd: 1 })],
     [2, standardRoute(2, { kind: "dup-out", sourceFd: 2 })],
@@ -419,22 +422,8 @@ async function prepareRedirectionsWithState(
   // Preparation owns routing order. Duplicates retain the same sink object;
   // independent opens retain separate sinks even when they name the same file.
   const outputRoutes: PreparedOutputRoutes = {
-    stdout: descriptorSink(
-      {
-        kind: "entry",
-        entry: standardRoutes.get(1) as FdEntry,
-        descriptors: getFdAliasMembers(ctx, 1),
-      },
-      1,
-    ),
-    stderr: descriptorSink(
-      {
-        kind: "entry",
-        entry: standardRoutes.get(2) as FdEntry,
-        descriptors: getFdAliasMembers(ctx, 2),
-      },
-      2,
-    ),
+    stdout: descriptorSink(standardRoutes.get(1) as PreparedDupSource, 1),
+    stderr: descriptorSink(standardRoutes.get(2) as PreparedDupSource, 2),
   };
   const setOutputRoute = (fd: number | null, sink: RedirectSink): void => {
     if (fd === 1) outputRoutes.stdout = sink;
@@ -453,7 +442,7 @@ async function prepareRedirectionsWithState(
   let stdinSourceFd = -1;
   let stdinReplaced = false;
   let stdinUnavailable = false;
-  const initialStdin = standardRoutes.get(0);
+  const initialStdin = standardRoutes.get(0)?.entry;
   if (initialStdin?.kind === "input") {
     stdin = initialStdin.content;
     stdinSourceFd = 0;
@@ -504,38 +493,25 @@ async function prepareRedirectionsWithState(
     fd: number | null,
     entry: FdEntry,
     sink?: RedirectSink,
+    group?: FdGroup,
   ): void => {
-    if (fd !== null && fd < FIRST_USER_FD) standardRoutes.set(fd, entry);
-    if (fd === 1 || fd === 2) {
-      setOutputRoute(
-        fd,
-        sink ??
-          descriptorSink(
-            {
-              kind: "entry",
-              entry,
-              descriptors: transaction.policy === "persistent" ? [fd] : [],
-            },
-            fd,
-          ),
-      );
+    if (fd === null || fd >= FIRST_USER_FD) return;
+    // A scoped <> open may be duplicated before it has any table binding.
+    if (!group && entry.kind === "readwrite") {
+      group = createFdGroup(encodeFdEntry(entry));
     }
-    if (
-      transaction.policy === "persistent" &&
-      fd !== null &&
-      fd < FIRST_USER_FD
-    ) {
+    if (transaction.policy === "persistent") {
       ctx.state.closedStandardFds?.delete(fd);
-      setFdEntry(ctx, fd, entry);
+      setFdEntry(ctx, fd, entry, group);
+      group = ctx.state.fdAliases?.get(fd);
+    }
+    const source = { entry, group };
+    standardRoutes.set(fd, source);
+    if (fd === 1 || fd === 2) {
+      setOutputRoute(fd, sink ?? descriptorSink(source, fd));
     }
   };
   const bindTemporaryStandard = (fd: number, entry: FdEntry): void => {
-    standardRoutes.set(fd, entry);
-    if (fd === 1 || fd === 2)
-      setOutputRoute(
-        fd,
-        descriptorSink({ kind: "entry", entry, descriptors: [] }, fd),
-      );
     rememberFd(ctx, transaction.standardSnapshot, fd);
     if (!transaction.standardClosedSnapshot.has(fd)) {
       transaction.standardClosedSnapshot.set(
@@ -545,19 +521,15 @@ async function prepareRedirectionsWithState(
     }
     ctx.state.closedStandardFds?.delete(fd);
     setFdEntry(ctx, fd, entry);
+    persistStandard(fd, entry, undefined, ctx.state.fdAliases?.get(fd));
   };
   const getPreparedDupSource = (
     sourceFd: number,
     input: boolean,
   ): PreparedDupSource | null => {
     if (sourceFd < FIRST_USER_FD) {
-      const entry = standardRoutes.get(sourceFd);
-      if (entry?.kind === "closed") return null;
-      return {
-        kind: "entry",
-        entry: entry as FdEntry,
-        descriptors: getFdAliasMembers(ctx, sourceFd),
-      };
+      const source = standardRoutes.get(sourceFd);
+      return source && source.entry.kind !== "closed" ? source : null;
     }
     return getDupSource(ctx, sourceFd, input);
   };
@@ -704,6 +676,7 @@ async function prepareRedirectionsWithState(
         );
       }
       let entry: FdEntry | undefined;
+      let group: FdGroup | undefined;
       let duplicate: { sourceFd: number; move: boolean } | undefined;
 
       if (isDup) {
@@ -736,6 +709,7 @@ async function prepareRedirectionsWithState(
           duplicate = parsed;
           if (parsed.sourceFd < FIRST_USER_FD) {
             entry = source.entry;
+            group = source.group;
           }
         }
       } else if (
@@ -781,7 +755,7 @@ async function prepareRedirectionsWithState(
           );
         }
       } else if (entry) {
-        setFdEntry(ctx, fd, entry);
+        setFdEntry(ctx, fd, entry, group);
       }
       if (
         duplicate?.move &&
@@ -857,7 +831,7 @@ async function prepareRedirectionsWithState(
           );
         }
         if (parsed.sourceFd < FIRST_USER_FD) {
-          setFdEntry(ctx, fd, source.entry);
+          setFdEntry(ctx, fd, source.entry, source.group);
         } else if (
           !(parsed.move
             ? moveFd(ctx, fd, parsed.sourceFd)
@@ -917,7 +891,7 @@ async function prepareRedirectionsWithState(
           stdinUnavailable = true;
         }
         if (effectiveFd !== null && effectiveFd < FIRST_USER_FD) {
-          standardRoutes.set(effectiveFd, { kind: "closed" });
+          standardRoutes.set(effectiveFd, { entry: { kind: "closed" } });
           if (effectiveFd === 1 || effectiveFd === 2)
             setOutputRoute(effectiveFd, {
               kind: "invalid-output",
@@ -967,31 +941,7 @@ async function prepareRedirectionsWithState(
           : parsed.sourceFd === 2
             ? outputRoutes.stderr
             : descriptorSink(source, effectiveFd === 2 ? 2 : 1);
-      if (
-        transaction.policy === "persistent" &&
-        effectiveFd !== null &&
-        effectiveFd < FIRST_USER_FD &&
-        parsed.sourceFd >= FIRST_USER_FD
-      ) {
-        if (!dupFd(ctx, effectiveFd, parsed.sourceFd)) {
-          return fail(
-            makeResult(
-              "",
-              `bash: ${parsed.sourceFd}: Bad file descriptor\n`,
-              1,
-            ),
-            index,
-          );
-        }
-        standardRoutes.set(
-          effectiveFd,
-          getFdEntry(ctx, effectiveFd) as FdEntry,
-        );
-        ctx.state.closedStandardFds?.delete(effectiveFd);
-        setOutputRoute(effectiveFd, sink);
-      } else {
-        persistStandard(effectiveFd, source.entry, sink);
-      }
+      persistStandard(effectiveFd, source.entry, sink, source.group);
       if (redir.operator === "<&" && effectiveFd === 0) {
         if (
           source.entry.kind === "input" ||
@@ -1034,7 +984,7 @@ async function prepareRedirectionsWithState(
         if (parsed.sourceFd >= FIRST_USER_FD) {
           closeFd(ctx, parsed.sourceFd);
         } else {
-          standardRoutes.set(parsed.sourceFd, { kind: "closed" });
+          standardRoutes.set(parsed.sourceFd, { entry: { kind: "closed" } });
           if (parsed.sourceFd === 1 || parsed.sourceFd === 2)
             setOutputRoute(parsed.sourceFd, {
               kind: "invalid-output",
@@ -1347,7 +1297,7 @@ export async function applyRedirections(
           await writeFdEntry(
             ctx,
             fd1Sink.source.entry,
-            fd1Sink.source.descriptors,
+            fd1Sink.source.group,
             combined,
             getStdoutEncoding(combined),
           );
@@ -1379,7 +1329,7 @@ export async function applyRedirections(
             await writeFdEntry(
               ctx,
               sink.source.entry,
-              sink.source.descriptors,
+              sink.source.group,
               content,
               isStdout ? getStdoutEncoding(content) : getFileEncoding(content),
             );

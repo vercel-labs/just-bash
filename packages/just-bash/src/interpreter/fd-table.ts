@@ -183,11 +183,8 @@ export function forkFdGroups(
   return fork;
 }
 
-export function getFdAliasMembers(
-  ctx: InterpreterContext,
-  fd: number,
-): number[] {
-  return [...(ctx.state.fdAliases?.get(fd)?.members ?? [fd])];
+export function createFdGroup(raw: string): FdGroup {
+  return { members: new Set(), description: { raw } };
 }
 
 function leaveAliasGroup(ctx: InterpreterContext, fd: number): void {
@@ -229,10 +226,15 @@ export function isFdOpen(ctx: InterpreterContext, fd: number): boolean {
 }
 
 /** Reads and writes change the value but never the descriptor binding or kind. */
-function updateRawFd(ctx: InterpreterContext, fd: number, raw: string): void {
-  const group = ctx.state.fdAliases?.get(fd);
-  if (group) group.description.raw = raw;
-  table(ctx).set(fd, raw);
+function updateGroup(
+  ctx: InterpreterContext,
+  group: FdGroup,
+  raw: string,
+): void {
+  // A prepared sink can outlive every local alias. Snapshots and parent
+  // shells still share its description, even when members is empty.
+  group.description.raw = raw;
+  for (const fd of group.members) table(ctx).set(fd, raw);
 }
 
 /**
@@ -247,7 +249,7 @@ export function setRawFd(
   raw: string,
   isInput = false,
   isDevice = false,
-  group: FdGroup = { members: new Set(), description: { raw } },
+  group: FdGroup = createFdGroup(raw),
 ): void {
   const fds = table(ctx);
   if (!fds.has(fd)) checkFdLimit(ctx);
@@ -269,6 +271,7 @@ export function setFdEntry(
   ctx: InterpreterContext,
   fd: number,
   entry: FdEntry,
+  group?: FdGroup,
 ): void {
   setRawFd(
     ctx,
@@ -277,6 +280,7 @@ export function setFdEntry(
     entry.kind === "input",
     (entry.kind === "input" || entry.kind === "readwrite") &&
       entry.device === true,
+    group,
   );
 }
 
@@ -377,17 +381,15 @@ export function advanceFd(
   }
   const raw = encodeFdEntry(advanced);
 
-  // The offset lives in the open file description, not the descriptor, so
-  // every alias moves with it.
-  for (const member of ctx.state.fdAliases?.get(fd)?.members ?? [fd]) {
-    updateRawFd(ctx, member, raw);
-  }
+  const group = ctx.state.fdAliases?.get(fd);
+  if (group) updateGroup(ctx, group, raw);
+  else table(ctx).set(fd, raw);
 }
 
 export async function writeFdEntry(
   ctx: InterpreterContext,
   entry: FdEntry,
-  descriptors: number[],
+  group: FdGroup | undefined,
   content: string,
   encoding: "binary" | "utf8",
 ): Promise<boolean> {
@@ -395,13 +397,7 @@ export async function writeFdEntry(
     await ctx.fs.appendFile(entry.path, content, encoding);
     return true;
   }
-  const liveEntry = descriptors
-    .map((fd) => getFdEntry(ctx, fd))
-    .find(
-      (candidate): candidate is Extract<FdEntry, { kind: "readwrite" }> =>
-        candidate?.kind === "readwrite",
-    );
-  const writeEntry = liveEntry ?? entry;
+  const writeEntry = group ? decodeFdEntry(group.description.raw) : entry;
   if (writeEntry.kind !== "readwrite") return false;
 
   const updatedContent =
@@ -414,10 +410,7 @@ export async function writeFdEntry(
     content: updatedContent,
   };
   await ctx.fs.writeFile(writeEntry.path, updatedContent, encoding);
-  const raw = encodeFdEntry(updated);
-  for (const fd of descriptors) {
-    if (isFdOpen(ctx, fd)) updateRawFd(ctx, fd, raw);
-  }
+  if (group) updateGroup(ctx, group, encodeFdEntry(updated));
   return true;
 }
 

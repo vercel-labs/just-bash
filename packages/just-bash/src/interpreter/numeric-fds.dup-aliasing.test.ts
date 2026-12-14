@@ -26,6 +26,31 @@ describe("inherited open file descriptions", () => {
       "printf abc >f; exec 3<>f; (printf X >&3); printf Y >&3; cat f",
       "XYc",
     ],
+    [
+      "rebinding an alias does not redirect the captured write",
+      "printf abc >f; printf def >g; exec 3<>f 4>&3 5<>g; (printf X >&3 4>&5); printf Y >&5; cat f g",
+      "XbcYef",
+    ],
+    [
+      "the parent sees the write offset after every alias is rebound",
+      "printf abc >f; printf def >g; exec 3<>f 4>&3 5<>g; (printf X >&3 3>&5 4>&5); printf Z >&4; printf Y >&5; cat f g",
+      "XZcYef",
+    ],
+    [
+      "merged output advances the original description after all aliases close",
+      "printf abc >f; exec 3<>f 4>&3; (printf X >&3 2>&1 3>&- 4>&-); printf Y >&4; cat f",
+      "XYc",
+    ],
+    [
+      "separate sinks share the offset after both descriptors close",
+      "printf abc >f; exec 3<>f 4>&3; { printf X; printf Y >&2; } >&3 2>&4 3>&- 4>&-; printf Z >&3; cat f",
+      "XYZ",
+    ],
+    [
+      "an alias added after capture sees the new offset",
+      "printf abc >f; exec 3<>f; (exec 1>&3 4>&1; printf X >&3; printf Y >&4); cat f",
+      "XYc",
+    ],
   ])("%s", async (_, script, expected) => {
     const { stdout, stderr, exitCode } = await new Bash().exec(script);
     expect({ stdout, stderr, exitCode }).toStrictEqual({
