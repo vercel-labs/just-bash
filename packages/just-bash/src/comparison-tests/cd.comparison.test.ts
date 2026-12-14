@@ -24,6 +24,7 @@ describe("cd command - Real Bash Comparison", () => {
       "cd /; CDPATH=/tmp; OLDPWD=; cd -; pwd",
     ])("uses the live OLDPWD value: %s", async (script) => {
       const env = await setupFiles(testDir, {});
+      await env.fs.mkdir("/tmp", { recursive: true });
       await compareOutputs(env, testDir, script);
     });
 

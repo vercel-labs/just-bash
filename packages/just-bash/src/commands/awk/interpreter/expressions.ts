@@ -5,6 +5,7 @@
  */
 
 import { decodeBytesToUtf8, unsafeBytesFromLatin1 } from "../../../encoding.js";
+import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
 import { createUserRegex } from "../../../regex/index.js";
 import {
@@ -227,7 +228,8 @@ async function evalBinaryOp(
           );
     try {
       return createUserRegex(pattern).test(toAwkString(left)) ? 1 : 0;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return 0;
     }
   }
@@ -250,7 +252,8 @@ async function evalBinaryOp(
           );
     try {
       return createUserRegex(pattern).test(toAwkString(left)) ? 0 : 1;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return 1;
     }
   }

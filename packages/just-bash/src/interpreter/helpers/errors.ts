@@ -11,6 +11,25 @@ export function getErrorMessage(error: unknown): string {
 }
 
 /**
+/**
+ * The errno of a filesystem error, read off `code` when the error carries one
+ * and off the `ECODE: ...` message prefix the virtual filesystems use otherwise.
+ */
+export function getErrorCode(error: unknown): string | undefined {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string"
+  ) {
+    return error.code;
+  }
+  return error instanceof Error
+    ? /^(E[A-Z]+)\b/.exec(error.message)?.[1]
+    : undefined;
+}
+
+/**
  * What coreutils print for each errno a file operation commonly fails with.
  */
 const FS_ERROR_MESSAGES = new Map<string, string>([
@@ -26,20 +45,10 @@ const FS_ERROR_MESSAGES = new Map<string, string>([
 
 /**
  * The message a command prints for a failed file operation, from the error's
- * errno: read off `code` when the error carries one, and off the
- * `ECODE: ...` message prefix the virtual filesystems use otherwise. An error
- * with no errno this table knows reads as a missing file.
+ * errno. An error with no errno this table knows reads as a missing file.
  */
 export function describeFsError(error: unknown): string {
-  const code =
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof error.code === "string"
-      ? error.code
-      : error instanceof Error
-        ? /^(E[A-Z]+)\b/.exec(error.message)?.[1]
-        : undefined;
+  const code = getErrorCode(error);
   return (
     (code !== undefined && FS_ERROR_MESSAGES.get(code)) ||
     "No such file or directory"

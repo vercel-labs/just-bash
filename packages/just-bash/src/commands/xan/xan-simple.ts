@@ -4,6 +4,7 @@
 
 import { checkedAdd } from "../../bounded-builder.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex, type RegexLike } from "../../regex/index.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
@@ -290,7 +291,8 @@ export async function cmdSearch(
   let regex: RegexLike;
   try {
     regex = createUserRegex(pattern, ignoreCase ? "i" : "");
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return {
       stdout: "",
       stderr: `xan search: invalid regex pattern '${pattern}'\n`,
