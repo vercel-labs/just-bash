@@ -71,6 +71,23 @@ describe("ls output", () => {
     expect(result.exitCode).toBe(2);
   });
 
+  it("lists every form under an unbounded output limit", async () => {
+    const bash = new Bash({
+      files: { "/d/a": { content: "", mtime: new Date(2020, 0, 1, 12, 0) } },
+      executionLimits: { maxOutputSize: Number.POSITIVE_INFINITY },
+    });
+
+    const long = await bash.exec("ls -l /d");
+    expect(long.stdout).toMatch(/^total \d+\n-rw-r--r-- .* a\n$/);
+    expect(long.exitCode).toBe(0);
+    expect((await bash.exec("ls -d /d/a")).stdout).toBe("/d/a\n");
+    expect((await bash.exec("ls /d/a")).stdout).toBe("/d/a\n");
+    expect((await bash.exec("ls /d")).stdout).toBe("a\n");
+    const missing = await bash.exec("ls /missing");
+    expect(missing.stderr).toBe("ls: /missing: No such file or directory\n");
+    expect(missing.exitCode).toBe(2);
+  });
+
   it("lists a large directory in long format in linear time", async () => {
     // Guarded by the test timeout: re-measuring the accumulated output on
     // every line made this about 30 seconds, and it runs in well under one.

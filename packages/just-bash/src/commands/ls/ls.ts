@@ -24,10 +24,18 @@ interface LsOutput {
   stderr: BoundedStringBuilder;
 }
 
+/**
+ * The builder capacity for `ls` output. `maxOutputSize` may be Infinity, which
+ * the builder rejects, and no string can outgrow `maxStringLength` anyway.
+ */
+function outputLimit(ctx: RuntimeCommandContext): number {
+  return Math.min(ctx.limits.maxStringLength, ctx.limits.maxOutputSize);
+}
+
 function createLsOutput(ctx: RuntimeCommandContext): LsOutput {
   return {
-    stdout: new BoundedStringBuilder(ctx.limits.maxOutputSize, "ls"),
-    stderr: new BoundedStringBuilder(ctx.limits.maxOutputSize, "ls"),
+    stdout: new BoundedStringBuilder(outputLimit(ctx), "ls"),
+    stderr: new BoundedStringBuilder(outputLimit(ctx), "ls"),
   };
 }
 
@@ -70,7 +78,7 @@ function joinLsLines(
   ctx: RuntimeCommandContext,
   lines: readonly string[],
 ): string {
-  const output = new BoundedStringBuilder(ctx.limits.maxOutputSize, "ls");
+  const output = new BoundedStringBuilder(outputLimit(ctx), "ls");
   for (let index = 0; index < lines.length; index++) {
     if (index > 0) output.append("\n");
     output.append(lines[index]);
@@ -553,7 +561,7 @@ async function listPath(
       entries.reverse();
     }
 
-    listing = new BoundedStringBuilder(ctx.limits.maxOutputSize, "ls");
+    listing = new BoundedStringBuilder(outputLimit(ctx), "ls");
 
     // For recursive listing:
     // - All directories get a header (including the first one)
