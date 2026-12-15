@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Bash } from "../../Bash.js";
+import { InMemoryFs } from "../../fs/in-memory-fs/in-memory-fs.js";
 
 // Note: These tests use CPython Emscripten which loads ~9MB WASM on first run.
 // The first test will be slow, subsequent tests reuse the worker.
@@ -209,5 +210,54 @@ EOF`);
       expect(result.stdout).toBe("Hello, World!\n");
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  describe("oversized host file reads", () => {
+    // The worker bridge caps a single result at 8 MiB (Size.DATA_BUFFER).
+    const BRIDGE_LIMIT = 8 * 1024 * 1024;
+
+    it(
+      "reads a file exactly at the 8 MiB bridge limit",
+      { timeout: 60000 },
+      async () => {
+        const fs = new InMemoryFs();
+        fs.writeFileSync("/a.bin", new Uint8Array(BRIDGE_LIMIT));
+        const env = new Bash({ python: true, fs });
+        const result = await env.exec(
+          `python3 -c "from pathlib import Path; print(len(Path('/a.bin').read_bytes()))"`,
+        );
+        expect(result.stdout).toBe(`${BRIDGE_LIMIT}\n`);
+        expect(result.exitCode).toBe(0);
+      },
+    );
+
+    it(
+      "reports file-too-large instead of file-not-found one byte over the limit",
+      { timeout: 60000 },
+      async () => {
+        const fs = new InMemoryFs();
+        fs.writeFileSync("/b.bin", new Uint8Array(BRIDGE_LIMIT + 1));
+        const env = new Bash({ python: true, fs });
+        const result = await env.exec(
+          `python3 -c "from pathlib import Path; print(len(Path('/b.bin').read_bytes()))"`,
+        );
+        expect(result.stderr).toContain("[Errno 22]");
+        expect(result.stderr).toContain("File too large");
+        expect(result.exitCode).toBe(1);
+      },
+    );
+
+    it(
+      "still reports file-not-found for a missing file",
+      { timeout: 60000 },
+      async () => {
+        const env = new Bash({ python: true });
+        const result = await env.exec(
+          `python3 -c "from pathlib import Path; print(len(Path('/nope.bin').read_bytes()))"`,
+        );
+        expect(result.stderr).toContain("FileNotFoundError");
+        expect(result.exitCode).toBe(1);
+      },
+    );
   });
 });

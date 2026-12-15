@@ -119,7 +119,8 @@ describe("python3 security", () => {
       );
 
       expect(result.stdout).toBe("");
-      expect(result.stderr).toContain("[Errno 27]");
+      expect(result.stderr).toContain("[Errno 22]");
+      expect(result.stderr).toContain("File too large");
       expect(result.exitCode).toBe(1);
       const bytes = await env.fs.readFileBuffer("/tmp/truncated.bin");
       expect(bytes.byteLength).toBeLessThanOrEqual(128);
