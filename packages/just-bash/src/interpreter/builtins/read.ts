@@ -2,7 +2,11 @@
  * read - Read a line of input builtin
  */
 
-import { utf8ByteLength } from "../../encoding.js";
+import {
+  decodeBytesToUtf8,
+  unsafeBytesFromLatin1,
+  utf8ByteLength,
+} from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { advanceFd, getFdEntry, readFd } from "../fd-table.js";
@@ -15,6 +19,35 @@ import {
 import { checkReadonlyError } from "../helpers/readonly.js";
 import { result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
+
+/**
+ * Length in input units of the character starting at `pos`. Stdin is a byte
+ * string (one char per byte) whenever no char is above 0xff: there a valid
+ * UTF-8 sequence is one character, so `read -n`/`-N` count it once, as bash
+ * does in a UTF-8 locale. A byte that does not start a valid sequence counts
+ * alone, and in a string that already holds decoded text every char is one.
+ */
+function charLengthAt(input: string, pos: number, isBytes: boolean): number {
+  if (!isBytes) return 1;
+  const lead = input.charCodeAt(pos);
+  let length: number;
+  if (lead >= 0xc2 && lead <= 0xdf) length = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) length = 3;
+  else if (lead >= 0xf0 && lead <= 0xf4) length = 4;
+  else return 1;
+  if (pos + length > input.length) return 1;
+  for (let i = 1; i < length; i++) {
+    if ((input.charCodeAt(pos + i) & 0xc0) !== 0x80) return 1;
+  }
+  return length;
+}
+
+function isByteString(input: string): boolean {
+  for (let i = 0; i < input.length; i++) {
+    if (input.charCodeAt(i) > 0xff) return false;
+  }
+  return true;
+}
 
 export function handleRead(
   ctx: InterpreterContext,
@@ -317,20 +350,31 @@ export function handleRead(
     }
   };
 
+  const inputIsBytes = isByteString(effectiveStdin);
+  // The variables hold text: decode what was read, as command substitution
+  // does, or every multibyte character is stored byte by byte (#554).
+  const decodeLine = (value: string): string =>
+    inputIsBytes ? decodeBytesToUtf8(unsafeBytesFromLatin1(value)) : value;
+
   if (ncharsExact >= 0) {
     // -N: Read exactly N characters (ignores delimiters, no IFS splitting)
-    const toRead = Math.min(ncharsExact, effectiveStdin.length);
-    line = effectiveStdin.substring(0, toRead);
+    let charsRead = 0;
+    let inputPos = 0;
+    while (inputPos < effectiveStdin.length && charsRead < ncharsExact) {
+      inputPos += charLengthAt(effectiveStdin, inputPos, inputIsBytes);
+      charsRead++;
+    }
+    line = effectiveStdin.substring(0, inputPos);
     assertLineLimit(line);
-    consumed = toRead;
-    foundDelimiter = toRead >= ncharsExact;
+    consumed = inputPos;
+    foundDelimiter = charsRead >= ncharsExact;
 
     // Consume from appropriate source
     consumeInput(consumed);
 
     // With -N, assign entire content to first variable (no IFS splitting)
     const varName = varNames[0] || "REPLY";
-    ctx.state.env.set(varName, line);
+    ctx.state.env.set(varName, decodeLine(line));
     // Set remaining variables to empty
     for (let j = 1; j < varNames.length; j++) {
       ctx.state.env.set(varNames[j], "");
@@ -368,13 +412,21 @@ export function handleRead(
           consumed = inputPos;
           continue;
         }
-        appendLine(nextChar);
-        inputPos += 2;
+        const escapedLength = charLengthAt(
+          effectiveStdin,
+          inputPos + 1,
+          inputIsBytes,
+        );
+        appendLine(
+          effectiveStdin.substring(inputPos + 1, inputPos + 1 + escapedLength),
+        );
+        inputPos += 1 + escapedLength;
         charCount++;
         consumed = inputPos;
       } else {
-        appendLine(char);
-        inputPos++;
+        const length = charLengthAt(effectiveStdin, inputPos, inputIsBytes);
+        appendLine(effectiveStdin.substring(inputPos, inputPos + length));
+        inputPos += length;
         charCount++;
         consumed = inputPos;
       }
@@ -452,6 +504,8 @@ export function handleRead(
     // Consume from appropriate source
     consumeInput(consumed);
   }
+
+  line = decodeLine(line);
 
   // Remove trailing newline if present and delimiter is newline
   if (effectiveDelimiter === "\n" && line.endsWith("\n")) {
