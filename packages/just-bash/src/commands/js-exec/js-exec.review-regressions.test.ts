@@ -1,34 +1,161 @@
 import * as nodeModule from "node:module";
+import { setMaxWorkers } from "run";
 import { describe, expect, it, vi } from "vitest";
 import { Bash } from "../../Bash.js";
 import { defineCommand } from "../../custom-commands.js";
 import { InMemoryFs } from "../../fs/in-memory-fs/in-memory-fs.js";
+import { MountableFs } from "../../fs/mountable-fs/index.js";
 import type { SecureFetch } from "../../network/index.js";
 
 describe("js-exec run adapter regressions", () => {
-  it("counts queue admission time against the JavaScript timeout", async () => {
-    const blocking = new Bash({
-      javascript: true,
-      executionLimits: { maxJsTimeoutMs: 250 },
-    });
-    const queued = new Bash({
-      javascript: true,
-      executionLimits: { maxJsTimeoutMs: 25 },
+  it.each([
+    1, 2,
+  ])("admits independent guests in order with %i worker(s)", async (workers) => {
+    let release!: () => void;
+
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
     });
 
-    const blockingRun = blocking.exec(`js-exec -c "while (true) {}"`);
-    await new Promise<void>((resolve) => setTimeout(resolve, 10));
-    const queuedRun = queued.exec(
-      `js-exec -c "console.log('SHOULD_NOT_START')"`,
+    const started = vi.fn();
+
+    const hold = defineCommand("hold", async () => {
+      started();
+      await held;
+
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const busy = new Bash({ javascript: true, customCommands: [hold] });
+
+    const order: string[] = [];
+
+    const record = defineCommand("record", async ([name]) => {
+      order.push(name);
+
+      return { exitCode: 0, stdout: name, stderr: "" };
+    });
+
+    const same = new Bash({
+      javascript: true,
+      fs: busy.fs,
+      customCommands: [record],
+    });
+
+    const other = new Bash({
+      javascript: true,
+      customCommands: [record],
+      executionLimits: { maxJsTimeoutMs: 1000 },
+    });
+
+    setMaxWorkers(workers);
+
+    const first = busy.exec(
+      `js-exec -c "require('child_process').exec('hold')"`,
     );
 
-    const queuedResult = await queuedRun;
-    expect(queuedResult.stdout).toBe("");
-    expect(queuedResult.stderr).toBe(
-      "js-exec: Execution timeout: exceeded 25ms limit\n",
+    try {
+      await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+
+      const earlier = same.exec(
+        `js-exec -c "require('child_process').exec('record earlier')"`,
+      );
+
+      const later = other.exec(
+        `js-exec -c "require('child_process').exec('record later')"`,
+      );
+
+      if (workers === 2) {
+        expect((await later).exitCode).toBe(0);
+        expect(order).toEqual(["later"]);
+      } else {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      }
+
+      release();
+      expect((await earlier).exitCode).toBe(0);
+      expect((await later).exitCode).toBe(0);
+      expect(order).toEqual(
+        workers === 1 ? ["earlier", "later"] : ["later", "earlier"],
+      );
+    } finally {
+      release();
+      setMaxWorkers();
+      await first;
+    }
+  });
+
+  it("keeps guests on different mounts of the same storage in order", async () => {
+    const base = new InMemoryFs();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = vi.fn();
+    const hold = defineCommand("hold", async () => {
+      started();
+      await gate;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    const busy = new Bash({
+      javascript: true,
+      fs: new MountableFs({ base }),
+      customCommands: [hold],
+    });
+    const other = new Bash({
+      javascript: true,
+      fs: new MountableFs({ base }),
+      executionLimits: { maxJsTimeoutMs: 500 },
+    });
+    const first = busy.exec(
+      `js-exec -c "require('child_process').exec('hold')"`,
     );
-    expect(queuedResult.exitCode).toBe(124);
-    await blockingRun;
+    try {
+      await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+      const result = await other.exec(`js-exec -c "console.log(42)"`);
+      expect(result.exitCode).toBe(124);
+      expect(result.stdout).toBe("");
+    } finally {
+      release();
+      await first;
+    }
+  });
+
+  it.each([
+    "shared filesystem",
+    "single worker",
+  ])("counts queue admission against the timeout with a %s", async (reason) => {
+    if (reason === "single worker") setMaxWorkers(1);
+
+    try {
+      const blocking = new Bash({
+        javascript: true,
+        executionLimits: { maxJsTimeoutMs: 250 },
+      });
+
+      const queued = new Bash({
+        fs: reason === "shared filesystem" ? blocking.fs : undefined,
+        javascript: true,
+        executionLimits: { maxJsTimeoutMs: 25 },
+      });
+
+      const blockingRun = blocking.exec(`js-exec -c "while (true) {}"`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+      const queuedRun = queued.exec(
+        `js-exec -c "console.log('SHOULD_NOT_START')"`,
+      );
+
+      const queuedResult = await queuedRun;
+      expect(queuedResult.stdout).toBe("");
+      expect(queuedResult.stderr).toBe(
+        "js-exec: Execution timeout: exceeded 25ms limit\n",
+      );
+      expect(queuedResult.exitCode).toBe(124);
+      await blockingRun;
+    } finally {
+      if (reason === "single worker") setMaxWorkers();
+    }
   });
 
   it("does not accept a guest-forged process.exit sentinel", async () => {

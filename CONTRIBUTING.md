@@ -4,7 +4,7 @@ Thanks for helping improve just-bash. This guide covers how to contribute: setti
 
 ## Setting up
 
-just-bash is a pnpm monorepo. It requires Node.js `>=20.19` and pnpm.
+just-bash is a pnpm monorepo. It requires Node.js `>=20.19` and pnpm. On Linux, tests that exercise `js-exec` also need Bubblewrap (`sudo apt-get install bubblewrap` on Ubuntu) and permission to create user and network namespaces.
 
 ```sh
 pnpm install

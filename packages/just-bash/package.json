@@ -1,6 +1,6 @@
 {
   "name": "just-bash",
-  "version": "3.6.3",
+  "version": "3.6.4",
   "description": "A simulated bash environment with virtual filesystem",
   "repository": {
     "type": "git",
@@ -118,7 +118,7 @@
     "modern-tar": "^0.7.7",
     "papaparse": "^5.6.0",
     "re2js": "^2.10.0",
-    "run": "2.1.13",
+    "run": "3.0.0",
     "seek-bzip": "^2.0.0",
     "smol-toml": "^1.9.0",
     "sprintf-js": "^1.1.3",

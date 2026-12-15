@@ -455,7 +455,9 @@ await env.exec('js-exec -c "console.log(API_BASE)"');
 
 `fs.readFileSync()` returns a `Buffer` by default (matching Node.js). Pass an encoding like `'utf8'` to get a string.
 
-**Note:** The `js-exec` command only exists when `javascript` is configured. It is not available in browser environments. Execution uses the `run` package's QuickJS sandbox with a 64 MB memory limit and configurable timeout (30 seconds in the default `normal` profile and 10 seconds in the opt-in `hardened` profile). Enabling network access does not extend the configured deadline.
+`js-exec` is opt-in and unavailable in browsers. Each invocation starts a native `run` process on Linux, macOS, or Windows (x64 or arm64). On Linux, install Bubblewrap at `/usr/bin/bwrap` with `--disable-userns` support and allow user and network namespaces. If you bundle your app, keep `run` external and include its matching `dist/bin` executable with execute permissions.
+
+QuickJS has a 64 MiB memory limit and a 10-second CPU limit. The wall-clock timeout includes startup and defaults to 30 seconds in the `normal` profile and 10 seconds in the `hardened` profile. Enabling network access does not extend the configured deadline.
 
 #### Tool Invocation Hook
 
@@ -697,9 +699,7 @@ The Node.js package requires Node `>=20.19`.
 - All execution happens without VM isolation. This does introduce additional risk. The code base was designed to be robust against prototype-pollution attacks and other break outs to the host JS engine and filesystem.
 - There is no network access by default. When enabled, requests are checked against URL prefix allow-lists and HTTP-method allow-lists.
 - Python and JavaScript execution are off by default as they represent additional security surface.
-- `js-exec` guest code runs inside the `run` package's QuickJS/WASM realm. Its
-  primary isolation boundary is QuickJS plus the validated, bounded host
-  bridge; guest JavaScript does not execute in the Node worker realm.
+- `js-exec` guest code runs in QuickJS/WASM in a separate process. It can interact with the host only through a validated, bounded bridge.
 - Execution is protected against infinite loops and deep recursion with configurable limits.
 - Host-realm defense-in-depth uses the strongest scoped controls available on
   each supported Node runtime. Where `node:module.registerHooks()` is present,

@@ -5,12 +5,14 @@ import {
   getHostFunctionContext,
   RunAbortedError,
   RunBridgeLimitError,
+  RunConcurrencyError,
   RunCpuTimeoutError,
   RunError,
   type RunModuleLoader,
   RunTimeoutError,
 } from "run";
 import { combineAbortSignals } from "../../abort-signals.js";
+import { isPrivateMemoryFs } from "../../fs/identity.js";
 import {
   sanitizeErrorMessage,
   sanitizeHostErrorMessage,
@@ -66,12 +68,15 @@ interface GuestSourceLocation {
 
 const jsExecContext = new AsyncLocalStorage<boolean>();
 interface QueuedExecution {
-  canceled: boolean;
+  fsIdentity: object;
+  exclusive: boolean;
   start(): void;
 }
 
 const executionQueue: QueuedExecution[] = [];
-let executionActive = false;
+
+const activeFilesystems = new Set<object>();
+let runningExclusively = false;
 const RUN_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const RUN_SYNC_BRIDGE_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const RUN_MAX_LIMIT_VALUE = 2_147_483_647;
@@ -402,7 +407,8 @@ const guestConfigurationBytesWithinLimit = (
 };
 
 const formatGuestError = (
-  error: unknown,
+  error: RunError,
+  location: GuestSourceLocation | undefined,
   options: RunJsOptions,
   sourceLineOffset: number,
 ): string => {
@@ -410,16 +416,9 @@ const formatGuestError = (
   if (/^[A-Za-z_$][\w$]* is not defined$/u.test(message)) {
     message = `'${message.slice(0, message.indexOf(" "))}'${message.slice(message.indexOf(" "))}`;
   }
-  if (
-    error instanceof Error &&
-    error.name === "SyntaxError" &&
-    message === "Unexpected token '}'"
-  ) {
+  if (error.name === "SyntaxError" && message === "Unexpected token '}'") {
     message = "expecting ')'";
   }
-  if (!(error instanceof Error) || error.stack === undefined) return message;
-
-  const location = parseGuestSourceLocation(error.stack);
   if (location === undefined) return message;
 
   let { column, file, functionName, line } = location;
@@ -610,34 +609,58 @@ const guestSetupSource = (
 `;
 
 const processNextExecution = (): void => {
-  if (executionActive) return;
-  const next = executionQueue.shift();
-  if (next === undefined) return;
-  if (next.canceled) {
-    processNextExecution();
-    return;
+  // Different adapters can share a backing store. Only overlap distinct
+  // in-memory filesystems created by Bash itself.
+  if (runningExclusively) return;
+  while (activeFilesystems.size < 2) {
+    const next = executionQueue.find(
+      (item) => !activeFilesystems.has(item.fsIdentity),
+    );
+    if (!next || (next.exclusive && activeFilesystems.size > 0)) return;
+    activeFilesystems.add(next.fsIdentity);
+    runningExclusively = next.exclusive;
+    next.start();
+    if (next.exclusive) return;
   }
-  executionActive = true;
-  next.start();
 };
 
 const enqueue = <T>(
+  fsIdentity: QueuedExecution["fsIdentity"],
   operation: () => Promise<T>,
   signal: AbortSignal | undefined,
 ): Promise<T> => {
-  const boundOperation = DefenseInDepthBox.bindCurrentContext(operation);
+  const boundOperation = AsyncLocalStorage.bind(
+    DefenseInDepthBox.bindCurrentContext(operation),
+  );
   return new Promise<T>((resolve, reject) => {
     const queued: QueuedExecution = {
-      canceled: false,
+      fsIdentity,
+      exclusive: !isPrivateMemoryFs(fsIdentity),
       start() {
         signal?.removeEventListener("abort", cancel);
         void (async () => {
+          let retry = false;
           try {
             resolve(await boundOperation());
           } catch (error) {
-            reject(error);
+            // run can admit just one worker under memory pressure. It rejects
+            // before starting the guest, so wait for the other slot once.
+            if (
+              error instanceof RunConcurrencyError &&
+              !queued.exclusive &&
+              !signal?.aborted
+            ) {
+              queued.exclusive = true;
+              signal?.addEventListener("abort", cancel, { once: true });
+              retry = true;
+            } else {
+              reject(error);
+            }
           } finally {
-            executionActive = false;
+            if (!retry)
+              executionQueue.splice(executionQueue.indexOf(queued), 1);
+            activeFilesystems.delete(fsIdentity);
+            runningExclusively = false;
             processNextExecution();
           }
         })();
@@ -647,11 +670,12 @@ const enqueue = <T>(
       const index = executionQueue.indexOf(queued);
       if (index === -1) return;
       executionQueue.splice(index, 1);
-      queued.canceled = true;
       signal?.removeEventListener("abort", cancel);
       reject(new JsExecQueueCanceledError());
+      processNextExecution();
     };
     signal?.addEventListener("abort", cancel, { once: true });
+    // Keep the original position until the guest completes or is canceled.
     executionQueue.push(queued);
     if (signal?.aborted) cancel();
     else processNextExecution();
@@ -692,9 +716,7 @@ async function executeWithRunInner(
   deadline: number,
   deadlineSignal: AbortSignal,
 ): Promise<ExecResult> {
-  // run accounts for the SharedArrayBuffer inside the invocation budget and
-  // adds framing space to host-function arguments. Leave bounded headroom
-  // while preserving the existing 64 MiB QuickJS heap limit.
+  // Leave room for framing within run's synchronous bridge memory budget.
   const maxBridgePayloadBytes = Math.min(
     ctx.limits.maxWorkerMessageBytes,
     RUN_SYNC_BRIDGE_PAYLOAD_BYTES,
@@ -1202,6 +1224,9 @@ ${bootstrap}
       await runPromise;
     });
   } catch (error) {
+    if (error instanceof RunConcurrencyError && activeFilesystems.size > 1) {
+      throw error;
+    }
     const message = getErrorMessage(error);
     const errorLocation =
       error instanceof Error && error.stack !== undefined
@@ -1233,27 +1258,17 @@ ${bootstrap}
       appendDiagnostic(
         `js-exec: ${error instanceof RunTimeoutError || error instanceof RunCpuTimeoutError || deadlineSignal.aborted ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
       );
+    } else if (
+      RunError.isInstance(error) &&
+      error.code === "RUN_USER_SOURCE_ERROR"
+    ) {
+      output.exitCode = 1;
+      appendDiagnostic(
+        `${formatGuestError(error, errorLocation, options, sourceLineOffset)}\n`,
+      );
     } else {
       output.exitCode = 1;
-      const isGuestError =
-        RunError.isInstance(error) && error.code === "RUN_USER_SOURCE_ERROR";
-      const guestMessage = isGuestError
-        ? formatGuestError(error, options, sourceLineOffset)
-        : sanitizeHostErrorMessage(message);
-      const isGuestPrimitive =
-        isGuestError &&
-        error instanceof Error &&
-        error.stack?.includes("(<run-worker>)") === true &&
-        parseGuestSourceLocation(error.stack) === undefined;
-      appendDiagnostic(
-        !isGuestError
-          ? `js-exec: ${guestMessage}\n`
-          : isGuestPrimitive
-            ? `${guestMessage}\n`
-            : guestMessage === message
-              ? `js-exec: ${sanitizeHostErrorMessage(message)}\n`
-              : `${guestMessage}\n`,
-      );
+      appendDiagnostic(`js-exec: ${sanitizeHostErrorMessage(message)}\n`);
     }
   }
   if (bridgeLimitExceeded) reportBridgeLimit();
@@ -1302,6 +1317,7 @@ export async function executeWithRun(
   );
   try {
     return await enqueue(
+      ctx.fsIdentity ?? ctx.fs,
       async () =>
         await executeWithRunInner(
           options,
