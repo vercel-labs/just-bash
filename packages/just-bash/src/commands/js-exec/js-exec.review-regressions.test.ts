@@ -7,25 +7,35 @@ import { InMemoryFs } from "../../fs/in-memory-fs/in-memory-fs.js";
 import { MountableFs } from "../../fs/mountable-fs/index.js";
 import type { SecureFetch } from "../../network/index.js";
 
+function createDeferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function createHold() {
+  const started = createDeferred();
+  const held = createDeferred();
+  const notify = vi.fn(started.resolve);
+  const hold = defineCommand("hold", async () => {
+    notify();
+    await held.promise;
+    return { exitCode: 0, stdout: "", stderr: "" };
+  });
+  async function waitForHold(first: ReturnType<Bash["exec"]>) {
+    await Promise.race([started.promise, first]);
+    expect(notify).toHaveBeenCalledOnce();
+  }
+  return { hold, waitForHold, release: held.resolve };
+}
+
 describe("js-exec run adapter regressions", () => {
   it.each([
     1, 2,
   ])("admits independent guests in order with %i worker(s)", async (workers) => {
-    let release!: () => void;
-
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-
-    const started = vi.fn();
-
-    const hold = defineCommand("hold", async () => {
-      started();
-      await held;
-
-      return { exitCode: 0, stdout: "", stderr: "" };
-    });
-
+    const { hold, waitForHold, release } = createHold();
     const busy = new Bash({ javascript: true, customCommands: [hold] });
 
     const order: string[] = [];
@@ -55,7 +65,7 @@ describe("js-exec run adapter regressions", () => {
     );
 
     try {
-      await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+      await waitForHold(first);
 
       const earlier = same.exec(
         `js-exec -c "require('child_process').exec('record earlier')"`,
@@ -87,16 +97,7 @@ describe("js-exec run adapter regressions", () => {
 
   it("keeps guests on different mounts of the same storage in order", async () => {
     const base = new InMemoryFs();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const started = vi.fn();
-    const hold = defineCommand("hold", async () => {
-      started();
-      await gate;
-      return { exitCode: 0, stdout: "", stderr: "" };
-    });
+    const { hold, waitForHold, release } = createHold();
     const busy = new Bash({
       javascript: true,
       fs: new MountableFs({ base }),
@@ -111,7 +112,7 @@ describe("js-exec run adapter regressions", () => {
       `js-exec -c "require('child_process').exec('hold')"`,
     );
     try {
-      await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+      await waitForHold(first);
       const result = await other.exec(`js-exec -c "console.log(42)"`);
       expect(result.exitCode).toBe(124);
       expect(result.stdout).toBe("");
