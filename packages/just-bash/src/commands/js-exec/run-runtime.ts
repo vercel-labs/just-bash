@@ -657,8 +657,7 @@ const enqueue = <T>(
               reject(error);
             }
           } finally {
-            if (!retry)
-              executionQueue.splice(executionQueue.indexOf(queued), 1);
+            if (!retry) removeQueued();
             activeFilesystems.delete(fsIdentity);
             runningExclusively = false;
             processNextExecution();
@@ -666,10 +665,14 @@ const enqueue = <T>(
         })();
       },
     };
-    const cancel = () => {
+    const removeQueued = () => {
       const index = executionQueue.indexOf(queued);
-      if (index === -1) return;
+      if (index === -1) return false;
       executionQueue.splice(index, 1);
+      return true;
+    };
+    const cancel = () => {
+      if (!removeQueued()) return;
       signal?.removeEventListener("abort", cancel);
       reject(new JsExecQueueCanceledError());
       processNextExecution();
@@ -1224,7 +1227,8 @@ ${bootstrap}
       await runPromise;
     });
   } catch (error) {
-    if (error instanceof RunConcurrencyError && activeFilesystems.size > 1) {
+    // The other worker may already have finished. Never replay a host call.
+    if (error instanceof RunConcurrencyError && bridgeRequests === 0) {
       throw error;
     }
     const message = getErrorMessage(error);
@@ -1329,7 +1333,17 @@ export async function executeWithRun(
       combinedAbort.signal,
     );
   } catch (error) {
-    if (!(error instanceof JsExecQueueCanceledError)) throw error;
+    if (error instanceof RunConcurrencyError) {
+      if (!combinedAbort.signal?.aborted) {
+        return diagnosticResult(
+          `js-exec: ${sanitizeHostErrorMessage(error.message)}\n`,
+          1,
+          ctx.limits.maxOutputSize,
+        );
+      }
+    } else if (!(error instanceof JsExecQueueCanceledError)) {
+      throw error;
+    }
     const timedOut = timeoutController.signal.aborted;
     return diagnosticResult(
       `js-exec: ${timedOut ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,

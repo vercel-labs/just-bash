@@ -1,11 +1,16 @@
 import * as nodeModule from "node:module";
-import { setMaxWorkers } from "run";
+import { createRunner, RunConcurrencyError, setMaxWorkers } from "run";
 import { describe, expect, it, vi } from "vitest";
 import { Bash } from "../../Bash.js";
 import { defineCommand } from "../../custom-commands.js";
 import { InMemoryFs } from "../../fs/in-memory-fs/in-memory-fs.js";
 import { MountableFs } from "../../fs/mountable-fs/index.js";
 import type { SecureFetch } from "../../network/index.js";
+
+vi.mock("run", async (importOriginal) => {
+  const run = await importOriginal<typeof import("run")>();
+  return { ...run, createRunner: vi.fn(run.createRunner) };
+});
 
 function createDeferred() {
   let resolve!: () => void;
@@ -32,6 +37,32 @@ function createHold() {
 }
 
 describe("js-exec run adapter regressions", () => {
+  it("retries a worker refusal even if the other guest has finished", async () => {
+    const { hold, waitForHold, release } = createHold();
+    const busy = new Bash({ javascript: true, customCommands: [hold] });
+    const other = new Bash({ javascript: true });
+    const first = busy.exec(
+      `js-exec -c "require('child_process').exec('hold')"`,
+    );
+
+    try {
+      await waitForHold(first);
+      vi.mocked(createRunner).mockImplementationOnce(() => ({
+        async run() {
+          release();
+          await first;
+          throw new RunConcurrencyError(1);
+        },
+      }));
+      const result = await other.exec(`js-exec -c "console.log(42)"`);
+      expect((await first).exitCode).toBe(0);
+      expect(result).toMatchObject({ exitCode: 0, stdout: "42\n", stderr: "" });
+    } finally {
+      release();
+      await first;
+    }
+  });
+
   it.each([
     1, 2,
   ])("admits independent guests in order with %i worker(s)", async (workers) => {
