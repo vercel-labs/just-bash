@@ -50,6 +50,31 @@ export function setArrayKind(
   return array;
 }
 
+export function getMaxArrayIndex(indices: readonly number[]): number {
+  let max = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i];
+    if (idx > max) {
+      max = idx;
+    }
+  }
+  return max;
+}
+
+export function getMaxElementIndex(
+  elements: readonly [number | string, string][],
+): number {
+  let max = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < elements.length; i++) {
+    const idx = elements[i][0];
+    const numeric = typeof idx === "number" ? idx : 0;
+    if (numeric > max) {
+      max = numeric;
+    }
+  }
+  return max;
+}
+
 export function hasArray(ctx: InterpreterContext, arrayName: string): boolean {
   return ctx.state.arrays?.has(arrayName) ?? false;
 }

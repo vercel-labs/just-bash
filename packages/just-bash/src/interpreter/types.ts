@@ -19,6 +19,7 @@ import type {
   FeatureCoverageWriter,
   TraceCallback,
 } from "../types.js";
+import type { FdGroup } from "./fd-table.js";
 import type { ProcessSubstitutionEntry } from "./process-substitution.js";
 
 export type InterpreterExecOptions = Omit<CommandExecOptions, "cwd"> & {
@@ -331,13 +332,8 @@ export interface IOState {
   inputFds?: Set<number>;
   /** Character-device metadata kept separate from public descriptor content. */
   deviceFds?: Set<number>;
-  /**
-   * Descriptors that share one open file description because of `N<&M`, and
-   * therefore share a read offset. Every member of a group maps to the same
-   * Set; descriptors with no aliases have no entry. Maintained exclusively
-   * by `fd-table.ts`.
-   */
-  fdAliases?: Map<number, Set<number>>;
+  /** Local descriptor bindings with shared open file state. */
+  fdAliases?: Map<number, FdGroup>;
   /** Standard descriptors closed by persistent `exec N>&-` redirections. */
   closedStandardFds?: Set<number>;
   /** Next available file descriptor for {varname}>file allocation (starts at 10) */

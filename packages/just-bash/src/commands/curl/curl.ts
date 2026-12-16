@@ -12,7 +12,12 @@ import {
   utf8ByteLength,
 } from "../../encoding.js";
 import { fromBuffer, toBuffer } from "../../fs/encoding.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
+import { SecurityViolationError } from "../../security/defense-in-depth-box.js";
 import { _Headers } from "../../security/trusted-globals.js";
 import type {
   ExecResult,
@@ -146,7 +151,14 @@ async function prepareRequestBody(
         try {
           const content = await ctx.fs.readFile(filePath);
           fileContents.set(field.value.slice(1), content);
-        } catch {
+        } catch (error) {
+          if (
+            error instanceof SecurityViolationError ||
+            error instanceof ExecutionLimitError ||
+            error instanceof ExecutionAbortedError
+          ) {
+            throw error;
+          }
           // File not found, use empty string
           fileContents.set(field.value.slice(1), "");
         }
@@ -480,6 +492,13 @@ export const curlCommand: RuntimeCommand = {
       // ASCII, so the whole stream is byte-shaped and must be marked "bytes".
       return { stdout: output, stderr: "", exitCode: 0, stdoutKind: "bytes" };
     } catch (error) {
+      if (
+        error instanceof SecurityViolationError ||
+        error instanceof ExecutionLimitError ||
+        error instanceof ExecutionAbortedError
+      ) {
+        throw error;
+      }
       const message = getErrorMessage(error);
 
       // Determine exit code based on error type

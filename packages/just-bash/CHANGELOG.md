@@ -1,5 +1,23 @@
 # just-bash
 
+## 3.6.4
+
+### Patch Changes
+
+- [#798](https://github.com/vercel-labs/just-bash/pull/798) [`14a53c4`](https://github.com/vercel-labs/just-bash/commit/14a53c45f868cf3df1d339c9166eb8fd959e1f93) Thanks [@cramforce](https://github.com/cramforce)! - Synchronize `ReadWriteFs` reads with overlapping-root mutations via a fair readers-writer lock, validate `mv` symlink targets before renaming, reject non-regular special-file reads without blocking, and use native `realpathSync` with component-by-component path resolution in `ReadWriteFs` and `OverlayFs`.
+
+## 3.6.3
+
+### Patch Changes
+
+- [#795](https://github.com/vercel-labs/just-bash/pull/795) [`140aad6`](https://github.com/vercel-labs/just-bash/commit/140aad6b17ccc6b4b7815691ea4e46cb1eb5ecbc) Thanks [@cramforce](https://github.com/cramforce)! - Upgrade `re2js` to `^2.10.0` and `fast-xml-parser` to `^5.12.1`, cap compiled regex pattern length at 16 KiB by default, switch `UserRegex` to the public `resetMatcherInput` API and targeted escape translation, make glob-to-regex bracket/extglob scanning linear, and propagate `ExecutionLimitError` across regex callers.
+
+## 3.6.2
+
+### Patch Changes
+
+- [#760](https://github.com/vercel-labs/just-bash/pull/760) [`ec5ab76`](https://github.com/vercel-labs/just-bash/commit/ec5ab766551d479f2782b078b373d49ddc78bd26) Thanks [@laugharn](https://github.com/laugharn)! - Update guarded-fetch to 0.2.0 so installs resolve undici 7.30.1 instead of 7.29.0. This clears GHSA-rfgv-xxqx-mfg5 and the other undici advisories fixed in 7.30.1, so consumers no longer need an undici override for just-bash.
+
 ## 3.6.1
 
 ### Patch Changes

@@ -13,8 +13,8 @@
  *   the field.
  * - When several minimal edit scripts exist for the same pair of files, which
  *   one comes out is arbitrary, and this picks a different one than GNU on
- *   some inputs. Hunks are still minimal and the formats are exact; only the
- *   grouping of ambiguous changes can differ.
+ *   some inputs. Above the edit budget, mixed edits may be grouped into
+ *   a single non-minimal replacement.
  */
 
 import * as Diff from "diff";
@@ -23,6 +23,14 @@ const NO_NEWLINE = "\\ No newline at end of file\n";
 
 /** Number of context lines GNU shows around a change for -u and -c. */
 export const DEFAULT_CONTEXT = 3;
+
+/**
+ * Maximum Myers edit distance before falling back to a linear scan.
+ * Keeps worst-case disjoint diffs fast while preserving exact minimal diffs
+ * for normal edits of any file size.
+ */
+// @banned-pattern-ignore: internal Myers-to-linear-block algorithm cutoff; does not reject or truncate output
+const MAX_DIFF_EDIT_LENGTH = 1024;
 
 export interface FileLines {
   /** Lines with their trailing newline stripped. */
@@ -65,20 +73,118 @@ function tokenize(file: FileLines, ignoreCase: boolean): string[] {
   });
 }
 
+/** If one middle is a subsequence of the other, only insertions or only
+ * deletions are needed. Match greedily without backtracking. */
+function oneSidedChanges(
+  oldMid: string[],
+  newMid: string[],
+  offset: number,
+): Change[] | undefined {
+  const inserting = oldMid.length < newMid.length;
+  const shorter = inserting ? oldMid : newMid;
+  const longer = inserting ? newMid : oldMid;
+  const changes: Change[] = [];
+  let j = 0;
+  for (let i = 0; i <= shorter.length; i++) {
+    // Include the gap after the last match.
+    const next =
+      i === shorter.length ? longer.length : longer.indexOf(shorter[i], j);
+    if (next === -1) return undefined;
+    if (next > j) {
+      changes.push({
+        oldStart: offset + (inserting ? i : j),
+        newStart: offset + (inserting ? j : i),
+        oldCount: inserting ? 0 : next - j,
+        newCount: inserting ? next - j : 0,
+      });
+    }
+    j = next + 1;
+  }
+  return changes;
+}
+
 /** Computes the runs of deleted and/or inserted lines between two files. */
 export function computeChanges(
   oldFile: FileLines,
   newFile: FileLines,
   ignoreCase: boolean,
 ): Change[] {
-  const parts = Diff.diffArrays(
-    tokenize(oldFile, ignoreCase),
-    tokenize(newFile, ignoreCase),
-  );
+  const oldTokens = tokenize(oldFile, ignoreCase);
+  const newTokens = tokenize(newFile, ignoreCase);
+  const oldLen = oldTokens.length;
+  const newLen = newTokens.length;
+
+  // Trim identical prefix and suffix in O(min(N, M)) before running Myers.
+  // Preserves minimal edit distance and handles pure insertions/deletions of
+  // any size in linear time.
+  let prefixLen = 0;
+  const minLen = Math.min(oldLen, newLen);
+  while (prefixLen < minLen && oldTokens[prefixLen] === newTokens[prefixLen]) {
+    prefixLen++;
+  }
+
+  if (prefixLen === oldLen && prefixLen === newLen) {
+    return [];
+  }
+
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    oldTokens[oldLen - 1 - suffixLen] === newTokens[newLen - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const oldMidLen = oldLen - prefixLen - suffixLen;
+  const newMidLen = newLen - prefixLen - suffixLen;
+
+  if (oldMidLen === 0 || newMidLen === 0) {
+    return [
+      {
+        oldStart: prefixLen,
+        oldCount: oldMidLen,
+        newStart: prefixLen,
+        newCount: newMidLen,
+      },
+    ];
+  }
+
+  const oldMid =
+    prefixLen === 0 && suffixLen === 0
+      ? oldTokens
+      : oldTokens.slice(prefixLen, oldLen - suffixLen);
+  const newMid =
+    prefixLen === 0 && suffixLen === 0
+      ? newTokens
+      : newTokens.slice(prefixLen, newLen - suffixLen);
+
+  // The length difference alone can rule out a solution within budget.
+  const overBudget = Math.abs(oldMidLen - newMidLen) > MAX_DIFF_EDIT_LENGTH;
+  if (overBudget) {
+    const changes = oneSidedChanges(oldMid, newMid, prefixLen);
+    if (changes) return changes;
+  }
+  const parts = overBudget
+    ? undefined
+    : Diff.diffArrays(oldMid, newMid, { maxEditLength: MAX_DIFF_EDIT_LENGTH });
+
+  if (parts === undefined) {
+    // Edit distance exceeded the Myers budget: emit the differing middle region
+    // as a single linear-time replacement block.
+    return [
+      {
+        oldStart: prefixLen,
+        oldCount: oldMidLen,
+        newStart: prefixLen,
+        newCount: newMidLen,
+      },
+    ];
+  }
 
   const changes: Change[] = [];
-  let oldIdx = 0;
-  let newIdx = 0;
+  let oldIdx = prefixLen;
+  let newIdx = prefixLen;
   let i = 0;
   while (i < parts.length) {
     const part = parts[i];

@@ -6,10 +6,12 @@
  */
 
 import type { ScriptNode } from "../../ast/types.js";
+import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { Parser } from "../../parser/parser.js";
 import { ExecutionLimitError, ExitError } from "../errors.js";
-import { cloneArrays } from "../helpers/array.js";
 import { recordSubstitutionExit } from "../helpers/substitution-status.js";
+import { beginIsolatedShellState } from "../state-transaction.js";
 import type { InterpreterContext } from "../types.js";
 import { escapeGlobChars } from "./glob-escape.js";
 
@@ -47,17 +49,28 @@ export function patternHasCommandSubstitution(pattern: string): boolean {
 }
 
 /**
- * Find the matching closing parenthesis for a command substitution.
+ * Find the matching closing parenthesis for a command substitution whose opening
+ * `(` is at `openParenIdx`, populating `cache` with every matched or unclosed
+ * opening `(` visited during the scan so repeated unclosed `$(` sequences run in O(n).
  * Handles nested parentheses, quotes, and escapes.
  * Returns the index of the closing ), or -1 if not found.
  */
-function findCommandSubstitutionEnd(pattern: string, startIdx: number): number {
-  let depth = 1;
-  let i = startIdx;
+function findCommandSubstitutionEnd(
+  pattern: string,
+  openParenIdx: number,
+  cache: Map<number, number>,
+): number {
+  const cached = cache.get(openParenIdx);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const stack: number[] = [openParenIdx];
+  let i = openParenIdx + 1;
   let inSingleQuote = false;
   let inDoubleQuote = false;
 
-  while (i < pattern.length && depth > 0) {
+  while (i < pattern.length && stack.length > 0) {
     const c = pattern[i];
 
     // Handle escapes (only outside single quotes)
@@ -83,11 +96,14 @@ function findCommandSubstitutionEnd(pattern: string, startIdx: number): number {
     // Handle parentheses (only outside quotes)
     if (!inSingleQuote && !inDoubleQuote) {
       if (c === "(") {
-        depth++;
+        stack.push(i);
       } else if (c === ")") {
-        depth--;
-        if (depth === 0) {
-          return i;
+        const matchedOpen = stack.pop();
+        if (matchedOpen !== undefined) {
+          cache.set(matchedOpen, i);
+          if (stack.length === 0) {
+            return i;
+          }
         }
       }
     }
@@ -95,6 +111,9 @@ function findCommandSubstitutionEnd(pattern: string, startIdx: number): number {
     i++;
   }
 
+  for (const unclosedOpen of stack) {
+    cache.set(unclosedOpen, -1);
+  }
   return -1;
 }
 
@@ -111,50 +130,64 @@ async function executeCommandSubstitutionFromString(
   let ast: ScriptNode;
   try {
     ast = parser.parse(commandStr);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Parse error - return empty string
     return "";
   }
 
-  // Execute in subshell-like context
-  const savedBashPid = ctx.state.bashPid;
+  // Enforce command substitution nesting depth limit
+  const currentDepth = ctx.substitutionDepth ?? 0;
+  const maxDepth = ctx.limits.maxSubstitutionDepth;
+  if (currentDepth >= maxDepth) {
+    throw new ExecutionLimitError(
+      `Command substitution nesting limit exceeded (${maxDepth})`,
+      "substitution_depth",
+    );
+  }
+
+  // Execute in an isolated subshell-like context
+  const savedDepth = ctx.substitutionDepth;
+  ctx.substitutionDepth = currentDepth + 1;
+  const restoreState = beginIsolatedShellState(ctx.state);
   ctx.state.bashPid = ctx.state.nextVirtualPid++;
-  const savedEnv = new Map(ctx.state.env);
-  const savedArrays = cloneArrays(ctx.state.arrays);
-  const savedPositionalSetBySet = ctx.state.positionalSetBySet;
-  const savedCwd = ctx.state.cwd;
   const savedSuppressVerbose = ctx.state.suppressVerbose;
   ctx.state.suppressVerbose = true;
 
   try {
     const result = await ctx.executeScript(ast);
-    // Restore environment but preserve exit code
     const exitCode = result.exitCode;
-    ctx.state.env = savedEnv;
-    ctx.state.arrays = savedArrays;
-    ctx.state.positionalSetBySet = savedPositionalSetBySet;
-    ctx.state.cwd = savedCwd;
+    restoreState();
+    ctx.substitutionDepth = savedDepth;
     ctx.state.suppressVerbose = savedSuppressVerbose;
     recordSubstitutionExit(ctx.state, exitCode);
     if (result.stderr) {
       ctx.state.expansionStderr =
         (ctx.state.expansionStderr || "") + result.stderr;
     }
-    ctx.state.bashPid = savedBashPid;
-    return result.stdout.replace(/\n+$/, "");
-  } catch (error) {
-    ctx.state.env = savedEnv;
-    ctx.state.arrays = savedArrays;
-    ctx.state.positionalSetBySet = savedPositionalSetBySet;
-    ctx.state.cwd = savedCwd;
-    ctx.state.bashPid = savedBashPid;
-    ctx.state.suppressVerbose = savedSuppressVerbose;
-    if (error instanceof ExecutionLimitError) {
-      throw error;
+    const output = result.stdout.replace(/\n+$/, "");
+    if (utf8ByteLength(output) > ctx.limits.maxStringLength) {
+      throw new ExecutionLimitError(
+        `command substitution: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+        "string_length",
+      );
     }
+    return output;
+  } catch (error) {
+    restoreState();
+    ctx.substitutionDepth = savedDepth;
+    ctx.state.suppressVerbose = savedSuppressVerbose;
+    rethrowFatalExecutionError(error);
     if (error instanceof ExitError) {
       recordSubstitutionExit(ctx.state, error.exitCode);
-      return error.stdout?.replace(/\n+$/, "") ?? "";
+      const output = error.stdout?.replace(/\n+$/, "") ?? "";
+      if (utf8ByteLength(output) > ctx.limits.maxStringLength) {
+        throw new ExecutionLimitError(
+          `command substitution: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+          "string_length",
+        );
+      }
+      return output;
     }
     return "";
   }
@@ -172,6 +205,7 @@ export function expandVariablesInPattern(
 ): string {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
 
   while (i < pattern.length) {
     const c = pattern[i];
@@ -221,14 +255,17 @@ export function expandVariablesInPattern(
       if (i + 1 < pattern.length) {
         const next = pattern[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = pattern.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = pattern.slice(i + 2, closeIdx);
-            // Simple variable expansion (no complex operations)
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = pattern.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = pattern.slice(i + 2, closeIdx);
+              // Simple variable expansion (no complex operations)
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name
@@ -269,6 +306,7 @@ function expandVariablesInDoubleQuotedPattern(
 ): string {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
 
   while (i < content.length) {
     const c = content[i];
@@ -293,13 +331,16 @@ function expandVariablesInDoubleQuotedPattern(
       if (i + 1 < content.length) {
         const next = content[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = content.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = content.slice(i + 2, closeIdx);
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = content.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = content.slice(i + 2, closeIdx);
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name
@@ -333,6 +374,8 @@ export async function expandVariablesInPatternAsync(
 ): Promise<string> {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
+  const cmdSubstCache = new Map<number, number>();
 
   while (i < pattern.length) {
     const c = pattern[i];
@@ -381,7 +424,11 @@ export async function expandVariablesInPatternAsync(
 
     // Handle command substitution: $(...)
     if (c === "$" && i + 1 < pattern.length && pattern[i + 1] === "(") {
-      const closeIdx = findCommandSubstitutionEnd(pattern, i + 2);
+      const closeIdx = findCommandSubstitutionEnd(
+        pattern,
+        i + 1,
+        cmdSubstCache,
+      );
       if (closeIdx !== -1) {
         const commandStr = pattern.slice(i + 2, closeIdx);
         // Execute the command substitution
@@ -416,14 +463,17 @@ export async function expandVariablesInPatternAsync(
       if (i + 1 < pattern.length) {
         const next = pattern[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = pattern.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = pattern.slice(i + 2, closeIdx);
-            // Simple variable expansion (no complex operations)
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = pattern.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = pattern.slice(i + 2, closeIdx);
+              // Simple variable expansion (no complex operations)
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name
@@ -463,6 +513,8 @@ async function expandVariablesInDoubleQuotedPatternAsync(
 ): Promise<string> {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
+  const cmdSubstCache = new Map<number, number>();
 
   while (i < content.length) {
     const c = content[i];
@@ -484,7 +536,11 @@ async function expandVariablesInDoubleQuotedPatternAsync(
 
     // Handle command substitution: $(...)
     if (c === "$" && i + 1 < content.length && content[i + 1] === "(") {
-      const closeIdx = findCommandSubstitutionEnd(content, i + 2);
+      const closeIdx = findCommandSubstitutionEnd(
+        content,
+        i + 1,
+        cmdSubstCache,
+      );
       if (closeIdx !== -1) {
         const commandStr = content.slice(i + 2, closeIdx);
         const output = await executeCommandSubstitutionFromString(
@@ -517,13 +573,16 @@ async function expandVariablesInDoubleQuotedPatternAsync(
       if (i + 1 < content.length) {
         const next = content[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = content.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = content.slice(i + 2, closeIdx);
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = content.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = content.slice(i + 2, closeIdx);
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name

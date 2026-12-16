@@ -11,6 +11,7 @@ import type {
   SubshellNode,
 } from "../ast/types.js";
 import { ExecutionOutputAccumulator } from "../execution-output.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { Parser } from "../parser/parser.js";
 import type { ParseException } from "../parser/types.js";
 import type { ExecResult } from "../types.js";
@@ -24,12 +25,6 @@ import {
   ReturnError,
   SubshellExitError,
 } from "./errors.js";
-import {
-  advanceFd,
-  type FdEntry,
-  getFdAliasMembers,
-  getFdEntry,
-} from "./fd-table.js";
 import { getErrorMessage } from "./helpers/errors.js";
 import { replacePositionalParams } from "./helpers/positional.js";
 import { failure, result } from "./helpers/result.js";
@@ -58,11 +53,6 @@ export async function executeSubshell(
   stdinOwned = false,
 ): Promise<ExecResult> {
   const parentLoopDepth = ctx.state.loopDepth;
-  const parentDescriptors = new Map<number, FdEntry>();
-  for (const fd of ctx.state.fileDescriptors?.keys() ?? []) {
-    const entry = getFdEntry(ctx, fd);
-    if (entry) parentDescriptors.set(fd, entry);
-  }
   const restoreState = beginIsolatedShellState(ctx.state);
   ctx.state.parentHasLoopContext = parentLoopDepth > 0;
   ctx.state.loopDepth = 0;
@@ -82,28 +72,7 @@ export async function executeSubshell(
         ),
     );
   } finally {
-    const consumedDescriptors = new Map<number, number>();
-    for (const [fd, parentEntry] of parentDescriptors) {
-      const childEntry = getFdEntry(ctx, fd);
-      const consumed =
-        parentEntry.kind === "input" && childEntry?.kind === "input"
-          ? parentEntry.content.length - childEntry.content.length
-          : parentEntry.kind === "readwrite" &&
-              childEntry?.kind === "readwrite" &&
-              parentEntry.path === childEntry.path
-            ? childEntry.position - parentEntry.position
-            : 0;
-      if (consumed <= 0) continue;
-      const sourceFd = Math.min(...getFdAliasMembers(ctx, fd));
-      consumedDescriptors.set(
-        sourceFd,
-        Math.max(consumedDescriptors.get(sourceFd) ?? 0, consumed),
-      );
-    }
     restoreState();
-    for (const [fd, consumed] of consumedDescriptors) {
-      advanceFd(ctx, fd, consumed);
-    }
   }
 }
 
@@ -134,6 +103,7 @@ async function executeSubshellBody(
       output.prependTo(error);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     // SubshellExitError means break/continue was called when parent had loop context
     // This exits the subshell cleanly with exit code 0
     if (error instanceof SubshellExitError) {
@@ -298,6 +268,7 @@ async function executeGroupBody(
       output.prependTo(error);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     if (
       isScopeExitError(error) ||
       error instanceof ErrexitError ||
@@ -337,7 +308,8 @@ export async function executeUserScript(
   let content: string;
   try {
     content = await ctx.fs.readFile(scriptPath);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return failure(`bash: ${scriptPath}: No such file or directory\n`, 127);
   }
 

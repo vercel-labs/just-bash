@@ -7,6 +7,7 @@
 import type { ExecResult } from "../../types.js";
 import { ExitError } from "../errors.js";
 import type { InterpreterContext } from "../types.js";
+import { isNameref, resolveNameref } from "./nameref.js";
 
 /**
  * Mark a variable as readonly.
@@ -47,6 +48,34 @@ export function checkReadonlyError(
     const stderr = `${command}: ${name}: readonly variable\n`;
     // Assigning to a readonly variable is always fatal
     throw new ExitError(1, "", stderr);
+  }
+  return null;
+}
+
+/**
+ * Check readonly status on both `name` and (when `name` is a nameref) its
+ * resolved target variable, also rejecting circular nameref chains.
+ */
+export function checkNamerefReadonlyError(
+  ctx: InterpreterContext,
+  name: string,
+  command = "bash",
+): ExecResult | null {
+  checkReadonlyError(ctx, name, command);
+  if (!isNameref(ctx, name)) {
+    return null;
+  }
+  const resolved = resolveNameref(ctx, name);
+  if (resolved === undefined) {
+    throw new ExitError(
+      1,
+      "",
+      `${command}: ${name}: circular name reference\n`,
+    );
+  }
+  const targetMatch = resolved.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
+  if (targetMatch) {
+    checkReadonlyError(ctx, targetMatch[1], command);
   }
   return null;
 }

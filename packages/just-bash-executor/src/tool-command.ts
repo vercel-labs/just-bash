@@ -17,6 +17,7 @@ import {
   decodeBytesToUtf8,
   type ExecResult,
 } from "just-bash";
+import { safeJsonParse, safeJsonParseObject } from "./parse-tool-args.js";
 
 // ── Naming ──────────────────────────────────────────────────────
 
@@ -44,7 +45,7 @@ const HELP_SENTINEL: unique symbol = Symbol("help");
 function coerceValue(raw: string): unknown {
   if (raw === "") return "";
   try {
-    return JSON.parse(raw);
+    return safeJsonParse(raw);
   } catch {
     return raw;
   }
@@ -82,8 +83,8 @@ export function parseToolCliArgs(
   const trimmedStdin = stdin.trim();
   if (trimmedStdin) {
     try {
-      const parsed = JSON.parse(trimmedStdin);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const parsed = safeJsonParseObject(trimmedStdin);
+      if (parsed) {
         Object.assign(result, parsed);
       }
     } catch {
@@ -96,7 +97,10 @@ export function parseToolCliArgs(
   const remainingArgs: string[] = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--help") return HELP_SENTINEL;
-    if (args[i] === "--json" && i + 1 < args.length) {
+    if (args[i] === "--json") {
+      if (i + 1 >= args.length) {
+        throw new Error("Invalid --json value: missing argument");
+      }
       jsonFlagValue = args[++i];
     } else if (args[i].startsWith("--json=")) {
       jsonFlagValue = args[i].slice(7);
@@ -107,7 +111,7 @@ export function parseToolCliArgs(
 
   if (jsonFlagValue !== undefined) {
     try {
-      const parsed = JSON.parse(jsonFlagValue);
+      const parsed = safeJsonParse(jsonFlagValue);
       result = Object.assign(
         Object.create(null) as Record<string, unknown>,
         result,
@@ -157,7 +161,7 @@ export function parseToolCliArgs(
     // Single positional arg that looks like JSON object
     if (remainingArgs.length === 1 && arg.startsWith("{")) {
       try {
-        const parsed = JSON.parse(arg);
+        const parsed = safeJsonParse(arg);
         Object.assign(result, assertJsonObject(parsed, "positional JSON"));
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -364,7 +368,7 @@ export function buildNamespaceCommands(
 
   for (const tool of tools) {
     const dotIdx = tool.path.indexOf(".");
-    if (dotIdx === -1) continue; // Skip tools without a namespace
+    if (dotIdx <= 0 || dotIdx === tool.path.length - 1) continue; // Skip invalid or un-namespaced tools
 
     const namespace = tool.path.slice(0, dotIdx);
     const rawName = tool.path.slice(dotIdx + 1);

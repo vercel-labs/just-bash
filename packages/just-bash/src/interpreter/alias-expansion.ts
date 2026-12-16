@@ -12,6 +12,7 @@
 
 import type { ScriptNode, SimpleCommandNode, WordNode } from "../ast/types.js";
 import { utf8ByteLength } from "../commands/printf/escapes.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { Parser } from "../parser/parser.js";
 import { ParseException } from "../parser/types.js";
 import { serializeWord } from "../transform/serialize.js";
@@ -155,6 +156,7 @@ function expandAliasOnce(
     try {
       expandedAst = parser.parse(fullCommand);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       // If parsing fails, return original node (let normal execution handle the error)
       if (e instanceof ParseException) {
         // Re-throw parse errors to be handled by the caller

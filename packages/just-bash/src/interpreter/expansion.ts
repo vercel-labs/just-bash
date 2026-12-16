@@ -16,6 +16,7 @@ import type {
   WordPart,
 } from "../ast/types.js";
 import { utf8ByteLength } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import { GlobExpander } from "../shell/glob.js";
@@ -25,7 +26,7 @@ import {
   ExecutionLimitError,
   ExitError,
 } from "./errors.js";
-import { cloneArrays } from "./helpers/array.js";
+import { beginIsolatedShellState } from "./state-transaction.js";
 
 /**
  * Check if a string exceeds the maximum allowed length.
@@ -93,12 +94,12 @@ import {
 } from "./helpers/ifs.js";
 import { isNameref, resolveNameref } from "./helpers/nameref.js";
 import { recordSubstitutionExit } from "./helpers/substitution-status.js";
-import { getLiteralValue, isQuotedPart } from "./helpers/word-parts.js";
+import { getLiteralValue } from "./helpers/word-parts.js";
 import { openProcessSubstitution } from "./process-substitution.js";
 import type { InterpreterContext } from "./types.js";
 
 // Re-export extracted functions for use elsewhere
-export { escapeGlobChars, escapeRegexChars } from "./expansion/glob-escape.js";
+export { escapeRegexChars } from "./expansion/glob-escape.js";
 // Re-export for backward compatibility
 export {
   getArrayElements,
@@ -126,33 +127,6 @@ async function expandWordPartsAsync(
     results.push(value);
   }
   return results.join("");
-}
-
-/**
- * Check if a word is "fully quoted" - meaning glob characters should be treated literally.
- * A word is fully quoted if all its parts are either:
- * - SingleQuoted
- * - DoubleQuoted (entirely quoted variable expansion like "$pat")
- * - Escaped characters
- */
-function isPartFullyQuoted(part: WordPart): boolean {
-  return isQuotedPart(part);
-}
-
-/**
- * Check if an entire word is fully quoted
- */
-export function isWordFullyQuoted(word: WordNode): boolean {
-  // Empty word is considered quoted (matches empty pattern literally)
-  if (word.parts.length === 0) return true;
-
-  // Check if we have any unquoted parts with actual content
-  for (const part of word.parts) {
-    if (!isPartFullyQuoted(part)) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /**
@@ -252,9 +226,9 @@ export async function expandWordForPattern(
   for (const part of word.parts) {
     if (part.type === "Escaped") {
       // For escaped characters that are pattern metacharacters, preserve the backslash
-      // This includes: ( ) | * ? [ ] for glob/extglob patterns
+      // This includes: ( ) | * ? [ ] \ for glob/extglob patterns
       const ch = part.value;
-      if ("()|*?[]".includes(ch)) {
+      if ("()|*?[]\\".includes(ch)) {
         parts.push(`\\${ch}`);
       } else {
         parts.push(ch);
@@ -787,10 +761,7 @@ async function expandPart(
           );
           return result;
         } catch (error) {
-          // ExecutionLimitError must propagate
-          if (error instanceof ExecutionLimitError) {
-            throw error;
-          }
+          rethrowFatalExecutionError(error);
           // File not found or read error - return empty string, set exit code
           recordSubstitutionExit(ctx.state, 1);
           return "";
@@ -813,28 +784,22 @@ async function expandPart(
       const savedDepth = ctx.substitutionDepth;
       ctx.substitutionDepth = currentDepth + 1;
 
+      // Isolate all mutable shell state (env, arrays, cwd, functions, options,
+      // shoptOptions, readonlyVars, namerefs, fileDescriptors, etc.) so
+      // command substitutions never leak state into the parent shell.
+      const restoreState = beginIsolatedShellState(ctx.state);
       // Command substitutions get a new BASHPID (unlike $$ which stays the same)
-      const savedBashPid = ctx.state.bashPid;
       ctx.state.bashPid = ctx.state.nextVirtualPid++;
-      // Save environment - command substitutions run in a subshell and should not
-      // modify parent environment (e.g., aliases defined inside $() should not leak)
-      const savedEnv = new Map(ctx.state.env);
-      const savedArrays = cloneArrays(ctx.state.arrays);
-      const savedPositionalSetBySet = ctx.state.positionalSetBySet;
-      const savedCwd = ctx.state.cwd;
       // Suppress verbose mode (set -v) inside command substitutions
       // bash only prints verbose output for the main script
       const savedSuppressVerbose = ctx.state.suppressVerbose;
       ctx.state.suppressVerbose = true;
       try {
         const result = await ctx.executeScript(part.body);
-        // Restore environment but preserve exit code
         const exitCode = result.exitCode;
-        ctx.state.env = savedEnv;
-        ctx.state.arrays = savedArrays;
-        ctx.state.positionalSetBySet = savedPositionalSetBySet;
-        ctx.state.cwd = savedCwd;
+        restoreState();
         ctx.state.suppressVerbose = savedSuppressVerbose;
+        ctx.substitutionDepth = savedDepth;
         // Store the exit code for $?
         recordSubstitutionExit(ctx.state, exitCode);
         // Command substitution stderr should go to the shell's stderr at expansion time,
@@ -843,8 +808,6 @@ async function expandPart(
           ctx.state.expansionStderr =
             (ctx.state.expansionStderr || "") + result.stderr;
         }
-        ctx.state.bashPid = savedBashPid;
-        ctx.substitutionDepth = savedDepth;
         const output = result.stdout.replace(/\n+$/, "");
         // Check string length limit for command substitution output
         checkStringLength(
@@ -855,17 +818,11 @@ async function expandPart(
         return output;
       } catch (error) {
         // Restore environment on error as well
-        ctx.state.env = savedEnv;
-        ctx.state.arrays = savedArrays;
-        ctx.state.positionalSetBySet = savedPositionalSetBySet;
-        ctx.state.cwd = savedCwd;
-        ctx.state.bashPid = savedBashPid;
+        restoreState();
         ctx.substitutionDepth = savedDepth;
         ctx.state.suppressVerbose = savedSuppressVerbose;
-        // ExecutionLimitError must always propagate - these are safety limits
-        if (error instanceof ExecutionLimitError) {
-          throw error;
-        }
+        // Fatal execution/limit/security errors must always propagate
+        rethrowFatalExecutionError(error);
         if (error instanceof ExitError) {
           // Catch exit in command substitution - return output so far
           recordSubstitutionExit(ctx.state, error.exitCode);
@@ -932,7 +889,9 @@ async function expandPart(
             },
           );
           if (range.expanded) {
-            results.push(...range.expanded);
+            for (const entry of range.expanded) {
+              results.push(entry);
+            }
           } else {
             return range.literal;
           }

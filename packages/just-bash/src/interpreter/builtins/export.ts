@@ -13,7 +13,7 @@
 import type { ExecResult } from "../../types.js";
 import { quoteDeclareValue } from "../helpers/quoting.js";
 import {
-  checkReadonlyError,
+  checkNamerefReadonlyError,
   markExported,
   unmarkExported,
 } from "../helpers/readonly.js";
@@ -76,7 +76,7 @@ export function handleExport(
         );
       }
       if (value !== undefined) {
-        checkReadonlyError(ctx, name);
+        checkNamerefReadonlyError(ctx, name);
         ctx.state.env.set(name, value);
       }
       // Remove export attribute without deleting the variable
@@ -118,7 +118,7 @@ export function handleExport(
     }
 
     if (value !== undefined) {
-      checkReadonlyError(ctx, name);
+      checkNamerefReadonlyError(ctx, name);
       if (isAppend) {
         // Append to existing value (or set if not defined)
         const existing = ctx.state.env.get(name) ?? "";

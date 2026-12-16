@@ -1,4 +1,5 @@
 import { sprintf } from "sprintf-js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
@@ -322,12 +323,12 @@ export const printfCommand: RuntimeCommand = {
         internalStdinConsumed: 0,
       };
     } catch (error) {
+      rethrowFatalExecutionError(error);
       if (
-        error instanceof ExecutionLimitError ||
-        (typeof error === "object" &&
-          error !== null &&
-          "name" in error &&
-          error.name === "ExitError")
+        typeof error === "object" &&
+        error !== null &&
+        "name" in error &&
+        error.name === "ExitError"
       ) {
         throw error;
       }
@@ -364,6 +365,12 @@ function formatOnce(
   let error = false;
   let errMsg = "";
   let resultBytes = 0;
+  // Track the next ')' at or after the current scan position. Because the
+  // strftime format body ([^)]*) cannot cross ')', a "%(" can only match
+  // "%(...)T" if that very next ')' is immediately followed by 'T'; once it
+  // matches, `i` advances past ")T". This guarantees O(n) worst-case scanning.
+  let nextCloseParen = format.indexOf(")");
+  const strftimeRe = /%(-?\d*)(?:\.(\d+))?\(([^)]*)\)T/y;
 
   const append = (value: string): void => {
     const valueBytes = utf8ByteLength(value);
@@ -392,9 +399,14 @@ function formatOnce(
 
       // Check for %(strftime)T format
       // Format: %[flags][width][.precision](strftime-format)T
-      const strftimeMatch = format
-        .slice(specStart)
-        .match(/^%(-?\d*)(?:\.(\d+))?\(([^)]*)\)T/);
+      if (nextCloseParen !== -1 && nextCloseParen < specStart) {
+        nextCloseParen = format.indexOf(")", specStart);
+      }
+      let strftimeMatch: RegExpExecArray | null = null;
+      if (nextCloseParen !== -1 && format[nextCloseParen + 1] === "T") {
+        strftimeRe.lastIndex = specStart;
+        strftimeMatch = strftimeRe.exec(format);
+      }
       if (strftimeMatch) {
         const width = strftimeMatch[1] ? parseInt(strftimeMatch[1], 10) : 0;
         const precision = strftimeMatch[2]
@@ -636,19 +648,14 @@ function formatValue(
       };
     }
     default:
-      try {
-        return {
-          value: sprintf(spec, arg),
-          parseError: false,
-          parseErrMsg: "",
-        };
-      } catch {
-        return {
-          value: "",
-          parseError: true,
-          parseErrMsg: `printf: [sprintf] unexpected placeholder\n`,
-        };
-      }
+      // Reject unknown format specifiers rather than forwarding them to
+      // sprintf-js (which implements non-POSIX JS extensions like %T/%j/%t/%v
+      // and caches arbitrary format strings).
+      return {
+        value: "",
+        parseError: true,
+        parseErrMsg: `printf: [sprintf] unexpected placeholder\n`,
+      };
   }
 }
 
