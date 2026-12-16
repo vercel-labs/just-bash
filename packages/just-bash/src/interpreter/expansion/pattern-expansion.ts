@@ -47,17 +47,28 @@ export function patternHasCommandSubstitution(pattern: string): boolean {
 }
 
 /**
- * Find the matching closing parenthesis for a command substitution.
+ * Find the matching closing parenthesis for a command substitution whose opening
+ * `(` is at `openParenIdx`, populating `cache` with every matched or unclosed
+ * opening `(` visited during the scan so repeated unclosed `$(` sequences run in O(n).
  * Handles nested parentheses, quotes, and escapes.
  * Returns the index of the closing ), or -1 if not found.
  */
-function findCommandSubstitutionEnd(pattern: string, startIdx: number): number {
-  let depth = 1;
-  let i = startIdx;
+function findCommandSubstitutionEnd(
+  pattern: string,
+  openParenIdx: number,
+  cache: Map<number, number>,
+): number {
+  const cached = cache.get(openParenIdx);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const stack: number[] = [openParenIdx];
+  let i = openParenIdx + 1;
   let inSingleQuote = false;
   let inDoubleQuote = false;
 
-  while (i < pattern.length && depth > 0) {
+  while (i < pattern.length && stack.length > 0) {
     const c = pattern[i];
 
     // Handle escapes (only outside single quotes)
@@ -83,11 +94,14 @@ function findCommandSubstitutionEnd(pattern: string, startIdx: number): number {
     // Handle parentheses (only outside quotes)
     if (!inSingleQuote && !inDoubleQuote) {
       if (c === "(") {
-        depth++;
+        stack.push(i);
       } else if (c === ")") {
-        depth--;
-        if (depth === 0) {
-          return i;
+        const matchedOpen = stack.pop();
+        if (matchedOpen !== undefined) {
+          cache.set(matchedOpen, i);
+          if (stack.length === 0) {
+            return i;
+          }
         }
       }
     }
@@ -95,6 +109,9 @@ function findCommandSubstitutionEnd(pattern: string, startIdx: number): number {
     i++;
   }
 
+  for (const unclosedOpen of stack) {
+    cache.set(unclosedOpen, -1);
+  }
   return -1;
 }
 
@@ -169,6 +186,7 @@ export function expandVariablesInPattern(
 ): string {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
 
   while (i < pattern.length) {
     const c = pattern[i];
@@ -218,14 +236,17 @@ export function expandVariablesInPattern(
       if (i + 1 < pattern.length) {
         const next = pattern[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = pattern.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = pattern.slice(i + 2, closeIdx);
-            // Simple variable expansion (no complex operations)
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = pattern.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = pattern.slice(i + 2, closeIdx);
+              // Simple variable expansion (no complex operations)
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name
@@ -266,6 +287,7 @@ function expandVariablesInDoubleQuotedPattern(
 ): string {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
 
   while (i < content.length) {
     const c = content[i];
@@ -290,13 +312,16 @@ function expandVariablesInDoubleQuotedPattern(
       if (i + 1 < content.length) {
         const next = content[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = content.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = content.slice(i + 2, closeIdx);
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = content.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = content.slice(i + 2, closeIdx);
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name
@@ -330,6 +355,8 @@ export async function expandVariablesInPatternAsync(
 ): Promise<string> {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
+  const cmdSubstCache = new Map<number, number>();
 
   while (i < pattern.length) {
     const c = pattern[i];
@@ -378,7 +405,11 @@ export async function expandVariablesInPatternAsync(
 
     // Handle command substitution: $(...)
     if (c === "$" && i + 1 < pattern.length && pattern[i + 1] === "(") {
-      const closeIdx = findCommandSubstitutionEnd(pattern, i + 2);
+      const closeIdx = findCommandSubstitutionEnd(
+        pattern,
+        i + 1,
+        cmdSubstCache,
+      );
       if (closeIdx !== -1) {
         const commandStr = pattern.slice(i + 2, closeIdx);
         // Execute the command substitution
@@ -413,14 +444,17 @@ export async function expandVariablesInPatternAsync(
       if (i + 1 < pattern.length) {
         const next = pattern[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = pattern.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = pattern.slice(i + 2, closeIdx);
-            // Simple variable expansion (no complex operations)
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = pattern.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = pattern.slice(i + 2, closeIdx);
+              // Simple variable expansion (no complex operations)
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name
@@ -460,6 +494,8 @@ async function expandVariablesInDoubleQuotedPatternAsync(
 ): Promise<string> {
   let result = "";
   let i = 0;
+  let noCloseBrace = false;
+  const cmdSubstCache = new Map<number, number>();
 
   while (i < content.length) {
     const c = content[i];
@@ -481,7 +517,11 @@ async function expandVariablesInDoubleQuotedPatternAsync(
 
     // Handle command substitution: $(...)
     if (c === "$" && i + 1 < content.length && content[i + 1] === "(") {
-      const closeIdx = findCommandSubstitutionEnd(content, i + 2);
+      const closeIdx = findCommandSubstitutionEnd(
+        content,
+        i + 1,
+        cmdSubstCache,
+      );
       if (closeIdx !== -1) {
         const commandStr = content.slice(i + 2, closeIdx);
         const output = await executeCommandSubstitutionFromString(
@@ -514,13 +554,16 @@ async function expandVariablesInDoubleQuotedPatternAsync(
       if (i + 1 < content.length) {
         const next = content[i + 1];
         if (next === "{") {
-          // ${var} form - find matching }
-          const closeIdx = content.indexOf("}", i + 2);
-          if (closeIdx !== -1) {
-            const varName = content.slice(i + 2, closeIdx);
-            result += ctx.state.env.get(varName) ?? "";
-            i = closeIdx + 1;
-            continue;
+          if (!noCloseBrace) {
+            // ${var} form - find matching }
+            const closeIdx = content.indexOf("}", i + 2);
+            if (closeIdx !== -1) {
+              const varName = content.slice(i + 2, closeIdx);
+              result += ctx.state.env.get(varName) ?? "";
+              i = closeIdx + 1;
+              continue;
+            }
+            noCloseBrace = true;
           }
         } else if (/[a-zA-Z_]/.test(next)) {
           // $var form - read variable name

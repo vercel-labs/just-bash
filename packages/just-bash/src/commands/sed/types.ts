@@ -152,8 +152,7 @@ export interface NextAppendCommand {
 export interface TransliterateCommand {
   type: "transliterate"; // y/src/dst/ - transliterate characters
   address?: AddressRange;
-  source: string;
-  dest: string;
+  map: ReadonlyMap<string, string>;
 }
 
 export interface LineNumberCommand {

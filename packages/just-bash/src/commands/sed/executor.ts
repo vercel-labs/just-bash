@@ -867,13 +867,8 @@ function executeTransliterate(
   cmd: TransliterateCommand,
 ): string {
   let result = "";
-  for (const char of input) {
-    const idx = cmd.source.indexOf(char);
-    if (idx !== -1) {
-      result += cmd.dest[idx];
-    } else {
-      result += char;
-    }
+  for (const ch of input) {
+    result += cmd.map.get(ch) ?? ch;
   }
   return result;
 }

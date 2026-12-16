@@ -299,6 +299,24 @@ export class Lexer {
   private line = 1;
   private column = 1;
   private tokens: Token[] = [];
+  // Cached span scans so repeated unclosed `{` or `*(` never rescan O(n²).
+  private braceSpanStart = -1;
+  private braceSpanEnd = -1;
+  private braceSpanMatches = new Map<
+    number,
+    { end: number; hasComma: boolean; hasRange: boolean }
+  >();
+  private extglobSpanStart = -1;
+  private extglobSpanEnd = -1;
+  private extglobSpanMatches = new Map<number, number>();
+  // Cached `((` disambiguation state so long runs of `(` never overflow the
+  // call stack or rescan O(n²).
+  private nestedSubshellCacheStart = -1;
+  private nestedSubshellCacheEnd = -1;
+  private nestedSubshellCacheResult = false;
+  private dparenSpanStart = -1;
+  private dparenSpanEnd = -1;
+  private dparenSpacedResults = new Map<number, boolean>();
   private pendingHeredocs: {
     delimiter: string;
     stripTabs: boolean;
@@ -743,23 +761,45 @@ export class Lexer {
    * Returns true if it looks like nested subshells (command invocation).
    */
   private looksLikeNestedSubshells(startPos: number): boolean {
+    if (
+      startPos >= this.nestedSubshellCacheStart &&
+      startPos <= this.nestedSubshellCacheEnd
+    ) {
+      return this.nestedSubshellCacheResult;
+    }
+
     const input = this.input;
     const len = input.length;
     let pos = startPos;
 
-    // Skip optional whitespace (but not newlines)
-    while (pos < len && (input[pos] === " " || input[pos] === "\t")) {
-      pos++;
+    // Iteratively skip leading whitespace and nested `(` (avoids O(n) call-stack
+    // recursion on deep `((((...` runs and caches the entire prefix span).
+    while (pos < len) {
+      while (pos < len && (input[pos] === " " || input[pos] === "\t")) {
+        pos++;
+      }
+      if (pos < len && input[pos] === "(") {
+        pos++;
+        continue;
+      }
+      break;
     }
+
+    const prefixEnd = pos;
+    const result = this.looksLikeNestedSubshellsAt(pos);
+    this.nestedSubshellCacheStart = startPos;
+    this.nestedSubshellCacheEnd = prefixEnd;
+    this.nestedSubshellCacheResult = result;
+    return result;
+  }
+
+  private looksLikeNestedSubshellsAt(pos: number): boolean {
+    const input = this.input;
+    const len = input.length;
 
     if (pos >= len) return false;
 
     const c = input[pos];
-
-    // If we see another ( immediately, recursively check what's inside
-    if (c === "(") {
-      return this.looksLikeNestedSubshells(pos + 1);
-    }
 
     // Check if this looks like the start of a command name
     const isLetter = /[a-zA-Z_]/.test(c);
@@ -1050,6 +1090,9 @@ export class Lexer {
     // Track bracket depth for array subscripts (e.g., a[1 * 2]=x)
     // When inside brackets, spaces should NOT be treated as word boundaries
     let bracketDepth = 0;
+    // Once a `[` has been seen at depth 0, `value` can never again match
+    // /^[a-zA-Z_][a-zA-Z0-9_]*$/, so avoid re-testing (and flattening) `value`.
+    let checkedArraySubscript = false;
 
     while (pos < len) {
       const char = input[pos];
@@ -1057,19 +1100,27 @@ export class Lexer {
       // Check for word boundaries
       if (!inSingleQuote && !inDoubleQuote) {
         // Check for extglob pattern: @(...), *(...), +(...), ?(...), !(...)
-        // If the last character is an extglob operator and we hit (, consume the extglob group
-        if (
-          char === "(" &&
-          value.length > 0 &&
-          "@*+?!".includes(value[value.length - 1])
-        ) {
-          // Extglob pattern - consume the parenthesized content
-          const extglobResult = this.scanExtglobPattern(pos);
-          if (extglobResult !== null) {
-            value += extglobResult.content;
-            pos = extglobResult.end;
-            col += extglobResult.content.length;
-            continue;
+        // If the last character is an extglob operator and we hit (, consume the extglob group.
+        // Skip any immediately preceding `\\\n` line continuations in `input` so
+        // `*\\\n(` still recognizes the extglob operator without flattening `value`.
+        if (char === "(" && value.length > 0 && pos > this.pos) {
+          let prevPos = pos - 1;
+          while (
+            prevPos >= this.pos + 1 &&
+            input[prevPos] === "\n" &&
+            input[prevPos - 1] === "\\"
+          ) {
+            prevPos -= 2;
+          }
+          if (prevPos >= this.pos && "@*+?!".includes(input[prevPos])) {
+            // Extglob pattern - consume the parenthesized content
+            const extglobResult = this.scanExtglobPattern(pos);
+            if (extglobResult !== null) {
+              value += extglobResult.content;
+              pos = extglobResult.end;
+              col += extglobResult.content.length;
+              continue;
+            }
           }
         }
         // Handle array subscript brackets - track depth for assignments like a[1 * 2]=x
@@ -1077,31 +1128,34 @@ export class Lexer {
         // We need to distinguish between array subscripts (a[idx]) and glob character classes (_[abc])
         // For globs, [ inside the class is literal and shouldn't increase depth
         if (char === "[" && bracketDepth === 0) {
-          // Check if this looks like an array subscript (variable name followed by [)
-          // A valid variable name pattern: starts with letter/underscore, followed by alphanumeric/underscore
-          if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(value)) {
-            // Check if this is likely a glob character class (starts with ^ or !)
-            // Glob: _[^abc], _[!abc] - negated character class
-            // Array: arr[idx], arr[a[0]]
-            const afterBracket = pos + 1 < len ? input[pos + 1] : "";
-            if (afterBracket === "^" || afterBracket === "!") {
-              // Likely a glob negated character class, don't track nested brackets
-              // Just add the [ and let glob expansion handle it
+          if (!checkedArraySubscript) {
+            checkedArraySubscript = true;
+            // Check if this looks like an array subscript (variable name followed by [)
+            // A valid variable name pattern: starts with letter/underscore, followed by alphanumeric/underscore
+            if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(value)) {
+              // Check if this is likely a glob character class (starts with ^ or !)
+              // Glob: _[^abc], _[!abc] - negated character class
+              // Array: arr[idx], arr[a[0]]
+              const afterBracket = pos + 1 < len ? input[pos + 1] : "";
+              if (afterBracket === "^" || afterBracket === "!") {
+                // Likely a glob negated character class, don't track nested brackets
+                // Just add the [ and let glob expansion handle it
+                value += char;
+                pos++;
+                col++;
+                continue;
+              }
+              bracketDepth = 1;
               value += char;
               pos++;
               col++;
               continue;
             }
-            bracketDepth = 1;
-            value += char;
-            pos++;
-            col++;
-            continue;
           }
         } else if (char === "[" && bracketDepth > 0) {
           // Nested bracket (e.g., a[a[0]]=x)
           // But skip if this [ is escaped (preceded by \)
-          if (value.length > 0 && value[value.length - 1] !== "\\") {
+          if (pos > this.pos && input[pos - 1] !== "\\") {
             bracketDepth++;
           }
           value += char;
@@ -1110,7 +1164,7 @@ export class Lexer {
           continue;
         } else if (char === "]" && bracketDepth > 0) {
           // But skip if this ] is escaped (preceded by \)
-          if (value.length > 0 && value[value.length - 1] !== "\\") {
+          if (pos > this.pos && input[pos - 1] !== "\\") {
             bracketDepth--;
           }
           value += char;
@@ -2280,30 +2334,27 @@ export class Lexer {
    * - A comma (e.g., {a,b,c})
    * - A range with .. (e.g., {1..10})
    */
-  private scanBraceExpansion(startPos: number): string | null {
+  /**
+   * Populate the brace-span cache from `startPos` up to the next word boundary
+   * so repeated unclosed `{` in the same word run in O(1) instead of O(n²).
+   */
+  private ensureBraceSpanScanned(startPos: number): void {
+    if (startPos >= this.braceSpanStart && startPos < this.braceSpanEnd) {
+      return;
+    }
     const input = this.input;
     const len = input.length;
-    let pos = startPos + 1; // Skip the opening {
-    let depth = 1;
-    let hasComma = false;
-    let hasRange = false;
+    this.braceSpanMatches.clear();
+    const stack: Array<{
+      openIdx: number;
+      hasComma: boolean;
+      hasRange: boolean;
+    }> = [];
+    let pos = startPos;
 
-    while (pos < len && depth > 0) {
+    while (pos < len) {
       const c = input[pos];
-
-      if (c === "{") {
-        depth++;
-        pos++;
-      } else if (c === "}") {
-        depth--;
-        pos++;
-      } else if (c === "," && depth === 1) {
-        hasComma = true;
-        pos++;
-      } else if (c === "." && pos + 1 < len && input[pos + 1] === ".") {
-        hasRange = true;
-        pos += 2;
-      } else if (
+      if (
         c === " " ||
         c === "\t" ||
         c === "\n" ||
@@ -2311,18 +2362,49 @@ export class Lexer {
         c === "&" ||
         c === "|"
       ) {
-        // Hit a word boundary before closing brace - not a valid brace expansion
-        return null;
+        break;
+      }
+      if (c === "{") {
+        stack.push({ openIdx: pos, hasComma: false, hasRange: false });
+        pos++;
+      } else if (c === "}") {
+        const frame = stack.pop();
+        if (frame) {
+          this.braceSpanMatches.set(frame.openIdx, {
+            end: pos + 1,
+            hasComma: frame.hasComma,
+            hasRange: frame.hasRange,
+          });
+          if (frame.hasRange && stack.length > 0) {
+            stack[stack.length - 1].hasRange = true;
+          }
+        }
+        pos++;
+      } else if (c === ",") {
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasComma = true;
+        }
+        pos++;
+      } else if (c === "." && pos + 1 < len && input[pos + 1] === ".") {
+        if (stack.length > 0) {
+          stack[stack.length - 1].hasRange = true;
+        }
+        pos += 2;
       } else {
         pos++;
       }
     }
 
-    // Must have closing brace and either comma or range
-    if (depth === 0 && (hasComma || hasRange)) {
-      return input.slice(startPos, pos);
-    }
+    this.braceSpanStart = startPos;
+    this.braceSpanEnd = pos;
+  }
 
+  private scanBraceExpansion(startPos: number): string | null {
+    this.ensureBraceSpanScanned(startPos);
+    const match = this.braceSpanMatches.get(startPos);
+    if (match && (match.hasComma || match.hasRange)) {
+      return this.input.slice(startPos, match.end);
+    }
     return null;
   }
 
@@ -2332,39 +2414,11 @@ export class Lexer {
    * This is used when {} contains something but it's not a valid brace expansion.
    */
   private scanLiteralBraceWord(startPos: number): string | null {
-    const input = this.input;
-    const len = input.length;
-    let pos = startPos + 1; // Skip the opening {
-    let depth = 1;
-
-    while (pos < len && depth > 0) {
-      const c = input[pos];
-
-      if (c === "{") {
-        depth++;
-        pos++;
-      } else if (c === "}") {
-        depth--;
-        if (depth === 0) {
-          // Found the closing brace - return the entire {content}
-          return input.slice(startPos, pos + 1);
-        }
-        pos++;
-      } else if (
-        c === " " ||
-        c === "\t" ||
-        c === "\n" ||
-        c === ";" ||
-        c === "&" ||
-        c === "|"
-      ) {
-        // Hit a word boundary before closing brace
-        return null;
-      } else {
-        pos++;
-      }
+    this.ensureBraceSpanScanned(startPos);
+    const match = this.braceSpanMatches.get(startPos);
+    if (match) {
+      return this.input.slice(startPos, match.end);
     }
-
     return null;
   }
 
@@ -2377,47 +2431,50 @@ export class Lexer {
   private scanExtglobPattern(
     startPos: number,
   ): { content: string; end: number } | null {
-    const input = this.input;
-    const len = input.length;
-    let pos = startPos + 1; // Skip the opening (
-    let depth = 1;
+    if (startPos < this.extglobSpanStart || startPos >= this.extglobSpanEnd) {
+      const input = this.input;
+      const len = input.length;
+      this.extglobSpanMatches.clear();
+      const stack: number[] = [];
+      let pos = startPos;
 
-    while (pos < len && depth > 0) {
-      const c = input[pos];
-
-      // Handle escapes
-      if (c === "\\" && pos + 1 < len) {
-        pos += 2;
-        continue;
+      while (pos < len) {
+        const c = input[pos];
+        if (c === "\\" && pos + 1 < len) {
+          pos += 2;
+          continue;
+        }
+        if (c === "\n") {
+          break;
+        }
+        if ("@*+?!".includes(c) && pos + 1 < len && input[pos + 1] === "(") {
+          stack.push(pos + 1);
+          pos += 2;
+          continue;
+        }
+        if (c === "(") {
+          stack.push(pos);
+          pos++;
+        } else if (c === ")") {
+          const openIdx = stack.pop();
+          if (openIdx !== undefined) {
+            this.extglobSpanMatches.set(openIdx, pos + 1);
+          }
+          pos++;
+        } else {
+          pos++;
+        }
       }
 
-      // Handle nested extglob patterns
-      if ("@*+?!".includes(c) && pos + 1 < len && input[pos + 1] === "(") {
-        pos++; // Skip the extglob operator
-        depth++;
-        pos++; // Skip the (
-        continue;
-      }
-
-      if (c === "(") {
-        depth++;
-        pos++;
-      } else if (c === ")") {
-        depth--;
-        pos++;
-      } else if (c === "\n") {
-        // Newline inside extglob is not allowed (bash behavior)
-        return null;
-      } else {
-        pos++;
-      }
+      this.extglobSpanStart = startPos;
+      this.extglobSpanEnd = pos;
     }
 
-    // Must have balanced parentheses
-    if (depth === 0) {
+    const end = this.extglobSpanMatches.get(startPos);
+    if (end !== undefined) {
       return {
-        content: input.slice(startPos, pos),
-        end: pos,
+        content: this.input.slice(startPos, end),
+        end,
       };
     }
 
@@ -2635,14 +2692,36 @@ export class Lexer {
    * @returns true if it closes with ) ) (space between parens), false otherwise
    */
   private dparenClosesWithSpacedParens(startPos: number): boolean {
+    const openPos = startPos - 2;
+    if (openPos < this.dparenSpanStart || openPos >= this.dparenSpanEnd) {
+      this.scanDparenSpan(openPos);
+    }
+    return this.dparenSpacedResults.get(openPos) ?? false;
+  }
+
+  /**
+   * Scan from a `((` in a single O(n) stack pass, caching decisions for the
+   * nested `((` in the scanned prefix.
+   */
+  private scanDparenSpan(openPos: number): void {
     const input = this.input;
     const len = input.length;
-    let pos = startPos;
-    let depth = 2; // We've seen ((, so we start at depth 2
+    this.dparenSpacedResults.clear();
+    // decision: 0 = undecided, 1 = true (nested subshells), -1 = false (arithmetic)
+    const stack: Array<{
+      pos: number;
+      isDparen: boolean;
+      childClosed: boolean;
+      decision: -1 | 0 | 1;
+    }> = [];
+    let pos = openPos;
     let inSingleQuote = false;
     let inDoubleQuote = false;
 
-    while (pos < len && depth > 0) {
+    // Once the outermost `((` is decided, let the lexer handle the rest.
+    // Looking past that point could mistake comment or heredoc text for quotes
+    // and leave later `((` positions inside the cache without a real decision.
+    while (pos < len && (stack[0]?.decision ?? 0) === 0) {
       const c = input[pos];
 
       if (inSingleQuote) {
@@ -2655,7 +2734,6 @@ export class Lexer {
 
       if (inDoubleQuote) {
         if (c === "\\") {
-          // Skip escaped char
           pos += 2;
           continue;
         }
@@ -2666,7 +2744,6 @@ export class Lexer {
         continue;
       }
 
-      // Not in quotes
       if (c === "'") {
         inSingleQuote = true;
         pos++;
@@ -2680,79 +2757,80 @@ export class Lexer {
       }
 
       if (c === "\\") {
-        // Skip escaped char
         pos += 2;
         continue;
       }
 
       if (c === "(") {
-        depth++;
+        stack.push({
+          pos,
+          isDparen: pos + 1 < len && input[pos + 1] === "(",
+          childClosed: false,
+          decision: 0,
+        });
         pos++;
         continue;
       }
 
       if (c === ")") {
-        depth--;
-        if (depth === 1) {
-          // Check if next char is another ) with whitespace between them
-          // For ) ), there MUST be whitespace between them to be nested subshells
-          // If they are adjacent ))  it's arithmetic
+        const closed = stack.pop();
+        if (closed?.isDparen && closed.decision === 1) {
+          this.dparenSpacedResults.set(closed.pos, true);
+        }
+        const parent = stack.length > 0 ? stack[stack.length - 1] : undefined;
+        if (parent?.isDparen && parent.decision === 0) {
+          parent.childClosed = true;
           const nextPos = pos + 1;
           if (nextPos < len && input[nextPos] === ")") {
-            // )) - adjacent parens = arithmetic, not nested subshells
-            return false;
+            // Adjacent `))` — arithmetic, not nested subshells.
+            parent.decision = -1;
+          } else {
+            let scanPos = nextPos;
+            let hasWhitespace = false;
+            while (
+              scanPos < len &&
+              (input[scanPos] === " " ||
+                input[scanPos] === "\t" ||
+                input[scanPos] === "\n")
+            ) {
+              hasWhitespace = true;
+              scanPos++;
+            }
+            if (hasWhitespace && scanPos < len && input[scanPos] === ")") {
+              parent.decision = 1;
+            }
           }
-          // Check if there's whitespace followed by )
-          let scanPos = nextPos;
-          let hasWhitespace = false;
-          while (
-            scanPos < len &&
-            (input[scanPos] === " " ||
-              input[scanPos] === "\t" ||
-              input[scanPos] === "\n")
-          ) {
-            hasWhitespace = true;
-            scanPos++;
-          }
-          if (hasWhitespace && scanPos < len && input[scanPos] === ")") {
-            // This is ) ) with whitespace - nested subshells
-            return true;
-          }
-          // The ) is followed by something else
-          // Continue scanning - this could still be valid
-        }
-        if (depth === 0) {
-          // We closed all parens without finding a ) ) pattern
-          return false;
         }
         pos++;
+        if (stack.length === 0) {
+          break;
+        }
         continue;
       }
 
-      // Check for || or && or | at depth 1 (between inner subshells)
-      // At depth 1, we're inside the outer (( but outside any inner parens.
-      // If we see || or && or | here, it's connecting commands, not arithmetic.
-      // Example: ((cmd1) || (cmd2)) - after (cmd1), depth is 1, then || appears
-      // Example: ((cmd1) | cmd2) - pipeline between subshell and command
-      // Note: At depth 2, || and && and | could be arithmetic operators, so we don't check there.
-      if (depth === 1) {
-        if (c === "|" && pos + 1 < len && input[pos + 1] === "|") {
-          return true;
+      // Check for ||, &&, or | at depth 1 (inside outer `((`, after inner `(...)` closed).
+      const top = stack.length > 0 ? stack[stack.length - 1] : undefined;
+      if (top?.isDparen && top.childClosed && top.decision === 0) {
+        if (
+          (c === "|" && pos + 1 < len && input[pos + 1] === "|") ||
+          (c === "&" && pos + 1 < len && input[pos + 1] === "&") ||
+          (c === "|" && (pos + 1 >= len || input[pos + 1] !== "|"))
+        ) {
+          top.decision = 1;
         }
-        if (c === "&" && pos + 1 < len && input[pos + 1] === "&") {
-          return true;
-        }
-        if (c === "|" && pos + 1 < len && input[pos + 1] !== "|") {
-          // Single | - pipeline operator
-          return true;
-        }
-        // Don't check for ; at depth 1 - it could be after a command in nested subshell
       }
 
       pos++;
     }
 
-    // Didn't find a definitive answer - default to arithmetic behavior
-    return false;
+    // Keep definitive decisions for frames still open when the scan stopped.
+    for (const frame of stack) {
+      if (frame.isDparen && frame.decision === 1) {
+        this.dparenSpacedResults.set(frame.pos, true);
+      }
+    }
+
+    this.dparenSpanStart = openPos;
+    this.dparenSpanEnd = pos;
   }
 }
