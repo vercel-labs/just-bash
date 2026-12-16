@@ -287,4 +287,15 @@ describe("jq deletion paths", () => {
       getSkipReason("jq.test", unsupportedSlice, unsupportedSlice),
     ).toBeDefined();
   });
+
+  it("keeps each pipeline branch's navigation path separate", async () => {
+    const bash = new Bash({ files: { "/input.json": '{"a":{"b":1}}' } });
+    expect(
+      await bash.exec("jq -c '[(.,.) | .a | parents]' /input.json"),
+    ).toMatchObject({
+      stdout: '[[{"a":{"b":1}}],[{"a":{"b":1}}]]\n',
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });

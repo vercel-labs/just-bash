@@ -704,7 +704,7 @@ function evaluateNode(
             const produced = evaluate(item.value, stage, item.ctx);
             assertQueryResultCapacity(ctx, nextItems.length, produced.length);
             const nextPath = hasNextStage
-              ? applyPathTransform(item.ctx.currentPath ?? [], stage)
+              ? applyPathTransform([...(item.ctx.currentPath ?? [])], stage)
               : null;
             const nextCtx =
               nextPath !== null
