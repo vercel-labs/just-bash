@@ -9,6 +9,8 @@ import {
   readBytesFrom,
 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { statForRead } from "../../fs/entry-path.js";
+import { isPermissionDenied } from "../../fs/permission-utils.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import { unknownOption } from "../help.js";
@@ -161,7 +163,7 @@ export async function processHeadTailFiles(
 
     try {
       const filePath = ctx.fs.resolvePath(ctx.cwd, file);
-      const stat = await ctx.fs.stat(filePath);
+      const stat = await statForRead(ctx.fs, filePath);
       if (stat.size > ctx.limits.maxInputBytes - aggregateInput) {
         throw new ExecutionLimitError(
           `${cmdName}: aggregate input size limit exceeded (${ctx.limits.maxInputBytes} bytes)`,
@@ -196,7 +198,10 @@ export async function processHeadTailFiles(
       filesProcessed++;
     } catch (error) {
       rethrowFatalExecutionError(error);
-      stderr.append(`${cmdName}: ${file}: No such file or directory\n`);
+      const reason = isPermissionDenied(error)
+        ? "Permission denied"
+        : "No such file or directory";
+      stderr.append(`${cmdName}: ${file}: ${reason}\n`);
       exitCode = 1;
     }
   }

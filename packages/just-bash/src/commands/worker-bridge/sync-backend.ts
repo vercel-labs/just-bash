@@ -86,6 +86,16 @@ export class SyncBackend {
     }
   }
 
+  writeFileAt(path: string, data: Uint8Array, position: number): void {
+    if (!Number.isInteger(position) || position < 0 || position > 0xffff_ffff) {
+      throw new Error("EFBIG: file offset exceeds bridge limit");
+    }
+    const result = this.execSync(OpCode.WRITE_FILE_AT, path, data, position);
+    if (!result.success) {
+      throw new Error(result.error || "Failed to write file");
+    }
+  }
+
   stat(path: string): {
     isFile: boolean;
     isDirectory: boolean;

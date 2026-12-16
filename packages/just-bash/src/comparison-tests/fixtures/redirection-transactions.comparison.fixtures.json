@@ -13,10 +13,26 @@
     "stderr": "",
     "exitCode": 0
   },
+  "24d683b73646d156": {
+    "command": "exec 3>data; mv data moved; printf written >&3; cat moved",
+    "files": {},
+    "stdout": "written",
+    "stderr": "",
+    "exitCode": 0
+  },
   "62b3ba73f0e8520d": {
     "command": "fn() { printf before; printf problem >&2; return 4; } >out.txt 2>err.txt; fn; printf 'rc=%s out=%s err=%s' \"$?\" \"$(cat out.txt)\" \"$(cat err.txt)\"",
     "files": {},
     "stdout": "rc=4 out=before err=problem",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "938776b37e89d8c9": {
+    "command": "exec 3>>data; sed -i s/initial/replacement/ data; printf old >&3; printf \"%s:\" \"$?\"; cat data",
+    "files": {
+      "data": "initial\n"
+    },
+    "stdout": "0:replacement\n",
     "stderr": "",
     "exitCode": 0
   },
@@ -42,6 +58,13 @@
     "stderr": "bash: echo: write error: Bad file descriptor\n",
     "exitCode": 1,
     "locked": true
+  },
+  "d1afc2600ec5216c": {
+    "command": "exec 3>data; rm data; printf new >data; printf old >&3; printf \"%s:\" \"$?\"; cat data",
+    "files": {},
+    "stdout": "0:new",
+    "stderr": "",
+    "exitCode": 0
   },
   "d6e5edf8fde1d9dc": {
     "command": "read -u 1 one 1<<EOF\nfirst\nEOF\nread -u 2 two 2<<EOF\nsecond\nEOF\nprintf '%s:%s' \"$one\" \"$two\"",
