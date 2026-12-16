@@ -135,6 +135,20 @@ export function evaluateExpressionWithPrune(
         return { matches: false, pruned: false, printed: false };
       return { matches: ctx.mtime > refMtime, pruned: false, printed: false };
     }
+    case "samefile": {
+      // Identity is the entry's own (lstat) identity, matching GNU find's
+      // default -P policy: a symlink entry does not match its target, while
+      // the reference argument was resolved with stat (following symlinks).
+      const refIdentity = ctx.samefileRefIdentities.get(expr.refPath);
+      return {
+        matches:
+          refIdentity !== undefined &&
+          ctx.identity !== undefined &&
+          ctx.identity === refIdentity,
+        pruned: false,
+        printed: false,
+      };
+    }
     case "size": {
       let targetBytes = expr.value;
       switch (expr.unit) {
@@ -257,6 +271,7 @@ export function expressionNeedsStatMetadata(expr: Expression | null): boolean {
     case "empty": // needs size for files
     case "mtime":
     case "newer":
+    case "samefile":
     case "size":
     case "perm":
       return true;
@@ -315,6 +330,26 @@ export function collectNewerRefs(expr: Expression | null): string[] {
   return refs;
 }
 
+// Helper to collect -samefile reference file paths
+export function collectSamefileRefs(expr: Expression | null): string[] {
+  const refs: string[] = [];
+
+  const collect = (e: Expression | null): void => {
+    if (!e) return;
+    if (e.type === "samefile") {
+      refs.push(e.refPath);
+    } else if (e.type === "not") {
+      collect(e.expr);
+    } else if (e.type === "and" || e.type === "or") {
+      collect(e.left);
+      collect(e.right);
+    }
+  };
+
+  collect(expr);
+  return refs;
+}
+
 /**
  * Context for early prune evaluation (before readdir).
  * Only includes info available without reading directory contents or stat.
@@ -348,6 +383,7 @@ export function isSimpleExpression(expr: Expression | null): boolean {
     case "empty":
     case "mtime":
     case "newer":
+    case "samefile":
     case "size":
     case "perm":
       return false;
@@ -593,6 +629,7 @@ function canEvaluateExpressionEarly(expr: Expression): boolean {
     case "empty":
     case "mtime":
     case "newer":
+    case "samefile":
     case "size":
     case "perm":
       return false;
@@ -646,6 +683,7 @@ export function evaluateForEarlyPrune(
     size: 0,
     mode: 0,
     newerRefTimes: new Map(),
+    samefileRefIdentities: new Map(),
   };
 
   const result = evaluateExpressionWithPrune(expr, evalCtx);
@@ -677,6 +715,7 @@ function evaluatePruneBranchEarly(
           size: 0,
           mode: 0,
           newerRefTimes: new Map(),
+          samefileRefIdentities: new Map(),
         };
         const leftResult = evaluateExpressionWithPrune(expr.left, evalCtx);
         if (leftResult.pruned) {
@@ -703,6 +742,7 @@ function evaluatePruneBranchEarly(
           size: 0,
           mode: 0,
           newerRefTimes: new Map(),
+          samefileRefIdentities: new Map(),
         };
         const result = evaluateExpressionWithPrune(expr, evalCtx);
         return { shouldPrune: result.pruned };
@@ -719,6 +759,7 @@ function evaluatePruneBranchEarly(
           size: 0,
           mode: 0,
           newerRefTimes: new Map(),
+          samefileRefIdentities: new Map(),
         };
         const leftResult = evaluateExpressionWithPrune(expr.left, evalCtx);
         // If left doesn't match, AND will be false, no pruning

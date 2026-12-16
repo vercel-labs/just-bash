@@ -112,6 +112,10 @@ export function parseExpressions(
       if (i + 1 >= args.length) return missingArgument(arg);
       const refPath = args[++i];
       tokens.push({ type: "expr", expr: { type: "newer", refPath } });
+    } else if (arg === "-samefile") {
+      if (i + 1 >= args.length) return missingArgument(arg);
+      const refPath = args[++i];
+      tokens.push({ type: "expr", expr: { type: "samefile", refPath } });
     } else if (arg === "-size") {
       if (i + 1 >= args.length) return missingArgument(arg);
       const sizeArg = args[++i];
