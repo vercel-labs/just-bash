@@ -228,41 +228,49 @@ export function parseInput(
 }
 
 /**
- * Parse all YAML documents from input (for slurp mode)
+ * Parse and validate all YAML documents in a stream.
  */
 export function parseAllYamlDocuments(
   input: string,
   limits: SanitizeParsedDataLimits = {},
 ): QueryValue[] {
   const maxDocuments = limits.maxElements ?? 1_000_000;
-  let documents = input.trim() ? 1 : 0;
+  let documents = 0;
   let lineStart = 0;
   while (lineStart < input.length) {
     const lineEnd = input.indexOf("\n", lineStart);
-    const markerEnd = lineStart + 3;
-    const next = input[markerEnd];
-    if (
-      lineStart > 0 &&
+    const next = input[lineStart + 3];
+    const marker =
       input.startsWith("---", lineStart) &&
       (next === undefined ||
         next === "\n" ||
         next === "\r" ||
         next === " " ||
         next === "\t" ||
-        next === "#")
-    ) {
+        next === "#");
+    if (marker) {
       documents++;
-      if (documents > maxDocuments) {
-        throw new ExecutionLimitError(
-          `query input document limit exceeded (${maxDocuments})`,
-          "array_elements",
-        );
-      }
+    } else if (documents === 0) {
+      const line = input
+        .slice(lineStart, lineEnd === -1 ? undefined : lineEnd)
+        .trim();
+      if (line && !line.startsWith("#") && !line.startsWith("%")) documents++;
+    }
+    if (documents > maxDocuments) {
+      throw new ExecutionLimitError(
+        `query input document limit exceeded (${maxDocuments})`,
+        "array_elements",
+      );
     }
     if (lineEnd === -1) break;
     lineStart = lineEnd + 1;
   }
   const docs = YAML.parseAllDocuments(input);
+  // An empty document stream can still contain invalid directives. The
+  // document API has no document to carry that error, so validate it directly.
+  if (docs.length === 0 && input.trim()) {
+    YAML.parse(input.trim(), { maxAliasCount: 100 });
+  }
   if (docs.length > maxDocuments) {
     throw new ExecutionLimitError(
       `query input document limit exceeded (${maxDocuments})`,
@@ -272,6 +280,7 @@ export function parseAllYamlDocuments(
   const elementBudget = { used: docs.length };
   const values: QueryValue[] = [];
   for (const doc of docs) {
+    if (doc.errors.length > 0) throw doc.errors[0];
     values.push(
       sanitizeParsedData(doc.toJS({ maxAliasCount: 100 }), {
         ...limits,
