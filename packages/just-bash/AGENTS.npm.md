@@ -349,7 +349,7 @@ to inline these, and some of them cannot be inlined. Mark all six as external:
 | `@mongodb-js/zstd` | native binding (`optionalDependencies`) |
 | `node-liblzma` | native binding (`optionalDependencies`) |
 | `sql.js` | ships a `.wasm` asset |
-| `run` | `js-exec` needs the platform executable from `run/dist/bin` with execute permissions |
+| `run` | embeds the QuickJS WASM runtime |
 | `seek-bzip` | CommonJS-only bzip2 decoder |
 | `guarded-fetch` | imports `node:dns/promises`, `node:net`, `node:dns` |
 
