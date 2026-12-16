@@ -9,10 +9,11 @@ import {
   assertQueryResultCapacity,
   chargeQueryWork,
   type EvalContext,
+  maxLogicalValueNodes,
 } from "../evaluator.js";
 import type { AstNode } from "../parser.js";
 import { asQueryRecord } from "../safe-object.js";
-import type { QueryValue } from "../value-operations.js";
+import { type QueryValue, registerCompoundValue } from "../value-operations.js";
 
 type EvalFn = (
   value: QueryValue,
@@ -163,9 +164,13 @@ export function evalPathBuiltin(
       // Handle multiple paths (generator argument)
       const results: QueryValue[] = [];
       for (const pathVal of paths) {
+        if (!Array.isArray(pathVal)) {
+          throw new Error("Path must be specified as an array");
+        }
         const path = pathVal as (string | number)[];
         let current: QueryValue = value;
         for (const key of path) {
+          chargeQueryWork(ctx);
           if (current === null || current === undefined) {
             current = null;
             break;
@@ -185,6 +190,7 @@ export function evalPathBuiltin(
             break;
           }
         }
+        assertQueryResultCapacity(ctx, results.length);
         results.push(current);
       }
       return results;
@@ -196,15 +202,32 @@ export function evalPathBuiltin(
       const path = validateBoundedPath(paths[0], ctx);
       const vals = evaluate(value, args[1], ctx);
       const newVal = vals[0];
-      return [setPath(value, path, newVal)];
+      return [
+        registerCompoundValue(
+          setPath(value, path, newVal),
+          maxLogicalValueNodes(ctx),
+        ),
+      ];
     }
 
     case "delpaths": {
       if (args.length === 0) return [value];
       const pathLists = evaluate(value, args[0], ctx);
-      const paths = pathLists[0] as (string | number)[][];
+      const rawPaths = pathLists[0];
+      if (!Array.isArray(rawPaths)) {
+        throw new Error("Paths must be specified as an array");
+      }
+      const validated: (string | number)[][] = [];
+      for (const p of rawPaths) {
+        chargeQueryWork(ctx);
+        if (!Array.isArray(p)) {
+          throw new Error("Path must be specified as an array");
+        }
+        validated.push(p as (string | number)[]);
+      }
       let result = value;
-      for (const path of paths.sort((a, b) => b.length - a.length)) {
+      for (const path of validated.sort((a, b) => b.length - a.length)) {
+        chargeQueryWork(ctx);
         result = deletePath(result, path);
       }
       return [result];

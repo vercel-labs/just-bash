@@ -1,6 +1,6 @@
 {
   "name": "just-bash",
-  "version": "3.6.0",
+  "version": "3.6.4",
   "description": "A simulated bash environment with virtual filesystem",
   "repository": {
     "type": "git",
@@ -89,6 +89,8 @@
     "test:coverage:unit": "vitest run --config vitest.unit.config.ts --coverage",
     "test:fuzz": "vitest run src/security/fuzzing/",
     "test:fuzz:long": "FUZZ_RUNS=10000 vitest run src/security/fuzzing/",
+    "test:fuzz:structured": "vitest run --config vitest.unit.config.ts src/fs/fuzz-fs-sandbox.test.ts src/fs/fuzz-fs-concurrency-and-links.test.ts src/fs/fuzz-fs-commands-and-unicode.test.ts src/fs/fuzz-fs-proto-chain.test.ts src/network/fuzz-allow-list-and-urls.test.ts src/network/fuzz-curl-and-redirects.test.ts src/parser/fuzz-parser-and-lexer.test.ts src/interpreter/fuzz-expansions-and-limits.test.ts src/interpreter/fuzz-fds-and-subshells.test.ts src/commands/fuzz-query-and-formats.test.ts src/commands/fuzz-text-and-archives.test.ts src/commands/fuzz-xan-and-table-cmds.test.ts src/commands/tar/tar.codec-fuzz.test.ts src/regex/fuzz-user-regex-and-api.test.ts src/security/fuzz-defense-and-disclosure.test.ts src/security/fuzz-cancellation-and-injection.test.ts src/security/fuzz-runtime-bridges.test.ts src/transform/fuzz-transform-and-serialize.test.ts src/sandbox/fuzz-sandbox-api.test.ts",
+    "test:fuzz:structured:deep": "FUZZ_SCALE=5 pnpm test:fuzz:structured",
     "shell": "tsx src/cli/shell.ts",
     "dev:exec": "tsx src/cli/exec.ts"
   },
@@ -102,23 +104,23 @@
     "@types/sprintf-js": "^1.1.4",
     "@types/sql.js": "^1.4.11",
     "@types/turndown": "^5.0.6",
-    "@vitest/coverage-v8": "^4.1.10",
-    "esbuild": "^0.27.7",
+    "@vitest/coverage-v8": "^4.1.12",
+    "esbuild": "^0.28.2",
     "fast-check": "^3.23.2",
     "knip": "^5.88.1",
     "tsx": "^4.23.12",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.12"
   },
   "dependencies": {
     "diff": "^8.0.4",
-    "fast-xml-parser": "^5.10.1",
+    "fast-xml-parser": "^5.12.1",
     "file-type": "^21.3.4",
-    "guarded-fetch": "0.1.3",
+    "guarded-fetch": "0.2.0",
     "ini": "^6.0.0",
     "modern-tar": "^0.7.7",
     "papaparse": "^5.6.0",
-    "re2js": "^1.3.3",
-    "run": "2.1.3",
+    "re2js": "^2.10.0",
+    "run": "3.0.0",
     "seek-bzip": "^2.0.0",
     "smol-toml": "^1.9.0",
     "sprintf-js": "^1.1.3",

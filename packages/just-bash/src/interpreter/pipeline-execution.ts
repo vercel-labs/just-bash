@@ -11,11 +11,13 @@ import {
   stdoutAsBytes,
 } from "../encoding.js";
 import { relinquishPipelineOutput } from "../execution-scope.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { _performanceNow } from "../security/trusted-globals.js";
 import type { ExecResult } from "../types.js";
 import { BadSubstitutionError, ErrexitError, ExitError } from "./errors.js";
-import { clearArray, cloneArrays, setArrayElement } from "./helpers/array.js";
+import { clearArray, setArrayElement } from "./helpers/array.js";
 import { OK } from "./helpers/result.js";
+import { beginIsolatedShellState } from "./state-transaction.js";
 import type { InterpreterContext } from "./types.js";
 
 /**
@@ -66,6 +68,19 @@ export async function executePipeline(
     const isLast = i === node.commands.length - 1;
     const isFirst = i === 0;
 
+    // Determine if this command runs in a subshell context
+    // In bash, all commands except the last run in subshells
+    // With lastpipe enabled, the last command runs in the current shell
+    const runsInSubshell =
+      isMultiCommandPipeline && (!isLast || !ctx.state.shoptOptions.lastpipe);
+
+    // Isolate all mutable shell state (env, arrays, cwd, functions, options,
+    // shoptOptions, readonlyVars, namerefs, fileDescriptors, etc.) for stages
+    // running in a subshell context so nothing leaks back to the parent shell.
+    const restoreState = runsInSubshell
+      ? beginIsolatedShellState(ctx.state)
+      : null;
+
     // In a multi-command pipeline, each command runs in a subshell context
     // where $_ starts empty (subshells don't inherit $_ from parent in same way)
     if (isMultiCommandPipeline) {
@@ -80,23 +95,13 @@ export async function executePipeline(
       ctx.state.groupStdinSourceFd = isFirst ? sharedStdinSourceFd : undefined;
     }
 
-    // Determine if this command runs in a subshell context
-    // In bash, all commands except the last run in subshells
-    // With lastpipe enabled, the last command runs in the current shell
-    const runsInSubshell =
-      isMultiCommandPipeline && (!isLast || !ctx.state.shoptOptions.lastpipe);
-
-    // Save environment for commands running in subshell context
-    // This prevents variable assignments (e.g., ${cmd=echo}) from leaking to parent
-    const savedEnv = runsInSubshell ? new Map(ctx.state.env) : null;
-    const savedArrays = runsInSubshell ? cloneArrays(ctx.state.arrays) : null;
-
     let result: ExecResult;
     const outputCheckpoint = ctx.executionScope.outputBytesUsed;
     try {
       ctx.state.commandCount = ctx.executionScope.chargeCommand();
       result = await executeCommand(command, stdin, !isFirst);
     } catch (error) {
+      rethrowFatalExecutionError(error);
       // BadSubstitutionError should fail the command but not abort the script
       if (error instanceof BadSubstitutionError) {
         result = {
@@ -123,33 +128,23 @@ export async function executePipeline(
           exitCode: error.exitCode,
         };
       } else {
-        // Restore environment before re-throwing
-        if (savedEnv) {
-          ctx.state.env = savedEnv;
-          ctx.state.arrays = savedArrays ?? new Map();
-        }
         throw error;
       }
     } finally {
-      if (isMultiCommandPipeline) {
+      if (isMultiCommandPipeline && isFirst) {
         // The first stage held the shell's stdin, so whatever it consumed
         // (a `read` builtin advances the position, `true` does not) is now
-        // the shared position. Every stage — including one that threw —
-        // hands that position back to the enclosing shell, so the pipeline
-        // itself never drains stdin.
-        if (isFirst) {
-          sharedStdin = ctx.state.groupStdin;
-          sharedStdinSourceFd = ctx.state.groupStdinSourceFd;
-        }
+        // the shared position.
+        sharedStdin = ctx.state.groupStdin;
+        sharedStdinSourceFd = ctx.state.groupStdinSourceFd;
+      }
+      restoreState?.();
+      if (isMultiCommandPipeline) {
+        // Every stage — including one that threw — hands the shared stdin
+        // position back to the enclosing shell so the pipeline never drains it.
         ctx.state.groupStdin = sharedStdin;
         ctx.state.groupStdinSourceFd = sharedStdinSourceFd;
       }
-    }
-
-    // Restore environment for subshell commands to prevent variable assignment leakage
-    if (savedEnv) {
-      ctx.state.env = savedEnv;
-      ctx.state.arrays = savedArrays ?? new Map();
     }
 
     // Charge every stage before it can become a retained pipeline

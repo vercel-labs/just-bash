@@ -127,16 +127,45 @@ export class TeePlugin implements TransformPlugin<TeePluginMetadata> {
       }
 
       const result = this.transformPipeline(pipeline, teeFiles, timestamp);
-      newPipelines.push(result.pipeline);
 
       if (result.origCmdNewIndices !== null) {
-        // The restore builtin receives expansions from one PIPESTATUS
-        // snapshot, returns the original pipeline status, and asks the
-        // interpreter to publish those statuses without shell temp vars.
-        newOperators.push(";");
-        newPipelines.push(
-          this.makePipestatusRestore(result.origCmdNewIndices, result.negated),
+        const restorePipeline = this.makePipestatusRestore(
+          result.origCmdNewIndices,
+          result.negated,
         );
+        const prevOp = i > 0 ? node.operators[i - 1] : null;
+        if (prevOp === "&&" || prevOp === "||") {
+          // Group the wrapped pipeline and its PIPESTATUS restore so that when
+          // &&/|| short-circuits and skips this pipeline, the restore does NOT
+          // run against the previous pipeline's PIPESTATUS and invert $?.
+          newPipelines.push({
+            type: "Pipeline",
+            commands: [
+              {
+                type: "Group",
+                body: [
+                  {
+                    type: "Statement",
+                    pipelines: [result.pipeline, restorePipeline],
+                    operators: [";"],
+                    background: false,
+                  },
+                ],
+                redirections: [],
+              },
+            ],
+            negated: false,
+          });
+        } else {
+          // The restore builtin receives expansions from one PIPESTATUS
+          // snapshot, returns the original pipeline status, and asks the
+          // interpreter to publish those statuses without shell temp vars.
+          newPipelines.push(result.pipeline);
+          newOperators.push(";");
+          newPipelines.push(restorePipeline);
+        }
+      } else {
+        newPipelines.push(result.pipeline);
       }
     }
 
@@ -298,6 +327,11 @@ export class TeePlugin implements TransformPlugin<TeePluginMetadata> {
   }
 
   private makeTeeCommand(outputFile: string): SimpleCommandNode {
+    // Use SingleQuoted when outputFile contains `$` so serialize() never
+    // leaves an unescaped `$VAR` that would expand when re-parsed.
+    const argPart = outputFile.includes("$")
+      ? ({ type: "SingleQuoted", value: outputFile } as const)
+      : ({ type: "Literal", value: outputFile } as const);
     return {
       type: "SimpleCommand",
       assignments: [],
@@ -305,7 +339,7 @@ export class TeePlugin implements TransformPlugin<TeePluginMetadata> {
       args: [
         {
           type: "Word",
-          parts: [{ type: "Literal", value: outputFile }],
+          parts: [argPart],
         },
       ],
       redirections: [],

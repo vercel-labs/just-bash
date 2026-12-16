@@ -151,8 +151,15 @@ function formatOutputLine(
  */
 function parseOutputFormat(
   format: string,
+  maxFields: number,
 ): Array<{ file: number; field: number }> | null {
   const parts = format.split(",");
+  if (parts.length > maxFields) {
+    throw new ExecutionLimitError(
+      `join: output format field limit exceeded (${maxFields})`,
+      "array_elements",
+    );
+  }
   const result: Array<{ file: number; field: number }> = [];
 
   for (const part of parts) {
@@ -261,7 +268,10 @@ export const join: RuntimeCommand = {
         options.emptyString = args[i + 1];
         i += 2;
       } else if (arg === "-o" && i + 1 < args.length) {
-        const format = parseOutputFormat(args[i + 1]);
+        const format = parseOutputFormat(
+          args[i + 1],
+          ctx.limits.maxArrayElements,
+        );
         if (!format) {
           return {
             exitCode: 1,

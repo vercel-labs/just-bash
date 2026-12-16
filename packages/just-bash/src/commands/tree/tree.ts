@@ -1,3 +1,5 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { FileTraversalBudget } from "../../fs/traversal.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -67,8 +69,15 @@ export const treeCommand: RuntimeCommand = {
     let dirCount = 0;
     let fileCount = 0;
 
+    const budget = new FileTraversalBudget({
+      limits: ctx.limits,
+      signal: ctx.signal,
+      executionScope: ctx.executionScope,
+      site: "tree",
+    });
+
     for (const dir of directories) {
-      const result = await buildTree(ctx, dir, options, "", 0);
+      const result = await buildTree(ctx, dir, options, "", 0, budget);
       stdout += result.output;
       stderr += result.stderr;
       dirCount += result.dirCount;
@@ -99,6 +108,7 @@ async function buildTree(
   options: TreeOptions,
   prefix: string,
   depth: number,
+  budget: FileTraversalBudget,
 ): Promise<TreeResult> {
   const result: TreeResult = {
     output: "",
@@ -107,6 +117,7 @@ async function buildTree(
     fileCount: 0,
   };
 
+  budget.visit(depth);
   const fullPath = ctx.fs.resolvePath(ctx.cwd, path);
 
   try {
@@ -117,7 +128,8 @@ async function buildTree(
       result.fileCount = 1;
       return result;
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     result.stderr = `tree: ${path}: No such file or directory\n`;
     return result;
   }
@@ -142,21 +154,26 @@ async function buildTree(
       const entriesWithTypes = await ctx.fs.readdirWithFileTypes(fullPath);
       entryInfos = entriesWithTypes.map((e) => ({
         name: e.name,
-        isDirectory: e.isDirectory,
+        isDirectory: e.isDirectory && !e.isSymbolicLink,
       }));
     } else {
-      // Fall back to readdir + parallel stat
+      // Fall back to readdir + parallel lstat (never follow symlinks into cycles)
       const entries = await ctx.fs.readdir(fullPath);
       for (let i = 0; i < entries.length; i += DEFAULT_BATCH_SIZE) {
+        budget.checkpoint(0);
         const batch = entries.slice(i, i + DEFAULT_BATCH_SIZE);
         const stats = await Promise.all(
           batch.map(async (entry) => {
             const entryPath =
               fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
             try {
-              const s = await ctx.fs.stat(entryPath);
-              return { name: entry, isDirectory: s.isDirectory };
-            } catch {
+              const s = await ctx.fs.lstat(entryPath);
+              return {
+                name: entry,
+                isDirectory: s.isDirectory && !s.isSymbolicLink,
+              };
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return null;
             }
           }),
@@ -199,18 +216,21 @@ async function buildTree(
             options,
             childPrefix,
             depth + 1,
+            budget,
           );
           result.output += subResult.output;
           result.dirCount += subResult.dirCount;
           result.fileCount += subResult.fileCount;
         }
       } else {
+        budget.visit(depth + 1);
         result.fileCount++;
         const displayName = options.fullPath ? entryPath : entry.name;
         result.output += `${prefix + connector + displayName}\n`;
       }
     }
-  } catch (_error) {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     result.stderr = `tree: ${path}: Permission denied\n`;
   }
 
@@ -223,6 +243,7 @@ async function buildTreeRecursive(
   options: TreeOptions,
   prefix: string,
   depth: number,
+  budget: FileTraversalBudget,
 ): Promise<TreeResult> {
   const result: TreeResult = {
     output: "",
@@ -230,6 +251,8 @@ async function buildTreeRecursive(
     dirCount: 0,
     fileCount: 0,
   };
+
+  budget.visit(depth);
 
   // Check depth limit
   if (options.maxDepth !== null && depth >= options.maxDepth) {
@@ -248,20 +271,25 @@ async function buildTreeRecursive(
       const entriesWithTypes = await ctx.fs.readdirWithFileTypes(path);
       entryInfos = entriesWithTypes.map((e) => ({
         name: e.name,
-        isDirectory: e.isDirectory,
+        isDirectory: e.isDirectory && !e.isSymbolicLink,
       }));
     } else {
-      // Fall back to readdir + parallel stat
+      // Fall back to readdir + parallel lstat (never follow symlinks into cycles)
       const entries = await ctx.fs.readdir(path);
       for (let i = 0; i < entries.length; i += DEFAULT_BATCH_SIZE) {
+        budget.checkpoint(0);
         const batch = entries.slice(i, i + DEFAULT_BATCH_SIZE);
         const stats = await Promise.all(
           batch.map(async (entry) => {
             const entryPath = path === "/" ? `/${entry}` : `${path}/${entry}`;
             try {
-              const s = await ctx.fs.stat(entryPath);
-              return { name: entry, isDirectory: s.isDirectory };
-            } catch {
+              const s = await ctx.fs.lstat(entryPath);
+              return {
+                name: entry,
+                isDirectory: s.isDirectory && !s.isSymbolicLink,
+              };
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return null;
             }
           }),
@@ -303,17 +331,20 @@ async function buildTreeRecursive(
           options,
           childPrefix,
           depth + 1,
+          budget,
         );
         result.output += subResult.output;
         result.dirCount += subResult.dirCount;
         result.fileCount += subResult.fileCount;
       } else {
+        budget.visit(depth + 1);
         result.fileCount++;
         const displayName = options.fullPath ? entryPath : entry.name;
         result.output += `${prefix + connector + displayName}\n`;
       }
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Can't read directory
   }
 
