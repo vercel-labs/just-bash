@@ -516,6 +516,19 @@ export class OverlayFs implements IFileSystem {
     // close the TOCTOU gap between validation and use.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
     if (!canonical) {
+      // No real path: the path may traverse a memory-layer symlink (e.g. a
+      // symlink target that goes through another symlink). realpath()
+      // resolves those; retry through it when it yields a new path.
+      if (this.allowSymlinks) {
+        try {
+          const resolved = await this.realpath(normalized);
+          if (resolved !== normalized) {
+            return this.readFileBuffer(resolved, seen);
+          }
+        } catch {
+          // Fall through to ENOENT below.
+        }
+      }
       throw new Error(`ENOENT: no such file or directory, open '${path}'`);
     }
 
@@ -633,7 +646,22 @@ export class OverlayFs implements IFileSystem {
     if (path.includes("\0")) {
       return false;
     }
-    return this.existsInOverlay(path);
+    if (await this.existsInOverlay(path)) {
+      return true;
+    }
+    // The path may traverse a memory-layer symlink (e.g. a symlink target
+    // that goes through another symlink). realpath() resolves those; the
+    // resolved path must itself exist in the overlay.
+    if (!this.allowSymlinks) {
+      return false;
+    }
+    const normalized = normalizePath(path);
+    try {
+      const resolved = await this.realpath(normalized);
+      return resolved !== normalized && (await this.existsInOverlay(resolved));
+    } catch {
+      return false;
+    }
   }
 
   async stat(path: string, seen: Set<string> = new Set()): Promise<FsStat> {
@@ -686,6 +714,19 @@ export class OverlayFs implements IFileSystem {
     // close the TOCTOU gap between validation and use.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
     if (!canonical) {
+      // No real path: the path may traverse a memory-layer symlink (e.g. a
+      // symlink target that goes through another symlink). realpath()
+      // resolves those; retry through it when it yields a new path.
+      if (this.allowSymlinks) {
+        try {
+          const resolved = await this.realpath(normalized);
+          if (resolved !== normalized) {
+            return this.stat(resolved, seen);
+          }
+        } catch {
+          // Fall through to ENOENT below.
+        }
+      }
       throw new Error(`ENOENT: no such file or directory, stat '${path}'`);
     }
 
@@ -1454,7 +1495,8 @@ export class OverlayFs implements IFileSystem {
       const parts = p === "/" ? [] : p.slice(1).split("/");
       let resolved = "";
 
-      for (const part of parts) {
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
         resolved = `${resolved}/${part}`;
 
         // Check for loops
@@ -1500,6 +1542,22 @@ export class OverlayFs implements IFileSystem {
           throw new Error(
             `ELOOP: too many levels of symbolic links, realpath '${path}'`,
           );
+        }
+
+        if (loopCount > 0) {
+          // A memory symlink expanded to a path that may itself traverse
+          // symlinks (a link to /linkdir/file where /linkdir is itself a
+          // symlink), so restart resolution from the expanded path plus
+          // the remaining suffix instead of continuing with the original
+          // parts. Mirrors the real-filesystem branch below.
+          const suffix = parts.slice(i + 1);
+          const restarted =
+            suffix.length === 0
+              ? resolved
+              : resolved === "/"
+                ? `/${suffix.join("/")}`
+                : `${resolved}/${suffix.join("/")}`;
+          return resolveAll(restarted);
         }
 
         // If not in memory, check real filesystem.
