@@ -11,6 +11,8 @@
     "knip": "pnpm --filter './packages/*' knip",
     "test:run": "pnpm --filter './packages/*' test:run",
     "test:unit": "pnpm --filter './packages/*' test:unit",
+    "test:fuzz:structured": "pnpm --filter just-bash test:fuzz:structured",
+    "test:fuzz:structured:deep": "pnpm --filter just-bash test:fuzz:structured:deep",
     "test:wasm": "pnpm --filter './packages/*' test:wasm",
     "test:comparison": "pnpm --filter './packages/*' test:comparison",
     "test:comparison:record": "pnpm --filter './packages/*' test:comparison:record",

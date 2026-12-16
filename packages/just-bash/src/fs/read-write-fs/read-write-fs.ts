@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { type ByteString, unsafeBytesFromLatin1 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   type FileContent,
   fromBuffer,
@@ -22,6 +23,7 @@ import {
   toBuffer,
 } from "../encoding.js";
 import type {
+  BufferEncoding,
   CpOptions,
   CreateExclusiveOptions,
   DirentEntry,
@@ -44,6 +46,8 @@ import {
   validatePath,
   validateRootDirectory,
 } from "../real-fs-utils.js";
+import { registerAtomicSymlinkReplaceWriter } from "../safe-write.js";
+import { registerHostRootProvider } from "../sanitize-error.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
 const RW_PASSTHROUGH_ERRORS = [
@@ -51,6 +55,8 @@ const RW_PASSTHROUGH_ERRORS = [
   "escaping sandbox",
   "EFBIG",
   "ENOTSUP",
+  "EISDIR:",
+  "ENOTDIR:",
 ] as const;
 
 export interface ReadWriteFsOptions {
@@ -117,6 +123,46 @@ export class ReadWriteFs implements IFileSystem {
     // 8.3 short paths (Windows), and root symlinks (/var -> /private/var)
     // match resolveCanonicalPath() and overlapping-root lock keys.
     this.canonicalRoot = nativeRealpathSync(this.root);
+
+    registerHostRootProvider(this, () => [this.canonicalRoot, this.root]);
+    registerAtomicSymlinkReplaceWriter(this, (path, content, encoding) =>
+      this.writeFileReplacingSymlinkAtomic(path, content, encoding),
+    );
+  }
+
+  private async writeFileReplacingSymlinkAtomic(
+    path: string,
+    content: FileContent,
+    encoding?: BufferEncoding,
+  ): Promise<void> {
+    await this.withFilesystemMutation(async () => {
+      validatePath(path, "write");
+      if (path.endsWith("/")) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, write '${path}'`,
+        );
+      }
+      const realPath = this.toRealPath(path);
+      const canonicalParentEntry = this.validateParent(realPath, path);
+      try {
+        const existing = await fs.promises.lstat(canonicalParentEntry);
+        if (existing.isSymbolicLink()) {
+          if (!this.allowSymlinks) {
+            throw new Error(
+              `EACCES: permission denied, '${path}' resolves outside sandbox`,
+            );
+          }
+          await fs.promises.rm(canonicalParentEntry);
+        }
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          throw sanitizeFsError(error, "write", path, RW_PASSTHROUGH_ERRORS);
+        }
+      }
+      await this.writeFileUnlocked(path, content, encoding);
+    });
   }
 
   /**
@@ -261,6 +307,11 @@ export class ReadWriteFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "write");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const realPath = this.toRealPath(path);
     let canonical = this.resolveAndValidate(realPath, path);
     const encoding = getEncoding(options);
@@ -299,6 +350,7 @@ export class ReadWriteFs implements IFileSystem {
           await fh.close();
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
       await this.replaceFile(canonical, buffer, existingStat);
@@ -327,6 +379,11 @@ export class ReadWriteFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "append");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const realPath = this.toRealPath(path);
     const encoding = getEncoding(options);
     const buffer = toBuffer(content, encoding);
@@ -364,6 +421,7 @@ export class ReadWriteFs implements IFileSystem {
           await permissionHandle.close();
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
 
@@ -539,6 +597,7 @@ export class ReadWriteFs implements IFileSystem {
     try {
       return await fs.promises.open(canonical, flags | noAtime);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       if ((e as NodeJS.ErrnoException).code !== "EPERM") throw e;
       return fs.promises.open(canonical, flags);
     }
@@ -574,10 +633,11 @@ export class ReadWriteFs implements IFileSystem {
         );
         break;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
     }
-    if (!fh) throw new Error(`EEXIST: replacement write '${canonical}'`);
+    if (!fh) throw new Error("EEXIST: replacement write failed");
     const tempHandle = fh;
     const tempIdentity = await tempHandle.stat();
     let committed = false;
@@ -668,7 +728,8 @@ export class ReadWriteFs implements IFileSystem {
       const canonical = this.resolveAndValidate(realPath, path);
       await fs.promises.access(canonical);
       return true;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       return false;
     }
   }
@@ -794,7 +855,8 @@ export class ReadWriteFs implements IFileSystem {
         revalidated === canonical &&
         current.dev === createdStat.dev &&
         current.ino === createdStat.ino;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       ok = false;
     }
     if (ok) return;
@@ -986,7 +1048,7 @@ export class ReadWriteFs implements IFileSystem {
       });
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
-      if (err.code === "ENOENT") {
+      if (err.code === "ENOENT" || (err.code === "ENOTDIR" && options?.force)) {
         if (options?.force) return;
         throw new Error(`ENOENT: no such file or directory, rm '${path}'`);
       }
@@ -1033,31 +1095,40 @@ export class ReadWriteFs implements IFileSystem {
       throw new Error(`EINVAL: cannot copy '${src}' into itself, '${dest}'`);
     }
     if (!srcStat.isDirectory()) {
+      let destEntryStat: fs.Stats | null = null;
       try {
         const destEntry = this.validateParent(destReal, dest);
-        const destEntryStat = await fs.promises.lstat(destEntry);
-        if (
-          srcStat.dev === destEntryStat.dev &&
-          srcStat.ino === destEntryStat.ino
-        ) {
-          throw new Error(
-            `EINVAL: cannot copy '${src}' onto itself, '${dest}'`,
-          );
-        }
+        destEntryStat = await fs.promises.lstat(destEntry);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        rethrowFatalExecutionError(e);
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.sanitizeError(e, dest, "cp");
+        }
+      }
+      if (
+        destEntryStat &&
+        srcStat.dev === destEntryStat.dev &&
+        srcStat.ino === destEntryStat.ino
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
       }
     }
     if (srcStat.isFile()) {
+      let destStat: fs.Stats | null = null;
       try {
-        const destStat = await fs.promises.stat(destCanonical);
-        if (srcStat.dev === destStat.dev && srcStat.ino === destStat.ino) {
-          throw new Error(
-            `EINVAL: cannot copy '${src}' onto itself, '${dest}'`,
-          );
-        }
+        destStat = await fs.promises.stat(destCanonical);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        rethrowFatalExecutionError(e);
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.sanitizeError(e, dest, "cp");
+        }
+      }
+      if (
+        destStat &&
+        srcStat.dev === destStat.dev &&
+        srcStat.ino === destStat.ino
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
       }
     }
 
@@ -1251,6 +1322,7 @@ export class ReadWriteFs implements IFileSystem {
         tempIdentity = await fs.promises.lstat(tempCanonical);
         break;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         const err = e as NodeJS.ErrnoException;
         if (err.code !== "EEXIST" && !err.message.startsWith("EEXIST:")) {
           throw e;
@@ -1284,24 +1356,27 @@ export class ReadWriteFs implements IFileSystem {
     rawTarget: string,
     virtualSource: string,
   ): Promise<string> {
-    const resolvedTarget = nodePath.resolve(rawTarget);
-    const canonicalTarget = await fs.promises.realpath(resolvedTarget);
-    const canonicalTargetParent = await fs.promises.realpath(
-      nodePath.dirname(resolvedTarget),
-    );
-    const preservedTarget = nodePath.join(
-      canonicalTargetParent,
-      nodePath.basename(resolvedTarget),
-    );
-    if (
-      !isPathWithinRoot(canonicalTarget, this.canonicalRoot) ||
-      !isPathWithinRoot(preservedTarget, this.canonicalRoot)
-    ) {
+    const canonicalTarget = resolveCanonicalPath(rawTarget, this.canonicalRoot);
+    if (canonicalTarget === null) {
       throw new Error(
         `EACCES: permission denied, cp '${virtualSource}' contains an unsafe symlink`,
       );
     }
-    const relative = preservedTarget.slice(this.canonicalRoot.length);
+    const base = nodePath.basename(rawTarget);
+    if (base && base !== "." && base !== "..") {
+      const canonicalParent = resolveCanonicalPath(
+        nodePath.dirname(rawTarget),
+        this.canonicalRoot,
+      );
+      if (canonicalParent !== null) {
+        const preservedTarget = nodePath.join(canonicalParent, base);
+        if (isPathWithinRoot(preservedTarget, this.canonicalRoot)) {
+          const relative = preservedTarget.slice(this.canonicalRoot.length);
+          return relative || "/";
+        }
+      }
+    }
+    const relative = canonicalTarget.slice(this.canonicalRoot.length);
     return relative || "/";
   }
 
@@ -1380,6 +1455,22 @@ export class ReadWriteFs implements IFileSystem {
     // targets BEFORE rename so an escaping tree is never exposed on disk and
     // existing destinations are not overwritten before rejection.
     try {
+      if (!this.allowSymlinks) {
+        if (sourceStat.isSymbolicLink()) {
+          throw new Error(`EACCES: permission denied, '${src}' is a symlink`);
+        }
+        try {
+          const existingDestStat = await fs.promises.lstat(destCanonical);
+          if (existingDestStat.isSymbolicLink()) {
+            throw new Error(
+              `EACCES: permission denied, '${dest}' is a symlink`,
+            );
+          }
+        } catch (e) {
+          rethrowFatalExecutionError(e);
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        }
+      }
       if (sourceStat.isSymbolicLink()) {
         // Validate the complete projected symlink at destCanonical so its own
         // hop is counted against MAX_SYMLINK_RESOLUTIONS and `symlink/..`
@@ -1582,6 +1673,7 @@ export class ReadWriteFs implements IFileSystem {
         await fs.promises.rename(destReal, backupReal);
         destinationBackedUp = true;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
       await fs.promises.rename(stageReal, destReal);
@@ -1674,6 +1766,9 @@ export class ReadWriteFs implements IFileSystem {
         : entryPath;
       const stat = fs.lstatSync(entryPath);
       if (stat.isSymbolicLink()) {
+        if (!this.allowSymlinks) {
+          return true;
+        }
         const resolved = projection
           ? resolvePathComponentsWithinRoot(
               projectedEntryPath,
@@ -1731,7 +1826,8 @@ export class ReadWriteFs implements IFileSystem {
           this.scanDir(virtualPath, paths);
         }
       }
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Ignore errors
     }
   }
@@ -1811,6 +1907,7 @@ export class ReadWriteFs implements IFileSystem {
     if (!this.allowSymlinks) {
       throw new Error(`EPERM: operation not permitted, symlink '${linkPath}'`);
     }
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     const realLinkPath = this.toRealPath(linkPath);
     // Validate that the link path's parent stays within sandbox
@@ -1917,15 +2014,15 @@ export class ReadWriteFs implements IFileSystem {
       const normalizedVirtual = normalizePath(path);
       const linkDir = nodePath.dirname(normalizedVirtual);
 
-      // Resolve the raw target to an absolute real path
-      const resolvedRealTarget = nodePath.isAbsolute(rawTarget)
-        ? rawTarget
-        : nodePath.resolve(nodePath.dirname(canonical), rawTarget);
-      const canonicalTarget = await fs.promises
-        .realpath(resolvedRealTarget)
-        .catch(() => resolvedRealTarget);
+      // Resolve the symlink using component-by-component / native realpath
+      // resolution so chained `symlink/..` segments cannot be lexically
+      // collapsed into an in-root spelling.
+      const canonicalTarget = resolveCanonicalPath(
+        canonical,
+        this.canonicalRoot,
+      );
 
-      if (isPathWithinRoot(canonicalTarget, this.canonicalRoot)) {
+      if (canonicalTarget !== null) {
         // Within root - compute virtual target path and return as relative
         const virtualTarget =
           canonicalTarget.slice(this.canonicalRoot.length) || "/";

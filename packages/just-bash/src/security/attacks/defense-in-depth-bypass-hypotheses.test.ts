@@ -100,7 +100,7 @@ describeDefense("Defense-in-depth bypass hypotheses", () => {
     expect(bypassValue).toBe(probeValue);
   });
 
-  it("H3: Object.defineProperty can shadow blocked process.binding inside sandbox context", async () => {
+  it("H3: Object.defineProperty cannot shadow blocked process.binding inside sandbox context", async () => {
     const box = DefenseInDepthBox.getInstance(true);
     const handle = box.activate();
 
@@ -125,8 +125,8 @@ describeDefense("Defense-in-depth bypass hypotheses", () => {
 
     handle.deactivate();
 
-    expect(bypassError).toBeUndefined();
-    expect(shadowResult).toBe("shadow-binding-ok");
+    expect(bypassError).toBeInstanceOf(SecurityViolationError);
+    expect(shadowResult).toBeUndefined();
   });
 
   it("H4: main-thread defense leaves process.stdout writable/usable in sandbox context", async () => {

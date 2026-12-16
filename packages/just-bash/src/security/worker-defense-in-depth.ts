@@ -48,6 +48,15 @@ import {
   getBlockedGlobals,
   getBlockedGlobalViolationTypes,
 } from "./blocked-globals.js";
+import {
+  ADDITIONAL_MODULE_SURFACE_PROPS,
+  getCoreProtectedConstructors,
+  getCoreProtectedPrototypes,
+  getUndiciGlobalDispatcherSymbols,
+  LAZY_HOST_GLOBAL_SPECS,
+  LAZY_PROCESS_PROPERTY_SPECS,
+  LEGACY_REGEXP_STATIC_PROPS,
+} from "./defense-shared.js";
 import { getSafeTimestamp } from "./safe-timestamp.js";
 import type {
   DefenseInDepthConfig,
@@ -104,12 +113,18 @@ export interface WorkerDefenseStats {
 // Maximum number of violations to store (prevent memory issues)
 const MAX_STORED_VIOLATIONS = 1000;
 
+// Capture native descriptor APIs before worker patches wrap Object/Reflect
+// so patch installation and teardown never self-block.
+const nativeDefineProperty = Object.defineProperty;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+
 type NodeModuleClass = Record<string, unknown>;
 type WorkerNodeModuleApi = {
   Module?: NodeModuleClass;
   default?: NodeModuleClass;
 };
 let nodeModuleClass: NodeModuleClass | null = null;
+let nodeBufferApi: Record<string, unknown> | null = null;
 try {
   const getBuiltinModule = (
     process as typeof process & {
@@ -125,6 +140,10 @@ try {
         : null;
   nodeModuleClass = moduleApi?.Module ?? moduleApi?.default ?? null;
   if (typeof getBuiltinModule === "function") {
+    nodeBufferApi =
+      (getBuiltinModule("node:buffer") as
+        | Record<string, unknown>
+        | undefined) ?? null;
     const workerThreads = getBuiltinModule("worker_threads") as
       | { isMainThread?: boolean }
       | undefined;
@@ -608,6 +627,10 @@ export class WorkerDefenseInDepth {
    */
   private applyPatches(): void {
     this.patchFailures = [];
+    // Resolve Headers before patching globals. On Node 20 its first access
+    // in protectPatchedDescriptors would initialize undici mid-installation.
+    // Workers that removed Headers during bootstrap leave it undefined.
+    void globalThis.Headers;
     const blockedGlobals = getBlockedGlobals();
     const excludeTypes = new Set(this.config.excludeViolationTypes ?? []);
     const workerInfrastructureListenerMethods = new Set([
@@ -616,6 +639,10 @@ export class WorkerDefenseInDepth {
       "addListener",
       "prependListener",
       "prependOnceListener",
+      "removeListener",
+      "off",
+      "emit",
+      "_fatalException",
     ]);
     const permanentIntrinsicPatches: BlockedGlobal[] = [];
 
@@ -655,6 +682,7 @@ export class WorkerDefenseInDepth {
     // since these methods need to read process.mainModule to find the Module class.
     if (!excludeTypes.has("module_load")) {
       this.protectModuleLoad();
+      this.protectAdditionalModuleSurface();
     }
     if (!excludeTypes.has("module_resolve_filename")) {
       this.protectModuleResolveFilename();
@@ -665,9 +693,11 @@ export class WorkerDefenseInDepth {
       this.protectProcessMainModule();
     }
 
-    // Protect process.execPath (string primitive, needs defineProperty)
+    // Protect process.execPath, process.argv0, and process.title (string primitives)
     if (!excludeTypes.has("process_exec_path")) {
       this.protectProcessExecPath();
+      this.protectProcessArgv0();
+      this.protectProcessTitle();
     }
 
     // Protect process.connected (boolean primitive, needs defineProperty)
@@ -678,6 +708,28 @@ export class WorkerDefenseInDepth {
     // Block Proxy.revocable to prevent bypassing Proxy constructor blocking
     if (!excludeTypes.has("proxy")) {
       this.protectProxyRevocable();
+    }
+
+    // Zero-fill Buffer.allocUnsafe / Buffer.allocUnsafeSlow / SlowBuffer inside
+    // worker contexts to prevent uninitialized host heap disclosure.
+    this.protectBufferAllocUnsafe();
+
+    // Guard lazy host globals (localStorage, sessionStorage, navigator) without
+    // eagerly triggering their getters.
+    this.protectLazyHostGlobals(excludeTypes);
+
+    // Guard lazy process properties (stdin, finalization, debugPort) without
+    // eagerly triggering their getters.
+    this.protectLazyProcessProperties(excludeTypes);
+
+    // Guard Node's undici global HTTP dispatcher symbol when present.
+    if (!excludeTypes.has("network_global")) {
+      this.protectUndiciGlobalDispatcher();
+    }
+
+    // Block deprecated V8 process-global static RegExp properties.
+    if (!excludeTypes.has("regexp_static")) {
+      this.protectLegacyRegExpStatics();
     }
 
     const criticalPaths = [
@@ -695,6 +747,10 @@ export class WorkerDefenseInDepth {
       );
     }
 
+    // Guard patched (target, prop) descriptors against Object/Reflect
+    // redefinition before Reflect is frozen below.
+    this.protectPatchedDescriptors();
+
     // Apply worker-realm lifetime locks only after reversible critical
     // protection has succeeded, so bootstrap failure cannot leave half-active
     // loader/global proxies behind.
@@ -702,6 +758,228 @@ export class WorkerDefenseInDepth {
       this.applyPatch(blocked);
     }
     this.lockWellKnownSymbols();
+  }
+
+  /**
+   * Wrap Object/Reflect mutation entry points so guest code in the worker
+   * cannot redefine or delete patched security descriptors (e.g.
+   * Function.prototype.constructor, globalThis.Function, process.*, Module.*,
+   * Error.prepareStackTrace, Proxy.revocable).
+   */
+  private protectPatchedDescriptors(): void {
+    const protectedTargets = new Set<object>([
+      ...getCoreProtectedPrototypes(),
+      ...getCoreProtectedConstructors(),
+    ]);
+    for (const entry of this.originalDescriptors) {
+      if (
+        entry.target === globalThis &&
+        (entry.prop === "Function" || entry.prop === "Error") &&
+        typeof entry.descriptor?.value === "function"
+      ) {
+        protectedTargets.add(entry.descriptor.value);
+      }
+    }
+    const protectedProperties = new Map<object, Set<PropertyKey>>();
+    const addProtectedProperty = (target: object, prop: PropertyKey): void => {
+      let props = protectedProperties.get(target);
+      if (!props) {
+        props = new Set<PropertyKey>();
+        protectedProperties.set(target, props);
+      }
+      props.add(prop);
+    };
+
+    for (const entry of this.originalDescriptors) {
+      addProtectedProperty(entry.target, entry.prop);
+    }
+    for (const sym of getUndiciGlobalDispatcherSymbols()) {
+      addProtectedProperty(globalThis, sym);
+    }
+    if (typeof process !== "undefined") {
+      addProtectedProperty(process, "stdout");
+      addProtectedProperty(process, "stderr");
+    }
+
+    const isObjectLike = (value: unknown): value is object =>
+      (typeof value === "object" || typeof value === "function") &&
+      value !== null;
+
+    const mutatesProtectedProperty = (
+      prop: string,
+      target: object,
+      args: unknown[],
+    ): boolean => {
+      const props = protectedProperties.get(target);
+      if (!props) return false;
+      if (
+        prop === "defineProperty" ||
+        prop === "deleteProperty" ||
+        prop === "set"
+      ) {
+        return props.has(args[1] as PropertyKey);
+      }
+      if (prop === "defineProperties") {
+        const descriptors = args[1];
+        return (
+          isObjectLike(descriptors) &&
+          Reflect.ownKeys(descriptors).some((key) => props.has(key))
+        );
+      }
+      if (prop === "assign") {
+        for (let i = 1; i < args.length; i++) {
+          const source = args[i];
+          if (
+            isObjectLike(source) &&
+            Reflect.ownKeys(source).some((key) => props.has(key))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (
+        prop === "setPrototypeOf" ||
+        prop === "freeze" ||
+        prop === "seal" ||
+        prop === "preventExtensions"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    const wrapMutationMethod = (
+      owner: object,
+      prop: string,
+      operation: string,
+      recordForRestore: boolean,
+    ): void => {
+      const descriptor = nativeGetOwnPropertyDescriptor(owner, prop);
+      if (
+        !descriptor ||
+        !("value" in descriptor) ||
+        typeof descriptor.value !== "function" ||
+        descriptor.configurable !== true
+      ) {
+        return;
+      }
+      addProtectedProperty(owner, prop);
+      const original = descriptor.value as (...args: unknown[]) => unknown;
+      const guarded = function (this: unknown, ...args: unknown[]): unknown {
+        const target = args[0];
+        if (
+          self.isActivated &&
+          !self.inTrap &&
+          isObjectLike(target) &&
+          (protectedTargets.has(target) ||
+            mutatesProtectedProperty(prop, target, args))
+        ) {
+          self.inTrap = true;
+          try {
+            const path = `${operation}.${prop}`;
+            const message = `${path} is blocked for protected intrinsics in worker context`;
+            const violation = self.recordViolation(
+              "prototype_mutation",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+          } finally {
+            self.inTrap = false;
+          }
+        }
+        return Reflect.apply(original, this, args);
+      };
+      if (recordForRestore) {
+        this.originalDescriptors.push({
+          target: owner,
+          prop,
+          descriptor,
+        });
+      }
+      nativeDefineProperty(owner, prop, {
+        ...descriptor,
+        value: guarded,
+        writable: false,
+      });
+    };
+
+    for (const prop of [
+      "assign",
+      "defineProperties",
+      "defineProperty",
+      "freeze",
+      "preventExtensions",
+      "seal",
+      "setPrototypeOf",
+    ]) {
+      wrapMutationMethod(Object, prop, "Object", true);
+    }
+    for (const prop of [
+      "defineProperty",
+      "deleteProperty",
+      "preventExtensions",
+      "set",
+      "setPrototypeOf",
+    ]) {
+      // Reflect is frozen right after this in worker realms, so these wrappers
+      // cannot be restored on deactivate; they become transparent pass-throughs
+      // once isActivated is cleared.
+      wrapMutationMethod(Reflect, prop, "Reflect", false);
+    }
+
+    // Wrap Object.prototype.__proto__ setter so target.__proto__ = ... and
+    // extracted setter calls cannot bypass Object.setPrototypeOf protection.
+    const protoDescriptor = nativeGetOwnPropertyDescriptor(
+      Object.prototype,
+      "__proto__",
+    );
+    if (
+      protoDescriptor?.configurable &&
+      typeof protoDescriptor.set === "function"
+    ) {
+      const originalProtoSet = protoDescriptor.set;
+      addProtectedProperty(Object.prototype, "__proto__");
+      this.originalDescriptors.push({
+        target: Object.prototype,
+        prop: "__proto__",
+        descriptor: protoDescriptor,
+      });
+      nativeDefineProperty(Object.prototype, "__proto__", {
+        ...protoDescriptor,
+        set(value: unknown) {
+          if (
+            self.isActivated &&
+            !self.inTrap &&
+            isObjectLike(this) &&
+            (protectedTargets.has(this) || protectedProperties.has(this))
+          ) {
+            self.inTrap = true;
+            try {
+              const path = "Object.prototype.__proto__";
+              const message = `${path} modification is blocked for protected intrinsics in worker context`;
+              const violation = self.recordViolation(
+                "prototype_mutation",
+                path,
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            } finally {
+              self.inTrap = false;
+            }
+          }
+          return Reflect.apply(originalProtoSet, this, [value]);
+        },
+      });
+    }
   }
 
   /**
@@ -821,6 +1099,305 @@ export class WorkerDefenseInDepth {
       });
     } catch {
       // Could not protect Proxy.revocable
+    }
+  }
+
+  /**
+   * Zero-fill Buffer.allocUnsafe, Buffer.allocUnsafeSlow, and SlowBuffer in
+   * worker contexts to prevent uninitialized host heap memory disclosure.
+   */
+  private protectBufferAllocUnsafe(): void {
+    if (typeof Buffer === "undefined") return;
+    const self = this;
+    const auditMode = this.config.auditMode;
+    const originalAlloc = Buffer.alloc.bind(Buffer);
+
+    const wrapAlloc = (
+      target: object,
+      prop: string,
+      unpooled: boolean,
+    ): void => {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(target, prop);
+        if (
+          !descriptor?.configurable ||
+          typeof descriptor.value !== "function"
+        ) {
+          return;
+        }
+        const original = descriptor.value as (size: number) => Buffer;
+        this.originalDescriptors.push({ target, prop, descriptor });
+        const safeWrapper = function (this: unknown, size: number): Buffer {
+          if (self.isActivated && !auditMode) {
+            return unpooled
+              ? Reflect.apply(original, this, [size]).fill(0)
+              : originalAlloc(size);
+          }
+          return Reflect.apply(original, this, [size]);
+        };
+        nativeDefineProperty(target, prop, {
+          ...descriptor,
+          value: safeWrapper,
+        });
+      } catch {
+        // Best-effort
+      }
+    };
+
+    wrapAlloc(Buffer, "allocUnsafe", false);
+    wrapAlloc(Buffer, "allocUnsafeSlow", true);
+    if (nodeBufferApi) {
+      wrapAlloc(nodeBufferApi, "SlowBuffer", true);
+    }
+
+    // Prevent guest mutation of Buffer.poolSize while keeping reads working.
+    try {
+      const poolDesc = nativeGetOwnPropertyDescriptor(Buffer, "poolSize");
+      if (poolDesc?.configurable && "value" in poolDesc) {
+        let currentPoolSize = poolDesc.value as number;
+        this.originalDescriptors.push({
+          target: Buffer,
+          prop: "poolSize",
+          descriptor: poolDesc,
+        });
+        nativeDefineProperty(Buffer, "poolSize", {
+          enumerable: poolDesc.enumerable,
+          configurable: true,
+          get() {
+            return currentPoolSize;
+          },
+          set(value: number) {
+            if (self.isActivated) {
+              const path = "Buffer.poolSize";
+              const message = `${path} modification is blocked in worker context`;
+              const violation = self.recordViolation(
+                "prototype_mutation",
+                path,
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            }
+            currentPoolSize = value;
+          },
+        });
+      }
+    } catch {
+      // Best-effort
+    }
+  }
+
+  /**
+   * Protect lazy host globals (localStorage, sessionStorage, navigator)
+   * without eagerly triggering their getters.
+   */
+  private protectLazyHostGlobals(
+    excludeTypes: Set<SecurityViolationType>,
+  ): void {
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    for (const [prop, violationType] of LAZY_HOST_GLOBAL_SPECS) {
+      if (excludeTypes.has(violationType)) continue;
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(globalThis, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: globalThis,
+          prop,
+          descriptor,
+        });
+        const path = `globalThis.${prop}`;
+        let currentValue = descriptor.value;
+        nativeDefineProperty(globalThis, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get
+              ? descriptor.get.call(globalThis)
+              : currentValue;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(globalThis, value);
+            } else {
+              currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
+    }
+  }
+
+  /**
+   * Protect lazy process properties (stdin, finalization, debugPort) without
+   * eagerly invoking their getters.
+   */
+  private protectLazyProcessProperties(
+    excludeTypes: Set<SecurityViolationType>,
+  ): void {
+    if (typeof process === "undefined") return;
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    for (const [prop, violationType] of LAZY_PROCESS_PROPERTY_SPECS) {
+      if (excludeTypes.has(violationType)) continue;
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(process, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: process,
+          prop,
+          descriptor,
+        });
+        const path = `process.${prop}`;
+        let currentValue = descriptor.value;
+        nativeDefineProperty(process, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get ? descriptor.get.call(process) : currentValue;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              violationType,
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(process, value);
+            } else {
+              currentValue = value;
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
+    }
+  }
+
+  /**
+   * Guard Node's undici global HTTP dispatcher symbol when present on
+   * globalThis in worker realms.
+   */
+  private protectUndiciGlobalDispatcher(): void {
+    for (const sym of getUndiciGlobalDispatcherSymbols()) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(globalThis, sym);
+        if (
+          !descriptor ||
+          !descriptor.writable ||
+          !descriptor.value ||
+          typeof descriptor.value !== "object"
+        ) {
+          continue;
+        }
+        const original = descriptor.value as object;
+        const label = Symbol.keyFor(sym) ?? sym.description ?? "undici";
+        const proxy = this.createBlockingObjectProxy(
+          original,
+          `globalThis[Symbol.for('${label}')]`,
+          "network_global",
+        );
+        nativeDefineProperty(globalThis, sym, { value: proxy });
+        this.moduleAccessorResets.push(() => {
+          nativeDefineProperty(globalThis, sym, { value: original });
+        });
+      } catch {
+        // Best-effort
+      }
+    }
+  }
+
+  /**
+   * Block deprecated V8 static RegExp properties in worker contexts.
+   */
+  private protectLegacyRegExpStatics(): void {
+    const self = this;
+    const auditMode = this.config.auditMode;
+    // biome-ignore lint/style/noRestrictedGlobals: security protection intentionally targets the intrinsic
+    const RegExpCtor = RegExp;
+
+    for (const prop of LEGACY_REGEXP_STATIC_PROPS) {
+      try {
+        const descriptor = nativeGetOwnPropertyDescriptor(RegExpCtor, prop);
+        if (!descriptor?.configurable) continue;
+        this.originalDescriptors.push({
+          target: RegExpCtor,
+          prop,
+          descriptor,
+        });
+        const path = `RegExp.${prop}`;
+        nativeDefineProperty(RegExpCtor, prop, {
+          enumerable: descriptor.enumerable,
+          configurable: true,
+          get() {
+            const message = `${path} access is blocked in worker context`;
+            const violation = self.recordViolation(
+              "regexp_static",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return descriptor.get
+              ? descriptor.get.call(RegExpCtor)
+              : descriptor.value;
+          },
+          set(value: unknown) {
+            const message = `${path} modification is blocked in worker context`;
+            const violation = self.recordViolation(
+              "regexp_static",
+              path,
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            if (descriptor.set) {
+              descriptor.set.call(RegExpCtor, value);
+            }
+          },
+        });
+      } catch {
+        // Best-effort
+      }
     }
   }
 
@@ -946,6 +1523,71 @@ export class WorkerDefenseInDepth {
         },
         configurable: true,
       });
+
+      const errorGlobalDescriptor = Object.getOwnPropertyDescriptor(
+        globalThis,
+        "Error",
+      );
+      if (
+        errorGlobalDescriptor?.configurable &&
+        typeof errorGlobalDescriptor.value === "function"
+      ) {
+        const OriginalError = errorGlobalDescriptor.value as ErrorConstructor;
+        this.originalDescriptors.push({
+          target: globalThis,
+          prop: "Error",
+          descriptor: errorGlobalDescriptor,
+        });
+        // @banned-pattern-ignore: intentional Proxy usage for reversible security blocking
+        const errorProxy = new this.originalProxy(OriginalError, {
+          deleteProperty(target, prop) {
+            if (prop === "prepareStackTrace") {
+              const message =
+                "Error.prepareStackTrace deletion is blocked in worker context";
+              const violation = self.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            }
+            return Reflect.deleteProperty(target, prop);
+          },
+          defineProperty(target, prop, descriptor) {
+            if (prop === "prepareStackTrace") {
+              const message =
+                "Error.prepareStackTrace modification is blocked in worker context";
+              const violation = self.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              if (!auditMode) {
+                throw new WorkerSecurityViolationError(message, violation);
+              }
+            }
+            return Reflect.defineProperty(target, prop, descriptor);
+          },
+          setPrototypeOf(target, proto) {
+            const message = "Error setPrototypeOf is blocked in worker context";
+            const violation = self.recordViolation(
+              "prototype_mutation",
+              "Error",
+              message,
+            );
+            if (!auditMode) {
+              throw new WorkerSecurityViolationError(message, violation);
+            }
+            return Reflect.setPrototypeOf(target, proto);
+          },
+        });
+        Object.defineProperty(globalThis, "Error", {
+          ...errorGlobalDescriptor,
+          value: errorProxy,
+        });
+      }
     } catch {
       // Could not protect Error.prepareStackTrace
     }
@@ -1200,6 +1842,126 @@ export class WorkerDefenseInDepth {
   }
 
   /**
+   * Protect process.argv0 from being read or set in worker context when configurable.
+   */
+  private protectProcessArgv0(): void {
+    if (typeof process === "undefined") return;
+
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    try {
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
+        process,
+        "argv0",
+      );
+      if (!originalDescriptor?.configurable) return;
+      this.originalDescriptors.push({
+        target: process,
+        prop: "argv0",
+        descriptor: originalDescriptor,
+      });
+
+      const currentValue = originalDescriptor.value ?? process.argv0;
+
+      nativeDefineProperty(process, "argv0", {
+        get() {
+          const message = "process.argv0 access is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.argv0",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          return currentValue;
+        },
+        set(value) {
+          const message =
+            "process.argv0 modification is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.argv0",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          nativeDefineProperty(process, "argv0", {
+            value,
+            writable: true,
+            configurable: true,
+          });
+        },
+        configurable: true,
+      });
+    } catch {
+      // Could not protect process.argv0
+    }
+  }
+
+  /**
+   * Protect process.title from being read or modified in worker context.
+   */
+  private protectProcessTitle(): void {
+    if (typeof process === "undefined") return;
+
+    const self = this;
+    const auditMode = this.config.auditMode;
+
+    try {
+      const originalDescriptor = nativeGetOwnPropertyDescriptor(
+        process,
+        "title",
+      );
+      if (!originalDescriptor?.configurable) return;
+      this.originalDescriptors.push({
+        target: process,
+        prop: "title",
+        descriptor: originalDescriptor,
+      });
+
+      let currentValue = originalDescriptor.value ?? process.title;
+
+      nativeDefineProperty(process, "title", {
+        get() {
+          const message = "process.title access is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.title",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          return currentValue;
+        },
+        set(value) {
+          const message =
+            "process.title modification is blocked in worker context";
+          const violation = self.recordViolation(
+            "process_exec_path",
+            "process.title",
+            message,
+          );
+
+          if (!auditMode) {
+            throw new WorkerSecurityViolationError(message, violation);
+          }
+          currentValue = value;
+        },
+        configurable: true,
+      });
+    } catch {
+      // Could not protect process.title
+    }
+  }
+
+  /**
    * Protect process.connected from being read or set in worker context.
    *
    * process.connected is a boolean primitive (not an object), so it cannot be
@@ -1295,6 +2057,58 @@ export class WorkerDefenseInDepth {
    */
   private protectModuleResolveFilename(): void {
     this.protectModuleMethod("_resolveFilename", "module_resolve_filename");
+  }
+
+  /**
+   * Protect additional Module loader/cache/hook APIs on node:module's Module class.
+   */
+  private protectAdditionalModuleSurface(): void {
+    if (!nodeModuleClass) return;
+    const ModuleClass = nodeModuleClass;
+
+    const isBunRuntime =
+      typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+
+    for (const prop of ADDITIONAL_MODULE_SURFACE_PROPS) {
+      try {
+        // Bun's internal CJS loader reads Module._cache directly from native
+        // code; wrapping it in a throwing Proxy causes a JSC SIGTRAP.
+        if (isBunRuntime && prop === "_cache") continue;
+        const descriptor = nativeGetOwnPropertyDescriptor(ModuleClass, prop);
+        if (!descriptor?.configurable || !("value" in descriptor)) continue;
+        const original = ModuleClass[prop];
+        if (original === undefined || original === null) continue;
+        if (typeof original !== "function" && typeof original !== "object") {
+          continue;
+        }
+        const path = `Module.${prop}`;
+        const proxy =
+          typeof original === "function"
+            ? this.createBlockingProxy(
+                original as (...args: unknown[]) => unknown,
+                path,
+                "module_load",
+              )
+            : this.createBlockingObjectProxy(
+                original as object,
+                path,
+                "module_load",
+              );
+        this.originalDescriptors.push({
+          target: ModuleClass,
+          prop,
+          descriptor,
+        });
+        nativeDefineProperty(ModuleClass, prop, {
+          value: proxy,
+          writable: true,
+          enumerable: descriptor.enumerable ?? true,
+          configurable: true,
+        });
+      } catch {
+        // Best-effort for optional/runtime-specific Module properties
+      }
+    }
   }
 
   private protectModuleMethod(
@@ -1502,7 +2316,7 @@ export class WorkerDefenseInDepth {
 
       try {
         if (descriptor) {
-          Object.defineProperty(target, prop, descriptor);
+          nativeDefineProperty(target, prop, descriptor);
         } else {
           delete (target as Record<string, unknown>)[prop];
         }

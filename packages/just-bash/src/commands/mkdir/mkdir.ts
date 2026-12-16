@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
@@ -46,6 +47,7 @@ export const mkdirCommand: RuntimeCommand = {
           stdout += `mkdir: created directory '${dir}'\n`;
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         const message = getErrorMessage(error);
         if (message.includes("ENOENT") || message.includes("no such file")) {
           stderr += `mkdir: cannot create directory '${dir}': No such file or directory\n`;

@@ -57,7 +57,7 @@ interface FdSnapshotEntry {
   raw: string | undefined;
   isInput: boolean;
   isDevice: boolean;
-  aliases: number[];
+  group: FdGroup | undefined;
 }
 
 /** Descriptor state captured by {@link rememberFd}, replayed by
@@ -160,50 +160,36 @@ function markContent(ctx: InterpreterContext, fd: number, isInput: boolean) {
 }
 
 // ---- Shared open file descriptions -----------------------------------------
-// `N<&M` gives N and M the same open file description, so they share ONE read
-// offset: after `exec 4<&3`, reading fd 3 moves fd 4 forward too. The table
-// stores a descriptor's unread remainder as its value, so "sharing an offset"
-// means keeping the aliased descriptors' values in step. `state.fdAliases`
-// records the alias groups; every member maps to the same Set object, and a
-// descriptor with no aliases has no entry at all.
-
-/** The descriptors sharing `fd`'s open file description, `fd` included. */
-function aliasGroup(
-  ctx: InterpreterContext,
-  fd: number,
-): Set<number> | undefined {
-  return ctx.state.fdAliases?.get(fd);
+// A shell owns its descriptor numbers, but an inherited or duplicated
+// descriptor still refers to the same mutable open file description.
+export interface FdGroup {
+  members: Set<number>;
+  description: { raw: string };
 }
 
-export function getFdAliasMembers(
-  ctx: InterpreterContext,
-  fd: number,
-): number[] {
-  return [...(aliasGroup(ctx, fd) ?? [fd])];
-}
-
-/** Drop `fd` from its alias group; the last remaining member stops aliasing. */
-function leaveAliasGroup(ctx: InterpreterContext, fd: number): void {
-  const group = aliasGroup(ctx, fd);
-  if (!group) return;
-  group.delete(fd);
-  ctx.state.fdAliases?.delete(fd);
-  if (group.size < 2) {
-    for (const member of group) ctx.state.fdAliases?.delete(member);
+export function forkFdGroups(
+  groups: Map<number, FdGroup> | undefined,
+): Map<number, FdGroup> | undefined {
+  if (!groups) return undefined;
+  const fork = new Map<number, FdGroup>();
+  for (const [fd, group] of groups) {
+    if (fork.has(fd)) continue;
+    const child = {
+      members: new Set(group.members),
+      description: group.description,
+    };
+    for (const member of child.members) fork.set(member, child);
   }
+  return fork;
 }
 
-/** Put `fd` into `sourceFd`'s alias group, creating the group if needed. */
-function joinAliasGroup(
-  ctx: InterpreterContext,
-  fd: number,
-  sourceFd: number,
-): void {
-  if (fd === sourceFd) return;
-  ctx.state.fdAliases ??= new Map();
-  const group = aliasGroup(ctx, sourceFd) ?? new Set([sourceFd]);
-  group.add(fd);
-  for (const member of group) ctx.state.fdAliases.set(member, group);
+export function createFdGroup(raw: string): FdGroup {
+  return { members: new Set(), description: { raw } };
+}
+
+function leaveAliasGroup(ctx: InterpreterContext, fd: number): void {
+  ctx.state.fdAliases?.get(fd)?.members.delete(fd);
+  ctx.state.fdAliases?.delete(fd);
 }
 
 /** Raw table value for `fd`, or undefined when the fd is not open. */
@@ -239,30 +225,22 @@ export function isFdOpen(ctx: InterpreterContext, fd: number): boolean {
   return ctx.state.fileDescriptors?.has(fd) === true;
 }
 
-/** Write a descriptor's value without disturbing its alias group. */
-function writeRawFd(
+/** Reads and writes change the value but never the descriptor binding or kind. */
+function updateGroup(
   ctx: InterpreterContext,
-  fd: number,
+  group: FdGroup,
   raw: string,
-  isInput: boolean,
-  isDevice = false,
 ): void {
-  const fds = table(ctx);
-  if (!fds.has(fd)) checkFdLimit(ctx);
-  fds.set(fd, raw);
-  markContent(ctx, fd, isInput);
-  if (isDevice) {
-    ctx.state.deviceFds ??= new Set();
-    ctx.state.deviceFds.add(fd);
-  } else {
-    ctx.state.deviceFds?.delete(fd);
-  }
+  // A prepared sink can outlive every local alias. Snapshots and parent
+  // shells still share its description, even when members is empty.
+  group.description.raw = raw;
+  for (const fd of group.members) table(ctx).set(fd, raw);
 }
 
 /**
  * Store a raw value, charging the descriptor limit for newly opened fds.
- * Opening a descriptor gives it a NEW open file description, so it stops
- * sharing an offset with anything it was previously duplicated from —
+ * Unless duplicating or restoring a binding, opening a descriptor stops it
+ * from sharing an offset with anything it was previously duplicated from:
  * `exec 4<&3; exec 4< other` leaves fd 3 alone.
  */
 export function setRawFd(
@@ -271,15 +249,29 @@ export function setRawFd(
   raw: string,
   isInput = false,
   isDevice = false,
+  group: FdGroup = createFdGroup(raw),
 ): void {
+  const fds = table(ctx);
+  if (!fds.has(fd)) checkFdLimit(ctx);
+  fds.set(fd, group.description.raw);
+  markContent(ctx, fd, isInput);
+  if (isDevice) {
+    ctx.state.deviceFds ??= new Set();
+    ctx.state.deviceFds.add(fd);
+  } else {
+    ctx.state.deviceFds?.delete(fd);
+  }
   leaveAliasGroup(ctx, fd);
-  writeRawFd(ctx, fd, raw, isInput, isDevice);
+  group.members.add(fd);
+  ctx.state.fdAliases ??= new Map();
+  ctx.state.fdAliases.set(fd, group);
 }
 
 export function setFdEntry(
   ctx: InterpreterContext,
   fd: number,
   entry: FdEntry,
+  group?: FdGroup,
 ): void {
   setRawFd(
     ctx,
@@ -288,6 +280,7 @@ export function setFdEntry(
     entry.kind === "input",
     (entry.kind === "input" || entry.kind === "readwrite") &&
       entry.device === true,
+    group,
   );
 }
 
@@ -317,8 +310,8 @@ export function dupFd(
     raw,
     ctx.state.inputFds?.has(sourceFd) === true,
     ctx.state.deviceFds?.has(sourceFd) === true,
+    ctx.state.fdAliases?.get(sourceFd),
   );
-  joinAliasGroup(ctx, fd, sourceFd);
   return true;
 }
 
@@ -332,13 +325,9 @@ export function moveFd(
   if (fd === sourceFd) return true;
   const isInput = ctx.state.inputFds?.has(sourceFd) === true;
   const isDevice = ctx.state.deviceFds?.has(sourceFd) === true;
-  const aliases = [...(aliasGroup(ctx, sourceFd) ?? [])].filter(
-    (member) => member !== sourceFd,
-  );
+  const group = ctx.state.fdAliases?.get(sourceFd);
   closeFd(ctx, sourceFd);
-  setRawFd(ctx, fd, raw, isInput, isDevice);
-  const survivor = aliases.find((member) => isFdOpen(ctx, member));
-  if (survivor !== undefined) joinAliasGroup(ctx, fd, survivor);
+  setRawFd(ctx, fd, raw, isInput, isDevice, group);
   return true;
 }
 
@@ -391,19 +380,16 @@ export function advanceFd(
     return;
   }
   const raw = encodeFdEntry(advanced);
-  const isInput = advanced.kind === "input";
-  // The offset lives in the open file description, not the descriptor, so
-  // every alias moves with it. writeRawFd, not setRawFd: this is a read, and
-  // a read must not break the aliasing it is moving.
-  for (const member of aliasGroup(ctx, fd) ?? [fd]) {
-    writeRawFd(ctx, member, raw, isInput, advanced.device === true);
-  }
+
+  const group = ctx.state.fdAliases?.get(fd);
+  if (group) updateGroup(ctx, group, raw);
+  else table(ctx).set(fd, raw);
 }
 
 export async function writeFdEntry(
   ctx: InterpreterContext,
   entry: FdEntry,
-  descriptors: number[],
+  group: FdGroup | undefined,
   content: string,
   encoding: "binary" | "utf8",
 ): Promise<boolean> {
@@ -411,13 +397,7 @@ export async function writeFdEntry(
     await ctx.fs.appendFile(entry.path, content, encoding);
     return true;
   }
-  const liveEntry = descriptors
-    .map((fd) => getFdEntry(ctx, fd))
-    .find(
-      (candidate): candidate is Extract<FdEntry, { kind: "readwrite" }> =>
-        candidate?.kind === "readwrite",
-    );
-  const writeEntry = liveEntry ?? entry;
+  const writeEntry = group ? decodeFdEntry(group.description.raw) : entry;
   if (writeEntry.kind !== "readwrite") return false;
 
   const updatedContent =
@@ -430,11 +410,7 @@ export async function writeFdEntry(
     content: updatedContent,
   };
   await ctx.fs.writeFile(writeEntry.path, updatedContent, encoding);
-  const raw = encodeFdEntry(updated);
-  for (const fd of descriptors) {
-    if (isFdOpen(ctx, fd))
-      writeRawFd(ctx, fd, raw, false, updated.device === true);
-  }
+  if (group) updateGroup(ctx, group, encodeFdEntry(updated));
   return true;
 }
 
@@ -449,12 +425,11 @@ export function rememberFd(
   fd: number,
 ): void {
   if (snapshot.has(fd)) return;
-  const group = aliasGroup(ctx, fd);
   snapshot.set(fd, {
     raw: getRawFd(ctx, fd),
     isInput: ctx.state.inputFds?.has(fd) === true,
     isDevice: ctx.state.deviceFds?.has(fd) === true,
-    aliases: group ? [...group].filter((member) => member !== fd) : [],
+    group: ctx.state.fdAliases?.get(fd),
   });
 }
 
@@ -484,16 +459,11 @@ export function restoreFds(
 ): void {
   const fds = ctx.state.fileDescriptors;
   if (!fds) return;
-  for (const [fd, { raw, isInput, isDevice, aliases }] of snapshot) {
+  for (const [fd, { raw, isInput, isDevice, group }] of snapshot) {
     if (raw === undefined) {
       closeFd(ctx, fd);
       continue;
     }
-    // Re-opening the saved value detaches fd from whatever it aliases now.
-    setRawFd(ctx, fd, raw, isInput, isDevice);
-    // Then re-attach it to whichever of its original co-members is still
-    // open — they all share one description, so any survivor will do.
-    const survivor = aliases.find((member) => fds.has(member));
-    if (survivor !== undefined) joinAliasGroup(ctx, fd, survivor);
+    setRawFd(ctx, fd, group?.description.raw ?? raw, isInput, isDevice, group);
   }
 }

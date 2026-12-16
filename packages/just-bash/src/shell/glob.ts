@@ -8,6 +8,7 @@
  * - [...] (character classes)
  */
 
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { ExecutionLimitError } from "../interpreter/errors.js";
 import {
@@ -54,7 +55,7 @@ const MAX_GLOBSTAR_SEGMENTS = 5;
 
 export class GlobExpander {
   private globignorePatterns: string[] = [];
-  private globignoreRegexes: (RegexLike | undefined)[] = [];
+  private globignoreRegexes: (RegexLike | null | undefined)[] = [];
   private segmentRegexCache = new Map<string, RegexLike>();
   private hasGlobignore = false;
   private globstar = false;
@@ -169,10 +170,15 @@ export class GlobExpander {
   private matchGlobignorePattern(path: string, patternIndex: number): boolean {
     let regex = this.globignoreRegexes[patternIndex];
     if (regex === undefined) {
-      regex = globignorePatternToRegex(this.globignorePatterns[patternIndex]);
+      try {
+        regex = globignorePatternToRegex(this.globignorePatterns[patternIndex]);
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        regex = null;
+      }
       this.globignoreRegexes[patternIndex] = regex;
     }
-    return regex.test(path);
+    return regex?.test(path) ?? false;
   }
 
   /**
@@ -1085,6 +1091,12 @@ export class GlobExpander {
             break;
           }
           classEnd++;
+        }
+
+        // If there is no closing ']', treat '[' as a literal character (matches bash)
+        if (classEnd >= end) {
+          regex += "\\[";
+          continue;
         }
 
         // Track position in class content (for determining if dash is at start/end)

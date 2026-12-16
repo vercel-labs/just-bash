@@ -453,11 +453,13 @@ export class Lexer {
     }
 
     // Three-character operators (check longer ones first)
-    // Special case: <<- (heredoc with tab stripping)
+    // Special case: <<- (heredoc with tab stripping; not a heredoc inside (( ... )))
     if (c0 === "<" && c1 === "<" && c2 === "-") {
       this.pos = pos + 3;
       this.column = startColumn + 3;
-      this.pendingHeredocDelimiterMode = true;
+      if (this.dparenDepth === 0) {
+        this.pendingHeredocDelimiterMode = true;
+      }
       return this.makeToken(
         TokenType.DLESSDASH,
         "<<-",
@@ -482,11 +484,13 @@ export class Lexer {
     }
 
     // Two-character operators
-    // Special case: << (heredoc)
+    // Special case: << (heredoc; left-shift operator when inside (( ... )))
     if (c0 === "<" && c1 === "<") {
       this.pos = pos + 2;
       this.column = startColumn + 2;
-      this.pendingHeredocDelimiterMode = false;
+      if (this.dparenDepth === 0) {
+        this.pendingHeredocDelimiterMode = false;
+      }
       return this.makeToken(TokenType.DLESS, "<<", pos, startLine, startColumn);
     }
     // Special handling for (( and )) to track nested parentheses in arithmetic contexts
@@ -857,10 +861,24 @@ export class Lexer {
       return false;
     }
 
+    // Arithmetic binary/compound operators after whitespace (e.g. `(( x -= 2 ))`,
+    // `(( x /= 2 ))`, `(( x - y ))`, `(( x / y ))`, `(( x -- ))`) must not be
+    // mistaken for command options or file paths.
+    const nextAfterOp = input[afterWord + 1];
+    const isArithMinusOrDiv =
+      (nextChar === "-" &&
+        (nextAfterOp === "=" ||
+          nextAfterOp === "-" ||
+          nextAfterOp === " " ||
+          nextAfterOp === "\t")) ||
+      (nextChar === "/" &&
+        (nextAfterOp === "=" || nextAfterOp === " " || nextAfterOp === "\t"));
+
     // If followed by command-like arguments after whitespace, it's likely a command
     // But we need to verify there's a ) somewhere on this line to close the subshell
     if (
       afterWord > wordEnd &&
+      !isArithMinusOrDiv &&
       (nextChar === "-" ||
         nextChar === '"' ||
         nextChar === "'" ||

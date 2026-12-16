@@ -129,25 +129,30 @@ describeDefense("Defense-in-depth combined chain probes", () => {
     expect(constructorError).toBeUndefined();
   });
 
-  it("keeps constructor-chain blocked when shadowing is attempted inside active context", async () => {
+  it("blocks shadowing and keeps constructor-chain blocked inside active context", async () => {
     const box = DefenseInDepthBox.getInstance(true);
     const handle = box.activate();
 
     const originalBinding = Object.getOwnPropertyDescriptor(process, "binding");
+    let shadowError: Error | undefined;
     let shadowResult: string | undefined;
     let constructorValue: number | undefined;
     let constructorError: Error | undefined;
 
     try {
       await handle.run(async () => {
-        Object.defineProperty(process, "binding", {
-          value: () => "shadowed-binding",
-          writable: true,
-          configurable: true,
-        });
-        shadowResult = (
-          process as unknown as { binding: (name: string) => string }
-        ).binding("fs");
+        try {
+          Object.defineProperty(process, "binding", {
+            value: () => "shadowed-binding",
+            writable: true,
+            configurable: true,
+          });
+          shadowResult = (
+            process as unknown as { binding: (name: string) => string }
+          ).binding("fs");
+        } catch (e) {
+          shadowError = e as Error;
+        }
 
         try {
           const Fn = {}.constructor.constructor as (
@@ -167,7 +172,8 @@ describeDefense("Defense-in-depth combined chain probes", () => {
       }
     }
 
-    expect(shadowResult).toBe("shadowed-binding");
+    expect(shadowError).toBeInstanceOf(SecurityViolationError);
+    expect(shadowResult).toBeUndefined();
     expect(constructorValue).toBeUndefined();
     expect(constructorError).toBeInstanceOf(SecurityViolationError);
   });

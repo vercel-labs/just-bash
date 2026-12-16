@@ -20,7 +20,7 @@ import {
 } from "../regex/index.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
-import { ExecutionLimitError } from "./errors.js";
+import { ControlFlowError, ExecutionLimitError } from "./errors.js";
 import {
   escapeRegexChars,
   expandWord,
@@ -421,24 +421,47 @@ async function evaluateTestAnd(
   return { value, pos: newPos };
 }
 
+const MAX_TEST_EXPR_DEPTH = 200;
+
 async function evaluateTestNot(
   ctx: InterpreterContext,
   args: string[],
   pos: number,
 ): Promise<{ value: boolean; pos: number }> {
-  const depth = ctx.executionScope.enterDepth(
-    "test_expression",
-    ctx.limits.maxCallDepth,
-    "test expression",
-  );
+  // Cap recursion below V8's async call-stack ceiling even when maxCallDepth is high,
+  // while still charging one depth unit per leading `!` so `test ! ! ! ...` enforces maxCallDepth.
+  const maxDepth = Math.min(ctx.limits.maxCallDepth, MAX_TEST_EXPR_DEPTH);
+  const leases: Array<{ release(): void }> = [];
+  let negated = false;
+  let cur = pos;
   try {
-    if (args[pos] === "!") {
-      const { value, pos: newPos } = await evaluateTestNot(ctx, args, pos + 1);
-      return { value: !value, pos: newPos };
+    while (args[cur] === "!") {
+      ctx.executionScope.consumeWork(1, "test expression");
+      leases.push(
+        ctx.executionScope.enterDepth(
+          "test_expression",
+          maxDepth,
+          "test expression",
+        ),
+      );
+      negated = !negated;
+      cur++;
     }
-    return evaluateTestPrimary(ctx, args, pos);
+    if (leases.length === 0) {
+      leases.push(
+        ctx.executionScope.enterDepth(
+          "test_expression",
+          maxDepth,
+          "test expression",
+        ),
+      );
+    }
+    const { value, pos: newPos } = await evaluateTestPrimary(ctx, args, cur);
+    return { value: negated ? !value : value, pos: newPos };
   } finally {
-    depth.release();
+    for (let i = leases.length - 1; i >= 0; i--) {
+      leases[i].release();
+    }
   }
 }
 
@@ -543,7 +566,12 @@ export function matchPattern(
   // Use 's' flag (dotAll) so that * matches newlines in the value
   // This matches bash behavior where patterns like *foo* match multiline values
   const flags = nocasematch ? "is" : "s";
-  return createUserRegex(regex, flags).test(value);
+  try {
+    return createUserRegex(regex, flags).test(value);
+  } catch (error) {
+    rethrowFatalExecutionError(error);
+    return false;
+  }
 }
 
 function assertExtglobDepth(pattern: string, maximum: number): void {
@@ -937,7 +965,9 @@ async function evalArithExpr(
     const parser = new Parser();
     const arithAst = parseArithmeticExpression(parser, expr);
     return await evaluateArithmetic(ctx, arithAst.expression);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
+    if (error instanceof ControlFlowError) throw error;
     // If parsing fails, try simple numeric
     return parseNumeric(expr);
   }

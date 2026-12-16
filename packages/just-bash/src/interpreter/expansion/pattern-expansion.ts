@@ -6,10 +6,12 @@
  */
 
 import type { ScriptNode } from "../../ast/types.js";
+import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { Parser } from "../../parser/parser.js";
 import { ExecutionLimitError, ExitError } from "../errors.js";
-import { cloneArrays } from "../helpers/array.js";
 import { recordSubstitutionExit } from "../helpers/substitution-status.js";
+import { beginIsolatedShellState } from "../state-transaction.js";
 import type { InterpreterContext } from "../types.js";
 import { escapeGlobChars } from "./glob-escape.js";
 
@@ -128,47 +130,64 @@ async function executeCommandSubstitutionFromString(
   let ast: ScriptNode;
   try {
     ast = parser.parse(commandStr);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Parse error - return empty string
     return "";
   }
 
-  // Execute in subshell-like context
-  const savedBashPid = ctx.state.bashPid;
+  // Enforce command substitution nesting depth limit
+  const currentDepth = ctx.substitutionDepth ?? 0;
+  const maxDepth = ctx.limits.maxSubstitutionDepth;
+  if (currentDepth >= maxDepth) {
+    throw new ExecutionLimitError(
+      `Command substitution nesting limit exceeded (${maxDepth})`,
+      "substitution_depth",
+    );
+  }
+
+  // Execute in an isolated subshell-like context
+  const savedDepth = ctx.substitutionDepth;
+  ctx.substitutionDepth = currentDepth + 1;
+  const restoreState = beginIsolatedShellState(ctx.state);
   ctx.state.bashPid = ctx.state.nextVirtualPid++;
-  const savedEnv = new Map(ctx.state.env);
-  const savedArrays = cloneArrays(ctx.state.arrays);
-  const savedCwd = ctx.state.cwd;
   const savedSuppressVerbose = ctx.state.suppressVerbose;
   ctx.state.suppressVerbose = true;
 
   try {
     const result = await ctx.executeScript(ast);
-    // Restore environment but preserve exit code
     const exitCode = result.exitCode;
-    ctx.state.env = savedEnv;
-    ctx.state.arrays = savedArrays;
-    ctx.state.cwd = savedCwd;
+    restoreState();
+    ctx.substitutionDepth = savedDepth;
     ctx.state.suppressVerbose = savedSuppressVerbose;
     recordSubstitutionExit(ctx.state, exitCode);
     if (result.stderr) {
       ctx.state.expansionStderr =
         (ctx.state.expansionStderr || "") + result.stderr;
     }
-    ctx.state.bashPid = savedBashPid;
-    return result.stdout.replace(/\n+$/, "");
-  } catch (error) {
-    ctx.state.env = savedEnv;
-    ctx.state.arrays = savedArrays;
-    ctx.state.cwd = savedCwd;
-    ctx.state.bashPid = savedBashPid;
-    ctx.state.suppressVerbose = savedSuppressVerbose;
-    if (error instanceof ExecutionLimitError) {
-      throw error;
+    const output = result.stdout.replace(/\n+$/, "");
+    if (utf8ByteLength(output) > ctx.limits.maxStringLength) {
+      throw new ExecutionLimitError(
+        `command substitution: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+        "string_length",
+      );
     }
+    return output;
+  } catch (error) {
+    restoreState();
+    ctx.substitutionDepth = savedDepth;
+    ctx.state.suppressVerbose = savedSuppressVerbose;
+    rethrowFatalExecutionError(error);
     if (error instanceof ExitError) {
       recordSubstitutionExit(ctx.state, error.exitCode);
-      return error.stdout?.replace(/\n+$/, "") ?? "";
+      const output = error.stdout?.replace(/\n+$/, "") ?? "";
+      if (utf8ByteLength(output) > ctx.limits.maxStringLength) {
+        throw new ExecutionLimitError(
+          `command substitution: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+          "string_length",
+        );
+      }
+      return output;
     }
     return "";
   }

@@ -5,6 +5,10 @@
  */
 export const FETCH_POLYFILL_SOURCE = `
 (function() {
+  function _safeDecodeURIComponent(s) {
+    try { return decodeURIComponent(s); } catch (_) { return s; }
+  }
+
   // --- URLSearchParams ---
   function URLSearchParams(init) {
     this._entries = [];
@@ -18,11 +22,11 @@ export const FETCH_POLYFILL_SOURCE = `
         if (pair === '') continue;
         var eq = pair.indexOf('=');
         if (eq === -1) {
-          this._entries.push([decodeURIComponent(pair), '']);
+          this._entries.push([_safeDecodeURIComponent(pair), '']);
         } else {
           this._entries.push([
-            decodeURIComponent(pair.slice(0, eq)),
-            decodeURIComponent(pair.slice(eq + 1))
+            _safeDecodeURIComponent(pair.slice(0, eq)),
+            _safeDecodeURIComponent(pair.slice(eq + 1))
           ]);
         }
       }
@@ -154,7 +158,7 @@ export const FETCH_POLYFILL_SOURCE = `
   });
 
   // --- URL ---
-  var urlRegex = /^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\\/\\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?([^:/?#]*)(?::([0-9]+))?)?(\\/[^?#]*)?(?:\\?([^#]*))?(?:#(.*))?$/;
+  var urlRegex = /^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\\/\\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\\[[^\\]]*\\]|[^:/?#]*)(?::([0-9]+))?)?(\\/[^?#]*)?(?:\\?([^#]*))?(?:#(.*))?$/;
 
   function URL(url, base) {
     var input = String(url);
@@ -193,8 +197,8 @@ export const FETCH_POLYFILL_SOURCE = `
     if (!m) throw new TypeError("Invalid URL: " + String(url));
 
     this.protocol = m[1].toLowerCase() + ':';
-    this.username = m[2] ? decodeURIComponent(m[2]) : '';
-    this.password = m[3] ? decodeURIComponent(m[3]) : '';
+    this.username = m[2] ? _safeDecodeURIComponent(m[2]) : '';
+    this.password = m[3] ? _safeDecodeURIComponent(m[3]) : '';
     this.hostname = m[4] || '';
     this.port = m[5] || '';
     this.pathname = m[6] || '/';
@@ -270,6 +274,14 @@ export const FETCH_POLYFILL_SOURCE = `
       var keys = Object.keys(init._map);
       for (var i = 0; i < keys.length; i++) {
         this._map[keys[i]] = init._map[keys[i]].slice();
+      }
+    } else if (Array.isArray(init)) {
+      for (var i = 0; i < init.length; i++) {
+        var pair = init[i];
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new TypeError('Headers array entry must be a [name, value] pair');
+        }
+        this.append(pair[0], pair[1]);
       }
     } else if (typeof init === 'object') {
       var keys = Object.keys(init);
@@ -372,6 +384,7 @@ export const FETCH_POLYFILL_SOURCE = `
   Response.prototype.json = function() {
     this.bodyUsed = true;
     try {
+      // @banned-pattern-ignore: QuickJS guest runtime string, not host Node execution
       return Promise.resolve(JSON.parse(this.body));
     } catch (e) {
       return Promise.reject(e);
@@ -460,7 +473,7 @@ export const FETCH_POLYFILL_SOURCE = `
       if (input instanceof Request) {
         url = input.url;
         method = input.method;
-        headers = {};
+        headers = Object.create(null);
         input.headers.forEach(function(v, k) { headers[k] = v; });
         body = input.body;
       } else {
@@ -474,7 +487,7 @@ export const FETCH_POLYFILL_SOURCE = `
         if (init.method !== undefined) method = String(init.method).toUpperCase();
         if (init.headers !== undefined) {
           var h = init.headers instanceof Headers ? init.headers : new Headers(init.headers);
-          headers = {};
+          headers = Object.create(null);
           h.forEach(function(v, k) { headers[k] = v; });
         }
         if (init.body !== undefined) body = init.body !== null ? String(init.body) : undefined;
