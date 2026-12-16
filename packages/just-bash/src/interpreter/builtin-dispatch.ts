@@ -6,7 +6,11 @@
  */
 
 import { isBrowserExcludedCommand } from "../commands/browser-excluded.js";
-import { latin1FromBytes, unsafeBytesFromLatin1 } from "../encoding.js";
+import {
+  bytesFromUint8Array,
+  latin1FromBytes,
+  unsafeBytesFromLatin1,
+} from "../encoding.js";
 import {
   createCommandExecutionBudget,
   type ExecutionScope,
@@ -21,6 +25,7 @@ import {
 import { _Proxy } from "../security/trusted-globals.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../timers.js";
 import type {
+  BinaryExecContext,
   ExecResult,
   RuntimeCommand,
   RuntimeCommandContext,
@@ -792,6 +797,93 @@ async function handleBuiltinBuiltin(
 }
 
 /**
+ * Resolve the bytes a command sees on stdin. A pipeline or the command's own
+ * fd-0 redirection owns stdin even when it is empty; otherwise the command
+ * inherits the enclosing shell's stdin.
+ */
+function commandStdinBytes(
+  ctx: InterpreterContext,
+  stdin: string,
+  stdinProvided: boolean,
+  stdinUnavailable: boolean,
+): Uint8Array {
+  const owned = stdinProvided || stdinUnavailable || stdin.length > 0;
+  const effective = owned ? stdin : ctx.state.groupStdin || "";
+  return Uint8Array.from(
+    latin1FromBytes(unsafeBytesFromLatin1(effective)),
+    (c) => c.charCodeAt(0),
+  );
+}
+
+/**
+ * Convert one stream from an executor result to the shell's latin1-shaped
+ * byte buffer. A missing or empty stream becomes empty output.
+ */
+function outputBytesToString(value: Uint8Array | undefined): string {
+  if (!value || !(value.byteLength > 0)) return "";
+  return latin1FromBytes(bytesFromUint8Array(value));
+}
+
+/**
+ * Offer an executable file to the host's binary executor before the shell
+ * reads it as script source. Returns the program's result, or null when no
+ * executor is configured, the file cannot be read, or the executor declines
+ * the file by returning null.
+ */
+async function executeUserBinary(
+  ctx: InterpreterContext,
+  argv0: string,
+  scriptPath: string,
+  args: string[],
+  stdin: string,
+  stdinProvided: boolean,
+  stdinUnavailable: boolean,
+  buildExportedEnv: BuildExportedEnvFn,
+): Promise<ExecResult | null> {
+  const executor = ctx.binaryExecutor;
+  if (!executor) return null;
+
+  let bytes: Uint8Array;
+  try {
+    bytes = await ctx.fs.readFileBuffer(scriptPath);
+  } catch {
+    // Script execution reports an unreadable file the way it always has.
+    return null;
+  }
+
+  const binaryCtx: BinaryExecContext = {
+    path: scriptPath,
+    argv0,
+    // Copy: the host owns neither the shell's argument list nor its environment.
+    args: [...args],
+    env: buildExportedEnv(),
+    cwd: ctx.state.cwd,
+    stdin: commandStdinBytes(ctx, stdin, stdinProvided, stdinUnavailable),
+    fs: ctx.fs,
+    signal: ctx.state.signal,
+  };
+
+  // The executor is host code, so it keeps access to the host capabilities
+  // that sandboxed command code is denied.
+  const result = await DefenseInDepthBox.runTrustedAsync(() =>
+    Promise.resolve(executor(bytes, binaryCtx)),
+  );
+  if (!result) return null;
+
+  const exitCode =
+    typeof result.exitCode === "number" && Number.isFinite(result.exitCode)
+      ? result.exitCode
+      : 0;
+  return {
+    stdout: outputBytesToString(result.stdout),
+    stderr: outputBytesToString(result.stderr),
+    exitCode,
+    stdoutKind: "bytes",
+    stdoutEncoding: "binary",
+  };
+}
+
+/**
  * Handle external command resolution and execution.
  * Called when dispatchBuiltin returns null.
  */
@@ -842,6 +934,20 @@ export async function executeExternalCommand(
       }
       ctx.state.hashTable.set(commandName, resolved.path);
     }
+    // A host-supplied runner gets the file first, so compiled programs run
+    // instead of being parsed as shell source. Declining (null) keeps the
+    // script path unchanged.
+    const binaryResult = await executeUserBinary(
+      ctx,
+      commandName,
+      resolved.path,
+      args,
+      stdin,
+      stdinProvided,
+      stdinUnavailable,
+      buildExportedEnv,
+    );
+    if (binaryResult) return binaryResult;
     return await executeUserScript(resolved.path, args, stdin);
   }
   const { cmd, path: cmdPath } = resolved;

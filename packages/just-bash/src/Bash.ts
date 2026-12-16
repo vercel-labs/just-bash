@@ -79,6 +79,7 @@ import type {
 } from "./transform/types.js";
 import type {
   BashExecResult,
+  BinaryExecutor,
   Command,
   CommandRegistry,
   FeatureCoverageWriter,
@@ -219,6 +220,31 @@ export interface BashOptions {
    */
   customCommands?: CustomCommand[];
   /**
+   * Runner for executable files the shell cannot interpret.
+   *
+   * When a command resolves to an executable file that has no registered
+   * command handler, the shell normally reads that file as a shell script.
+   * With `binaryExecutor` set, it passes the file's bytes and the command's
+   * arguments, environment, working directory, and stdin to this callback
+   * first. Return a result to run the program, or `null` to let it fall back
+   * to script execution.
+   *
+   * Output bytes pass through the pipeline unchanged, so a program's output
+   * can be piped, redirected, or captured with command substitution like any
+   * other command's.
+   *
+   * @example
+   * ```ts
+   * const bash = new Bash({
+   *   files: { "/usr/local/bin/prog": programBytes },
+   *   binaryExecutor: async (bytes, ctx) =>
+   *     isElf(bytes) ? await runElf(bytes, ctx) : null,
+   * });
+   * const result = await bash.exec("prog arg | head -1");
+   * ```
+   */
+  binaryExecutor?: BinaryExecutor;
+  /**
    * Optional logger for execution tracing.
    * When provided, logs exec commands (info), stdout (debug), stderr (info), and exit codes (info).
    * Disabled by default.
@@ -344,6 +370,7 @@ export class Bash {
     argsJson: string,
     abortSignal: AbortSignal,
   ) => Promise<string>;
+  private binaryExecutorFn?: BinaryExecutor;
   // biome-ignore lint/suspicious/noExplicitAny: type-erased plugin storage for untyped API
   private transformPlugins: TransformPlugin<any>[] = [];
 
@@ -544,6 +571,9 @@ export class Bash {
         this.invokeToolFn = jsConfig.invokeTool;
       }
     }
+
+    // Store the executable runner if provided
+    this.binaryExecutorFn = options.binaryExecutor;
 
     // Register custom commands (after built-ins so they can override)
     if (options.customCommands) {
@@ -906,6 +936,7 @@ export class Bash {
             requireDefenseContext: defenseBox?.isEnabled() === true,
             jsBootstrapCode: this.jsBootstrapCode,
             invokeTool: this.invokeToolFn,
+            binaryExecutor: this.binaryExecutorFn,
           };
 
           const interpreter = new Interpreter(interpreterOptions, execState);
