@@ -89,6 +89,14 @@
     "exitCode": 0,
     "locked": true
   },
+  "ce4cc4d11dc4175c": {
+    "command": "printf 'a\\na\\nb\\n' | uniq -c",
+    "files": {},
+    "stdout": "      2 a\n      1 b\n",
+    "stderr": "",
+    "exitCode": 0,
+    "locked": true
+  },
   "d2218cb430d74d51": {
     "command": "uniq -u test.txt",
     "files": {

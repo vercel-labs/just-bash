@@ -65,6 +65,13 @@ describe("uniq command - Real Bash Comparison", () => {
       });
       await compareOutputs(env, testDir, "uniq -c test.txt", uniqCountOptions);
     });
+
+    // Compares exactly (no normalizeWhitespace): the fixture is the locked
+        // GNU 7-column output, and the padding width is what this test guards.
+    it("should match GNU output for the #777 repro input", async () => {
+      const env = await setupFiles(testDir, {});
+      await compareOutputs(env, testDir, "printf 'a\\na\\nb\\n' | uniq -c");
+    });
   });
 
   describe("-d flag (duplicates only)", () => {
