@@ -13,8 +13,8 @@
  *   the field.
  * - When several minimal edit scripts exist for the same pair of files, which
  *   one comes out is arbitrary, and this picks a different one than GNU on
- *   some inputs. Hunks are still minimal and the formats are exact; only the
- *   grouping of ambiguous changes can differ.
+ *   some inputs. Above the edit budget, mixed edits may be grouped into
+ *   a single non-minimal replacement.
  */
 
 import * as Diff from "diff";
@@ -25,8 +25,7 @@ const NO_NEWLINE = "\\ No newline at end of file\n";
 export const DEFAULT_CONTEXT = 3;
 
 /**
- * Maximum Myers edit distance before falling back to a linear-time
- * delete+insert block for the differing middle region.
+ * Maximum Myers edit distance before falling back to a linear scan.
  * Keeps worst-case disjoint diffs fast while preserving exact minimal diffs
  * for normal edits of any file size.
  */
@@ -72,6 +71,36 @@ function tokenize(file: FileLines, ignoreCase: boolean): string[] {
     const token = i === last && file.noEol ? line : `${line}\n`;
     return ignoreCase ? token.toLowerCase() : token;
   });
+}
+
+/** If one middle is a subsequence of the other, only insertions or only
+ * deletions are needed. Match greedily without backtracking. */
+function oneSidedChanges(
+  oldMid: string[],
+  newMid: string[],
+  offset: number,
+): Change[] | undefined {
+  const inserting = oldMid.length < newMid.length;
+  const shorter = inserting ? oldMid : newMid;
+  const longer = inserting ? newMid : oldMid;
+  const changes: Change[] = [];
+  let j = 0;
+  for (let i = 0; i <= shorter.length; i++) {
+    // Include the gap after the last match.
+    const next =
+      i === shorter.length ? longer.length : longer.indexOf(shorter[i], j);
+    if (next === -1) return undefined;
+    if (next > j) {
+      changes.push({
+        oldStart: offset + (inserting ? i : j),
+        newStart: offset + (inserting ? j : i),
+        oldCount: inserting ? 0 : next - j,
+        newCount: inserting ? next - j : 0,
+      });
+    }
+    j = next + 1;
+  }
+  return changes;
 }
 
 /** Computes the runs of deleted and/or inserted lines between two files. */
@@ -130,9 +159,15 @@ export function computeChanges(
       ? newTokens
       : newTokens.slice(prefixLen, newLen - suffixLen);
 
-  const parts = Diff.diffArrays(oldMid, newMid, {
-    maxEditLength: MAX_DIFF_EDIT_LENGTH,
-  });
+  // The length difference alone can rule out a solution within budget.
+  const overBudget = Math.abs(oldMidLen - newMidLen) > MAX_DIFF_EDIT_LENGTH;
+  if (overBudget) {
+    const changes = oneSidedChanges(oldMid, newMid, prefixLen);
+    if (changes) return changes;
+  }
+  const parts = overBudget
+    ? undefined
+    : Diff.diffArrays(oldMid, newMid, { maxEditLength: MAX_DIFF_EDIT_LENGTH });
 
   if (parts === undefined) {
     // Edit distance exceeded the Myers budget: emit the differing middle region

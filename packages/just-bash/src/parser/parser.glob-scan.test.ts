@@ -71,6 +71,73 @@ describe("linear-time word and lexer scanning for unterminated delimiters", () =
     expect(performance.now() - start).toBeLessThan(2000);
   });
 
+  it.each([
+    "\n # Don't remove this comment",
+    "# Ignore these delimiters: )) && (",
+  ])("looks past shell comments when classifying nested ((: %s", async (comment) => {
+    const script = `((:) &&${comment}
+ ((:) && (echo ok) )
+)`;
+    const result = await new Bash().exec(script);
+    expect(result.stdout).toBe("ok\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("keeps hashes within words during (( lookahead", async () => {
+    const script = `((:) &&
+ (echo word#'suffix' $(echo word)#suffix word\\ #suffix word\\
+#suffix) &&
+ (( n = 16#ff + (2 * 3) )) &&
+ ((:) && (echo "$n") )
+)`;
+    const result = await new Bash().exec(script);
+    expect(result.stdout).toBe(
+      "word#suffix word#suffix word #suffix word#suffix\n261\n",
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("keeps a leading hash in an extglob pattern during (( lookahead", async () => {
+    const result = await new Bash().exec(
+      `((:; [[ "#ready" == @(#ready|ready) ]] && echo ok) ) # Bob's check`,
+    );
+    expect(result.stdout).toBe("ok\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("keeps hashes in parameter defaults and sees arithmetic later on the line", async () => {
+    const result = await new Bash().exec(
+      `((:; echo \${LABEL:- #default}; ((n = 1)); echo "$n") )`,
+    );
+    expect(result.stdout).toBe("#default\n1\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("keeps hashes in array subscripts and sees arithmetic later on the line", async () => {
+    const result = await new Bash().exec(
+      `((:; declare -A labels; labels[release #1]=ready; ((n = 1)); echo "\${labels[release #1]} $n") )`,
+    );
+    expect(result.stdout).toBe("ready 1\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("lets the lexer read heredocs after deciding the outer ((", async () => {
+    const result = await new Bash().exec(`((:) && cat <<'EOF'
+# John's notes
+It's ready
+EOF
+ ((:) && (echo ok) )
+)`);
+    expect(result.stdout).toBe("# John's notes\nIt's ready\nok\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
+
   it("shares brace scan state across nested comma expansions wrapping large quoted brace literals", () => {
     const innerQuotedBraces = `'${"{}".repeat(50_000)}'`;
     const nested = `${"{a,".repeat(150)}${innerQuotedBraces}${"}".repeat(150)}`;

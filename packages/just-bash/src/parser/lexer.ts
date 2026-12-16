@@ -2718,9 +2718,8 @@ export class Lexer {
   }
 
   /**
-   * Scan from a `((` starting at `openPos` until its outermost `(` closes (or
-   * EOF) in a single O(n) quote- and escape-aware stack pass, recording the
-   * `dparenClosesWithSpacedParens` result for every nested `((` in that span.
+   * Scan from a `((` in a single O(n) stack pass, caching decisions for the
+   * nested `((` in the scanned prefix.
    */
   private scanDparenSpan(openPos: number): void {
     const input = this.input;
@@ -2737,7 +2736,10 @@ export class Lexer {
     let inSingleQuote = false;
     let inDoubleQuote = false;
 
-    while (pos < len) {
+    // Once the outermost `((` is decided, let the lexer handle the rest.
+    // Looking past that point could mistake comment or heredoc text for quotes
+    // and leave later `((` positions inside the cache without a real decision.
+    while (pos < len && (stack[0]?.decision ?? 0) === 0) {
       const c = input[pos];
 
       if (inSingleQuote) {
@@ -2839,7 +2841,7 @@ export class Lexer {
       pos++;
     }
 
-    // Flush any unclosed frames that already saw a depth-1 `||`/`&&`/`|` trigger.
+    // Keep definitive decisions for frames still open when the scan stopped.
     for (const frame of stack) {
       if (frame.isDparen && frame.decision === 1) {
         this.dparenSpacedResults.set(frame.pos, true);

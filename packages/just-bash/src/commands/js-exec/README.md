@@ -254,7 +254,8 @@ and/or `@executor-js/sdk` discovery (GraphQL, OpenAPI, MCP).
 
 ## Limits
 
-- **Memory**: 64 MB per execution
-- **Timeout**: 30 seconds normally and 10 seconds in the hardened profile; never raised by enabling network access (configurable via `maxJsTimeoutMs`, including time spent waiting for another `js-exec` invocation; `Infinity` maps to about 24.9 days)
+- **Memory**: 64 MiB for QuickJS, not the entire process
+- **CPU time**: 10 seconds of guest execution, excluding host calls
+- **Wall time**: 30 seconds normally and 10 seconds in the hardened profile; never raised by enabling network access (configurable via `maxJsTimeoutMs`, including queue time and process startup; `Infinity` maps to about 24.9 days)
 - **Host bridge operations**: 8 MiB per-call payload ceiling, bounded by `maxJsBridgeRequests` (100,000 in the hardened profile and 1,000,000 otherwise)
-- **Engine**: QuickJS (compiled to WebAssembly)
+- **Engine**: QuickJS (WebAssembly) in a fresh `run` process. Linux requires `/usr/bin/bwrap` with `--disable-userns` support and user and network namespaces.
