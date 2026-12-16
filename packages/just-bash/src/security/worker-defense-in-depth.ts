@@ -627,6 +627,10 @@ export class WorkerDefenseInDepth {
    */
   private applyPatches(): void {
     this.patchFailures = [];
+    // Resolve Headers before patching globals. On Node 20 its first access
+    // in protectPatchedDescriptors would initialize undici mid-installation.
+    // Workers that removed Headers during bootstrap leave it undefined.
+    void globalThis.Headers;
     const blockedGlobals = getBlockedGlobals();
     const excludeTypes = new Set(this.config.excludeViolationTypes ?? []);
     const workerInfrastructureListenerMethods = new Set([
