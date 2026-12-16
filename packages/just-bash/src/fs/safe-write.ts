@@ -24,6 +24,21 @@ export function registerAtomicSymlinkReplaceWriter(
 }
 
 /**
+ * Preserve the internal capability when wrapping a filesystem, subject to
+ * the same checks as the wrapper's other methods.
+ */
+export function wrapAtomicSymlinkReplaceWriter(
+  fs: IFileSystem,
+  wrappedFs: IFileSystem,
+  wrap: (writer: AtomicSymlinkReplaceWriter) => AtomicSymlinkReplaceWriter,
+): void {
+  const writer = atomicSymlinkReplaceWriters.get(fs);
+  if (writer) {
+    registerAtomicSymlinkReplaceWriter(wrappedFs, wrap(writer));
+  }
+}
+
+/**
  * Write a file while replacing any pre-existing symlink at `path` instead of
  * following it. Commands that materialize standalone output, extracted, or
  * in-place files use this helper so a pre-existing symlink at the destination

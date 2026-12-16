@@ -12,6 +12,7 @@ import {
   type ExecutionScope,
 } from "../execution-scope.js";
 import { getFileSystemIdentity, isFileSystemIdentity } from "../fs/identity.js";
+import { wrapAtomicSymlinkReplaceWriter } from "../fs/safe-write.js";
 import {
   getHostRoots,
   sanitizeErrorMessage,
@@ -288,9 +289,12 @@ function createRevocableCommandContext(
     writable: true,
   });
 
+  const wrappedFs = wrapCapability(context.fs);
+  wrapAtomicSymlinkReplaceWriter(context.fs, wrappedFs, wrapFunction);
+
   const descriptors = Object.getOwnPropertyDescriptors(context);
   Object.assign(descriptors, {
-    fs: dataDescriptor(wrapCapability(context.fs)),
+    fs: dataDescriptor(wrappedFs),
     env: dataDescriptor(wrapCapability(context.env)),
     limits: dataDescriptor(Object.freeze({ ...context.limits })),
     exportedEnv: dataDescriptor(

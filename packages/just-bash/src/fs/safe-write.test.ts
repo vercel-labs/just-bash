@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Bash } from "../Bash.js";
 import { ExecutionAbortedError } from "../interpreter/errors.js";
 import { InMemoryFs } from "./in-memory-fs/in-memory-fs.js";
@@ -168,8 +168,15 @@ describe("writeFileReplacingSymlink", () => {
 
       // sort -o replaces symlinks without clobbering target, preserves hardlink CoW, and handles write errors cleanly
       const bash = new Bash({ fs: rw, cwd: "/" });
-      const sortSym = await bash.exec("sort -o /sym_in /in.txt");
-      expect(sortSym.exitCode).toBe(0);
+      const lstat = vi.spyOn(rw, "lstat");
+      try {
+        const sortSym = await bash.exec("sort -o /sym_in /in.txt");
+        expect(sortSym).toMatchObject({ exitCode: 0, stderr: "", stdout: "" });
+        // The fallback would call lstat as a separate filesystem operation.
+        expect(lstat).not.toHaveBeenCalledWith("/sym_in");
+      } finally {
+        lstat.mockRestore();
+      }
       expect(await rw.readFile("/target.txt")).toBe("KEEP_TARGET\n");
       expect(await rw.readFile("/sym_in")).toBe("a\nb\nc\n");
       expect((await rw.lstat("/sym_in")).isSymbolicLink).toBe(false);
