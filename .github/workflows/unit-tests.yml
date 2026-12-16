@@ -44,3 +44,24 @@ jobs:
 
       - name: Run dist tests
         run: pnpm test:dist
+
+      - name: Run js-exec on Linux without Bubblewrap
+        if: matrix.node-version == '24'
+        run: |
+          docker run --rm -i --network none \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace/packages/just-bash \
+            node:24-bookworm-slim node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { statSync } from "node:fs";
+          import { Bash } from "just-bash";
+
+          assert.equal(process.platform, "linux");
+          assert.throws(() => statSync("/usr/bin/bwrap"), { code: "ENOENT" });
+          const { exitCode, stdout, stderr } = await new Bash({ javascript: true })
+            .exec('js-exec -c "console.log(1 + 2)"');
+          assert.deepEqual({ exitCode, stdout, stderr }, {
+            exitCode: 0,
+            stdout: "3\n",
+            stderr: "",
+          });
+          JS
