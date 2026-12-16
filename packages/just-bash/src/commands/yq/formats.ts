@@ -144,30 +144,47 @@ function parseCsv(
   delimiter: string,
   hasHeader: boolean,
 ): unknown[] {
-  // Deduplicate headers via transformHeader so PapaParse does not emit
-  // console.warn("Duplicate headers found and renamed.") to host stderr.
-  const seenHeaders = new Map<string, number>();
-  const result = Papa.parse(input, {
+  const options = {
     delimiter: delimiter || undefined, // undefined triggers auto-detection
+    skipEmptyLines: true,
+  };
+  const renamedHeaders = new Map<number, string>();
+  if (hasHeader) {
+    // Read the first nonempty row as data so we can reserve all of its
+    // names before assigning suffixes, without Papa Parse warning on duplicates.
+    Papa.parse<string[]>(input, {
+      ...options,
+      step({ data }, parser) {
+        parser.abort();
+        // Papa Parse strips a leading BOM from each header.
+        const headers = data.map((header) => header.replace(/^\uFEFF/, ""));
+        const usedNames = new Set(headers);
+        const nextSuffix = new Map<string, number>();
+        for (const [index, header] of headers.entries()) {
+          let suffix = nextSuffix.get(header);
+          if (suffix === undefined) {
+            nextSuffix.set(header, 1);
+            continue;
+          }
+          let candidate: string;
+          do {
+            candidate = `${header}_${suffix++}`;
+          } while (usedNames.has(candidate));
+          usedNames.add(candidate);
+          nextSuffix.set(header, suffix);
+          renamedHeaders.set(index, candidate);
+        }
+      },
+    });
+  }
+
+  const result = Papa.parse(input, {
+    ...options,
     header: hasHeader,
     dynamicTyping: true,
-    skipEmptyLines: true,
-    transformHeader: hasHeader
-      ? (header: string, index: number): string => {
-          if (index === 0) seenHeaders.clear();
-          const count = seenHeaders.get(header) ?? 0;
-          seenHeaders.set(header, count + 1);
-          if (count === 0) return header;
-          let suffix = count;
-          let candidate = `${header}_${suffix}`;
-          while (seenHeaders.has(candidate)) {
-            suffix++;
-            candidate = `${header}_${suffix}`;
-          }
-          seenHeaders.set(candidate, 1);
-          return candidate;
-        }
-      : undefined,
+    // Papa Parse calls transformHeader twice. Returning the same name by
+    // column index on both passes keeps the rename idempotent.
+    transformHeader: (header, index) => renamedHeaders.get(index) ?? header,
   });
   return result.data;
 }
