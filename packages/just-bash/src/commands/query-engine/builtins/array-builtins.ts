@@ -4,12 +4,20 @@
  * Handles array manipulation functions like sort, sort_by, group_by, max, min, add, etc.
  */
 
+import { BoundedStringBuilder } from "../../../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { mergeToNullPrototype } from "../../../helpers/env.js";
 import { ExecutionLimitError as QueryExecutionLimitError } from "../../../interpreter/errors.js";
-import type { EvalContext } from "../evaluator.js";
+import {
+  assertQueryResultCapacity,
+  chargeQueryWork,
+  type EvalContext,
+  maxLogicalValueNodes,
+} from "../evaluator.js";
+import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
-import type { QueryValue } from "../value-operations.js";
+import { type QueryValue, registerCompoundValue } from "../value-operations.js";
 
 type EvalFn = (
   value: QueryValue,
@@ -59,7 +67,7 @@ export function evalArrayBuiltin(
   compareJq: CompareFn,
   isTruthy: IsTruthyFn,
   containsDeep: ContainsDeepFn,
-  ExecutionLimitError: ExecutionLimitErrorClass,
+  _ExecutionLimitError: ExecutionLimitErrorClass,
 ): QueryValue[] | null {
   switch (name) {
     case "sort":
@@ -85,7 +93,7 @@ export function evalArrayBuiltin(
               ? "object"
               : typeof value;
         throw new Error(
-          `${typeName} (${JSON.stringify(value)}) cannot be searched from`,
+          `${typeName} (${formatValueForError(value)}) cannot be searched from`,
         );
       }
       if (args.length === 0) return [null];
@@ -115,10 +123,17 @@ export function evalArrayBuiltin(
 
     case "unique_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
       const seen = new Map<string, { item: QueryValue; key: QueryValue }>();
       for (const item of value) {
         const keyVal = evaluate(item, args[0], ctx)[0];
-        const keyStr = JSON.stringify(keyVal);
+        const keyStr = formatJsonValue(keyVal, maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        });
         if (!seen.has(keyStr)) {
           seen.set(keyStr, { item, key: keyVal });
         }
@@ -131,9 +146,16 @@ export function evalArrayBuiltin(
 
     case "group_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
       const groups = new Map<string, QueryValue[]>();
       for (const item of value) {
-        const key = JSON.stringify(evaluate(item, args[0], ctx)[0]);
+        const key = formatJsonValue(evaluate(item, args[0], ctx)[0], maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        });
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key)?.push(item);
       }
@@ -186,16 +208,51 @@ export function evalArrayBuiltin(
           return filtered.reduce((a, b) => (a as number) + (b as number), 0);
         }
         if (filtered.every((x) => typeof x === "string")) {
-          return filtered.join("");
+          const maxBytes = Math.min(
+            ctx.limits.maxStringLength,
+            ctx.limits.maxOutputSize,
+          );
+          const builder = new BoundedStringBuilder(
+            maxBytes,
+            "query add",
+            () =>
+              new QueryExecutionLimitError(
+                `query string length limit exceeded (${maxBytes} bytes)`,
+                "string_length",
+              ),
+          );
+          for (const part of filtered) {
+            chargeQueryWork(ctx);
+            builder.append(part as string);
+          }
+          return builder.build();
         }
         if (filtered.every((x) => Array.isArray(x))) {
-          return filtered.flat();
+          const merged: QueryValue[] = [];
+          for (const part of filtered as QueryValue[][]) {
+            assertQueryResultCapacity(ctx, merged.length, part.length);
+            for (const item of part) {
+              chargeQueryWork(ctx);
+              merged.push(item);
+            }
+          }
+          return registerCompoundValue(merged, maxLogicalValueNodes(ctx));
         }
         if (
           filtered.every((x) => x && typeof x === "object" && !Array.isArray(x))
         ) {
+          let totalKeys = 0;
+          for (const part of filtered as object[]) {
+            const keyCount = Object.keys(part).length;
+            assertQueryResultCapacity(ctx, totalKeys, keyCount);
+            chargeQueryWork(ctx, Math.max(1, keyCount));
+            totalKeys += keyCount;
+          }
           // Use null-prototype to prevent prototype pollution from user-controlled JSON
-          return mergeToNullPrototype(...(filtered as object[]));
+          return registerCompoundValue(
+            mergeToNullPrototype(...(filtered as object[])),
+            maxLogicalValueNodes(ctx),
+          );
         }
         return null;
       };
@@ -223,8 +280,7 @@ export function evalArrayBuiltin(
             if (cond.some(isTruthy)) return [true];
           }
         } catch (e) {
-          // Always re-throw execution limit errors
-          if (e instanceof ExecutionLimitError) throw e;
+          rethrowFatalExecutionError(e);
           // Error occurred but we might have found a truthy value already
         }
         return [false];
@@ -252,8 +308,7 @@ export function evalArrayBuiltin(
             if (!cond.some(isTruthy)) return [false];
           }
         } catch (e) {
-          // Always re-throw execution limit errors
-          if (e instanceof ExecutionLimitError) throw e;
+          rethrowFatalExecutionError(e);
           // Error occurred but we might have found a falsy value already
         }
         return [true];

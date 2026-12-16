@@ -15,6 +15,7 @@ import type {
   WordPart,
 } from "../../ast/types.js";
 import { utf8ByteLength } from "../../commands/printf/escapes.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { createUserRegex } from "../../regex/index.js";
 import { ExecutionLimitError } from "../errors.js";
 import { getIfsSeparator } from "../helpers/ifs.js";
@@ -410,7 +411,7 @@ export async function handlePositionalPatternReplacement(
       );
     }
   } catch (error) {
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // Invalid regex - return params unchanged
     for (const param of params) {
       pushBounded(replacedParams, param, replacedBytes, ctx);

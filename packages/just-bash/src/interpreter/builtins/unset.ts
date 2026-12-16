@@ -17,6 +17,7 @@ import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
 import { evaluateArithmetic } from "../arithmetic.js";
+import { ControlFlowError } from "../errors.js";
 import { isArray } from "../expansion/variable.js";
 import { expandWord, getArrayElements } from "../expansion.js";
 import { deleteArray, deleteArrayElement } from "../helpers/array.js";
@@ -69,6 +70,7 @@ async function evaluateArrayIndex(
     return await evaluateArithmetic(ctx, arithAst.expression);
   } catch (error) {
     rethrowFatalExecutionError(error);
+    if (error instanceof ControlFlowError) throw error;
     // If parsing fails, try to parse as simple number
     const num = parseInt(indexExpr, 10);
     return Number.isNaN(num) ? 0 : num;

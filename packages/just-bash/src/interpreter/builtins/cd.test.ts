@@ -54,10 +54,34 @@ describe("cd builtin", () => {
       expect(result.env.PWD).toBe("/tmp");
     });
 
-    it("cd - accepts an empty OLDPWD without changing directory", async () => {
+    it("cd - accepts an empty OLDPWD without changing directory when CDPATH is unset", async () => {
+      const bash = new Bash();
+      const result = await bash.exec("OLDPWD=; cd -; pwd");
+      expect(result.stdout).toBe("\n/home/user\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
+    it("cd - searches CDPATH when OLDPWD is empty", async () => {
       const bash = new Bash();
       const result = await bash.exec("CDPATH=/tmp; OLDPWD=; cd -; pwd");
-      expect(result.stdout).toBe("\n/home/user\n");
+      expect(result.stdout).toBe("/tmp\n/tmp\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
+    it("cd - respects leading empty CDPATH entry when OLDPWD is empty", async () => {
+      const bash = new Bash();
+      const result = await bash.exec("CDPATH=:/tmp; OLDPWD=; cd -; pwd");
+      expect(result.stdout).toBe("/home/user\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
+    it('cd "" does not search CDPATH', async () => {
+      const bash = new Bash();
+      const result = await bash.exec('CDPATH=/tmp; cd ""; pwd');
+      expect(result.stdout).toBe("/home/user\n");
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
     });

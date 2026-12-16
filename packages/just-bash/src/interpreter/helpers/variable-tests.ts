@@ -2,10 +2,12 @@ import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../../parser/arithmetic-parser.js";
 import { Parser } from "../../parser/parser.js";
 import { evaluateArithmetic } from "../arithmetic.js";
+import { ControlFlowError } from "../errors.js";
 import type { InterpreterContext } from "../types.js";
 import {
   getArrayIndices,
   getAssocArrayKeys,
+  getMaxArrayIndex,
   hasArrayElement,
 } from "./array.js";
 
@@ -55,6 +57,7 @@ export async function evaluateVariableTest(
       index = await evaluateArithmetic(ctx, arithAst.expression);
     } catch (error) {
       rethrowFatalExecutionError(error);
+      if (error instanceof ControlFlowError) throw error;
       // If parsing fails, try simple numeric
       if (/^-?\d+$/.test(indexExpr)) {
         index = Number.parseInt(indexExpr, 10);
@@ -76,7 +79,7 @@ export async function evaluateVariableTest(
           `bash: line ${lineNum}: ${arrayName}: bad array subscript\n`;
         return false;
       }
-      const maxIndex = Math.max(...indices);
+      const maxIndex = getMaxArrayIndex(indices);
       index = maxIndex + 1 + index;
       if (index < 0) {
         // Out of bounds negative index - emit warning and return false

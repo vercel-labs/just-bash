@@ -17,6 +17,7 @@ import { BASH_VERSION } from "../../shell-metadata.js";
 import { evaluateArithmetic } from "../arithmetic.js";
 import {
   BadSubstitutionError,
+  ControlFlowError,
   ExecutionLimitError,
   NounsetError,
 } from "../errors.js";
@@ -24,6 +25,7 @@ import {
   getArrayElement,
   getArrayIndices,
   getAssocArrayKeys,
+  getMaxElementIndex,
   hasArray,
   hasArrayElement,
   unquoteKey,
@@ -356,6 +358,7 @@ export async function getVariable(
         index = await evaluateArithmetic(ctx, arithAst.expression);
       } catch (error) {
         rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) throw error;
         // Fall back to simple variable lookup for backwards compatibility
         const evalValue = ctx.state.env.get(subscript);
         index = evalValue ? Number.parseInt(evalValue, 10) : 0;
@@ -376,9 +379,7 @@ export async function getVariable(
         return "";
       }
       // Find the maximum index
-      const maxIndex = Math.max(
-        ...elements.map(([idx]) => (typeof idx === "number" ? idx : 0)),
-      );
+      const maxIndex = getMaxElementIndex(elements);
       // Convert negative index to actual index
       const actualIdx = maxIndex + 1 + index;
       if (actualIdx < 0) {
@@ -575,6 +576,7 @@ export async function isVariableSet(
         index = await evaluateArithmetic(ctx, arithAst.expression);
       } catch (error) {
         rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) throw error;
         const evalValue = ctx.state.env.get(subscript);
         index = evalValue ? Number.parseInt(evalValue, 10) : 0;
         if (Number.isNaN(index)) index = 0;
@@ -585,9 +587,7 @@ export async function isVariableSet(
     if (index < 0) {
       const elements = getArrayElements(ctx, arrayName);
       if (elements.length === 0) return false;
-      const maxIndex = Math.max(
-        ...elements.map(([idx]) => (typeof idx === "number" ? idx : 0)),
-      );
+      const maxIndex = getMaxElementIndex(elements);
       const actualIdx = maxIndex + 1 + index;
       if (actualIdx < 0) return false;
       return hasArrayElement(ctx, arrayName, actualIdx);

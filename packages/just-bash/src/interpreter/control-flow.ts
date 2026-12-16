@@ -21,6 +21,7 @@ import type {
   WhileNode,
 } from "../ast/types.js";
 import { utf8ByteLength } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import { matchPattern } from "./conditionals.js";
@@ -35,10 +36,9 @@ import {
   SubshellExitError,
 } from "./errors.js";
 import {
-  escapeGlobChars,
   expandWord,
+  expandWordForPattern,
   expandWordWithGlob,
-  isWordFullyQuoted,
 } from "./expansion.js";
 import { appendBoundedElements } from "./helpers/bounded-array.js";
 import { executeCondition } from "./helpers/condition.js";
@@ -49,6 +49,7 @@ import {
   handleLoopError,
 } from "./helpers/loop.js";
 import { positionalCount } from "./helpers/positional-count.js";
+import { checkNamerefReadonlyError } from "./helpers/readonly.js";
 import { failure, throwExecutionLimit } from "./helpers/result.js";
 import {
   type PreparedRedirections,
@@ -165,6 +166,7 @@ async function executeBoundedStatements(
       error.prependOutput(output.stdout, output.stderr);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     output.appendUnaccounted("", `${getErrorMessage(error)}\n`);
     return output.build(1);
   }
@@ -271,6 +273,7 @@ async function executeForBody(
         );
       }
 
+      checkNamerefReadonlyError(ctx, node.variable);
       ctx.state.env.set(node.variable, value);
 
       try {
@@ -464,6 +467,7 @@ async function executeWhileBody(
           conditionExitCode = result.exitCode;
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         // break/continue in condition should affect THIS while loop
         if (error instanceof BreakError) {
           output.append(error.stdout, error.stderr);
@@ -653,13 +657,9 @@ async function executeCaseBody(
     let matched = fallThrough; // If falling through, automatically match
 
     if (!fallThrough) {
-      // Normal pattern matching
+      // Normal pattern matching: expand preserving escaped and quoted literals
       for (const pattern of item.patterns) {
-        let patternStr = await expandWord(ctx, pattern);
-        // If the pattern is fully quoted, escape glob characters for literal matching
-        if (isWordFullyQuoted(pattern)) {
-          patternStr = escapeGlobChars(patternStr);
-        }
+        const patternStr = await expandWordForPattern(ctx, pattern);
         const nocasematch = ctx.state.shoptOptions.nocasematch;
         const extglob = ctx.state.shoptOptions.extglob;
         if (

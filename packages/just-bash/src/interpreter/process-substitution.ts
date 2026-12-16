@@ -28,6 +28,7 @@
 
 import type { ProcessSubstitutionPart, ScriptNode } from "../ast/types.js";
 import { latin1FromBytes, readBytesFrom, stdoutAsBytes } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { InMemoryFs } from "../fs/in-memory-fs/index.js";
 import type {
   BufferEncoding,
@@ -39,7 +40,8 @@ import type {
 import { MountableFs } from "../fs/mountable-fs/index.js";
 import type { ExecResult } from "../types.js";
 import { ExecutionLimitError, ExitError } from "./errors.js";
-import { cloneArrays } from "./helpers/array.js";
+import { checkFdLimit } from "./helpers/result.js";
+import { beginIsolatedShellState } from "./state-transaction.js";
 import type { InterpreterContext } from "./types.js";
 
 /**
@@ -206,6 +208,7 @@ async function writeBackingFile(
     await ctx.fs.writeFile(path, bytes, "binary");
     return;
   } catch (error) {
+    rethrowFatalExecutionError(error);
     // Already on the private mount: the failure is real, not a policy refusal.
     if (ctx.state.processSubstitutionFsMounted) throw error;
     mountBackingFs(ctx);
@@ -220,7 +223,8 @@ async function dropBackingFile(
 ): Promise<void> {
   try {
     await ctx.fs.rm(path, { force: true });
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     // Nothing to drop: an outer command may have removed the path itself.
   }
 }
@@ -266,14 +270,8 @@ async function runBody(
   }
 
   const savedDepth = ctx.substitutionDepth;
-  const savedEnv = new Map(ctx.state.env);
-  const savedArrays = cloneArrays(ctx.state.arrays);
-  const savedCwd = ctx.state.cwd;
-  const savedBashPid = ctx.state.bashPid;
+  const restoreState = beginIsolatedShellState(ctx.state);
   const savedSuppressVerbose = ctx.state.suppressVerbose;
-  const savedGroupStdin = ctx.state.groupStdin;
-  const savedExitCode = ctx.state.lastExitCode;
-  const savedExitCodeVar = ctx.state.env.get("?");
   const savedSubstitutionExitCode = ctx.state.lastSubstitutionExitCode;
 
   ctx.substitutionDepth = currentDepth + 1;
@@ -286,7 +284,7 @@ async function runBody(
     result = await ctx.executeScript(body);
   } catch (error) {
     // Safety limits always propagate.
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // `exit` inside the body terminates only the body, exactly like a
     // subshell; whatever it printed before exiting still reaches the pipe.
     if (error instanceof ExitError) {
@@ -298,23 +296,13 @@ async function runBody(
     }
     throw error;
   } finally {
+    restoreState();
     ctx.substitutionDepth = savedDepth;
-    ctx.state.env = savedEnv;
-    ctx.state.arrays = savedArrays;
-    ctx.state.cwd = savedCwd;
-    ctx.state.bashPid = savedBashPid;
     ctx.state.suppressVerbose = savedSuppressVerbose;
-    ctx.state.groupStdin = savedGroupStdin;
     // The body's status is never the shell's `$?` (bash forks it away), and
     // a substitution inside it must not become the enclosing command's status
     // either — `x=<(echo $(false))` is still 0.
-    ctx.state.lastExitCode = savedExitCode;
     ctx.state.lastSubstitutionExitCode = savedSubstitutionExitCode;
-    if (savedExitCodeVar !== undefined) {
-      ctx.state.env.set("?", savedExitCodeVar);
-    } else {
-      ctx.state.env.delete("?");
-    }
   }
 
   return result;
@@ -327,6 +315,7 @@ export async function openProcessSubstitution(
   ctx: InterpreterContext,
   part: ProcessSubstitutionPart,
 ): Promise<string> {
+  checkFdLimit(ctx);
   const entries = liveEntries(ctx);
   if (entries.length >= MAX_LIVE) {
     throw new ExecutionLimitError(
@@ -416,7 +405,8 @@ export async function releaseProcessSubstitutions(
     if (entry.direction === "output") {
       try {
         written = latin1FromBytes(await readBytesFrom(ctx.fs, entry.path));
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Backing file already gone - nothing was written.
       }
     }

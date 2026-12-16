@@ -186,7 +186,8 @@ function parseArgs(args: string[]): CliOptions {
       // Handle combined short options like -ec
       if (arg.length > 2 && !arg.startsWith("--")) {
         const flags = arg.slice(1);
-        for (const flag of flags) {
+        for (let fi = 0; fi < flags.length; fi++) {
+          const flag = flags[fi];
           if (flag === "e") {
             options.errexit = true;
           } else if (flag === "h") {
@@ -195,6 +196,12 @@ function parseArgs(args: string[]): CliOptions {
             options.version = true;
           } else if (flag === "c") {
             // -c must be last in combined flags
+            if (fi !== flags.length - 1) {
+              console.error(
+                "Error: -c must be the last flag in combined options",
+              );
+              process.exit(1);
+            }
             if (i + 1 >= args.length) {
               console.error("Error: -c requires a script argument");
               process.exit(1);
@@ -223,7 +230,7 @@ function parseArgs(args: string[]): CliOptions {
     process.exit(1);
   };
 
-  if (options.script && positionals.length > 0) {
+  if (options.script !== undefined && positionals.length > 0) {
     rejectPositionals("script file cannot be combined with -c");
   }
   if (positionals.length > 2) {
@@ -289,7 +296,7 @@ async function main(): Promise<void> {
 
   let script: string;
 
-  if (options.script) {
+  if (options.script !== undefined) {
     // Script from -c argument
     script = options.script;
   } else if (options.scriptFile) {

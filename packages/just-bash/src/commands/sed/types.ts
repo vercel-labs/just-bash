@@ -152,8 +152,7 @@ export interface NextAppendCommand {
 export interface TransliterateCommand {
   type: "transliterate"; // y/src/dst/ - transliterate characters
   address?: AddressRange;
-  source: string;
-  dest: string;
+  map: ReadonlyMap<string, string>;
 }
 
 export interface LineNumberCommand {
@@ -316,6 +315,8 @@ export interface SedState {
   branchRequest?: string;
   // Track total lines consumed during this execution cycle (for N command)
   linesConsumedInCycle: number;
+  // Track buffered output bytes produced within a single cycle (p/P/=/l/a/i/n)
+  bufferedOutputChars?: number;
   // Feature coverage writer for fuzzing instrumentation
   coverage?: FeatureCoverageWriter;
 }
