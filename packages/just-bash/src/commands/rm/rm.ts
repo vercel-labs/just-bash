@@ -1,5 +1,8 @@
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import { getErrorMessage } from "../../interpreter/helpers/errors.js";
+import {
+  getErrorCode,
+  getErrorMessage,
+} from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -13,6 +16,27 @@ const argDefs = {
   force: { short: "f", long: "force", type: "boolean" as const },
   verbose: { short: "v", long: "verbose", type: "boolean" as const },
 };
+
+const RM_ERROR_REASONS = new Map<string, string>([
+  ["EACCES", "Permission denied"],
+  ["EBUSY", "Device or resource busy"],
+  ["EIO", "Input/output error"],
+  ["EISDIR", "Is a directory"],
+  ["ENOENT", "No such file or directory"],
+  ["ENOTDIR", "Not a directory"],
+  ["ENOTEMPTY", "Directory not empty"],
+  ["EPERM", "Operation not permitted"],
+  ["EROFS", "Read-only file system"],
+]);
+
+function isMissingOperand(error: unknown): boolean {
+  const message = getErrorMessage(error);
+  const codes = [getErrorCode(error), /^(E[A-Z]+)\b/.exec(message)?.[1]];
+  if (codes.some((code) => code !== undefined)) {
+    return codes.some((code) => code === "ENOENT" || code === "ENOTDIR");
+  }
+  return message.includes("no such file");
+}
 
 export const rmCommand: RuntimeCommand = {
   name: "rm",
@@ -59,20 +83,28 @@ export const rmCommand: RuntimeCommand = {
           stdout += `removed '${path}'\n`;
         }
       } catch (error) {
-        if (!force) {
-          const message = getErrorMessage(error);
-          if (message.includes("ENOENT") || message.includes("no such file")) {
-            stderr += `rm: cannot remove '${path}': No such file or directory\n`;
-          } else if (
-            message.includes("ENOTEMPTY") ||
-            message.includes("not empty")
-          ) {
-            stderr += `rm: cannot remove '${path}': Directory not empty\n`;
-          } else {
-            stderr += `rm: cannot remove '${path}': ${sanitizeErrorMessage(message)}\n`;
-          }
-          exitCode = 1;
+        if (force && isMissingOperand(error)) {
+          continue;
         }
+        const code = getErrorCode(error);
+        const message = getErrorMessage(error);
+        const reason = code && RM_ERROR_REASONS.get(code);
+        if (reason) {
+          stderr += `rm: cannot remove '${path}': ${reason}\n`;
+        } else if (
+          message.includes("ENOENT") ||
+          message.includes("no such file")
+        ) {
+          stderr += `rm: cannot remove '${path}': No such file or directory\n`;
+        } else if (
+          message.includes("ENOTEMPTY") ||
+          message.includes("not empty")
+        ) {
+          stderr += `rm: cannot remove '${path}': Directory not empty\n`;
+        } else {
+          stderr += `rm: cannot remove '${path}': ${sanitizeErrorMessage(message)}\n`;
+        }
+        exitCode = 1;
       }
     }
 
