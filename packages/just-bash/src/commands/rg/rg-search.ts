@@ -1020,6 +1020,7 @@ async function readFileContent(
       ) {
         // Run preprocessor on this file
         const result = await ctx.exec(shellJoinArgs([options.preprocessor]), {
+          internalDispatch: true,
           cwd: ctx.cwd,
           signal: ctx.signal,
           args: [filePath],
