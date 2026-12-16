@@ -614,6 +614,23 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
       );
       expect(namedRes.exitCode).toBe(0);
       expect(namedRes.stdout.trim()).toBe('"12-foo-$-foo12bar"');
+
+      // Long closed nonexistent named reference across many gsub matches must
+      // charge proportional work and fail closed on the iteration budget.
+      const budgetedBash = new Bash({
+        executionLimits: {
+          maxJqIterations: 500,
+          maxStringLength: 100_000,
+          maxOutputSize: 100_000,
+        },
+      });
+      const longClosed = `$<${"a".repeat(20_000)}>`;
+      const tClosed = performance.now();
+      const closedRes = await budgetedBash.exec(
+        `jq -n --arg r '${longClosed}' --arg s '${"x".repeat(500)}' '$s | gsub("(?<a>x)"; $r)'`,
+      );
+      expect(closedRes.exitCode).toBe(126);
+      expect(performance.now() - tClosed).toBeLessThan(1000);
     });
   });
 });

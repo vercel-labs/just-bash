@@ -57,10 +57,35 @@ function countLiteralSplit(
   }
 }
 
+const REPLACEMENT_SCAN_CHUNK = 64;
+
+/**
+ * Scan forward for `>` in bounded chunks, charging query work before each
+ * chunk so long closed or unclosed `$<...>` named references cannot perform
+ * unbudgeted multi-megabyte scans across matches.
+ */
+function findCloseAngleBudgeted(
+  replacement: string,
+  start: number,
+  limit: number,
+  ctx: EvalContext,
+): number {
+  for (let pos = start; pos < limit; pos += REPLACEMENT_SCAN_CHUNK) {
+    chargeQueryWork(ctx);
+    const end = Math.min(pos + REPLACEMENT_SCAN_CHUNK, limit);
+    for (let k = pos; k < end; k++) {
+      if (replacement.charCodeAt(k) === 62 /* '>' */) {
+        return k;
+      }
+    }
+  }
+  return -1;
+}
+
 /**
  * Stream a JS-style regex replacement directly into `output` with zero
  * intermediate token-array allocation, a monotonic `>` cursor (O(n) even on
- * unterminated `$<` markers), and bounded query-work accounting.
+ * unterminated `$<` markers), and proportional chunked work accounting.
  */
 function appendJsReplacement(
   output: BoundedStringBuilder,
@@ -113,7 +138,12 @@ function appendJsReplacement(
         nextCloseAngle <= i + 1 &&
         i + 2 < closeAngleCutoff.noCloseFrom
       ) {
-        nextCloseAngle = replacement.indexOf(">", i + 2);
+        nextCloseAngle = findCloseAngleBudgeted(
+          replacement,
+          i + 2,
+          closeAngleCutoff.noCloseFrom,
+          ctx,
+        );
         if (nextCloseAngle === -1) {
           closeAngleCutoff.noCloseFrom = i + 2;
         }
