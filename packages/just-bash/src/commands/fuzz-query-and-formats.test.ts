@@ -596,6 +596,24 @@ describe("fuzz: query engine and structured formats (jq, yq, xan)", () => {
         expect(res.exitCode, cmd).not.toBe(0);
         assertCleanOutput(res.stdout, res.stderr, 8192);
       }
+
+      // jq/yq sub/gsub replacement tokenization must stay O(n) on unterminated $< markers
+      const subBash = new Bash({
+        executionLimits: { maxStringLength: 100_000, maxOutputSize: 100_000 },
+      });
+      const unterminated = "$<".repeat(15_000);
+      const tSub = performance.now();
+      const subRes = await subBash.exec(
+        `jq -n --arg r '${unterminated}' '"x" | sub("(?<a>x)"; $r)'`,
+      );
+      expect(subRes.exitCode).toBe(0);
+      expect(performance.now() - tSub).toBeLessThan(1000);
+
+      const namedRes = await subBash.exec(
+        `jq -n '"foo12bar" | sub("(?<a>foo)(?<b>12)"; "$<b>-$<a>-$$-$&")'`,
+      );
+      expect(namedRes.exitCode).toBe(0);
+      expect(namedRes.stdout.trim()).toBe('"12-foo-$-foo12bar"');
     });
   });
 });

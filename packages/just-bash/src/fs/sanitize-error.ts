@@ -5,6 +5,69 @@
  * safely be imported in browser bundles.
  */
 
+function isHorizontalSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09;
+}
+
+function isStackFrameAt(text: string, lineStart: number): boolean {
+  let p = lineStart;
+  while (p < text.length && isHorizontalSpace(text.charCodeAt(p))) {
+    p++;
+  }
+  return (
+    p > lineStart &&
+    p + 2 < text.length &&
+    text.charCodeAt(p) === 0x61 && // 'a'
+    text.charCodeAt(p + 1) === 0x74 && // 't'
+    isHorizontalSpace(text.charCodeAt(p + 2))
+  );
+}
+
+/**
+ * Linear-time single-pass detector for JS stack-frame lines (`\n[ \t]+at[ \t]`).
+ * Never lets whitespace matching span across newlines.
+ */
+function hasStackFrameLine(text: string): boolean {
+  let nl = text.indexOf("\n");
+  while (nl !== -1) {
+    if (isStackFrameAt(text, nl + 1)) {
+      return true;
+    }
+    nl = text.indexOf("\n", nl + 1);
+  }
+  return false;
+}
+
+/**
+ * Linear-time single-pass stripper for JS stack-frame lines (`\r?\n[ \t]+at[ \t].*`).
+ */
+function stripStackFrameLines(text: string): string {
+  if (!hasStackFrameLine(text)) {
+    return text;
+  }
+  let out = "";
+  let last = 0;
+  let nl = text.indexOf("\n");
+  while (nl !== -1) {
+    const lineStart = nl + 1;
+    if (isStackFrameAt(text, lineStart)) {
+      const dropStart =
+        nl > last && text.charCodeAt(nl - 1) === 0x0d ? nl - 1 : nl;
+      out += text.slice(last, dropStart);
+      const nextNl = text.indexOf("\n", lineStart);
+      if (nextNl === -1) {
+        return out;
+      }
+      // Drop any trailing \r belonging to this stack frame line.
+      last = nextNl;
+      nl = nextNl;
+    } else {
+      nl = text.indexOf("\n", lineStart);
+    }
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
+
 function sanitizeWithUnixPrefixes(
   message: string,
   includeHostRuntimePrefixes: boolean,
@@ -12,8 +75,8 @@ function sanitizeWithUnixPrefixes(
 ): string {
   if (!message) return message;
 
-  // Strip stack trace lines (lines starting with whitespace + "at ")
-  let sanitized = message.replace(/\r?\n\s+at\s.*/g, "");
+  // Strip stack trace lines (lines starting with horizontal whitespace + "at ")
+  let sanitized = stripStackFrameLines(message);
 
   if (includeFileUrls) {
     sanitized = sanitized.replace(
@@ -66,9 +129,10 @@ export function sanitizeHostErrorMessage(message: string): string {
 
 // Fast zero-allocation pre-check for unambiguous host leak patterns that never
 // appear in normal virtual bash stderr (preserves virtual /tmp, /home/user,
-// /etc, /usr, /var paths untouched).
+// /etc, /usr, /var paths untouched). Stack-frame lines are checked separately
+// by linear-time `hasStackFrameLine` to prevent newline backtracking.
 const UNAMBIGUOUS_HOST_LEAK_RE =
-  /\r?\n\s+at\s|node:internal\/|\bfile:\/\/\/?|\/(?:Users|private|Library|System|nix|snap|workspace)\b|\/home\/(?!user(?:[/\s'",)}\]:]|$))|\b[A-Za-z]:[/\\]|\\\\[^\s\\]+\\[^\s'",)}\]:]+/i;
+  /node:internal\/|\bfile:\/\/\/?|\/(?:Users|private|Library|System|nix|snap|workspace)\b|\/home\/(?!user(?:[/\s'",)}\]:]|$))|\b[A-Za-z]:[/\\]|\\\\[^\s\\]+\\[^\s'",)}\]:]+/i;
 
 const hostRootProviders: WeakMap<object, () => readonly string[]> =
   new WeakMap();
@@ -185,6 +249,7 @@ export function sanitizeLeakedHostDetails(
     return message;
   }
 
+  const hasStackFrame = hasStackFrameLine(message);
   const hasFixedLeak = UNAMBIGUOUS_HOST_LEAK_RE.test(message);
   let matchedRoots: string[] | undefined;
   if (hostRoots && hostRoots.length > 0) {
@@ -205,13 +270,12 @@ export function sanitizeLeakedHostDetails(
     }
   }
 
-  if (!hasFixedLeak && !matchedRoots) {
+  if (!hasStackFrame && !hasFixedLeak && !matchedRoots) {
     return message;
   }
 
-  let sanitized = message;
+  let sanitized = hasStackFrame ? stripStackFrameLines(message) : message;
   if (hasFixedLeak) {
-    sanitized = sanitized.replace(/\r?\n\s+at\s.*/g, "");
     sanitized = sanitized.replace(
       /\bfile:\/\/\/?(?:[A-Za-z]:)?[^\s'",)}\]:]+/gi,
       "<path>",

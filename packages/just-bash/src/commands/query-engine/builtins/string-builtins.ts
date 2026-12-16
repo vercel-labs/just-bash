@@ -57,65 +57,143 @@ function countLiteralSplit(
   }
 }
 
-function appendJsReplacement(
-  output: BoundedStringBuilder,
+type ReplacementToken =
+  | { type: "literal"; text: string }
+  | { type: "match" }
+  | { type: "before" }
+  | { type: "after" }
+  | { type: "group"; oneDigit: number; twoDigit: number; secondChar: string }
+  | { type: "named"; name: string };
+
+/**
+ * Tokenize a JS-style regex replacement template in linear time using a
+ * monotonic `>` delimiter cursor so unterminated `$<` markers never rescan
+ * the remaining suffix, and reuse the tokens across all matches.
+ */
+function tokenizeJsReplacement(
   replacement: string,
+  hasNamedGroups: boolean,
+  ctx: EvalContext,
+): ReplacementToken[] {
+  const tokens: ReplacementToken[] = [];
+  let literalStart = 0;
+  let nextCloseAngle = -2;
+
+  const pushLiteral = (end: number): void => {
+    if (end > literalStart) {
+      tokens.push({
+        type: "literal",
+        text: replacement.slice(literalStart, end),
+      });
+    }
+  };
+
+  for (let i = 0; i < replacement.length; i++) {
+    if ((i & 0xff) === 0) {
+      chargeQueryWork(ctx);
+    }
+    if (replacement[i] !== "$" || i + 1 >= replacement.length) continue;
+    const next = replacement[i + 1];
+
+    if (next === "$") {
+      pushLiteral(i);
+      tokens.push({ type: "literal", text: "$" });
+      i += 1;
+      literalStart = i + 1;
+    } else if (next === "&") {
+      pushLiteral(i);
+      tokens.push({ type: "match" });
+      i += 1;
+      literalStart = i + 1;
+    } else if (next === "`") {
+      pushLiteral(i);
+      tokens.push({ type: "before" });
+      i += 1;
+      literalStart = i + 1;
+    } else if (next === "'") {
+      pushLiteral(i);
+      tokens.push({ type: "after" });
+      i += 1;
+      literalStart = i + 1;
+    } else if (next >= "0" && next <= "9") {
+      const hasSecondDigit =
+        i + 2 < replacement.length &&
+        replacement[i + 2] >= "0" &&
+        replacement[i + 2] <= "9";
+      const secondChar = hasSecondDigit ? replacement[i + 2] : "";
+      const twoDigit = hasSecondDigit
+        ? Number(replacement.slice(i + 1, i + 3))
+        : -1;
+      const oneDigit = Number(next);
+      pushLiteral(i);
+      tokens.push({ type: "group", oneDigit, twoDigit, secondChar });
+      i += hasSecondDigit ? 2 : 1;
+      literalStart = i + 1;
+    } else if (next === "<" && hasNamedGroups) {
+      if (nextCloseAngle !== -1 && nextCloseAngle <= i + 1) {
+        nextCloseAngle = replacement.indexOf(">", i + 2);
+      }
+      if (nextCloseAngle > i + 2) {
+        pushLiteral(i);
+        tokens.push({
+          type: "named",
+          name: replacement.slice(i + 2, nextCloseAngle),
+        });
+        i = nextCloseAngle;
+        literalStart = i + 1;
+      }
+    }
+  }
+
+  pushLiteral(replacement.length);
+  return tokens;
+}
+
+function appendTokenizedReplacement(
+  output: BoundedStringBuilder,
+  tokens: readonly ReplacementToken[],
   input: string,
   match: RegExpMatchArray,
   matchIndex: number,
+  ctx: EvalContext,
 ): void {
   const matched = match[0];
-  let literalStart = 0;
-  for (let i = 0; i < replacement.length; i++) {
-    if (replacement[i] !== "$" || i + 1 >= replacement.length) continue;
-    const next = replacement[i + 1];
-    let substitution: string | null = null;
-    let advance = 1;
-
-    if (next === "$") {
-      substitution = "$";
-    } else if (next === "&") {
-      substitution = matched;
-    } else if (next === "`") {
-      substitution = input.slice(0, matchIndex);
-    } else if (next === "'") {
-      substitution = input.slice(matchIndex + matched.length);
-    } else if (next >= "0" && next <= "9") {
-      const twoDigit =
-        i + 2 < replacement.length &&
-        replacement[i + 2] >= "0" &&
-        replacement[i + 2] <= "9"
-          ? Number(replacement.slice(i + 1, i + 3))
-          : -1;
-      const oneDigit = Number(next);
-      if (twoDigit >= 1 && twoDigit < match.length) {
-        substitution = match[twoDigit] ?? "";
-        advance = 2;
-      } else if (oneDigit >= 1 && oneDigit < match.length) {
-        substitution = match[oneDigit] ?? "";
-      }
-    } else if (next === "<" && match.groups) {
-      const close = replacement.indexOf(">", i + 2);
-      if (close > i + 2) {
-        const groupName = replacement.slice(i + 2, close);
-        substitution = Object.hasOwn(match.groups, groupName)
-          ? (match.groups[groupName] ?? "")
-          : "";
-        advance = close - i;
-      }
+  for (let t = 0; t < tokens.length; t++) {
+    if ((t & 0xff) === 0) {
+      chargeQueryWork(ctx);
     }
-
-    if (substitution !== null) {
-      if (i > literalStart) {
-        output.append(replacement.slice(literalStart, i));
-      }
-      output.append(substitution);
-      i += advance;
-      literalStart = i + 1;
+    const token = tokens[t];
+    switch (token.type) {
+      case "literal":
+        output.append(token.text);
+        break;
+      case "match":
+        output.append(matched);
+        break;
+      case "before":
+        output.append(input.slice(0, matchIndex));
+        break;
+      case "after":
+        output.append(input.slice(matchIndex + matched.length));
+        break;
+      case "group":
+        if (token.twoDigit >= 1 && token.twoDigit < match.length) {
+          output.append(match[token.twoDigit] ?? "");
+        } else if (token.oneDigit >= 1 && token.oneDigit < match.length) {
+          output.append(match[token.oneDigit] ?? "");
+          if (token.secondChar) output.append(token.secondChar);
+        } else {
+          output.append(`$${token.oneDigit}${token.secondChar}`);
+        }
+        break;
+      case "named":
+        output.append(
+          match.groups && Object.hasOwn(match.groups, token.name)
+            ? (match.groups[token.name] ?? "")
+            : "",
+        );
+        break;
     }
-  }
-  if (literalStart < replacement.length) {
-    output.append(replacement.slice(literalStart));
   }
 }
 
@@ -125,6 +203,7 @@ function boundedRegexReplace(
   replacement: string,
   global: boolean,
   maxBytes: number,
+  ctx: EvalContext,
 ): string {
   const output = new BoundedStringBuilder(
     maxBytes,
@@ -136,12 +215,17 @@ function boundedRegexReplace(
       ),
   );
   let cursor = 0;
+  let tokens: ReplacementToken[] | null = null;
   for (const match of regex.matchAll(input)) {
+    chargeQueryWork(ctx);
     const matchIndex = match.index ?? 0;
     if (matchIndex > cursor) {
       output.append(input.slice(cursor, matchIndex));
     }
-    appendJsReplacement(output, replacement, input, match, matchIndex);
+    if (tokens === null) {
+      tokens = tokenizeJsReplacement(replacement, Boolean(match.groups), ctx);
+    }
+    appendTokenizedReplacement(output, tokens, input, match, matchIndex, ctx);
     cursor = matchIndex + match[0].length;
     if (!global) break;
   }
@@ -382,7 +466,7 @@ export function evalStringBuiltin(
         const scanFlags = flags.includes("g") ? flags : `${flags}g`;
         const regex = createUserRegex(pattern, scanFlags);
         return [
-          boundedRegexReplace(value, regex, replacement, false, maxBytes),
+          boundedRegexReplace(value, regex, replacement, false, maxBytes, ctx),
         ];
       } catch (error) {
         rethrowFatalExecutionError(error);
@@ -404,7 +488,9 @@ export function evalStringBuiltin(
             : "g";
         const effectiveFlags = flags.includes("g") ? flags : `${flags}g`;
         const regex = createUserRegex(pattern, effectiveFlags);
-        return [boundedRegexReplace(value, regex, replacement, true, maxBytes)];
+        return [
+          boundedRegexReplace(value, regex, replacement, true, maxBytes, ctx),
+        ];
       } catch (error) {
         rethrowFatalExecutionError(error);
         return [value];

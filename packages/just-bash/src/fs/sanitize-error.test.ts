@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { Bash } from "../Bash.js";
 import { InMemoryFs } from "./in-memory-fs/in-memory-fs.js";
 import { MountableFs } from "./mountable-fs/mountable-fs.js";
 import { OverlayFs } from "./overlay-fs/overlay-fs.js";
@@ -134,6 +135,24 @@ describe("sanitizeErrorMessage", () => {
       registerHostRootProvider(b, () => ["/srv/cycle-b", ...getHostRoots(a)]);
 
       expect(getHostRoots(a)).toEqual(["/srv/cycle-a", "/srv/cycle-b"]);
+    });
+
+    it("handles large newline-only stderr in linear time without regex backtracking", async () => {
+      const newlineBomb = "\n".repeat(120_000);
+      const t0 = performance.now();
+      expect(sanitizeLeakedHostDetails(newlineBomb)).toBe(newlineBomb);
+      expect(sanitizeErrorMessage(newlineBomb)).toBe(newlineBomb);
+      expect(performance.now() - t0).toBeLessThan(250);
+
+      // End-to-end nested shell returning large newline-heavy stderr
+      const bash = new Bash({
+        executionLimits: { maxOutputSize: 128_000, maxStringLength: 128_000 },
+      });
+      const t1 = performance.now();
+      const res = await bash.exec(`bash -c 'yes "" | head -n 20000 >&2'`);
+      expect(res.exitCode).toBe(0);
+      expect(res.stderr.length).toBe(20_000);
+      expect(performance.now() - t1).toBeLessThan(1000);
     });
   });
 });

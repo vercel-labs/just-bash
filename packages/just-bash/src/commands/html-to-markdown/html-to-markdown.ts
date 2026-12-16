@@ -188,17 +188,44 @@ export const htmlToMarkdownCommand: RuntimeCommand = {
       };
     }
 
+    // Reject oversized inputs and hr strings before scanning the document.
+    const inputSize = utf8ByteLength(input);
+    const hrSize = utf8ByteLength(hr);
+    const maxOutputBytes = Math.min(
+      ctx.limits.maxStringLength,
+      ctx.limits.maxOutputSize,
+    );
+    const expansionFactor = 4;
+    if (
+      hrSize > maxOutputBytes ||
+      inputSize > Math.floor((maxOutputBytes - 1) / expansionFactor)
+    ) {
+      throw new ExecutionLimitError(
+        `html-to-markdown: prospective output size limit exceeded (${maxOutputBytes} bytes)`,
+        "output_size",
+      );
+    }
+
     let tagCount = 0;
     let hrTagCount = 0;
     let nestingDepth = 0;
+    let nextCloseAngle = -2;
     const maxOperations = ctx.limits.maxLoopIterations;
     for (let index = 0; index < input.length; index++) {
+      if ((index & 0xfff) === 0) {
+        ctx.executionScope?.consumeWork(1, "html-to-markdown scan");
+        ctx.executionScope?.throwIfAborted("html-to-markdown");
+      }
       if (input.charCodeAt(index) === 60) {
         if (++tagCount > maxOperations) {
           throw new ExecutionLimitError(
             `html-to-markdown: complexity limit exceeded (${maxOperations} tags)`,
             "iterations",
           );
+        }
+        if ((tagCount & 0xff) === 0) {
+          ctx.executionScope?.consumeWork(256, "html-to-markdown tags");
+          ctx.executionScope?.throwIfAborted("html-to-markdown");
         }
         const nextChar = input.charCodeAt(index + 1);
         // Skip comments (<!--), doctypes (<!...), and processing instructions (<?...)
@@ -231,9 +258,15 @@ export const htmlToMarkdownCommand: RuntimeCommand = {
         if (HTML_VOID_ELEMENTS.has(tagName)) {
           continue;
         }
-        // Check for self-closing `/>` before next `>`
-        const tagClose = input.indexOf(">", nameEnd);
-        if (tagClose > nameEnd && input.charCodeAt(tagClose - 1) === 47) {
+        // Check for self-closing `/>` using a monotonic `>` cursor so each
+        // suffix byte is scanned at most once (O(n) total).
+        if (nextCloseAngle !== -1 && nextCloseAngle < nameEnd) {
+          nextCloseAngle = input.indexOf(">", nameEnd);
+        }
+        if (
+          nextCloseAngle > nameEnd &&
+          input.charCodeAt(nextCloseAngle - 1) === 47
+        ) {
           continue;
         }
         nestingDepth++;
@@ -245,24 +278,17 @@ export const htmlToMarkdownCommand: RuntimeCommand = {
         }
       }
     }
-    ctx.executionScope?.consumeWork(tagCount, "html-to-markdown tags");
-
-    const inputSize = utf8ByteLength(input);
-    const hrSize = utf8ByteLength(hr);
-    const maxOutputBytes = Math.min(
-      ctx.limits.maxStringLength,
-      ctx.limits.maxOutputSize,
-    );
-    if (hrSize > maxOutputBytes) {
-      throw new ExecutionLimitError(
-        `html-to-markdown: prospective output size limit exceeded (${maxOutputBytes} bytes)`,
-        "output_size",
+    const remainingTagWork = tagCount & 0xff;
+    if (remainingTagWork > 0) {
+      ctx.executionScope?.consumeWork(
+        remainingTagWork,
+        "html-to-markdown tags",
       );
     }
+
     // Turndown is an opaque synchronous library. Reserve a conservative
     // expansion envelope before calling it so neither its result nor the
     // simultaneous input/result retention can cross configured ceilings.
-    const expansionFactor = 4;
     const hrPerTagBytes = hrSize + 4;
     const hrExtraBytes =
       hrTagCount > 0
@@ -270,10 +296,7 @@ export const htmlToMarkdownCommand: RuntimeCommand = {
           ? maxOutputBytes + 1
           : hrTagCount * hrPerTagBytes
         : 0;
-    if (
-      inputSize > Math.floor((maxOutputBytes - 1) / expansionFactor) ||
-      hrExtraBytes > maxOutputBytes - 1 - inputSize * expansionFactor
-    ) {
+    if (hrExtraBytes > maxOutputBytes - 1 - inputSize * expansionFactor) {
       throw new ExecutionLimitError(
         `html-to-markdown: prospective output size limit exceeded (${maxOutputBytes} bytes)`,
         "output_size",
