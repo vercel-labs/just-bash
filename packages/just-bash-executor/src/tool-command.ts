@@ -76,21 +76,7 @@ export function parseToolCliArgs(
   args: string[],
   stdin: string,
 ): Record<string, unknown> | typeof HELP_SENTINEL {
-  // Base: piped stdin JSON
-  let result: Record<string, unknown> = Object.create(null) as Record<
-    string,
-    unknown
-  >;
-  const trimmedStdin = stdin.trim();
-  if (trimmedStdin) {
-    try {
-      result = safeJsonParseObject(trimmedStdin) ?? result;
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-    }
-  }
-
-  // Layer: --json flag (overrides stdin)
+  // Check for help while consuming --json values.
   let jsonFlagValue: string | undefined;
   const remainingArgs: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -107,6 +93,21 @@ export function parseToolCliArgs(
     }
   }
 
+  // Only piped JSON objects supply tool arguments.
+  let result: Record<string, unknown> = Object.create(null) as Record<
+    string,
+    unknown
+  >;
+  const trimmedStdin = stdin.trim();
+  if (trimmedStdin.startsWith("{")) {
+    try {
+      result = safeJsonParseObject(trimmedStdin) ?? result;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+
+  // Layer: --json flag (overrides stdin)
   if (jsonFlagValue !== undefined) {
     try {
       const parsed = safeJsonParse(jsonFlagValue);

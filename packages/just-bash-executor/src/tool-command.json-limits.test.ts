@@ -63,4 +63,26 @@ describe("tool command JSON limits", () => {
       calls: [{ name: "example" }],
     });
   });
+
+  it("shows subcommand help even when piped arguments exceed the limit", async () => {
+    const input = JSON.stringify({ values: Array(100_000).fill(1) });
+    const result = await runTool("cat | data save --help", input);
+    expect(result).toEqual({
+      exitCode: 0,
+      stdout: (await runTool("data save --help")).stdout,
+      stderr: "",
+      calls: [],
+    });
+  });
+
+  it("ignores piped arrays even when they exceed the element limit", async () => {
+    const input = JSON.stringify(Array(100_001).fill(1));
+    const result = await runTool("cat | data save --name example", input);
+    expect(result).toEqual({
+      exitCode: 0,
+      stdout: "true\n",
+      stderr: "",
+      calls: [{ name: "example" }],
+    });
+  });
 });
