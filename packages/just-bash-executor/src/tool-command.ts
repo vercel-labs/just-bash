@@ -40,14 +40,15 @@ const HELP_SENTINEL: unique symbol = Symbol("help");
 /**
  * Coerce a string value to its natural JSON type.
  * Try JSON.parse first (handles numbers, booleans, arrays, objects).
- * Fall back to string.
+ * Keep the string only if it isn't valid JSON.
  */
 function coerceValue(raw: string): unknown {
   if (raw === "") return "";
   try {
     return safeJsonParse(raw);
-  } catch {
-    return raw;
+  } catch (error) {
+    if (error instanceof SyntaxError) return raw;
+    throw error;
   }
 }
 
@@ -75,24 +76,7 @@ export function parseToolCliArgs(
   args: string[],
   stdin: string,
 ): Record<string, unknown> | typeof HELP_SENTINEL {
-  // Base: piped stdin JSON
-  let result: Record<string, unknown> = Object.create(null) as Record<
-    string,
-    unknown
-  >;
-  const trimmedStdin = stdin.trim();
-  if (trimmedStdin) {
-    try {
-      const parsed = safeJsonParseObject(trimmedStdin);
-      if (parsed) {
-        Object.assign(result, parsed);
-      }
-    } catch {
-      // Not JSON stdin — ignore
-    }
-  }
-
-  // Layer: --json flag (overrides stdin)
+  // Check for help while consuming --json values.
   let jsonFlagValue: string | undefined;
   const remainingArgs: string[] = [];
   for (let i = 0; i < args.length; i++) {
@@ -109,6 +93,21 @@ export function parseToolCliArgs(
     }
   }
 
+  // Only piped JSON objects supply tool arguments.
+  let result: Record<string, unknown> = Object.create(null) as Record<
+    string,
+    unknown
+  >;
+  const trimmedStdin = stdin.trim();
+  if (trimmedStdin.startsWith("{")) {
+    try {
+      result = safeJsonParseObject(trimmedStdin) ?? result;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+
+  // Layer: --json flag (overrides stdin)
   if (jsonFlagValue !== undefined) {
     try {
       const parsed = safeJsonParse(jsonFlagValue);
