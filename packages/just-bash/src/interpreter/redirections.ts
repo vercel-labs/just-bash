@@ -18,6 +18,7 @@ import {
   utf8ByteLength,
 } from "../encoding.js";
 import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
+import { FileSystemPolicyError } from "../fs/traversal.js";
 import type { ExecResult } from "../types.js";
 import {
   ControlFlowError,
@@ -85,6 +86,7 @@ async function checkOutputRedirectTarget(
     }
   } catch (error) {
     rethrowFatalExecutionError(error);
+    rethrowRedirectSignal(error);
     return `bash: ${target}: cannot open redirect target\n`;
   }
   return null;
@@ -270,12 +272,24 @@ const PATH_ERROR_REASONS = new Map([
   ["EFBIG", "File too large"],
 ]);
 
+// An adapter can fail a save with a plain Error. Never turn a shell signal,
+// cancellation or filesystem policy refusal into a recoverable I/O failure.
+function rethrowRedirectSignal(error: unknown): void {
+  if (
+    error instanceof ControlFlowError ||
+    error instanceof FileSystemPolicyError ||
+    (error instanceof Error && error.name === "AbortError")
+  ) {
+    throw error;
+  }
+}
+
 async function openOutputEntry(
   ctx: InterpreterContext,
   target: string,
   append: boolean,
   isClobber: boolean,
-  handleWriteError = true,
+  handleReadOnlyError = true,
 ): Promise<
   { entry: OutputFdEntry; error?: never } | { entry?: never; error: ExecResult }
 > {
@@ -304,11 +318,13 @@ async function openOutputEntry(
     else await ctx.fs.writeFile(filePath, "", "binary");
   } catch (error) {
     rethrowFatalExecutionError(error);
+    rethrowRedirectSignal(error);
     const code = getErrorCode(error);
     const reason = code && PATH_ERROR_REASONS.get(code);
     if (reason)
       return { error: makeResult("", `bash: ${target}: ${reason}\n`, 1) };
-    if (!handleWriteError) throw error;
+    // Standard redirects on a read-only mount reject the exec promise.
+    if (!handleReadOnlyError && code === "EROFS") throw error;
     return {
       error: makeResult(
         "",
@@ -1148,9 +1164,12 @@ export async function routeControlFlowError(
       : error instanceof ExecutionLimitError
         ? ExecutionLimitError.EXIT_CODE
         : 0;
+  // Output accumulated while unwinding has already used the shared budget.
+  const result = makeResult(error.stdout, error.stderr, exitCode);
+  result.internalOutputAccounting = error.internalOutputAccounting;
   const routed = await applyRedirections(
     ctx,
-    makeResult(error.stdout, error.stderr, exitCode),
+    result,
     redirections.length > 0,
     prepared.outputRoutes,
   );
@@ -1269,15 +1288,40 @@ export async function applyRedirections(
       pendingStderr = "";
       if (exitCode === 0) exitCode = 1;
     }
-    const deliverToFile = async (
-      sink: { path: string; append: boolean },
+    const deliver = async (
+      sink: Extract<RedirectSink, { kind: "file" | "descriptor" }>,
       content: string,
       encoding: "binary" | "utf8",
+      reportError: boolean,
     ) => {
-      if (sink.append) {
-        await ctx.fs.appendFile(sink.path, content, encoding);
-      } else {
-        await ctx.fs.writeFile(sink.path, content, encoding);
+      try {
+        if (sink.kind === "descriptor") {
+          await writeFdEntry(
+            ctx,
+            sink.source.entry,
+            sink.source.group,
+            content,
+            encoding,
+          );
+        } else if (sink.append) {
+          await ctx.fs.appendFile(sink.path, content, encoding);
+        } else {
+          await ctx.fs.writeFile(sink.path, content, encoding);
+        }
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        rethrowRedirectSignal(error);
+        const code = getErrorCode(error);
+        if (code === "EROFS" || code === "EPERM" || code === "EACCES") {
+          throw error;
+        }
+        if (exitCode === 0) exitCode = 1;
+        // A failed stderr (including a shared sink) cannot report to itself.
+        if (reportError) {
+          const reason =
+            (code && PATH_ERROR_REASONS.get(code)) || "Input/output error";
+          pendingStderr += `${omitShellPrefix ? "" : "bash: "}${writeErrorCommand}: write error: ${reason}\n`;
+        }
       }
     };
     if (
@@ -1291,23 +1335,15 @@ export async function applyRedirections(
       // bare `2>&1`.
       const combined = pendingStdout + pendingStderr;
       if (combined !== "") {
-        if (fd1Sink.kind === "file") {
-          await deliverToFile(fd1Sink, combined, getStdoutEncoding(combined));
-        } else {
-          await writeFdEntry(
-            ctx,
-            fd1Sink.source.entry,
-            fd1Sink.source.group,
-            combined,
-            getStdoutEncoding(combined),
-          );
-        }
+        await deliver(fd1Sink, combined, getStdoutEncoding(combined), false);
       }
     } else {
-      for (const [content, sink, isStdout] of [
-        [pendingStdout, fd1Sink, true],
-        [pendingStderr, fd2Sink, false],
+      for (const [sink, isStdout] of [
+        [fd1Sink, true],
+        [fd2Sink, false],
       ] as const) {
+        // A stdout write failure may have appended a diagnostic to stderr.
+        const content = isStdout ? pendingStdout : pendingStderr;
         if (content === "") {
           continue;
         }
@@ -1319,19 +1355,12 @@ export async function applyRedirections(
             stderr += content;
             break;
           case "file":
-            await deliverToFile(
+          case "descriptor":
+            await deliver(
               sink,
               content,
               isStdout ? getStdoutEncoding(content) : getFileEncoding(content),
-            );
-            break;
-          case "descriptor":
-            await writeFdEntry(
-              ctx,
-              sink.source.entry,
-              sink.source.group,
-              content,
-              isStdout ? getStdoutEncoding(content) : getFileEncoding(content),
+              isStdout,
             );
             break;
           case "invalid-output":
