@@ -13,6 +13,7 @@ import {
   getArrayIndices,
   getAssocArrayKeys,
 } from "../helpers/array.js";
+import { clearPositionalParams } from "../helpers/positional.js";
 import {
   quoteArrayValue,
   quotedArrayValueByteLength,
@@ -508,32 +509,17 @@ export function handleSet(ctx: InterpreterContext, args: string[]): ExecResult {
   return finish();
 }
 
-/**
- * Set positional parameters ($1, $2, etc.) and update $@, $*, $#
- */
 function setPositionalParameters(
   ctx: InterpreterContext,
   params: string[],
 ): void {
-  // Clear existing positional parameters
-  let i = 1;
-  while (ctx.state.env.has(String(i))) {
-    ctx.state.env.delete(String(i));
-    i++;
+  clearPositionalParams(ctx.state.env);
+  for (const [i, param] of params.entries()) {
+    ctx.state.env.set(String(i + 1), param);
   }
-
-  // Set new positional parameters
-  for (let j = 0; j < params.length; j++) {
-    ctx.state.env.set(String(j + 1), params[j]);
-  }
-
-  // Update $# (number of parameters)
   ctx.state.env.set("#", String(params.length));
-
-  // Update $@ and $* (all parameters)
   ctx.state.env.set("@", params.join(" "));
   ctx.state.env.set("*", params.join(" "));
-
-  // Note: bash does NOT reset OPTIND when positional parameters change.
-  // This is intentional to match bash behavior.
+  ctx.state.positionalSetBySet = true;
+  // bash keeps OPTIND when positional parameters change
 }

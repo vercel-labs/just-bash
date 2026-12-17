@@ -103,6 +103,7 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
     functions: state.functions,
     callDepth: state.callDepth,
     sourceDepth: state.sourceDepth,
+    positionalSetBySet: state.positionalSetBySet,
     callLineStack: state.callLineStack,
     funcNameStack: state.funcNameStack,
     sourceStack: state.sourceStack,
