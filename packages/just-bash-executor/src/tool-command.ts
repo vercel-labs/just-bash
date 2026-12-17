@@ -40,14 +40,15 @@ const HELP_SENTINEL: unique symbol = Symbol("help");
 /**
  * Coerce a string value to its natural JSON type.
  * Try JSON.parse first (handles numbers, booleans, arrays, objects).
- * Fall back to string.
+ * Keep the string only if it isn't valid JSON.
  */
 function coerceValue(raw: string): unknown {
   if (raw === "") return "";
   try {
     return safeJsonParse(raw);
-  } catch {
-    return raw;
+  } catch (error) {
+    if (error instanceof SyntaxError) return raw;
+    throw error;
   }
 }
 
@@ -83,12 +84,9 @@ export function parseToolCliArgs(
   const trimmedStdin = stdin.trim();
   if (trimmedStdin) {
     try {
-      const parsed = safeJsonParseObject(trimmedStdin);
-      if (parsed) {
-        Object.assign(result, parsed);
-      }
-    } catch {
-      // Not JSON stdin — ignore
+      result = safeJsonParseObject(trimmedStdin) ?? result;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
     }
   }
 
