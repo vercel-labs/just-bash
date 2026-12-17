@@ -38,6 +38,7 @@ import {
   isNameref,
   resolveNamerefForAssignment,
 } from "../helpers/nameref.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import { checkReadonlyError } from "../helpers/readonly.js";
 import { escapeRegex } from "../helpers/regex.js";
 import type { InterpreterContext } from "../types.js";
@@ -432,7 +433,7 @@ export async function handleSubstring(
 
   // Handle special case for ${@:offset} and ${*:offset}
   if (parameter === "@" || parameter === "*") {
-    const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+    const numParams = positionalCount(ctx);
     const params: string[] = [];
     for (let i = 1; i <= numParams; i++) {
       params.push(ctx.state.env.get(String(i)) || "");
@@ -779,18 +780,17 @@ export function computeIsEmpty(
   value: string,
   inDoubleQuotes: boolean,
 ): { isEmpty: boolean; effectiveValue: string } {
-  const numParams = Number.parseInt(ctx.state.env.get("#") || "0", 10);
-
   // Check if this is an array expansion: varname[*] or varname[@]
   const arrayExpMatch = parameter.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/);
 
   if (parameter === "*") {
     // $* is only "empty" if no positional params exist
-    return { isEmpty: numParams === 0, effectiveValue: value };
+    return { isEmpty: positionalCount(ctx) === 0, effectiveValue: value };
   }
 
   if (parameter === "@") {
     // $@ is "empty" if no params OR exactly one empty param
+    const numParams = positionalCount(ctx);
     return {
       isEmpty:
         numParams === 0 || (numParams === 1 && ctx.state.env.get("1") === ""),
