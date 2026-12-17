@@ -531,7 +531,9 @@ export function hasQuotedMultiValueAt(
           !inner.operation,
       ),
   );
-  return hasQuotedAt && positionalCount(ctx) >= 2;
+  if (!hasQuotedAt) return false;
+  const count = positionalCount(ctx);
+  return Number.isNaN(count) || count >= 2;
 }
 
 /**

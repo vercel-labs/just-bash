@@ -105,6 +105,12 @@ describe("positional parameter limit", () => {
     expect(result.stdout).toBe("[abc] []\n0\n");
   });
 
+  it("keeps a quoted $@ redirect ambiguous when $# is non numeric", async () => {
+    const result = await seeded("x").exec('echo hi > "$@"');
+    expect(result.stderr).toBe("bash: $@: ambiguous redirect\n");
+    expect(result.exitCode).toBe(1);
+  });
+
   it.each([
     ["set --", "set -- 1 2 3 4 5 6 7 8 9 10 11"],
     ["function arguments", "f() { :; }; f 1 2 3 4 5 6 7 8 9 10 11"],
