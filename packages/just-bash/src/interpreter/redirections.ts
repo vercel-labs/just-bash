@@ -527,6 +527,15 @@ async function prepareRedirectionsWithState(
       setOutputRoute(fd, sink ?? descriptorSink(source, fd));
     }
   };
+  const persistCombinedOutput = (
+    entry: OutputFdEntry,
+    sink: RedirectSink,
+  ): void => {
+    persistStandard(1, entry, sink);
+    // A persistent combined redirect must still share one open description
+    // when the next command rebuilds its sink objects.
+    persistStandard(2, entry, sink, standardRoutes.get(1)?.group);
+  };
   const bindTemporaryStandard = (fd: number, entry: FdEntry): void => {
     rememberFd(ctx, transaction.standardSnapshot, fd);
     if (!transaction.standardClosedSnapshot.has(fd)) {
@@ -934,8 +943,7 @@ async function prepareRedirectionsWithState(
         const entry = opened.entry;
         const sink = openedOutputSink(entry);
         if (redir.fd == null) {
-          persistStandard(1, entry, sink);
-          persistStandard(2, entry, sink);
+          persistCombinedOutput(entry, sink);
         } else {
           persistStandard(effectiveFd, entry, sink);
         }
@@ -1034,8 +1042,7 @@ async function prepareRedirectionsWithState(
       const entry = opened.entry;
       const sink = openedOutputSink(entry);
       if (redir.operator === "&>" || redir.operator === "&>>") {
-        persistStandard(1, entry, sink);
-        persistStandard(2, entry, sink);
+        persistCombinedOutput(entry, sink);
       } else {
         persistStandard(effectiveFd, entry, sink);
       }
@@ -1312,12 +1319,16 @@ export async function applyRedirections(
         rethrowFatalExecutionError(error);
         rethrowRedirectSignal(error);
         const code = getErrorCode(error);
-        if (code === "EROFS" || code === "EPERM" || code === "EACCES") {
-          throw error;
-        }
+        if (code === "EROFS") throw error;
         if (exitCode === 0) exitCode = 1;
-        // A failed stderr (including a shared sink) cannot report to itself.
-        if (reportError) {
+        // Duplicated or inherited descriptors can have distinct sink objects
+        // for one open description. Never send a diagnostic back to it.
+        const sharedDescriptor =
+          sink.kind === "descriptor" &&
+          fd2Sink.kind === "descriptor" &&
+          sink.source.group !== undefined &&
+          sink.source.group.description === fd2Sink.source.group?.description;
+        if (reportError && !sharedDescriptor) {
           const reason =
             (code && PATH_ERROR_REASONS.get(code)) || "Input/output error";
           pendingStderr += `${omitShellPrefix ? "" : "bash: "}${writeErrorCommand}: write error: ${reason}\n`;
