@@ -14,15 +14,18 @@ import type {
   WordNode,
   WordPart,
 } from "../../ast/types.js";
+import { utf8ByteLength } from "../../encoding.js";
 import { GlobExpander } from "../../shell/glob.js";
-import { GlobError } from "../errors.js";
+import { ExecutionLimitError, GlobError } from "../errors.js";
 import { appendBoundedElements } from "../helpers/bounded-array.js";
 import {
   getIfs,
   getIfsSeparator,
   isIfsEmpty,
   splitByIfsForExpansion,
+  splitByIfsForExpansionEx,
 } from "../helpers/ifs.js";
+import { resolveNameref } from "../helpers/nameref.js";
 import type { InterpreterContext } from "../types.js";
 import { analyzeWordParts } from "./analysis.js";
 import {
@@ -42,19 +45,26 @@ import {
   handleNamerefArrayExpansion,
   handleSimpleArrayExpansion,
 } from "./array-word-expansion.js";
-import { hasGlobPattern, unescapeGlobPattern } from "./glob-escape.js";
+import {
+  escapeGlobChars,
+  hasGlobPattern,
+  unescapeGlobPattern,
+} from "./glob-escape.js";
 import {
   handleIndirectArrayExpansion,
   handleIndirectInAlternative,
   handleIndirectionWithInnerAlternative,
 } from "./indirect-expansion.js";
+import { prepareCaseModification } from "./parameter-ops.js";
 import { getVarNamesWithPrefix } from "./pattern-removal.js";
 import {
+  getPositionalParams,
   handlePositionalPatternRemoval,
   handlePositionalPatternReplacement,
   handlePositionalSlicing,
   handleSimplePositionalExpansion,
 } from "./positional-params.js";
+import { applyTildeExpansion } from "./tilde.js";
 import {
   handleUnquotedArrayKeys,
   handleUnquotedArrayPatternRemoval,
@@ -81,9 +91,15 @@ export interface WordGlobExpansionDeps {
     ctx: InterpreterContext,
     word: WordNode,
   ) => Promise<string[] | null>;
+  expandBracesInPartsAsync: (
+    ctx: InterpreterContext,
+    parts: WordPart[],
+    preserveParts: boolean,
+  ) => Promise<(string | WordPart)[][]>;
   expandWordPartsAsync: (
     ctx: InterpreterContext,
     parts: WordPart[],
+    inDoubleQuotes?: boolean,
   ) => Promise<string>;
   expandPart: (
     ctx: InterpreterContext,
@@ -130,6 +146,31 @@ export async function expandWordWithGlobImpl(
     hasVarNamePrefixExpansion,
     hasIndirection,
   } = analyzeWordParts(wordParts);
+
+  if (wordParts.some(hasQuotedCaseModification)) {
+    const hasBraces = deps.hasBraceExpansion(wordParts);
+    const alternatives = hasBraces
+      ? await deps.expandBracesInPartsAsync(ctx, wordParts, true)
+      : [wordParts];
+    const values: string[] = [];
+    for (const alternative of alternatives) {
+      const parts = alternative.map(
+        (part): WordPart =>
+          typeof part === "string" ? { type: "Literal", value: part } : part,
+      );
+      appendBoundedElements(
+        values,
+        await expandQuotedCaseModification(
+          ctx,
+          hasBraces ? expandBraceTildePrefix(ctx, parts) : parts,
+          deps,
+        ),
+        ctx.limits.maxArrayElements,
+        "word expansion",
+      );
+    }
+    return { values, quoted: true };
+  }
 
   // Handle brace expansion first (produces multiple values)
   const hasBraces = deps.hasBraceExpansion(wordParts);
@@ -512,6 +553,265 @@ async function handlePositionalExpansionCases(
   }
 
   return null;
+}
+
+const arrayListParameter = /^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/;
+
+function isQuotedListParameter(part: WordPart): part is ParameterExpansionPart {
+  return (
+    part.type === "ParameterExpansion" &&
+    (!part.operation ||
+      part.operation.type === "CaseModification" ||
+      part.operation.type === "Substring") &&
+    (part.parameter === "@" ||
+      part.parameter === "*" ||
+      arrayListParameter.test(part.parameter))
+  );
+}
+
+async function expandQuotedListParameter(
+  ctx: InterpreterContext,
+  part: ParameterExpansionPart,
+  deps: WordGlobExpansionDeps,
+  maxBytes: number,
+): Promise<string[]> {
+  const array = arrayListParameter.exec(part.parameter);
+  if (part.operation?.type === "Substring") {
+    const quoted: WordPart[] = [{ type: "DoubleQuoted", parts: [part] }];
+    const sliced = array
+      ? await handleArraySlicing(ctx, quoted, deps.evaluateArithmetic)
+      : await handlePositionalSlicing(
+          ctx,
+          quoted,
+          deps.evaluateArithmetic,
+          deps.expandPart,
+        );
+    return sliced?.values ?? [];
+  }
+
+  let values: string[];
+  if (array) {
+    const name = resolveNameref(ctx, array[1]) ?? array[1];
+    if (name.includes("[")) {
+      values = [];
+    } else {
+      values = getArrayElements(ctx, name).map(([, value]) => value);
+      const scalar = ctx.state.env.get(name);
+      if (values.length === 0 && scalar !== undefined) values = [scalar];
+    }
+  } else {
+    values = getPositionalParams(ctx);
+  }
+
+  if (values.length > ctx.limits.maxArrayElements) {
+    throw new ExecutionLimitError(
+      `case modification: array element limit exceeded (${ctx.limits.maxArrayElements})`,
+      "array_elements",
+    );
+  }
+
+  const transform =
+    part.operation?.type === "CaseModification"
+      ? await prepareCaseModification(
+          ctx,
+          part.operation,
+          deps.expandWordPartsAsync,
+          deps.expandParameterAsync,
+        )
+      : undefined;
+  const join = (array?.[2] ?? part.parameter) === "*";
+  const separator = join ? getIfsSeparator(ctx.state.env) : "";
+  let bytes = utf8ByteLength(separator) * Math.max(0, values.length - 1);
+  for (let i = 0; i < values.length; i++) {
+    if (transform) values[i] = transform(values[i]);
+    bytes += utf8ByteLength(values[i]);
+    checkCaseExpansionLength(ctx, bytes, maxBytes);
+  }
+  return join ? [values.join(separator)] : values;
+}
+
+function checkCaseExpansionLength(
+  ctx: InterpreterContext,
+  bytes: number,
+  maxBytes = ctx.limits.maxStringLength,
+): void {
+  if (bytes > maxBytes) {
+    throw new ExecutionLimitError(
+      `case modification: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+      "string_length",
+    );
+  }
+}
+
+/** Expand a tilde prefix assembled by braces while preserving later quoting. */
+function expandBraceTildePrefix(
+  ctx: InterpreterContext,
+  parts: WordPart[],
+): WordPart[] {
+  const first = parts[0];
+  if (first?.type !== "Literal" || !first.value.startsWith("~")) return parts;
+
+  let prefix = "";
+  for (const [index, part] of parts.entries()) {
+    if (part.type !== "Literal") return parts;
+    const slash = part.value.indexOf("/");
+    if (slash === -1) {
+      prefix += part.value;
+      continue;
+    }
+    prefix += part.value.slice(0, slash);
+    const home = applyTildeExpansion(ctx, prefix);
+    if (home === prefix) return parts;
+    return [
+      { type: "SingleQuoted", value: home },
+      { type: "Literal", value: part.value.slice(slash) },
+      ...parts.slice(index + 1),
+    ];
+  }
+  const home = applyTildeExpansion(ctx, prefix);
+  return home === prefix ? parts : [{ type: "SingleQuoted", value: home }];
+}
+
+function hasQuotedCaseModification(part: WordPart): boolean {
+  return (
+    part.type === "DoubleQuoted" &&
+    part.parts.some(
+      (inner) =>
+        isQuotedListParameter(inner) &&
+        inner.operation?.type === "CaseModification",
+    )
+  );
+}
+
+/** Stitch neighboring expansions by joining the last word to the next first word. */
+async function expandQuotedCaseModification(
+  ctx: InterpreterContext,
+  wordParts: WordPart[],
+  deps: WordGlobExpansionDeps,
+): Promise<string[]> {
+  const words: { value: string; globPattern: string; hasGlob: boolean }[] = [];
+  let bytes = 0;
+  let startsNewWord = false;
+  const append = (
+    values: string[],
+    quoted: boolean,
+    patternOverride?: string,
+  ) => {
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i];
+      bytes += utf8ByteLength(value);
+      checkCaseExpansionLength(ctx, bytes);
+      const globPattern =
+        patternOverride ?? (quoted ? escapeGlobChars(value) : value);
+      const hasGlob =
+        !quoted && hasGlobPattern(globPattern, ctx.state.shoptOptions.extglob);
+      const last = words[words.length - 1];
+      if (i === 0 && last && !startsNewWord) {
+        last.value += value;
+        last.globPattern += globPattern;
+        last.hasGlob ||= hasGlob;
+      } else {
+        appendBoundedElements(
+          words,
+          [{ value, globPattern, hasGlob }],
+          ctx.limits.maxArrayElements,
+          "word expansion",
+        );
+      }
+    }
+    if (values.length > 0) startsNewWord = false;
+  };
+
+  const appendUnquoted = (value: string) => {
+    const split = splitByIfsForExpansionEx(
+      value,
+      getIfs(ctx.state.env),
+      ctx.limits.maxArrayElements,
+    );
+    startsNewWord ||= split.hadLeadingDelimiter;
+    append(split.words, false);
+    startsNewWord ||= split.hadTrailingDelimiter;
+  };
+
+  for (const part of wordParts) {
+    if (
+      part.type === "DoubleQuoted" &&
+      part.parts.some(isQuotedListParameter)
+    ) {
+      for (const inner of part.parts) {
+        if (isQuotedListParameter(inner)) {
+          append(
+            await expandQuotedListParameter(
+              ctx,
+              inner,
+              deps,
+              ctx.limits.maxStringLength - bytes,
+            ),
+            true,
+          );
+        } else {
+          const value = await deps.expandPart(ctx, inner, true);
+          if (value) append([value], true);
+        }
+      }
+    } else if (part.type === "Glob") {
+      const pattern = await deps.expandWordForGlobbing(ctx, {
+        type: "Word",
+        parts: [part],
+      });
+      append([unescapeGlobPattern(pattern)], false, pattern);
+    } else if (
+      isQuotedListParameter(part) &&
+      !part.operation &&
+      (part.parameter === "@" || part.parameter.endsWith("[@]"))
+    ) {
+      const values = await expandQuotedListParameter(
+        ctx,
+        part,
+        deps,
+        ctx.limits.maxStringLength - bytes,
+      );
+      for (let i = 0; i < values.length; i++) {
+        if (i > 0) startsNewWord = true;
+        appendUnquoted(values[i]);
+      }
+    } else {
+      const value = await deps.expandPart(ctx, part);
+      if (
+        part.type === "DoubleQuoted" ||
+        part.type === "SingleQuoted" ||
+        part.type === "Escaped" ||
+        part.type === "TildeExpansion"
+      ) {
+        append([value], true);
+      } else if (part.type === "Literal") {
+        append([value], false);
+      } else {
+        appendUnquoted(value);
+      }
+    }
+  }
+
+  const expanded: string[] = [];
+  for (const { value, globPattern, hasGlob } of words) {
+    if (!hasGlob || ctx.state.options.noglob) {
+      appendBoundedElements(
+        expanded,
+        [value],
+        ctx.limits.maxArrayElements,
+        "glob expansion",
+      );
+      continue;
+    }
+    const matches = await expandGlobPattern(ctx, globPattern);
+    appendBoundedElements(
+      expanded,
+      matches.length === 1 && matches[0] === globPattern ? [value] : matches,
+      ctx.limits.maxArrayElements,
+      "glob expansion",
+    );
+  }
+  return expanded;
 }
 
 /**
