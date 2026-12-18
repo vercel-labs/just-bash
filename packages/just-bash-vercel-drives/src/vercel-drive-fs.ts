@@ -1955,14 +1955,13 @@ export class VercelDriveFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
     }
 
+    const underMount = this.isUnderMount(resolved);
     if (
       raw.source === "overlay" &&
-      (raw.entry.type === "file" || raw.entry.dirty)
+      (!underMount || raw.entry.type === "file" || raw.entry.dirty)
     ) {
       raw.entry.mode = mode;
-      if (this.isUnderMount(resolved)) {
-        raw.entry.dirty = true;
-      }
+      raw.entry.dirty = underMount;
       return;
     }
 
