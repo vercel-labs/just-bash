@@ -16,7 +16,11 @@ import {
 import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { asQueryRecord, isSafeKey, safeSet } from "../safe-object.js";
-import { getValueDepth, type QueryValue } from "../value-operations.js";
+import {
+  compareJq,
+  getValueDepth,
+  type QueryValue,
+} from "../value-operations.js";
 
 // Default max depth for nested structures
 const DEFAULT_MAX_JQ_DEPTH = 2000;
@@ -284,7 +288,15 @@ export function evalObjectBuiltin(
             result.push(item);
           }
         }
-        return [result];
+        // jq returns the unique values in sorted order.
+        return [
+          result.sort((a, b) =>
+            compareJq(a, b, {
+              maxDepth: ctx.limits.maxDepth,
+              visit: () => chargeQueryWork(ctx),
+            }),
+          ),
+        ];
       }
       return [null];
 
