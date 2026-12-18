@@ -15,7 +15,6 @@ import {
   type BufferEncoding,
   type ByteString,
   type CpOptions,
-  type CreateExclusiveOptions,
   DefenseInDepthBox,
   type DirentEntry,
   type FileContent,
@@ -1618,50 +1617,6 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     this.insertOverlayDir(targetPath, DEFAULT_DIR_MODE, new Date());
-  }
-
-  createExclusive(
-    path: string,
-    options: CreateExclusiveOptions,
-  ): Promise<void> {
-    return this.serialize(() => this.createExclusiveUnlocked(path, options));
-  }
-
-  private async createExclusiveUnlocked(
-    path: string,
-    options: CreateExclusiveOptions,
-  ): Promise<void> {
-    const syscall = options.directory ? "mkdir" : "open";
-    validatePath(path, syscall);
-    this.assertWritable(`${syscall} '${path}'`);
-    if (!options.directory && path.endsWith("/")) {
-      throw new Error(
-        `EISDIR: illegal operation on a directory, ${syscall} '${path}'`,
-      );
-    }
-
-    const { parent, name } = await this.resolveParentForCreate(
-      path,
-      syscall,
-      false,
-    );
-    const targetPath = joinPath(parent, name);
-
-    const existingRaw = await this.inspectRawEntry(targetPath);
-    if (existingRaw) {
-      throw new Error(`EEXIST: file already exists, ${syscall} '${path}'`);
-    }
-
-    if (this.overlay.has(targetPath)) {
-      throw new Error(`EEXIST: file already exists, ${syscall} '${path}'`);
-    }
-
-    const now = new Date();
-    if (options.directory) {
-      this.insertOverlayDir(targetPath, options.mode, now);
-    } else {
-      this.insertOverlayFile(targetPath, new Uint8Array(0), options.mode, now);
-    }
   }
 
   private async readdirCore(

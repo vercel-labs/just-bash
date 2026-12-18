@@ -559,7 +559,7 @@ describe("VercelDriveFs core operations", () => {
     expect(mock.calls.readdir).toBe(readdirBefore);
   });
 
-  it("supports cp, mv, chmod, createExclusive and readFileBytes, and rejects link and utimes", async () => {
+  it("supports cp, mv, chmod and readFileBytes, and rejects link and utimes", async () => {
     const mock = new MockDriveFs([
       [
         "/src/a.txt",
@@ -597,12 +597,6 @@ describe("VercelDriveFs core operations", () => {
     );
     expect(await fs.exists("/linked-a.txt")).toBe(false);
 
-    await fs.createExclusive("/secret.tmp", { mode: 0o600 });
-    expect((await fs.stat("/secret.tmp")).mode).toBe(0o600);
-    await expect(
-      fs.createExclusive("/secret.tmp", { mode: 0o600 }),
-    ).rejects.toThrow("EEXIST");
-
     const bin = new Uint8Array([0x00, 0x7f, 0x80, 0xff]);
     await fs.writeFile("/bin.dat", bin);
     const rawBytes = await fs.readFileBytes("/bin.dat");
@@ -615,6 +609,17 @@ describe("VercelDriveFs core operations", () => {
     expect(mock.entries.has("/src")).toBe(false);
     expect(mock.entries.has("/src/a.txt")).toBe(false);
     expect(mock.entries.get("/moved/a.txt")?.mode).toBe(0o755);
+  });
+
+  it("lets mktemp reject a drive without atomic exclusive creation", async () => {
+    const fs = new VercelDriveFs({ drive: new MockDriveFs() });
+    const bash = new Bash({ fs, cwd: "/" });
+    const result = await bash.exec("mktemp /secret.XXXXXX");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("filesystem cannot create entries atomically");
+    expect(await fs.readdir("/")).toEqual([]);
+    expect(fs.hasPendingChanges()).toBe(false);
   });
 
   it("works seamlessly with Bash pipelines (sed -i, sort -o, tar -cf/-xf, grep) and MountableFs", async () => {
