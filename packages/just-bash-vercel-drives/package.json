@@ -17,7 +17,9 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "node": {
+        "import": "./dist/index.js"
+      }
     }
   },
   "files": [
@@ -43,7 +45,6 @@
     "lint:fix": "pnpm --workspace-root lint:fix"
   },
   "license": "Apache-2.0",
-  "author": "Malte and Claude",
   "dependencies": {
     "@vercel/drives": "^1.2.9",
     "modern-tar": "^0.7.7"
