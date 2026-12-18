@@ -2119,6 +2119,11 @@ export class VercelDriveFs implements IFileSystem {
       followFinal: true,
       operation: "chmod",
     });
+    if (this.isMountOrAncestor(resolved)) {
+      throw new Error(
+        `ENOTSUP: drive cannot change mount root permissions, chmod '${path}'`,
+      );
+    }
 
     const raw = await this.inspectRawEntry(resolved);
     if (!raw) {
@@ -2133,17 +2138,16 @@ export class VercelDriveFs implements IFileSystem {
       return;
     }
 
-    if (raw.source === "synthetic-root") {
-      this.insertOverlayDir(resolved, mode, this.createdAt);
-      return;
-    }
-
-    if (raw.stat.type === "file") {
+    if (raw.source === "remote" && raw.stat.type === "file") {
       const data = await this.readFileBuffer(resolved);
       this.insertOverlayFile(resolved, data, mode, new Date(raw.stat.mtime));
-    } else if (raw.stat.type === "dir") {
-      this.insertOverlayDir(resolved, mode, new Date(raw.stat.mtime));
+      return;
     }
+    // mkdir can set mode on creation, but does not promise to change an
+    // existing directory. Removing it to recreate it would discard children.
+    throw new Error(
+      `ENOTSUP: drive cannot change permissions for this entry, chmod '${path}'`,
+    );
   }
 
   async utimes(path: string, _atime: Date, _mtime: Date): Promise<void> {
@@ -2687,20 +2691,6 @@ export class VercelDriveFs implements IFileSystem {
       guard = lastRevision ?? guard;
     }
     await apply(remainingOps, remainingImports);
-
-    const now = Date.now();
-    if (this.root === "/" && this.overlay.get(this.mountPoint)?.dirty) {
-      const rootEntry = this.overlay.get(this.mountPoint);
-      if (rootEntry?.type === "directory") {
-        this.promoteDirToCache(
-          this.mountPoint,
-          rootEntry.mode,
-          rootEntry.mtime,
-          now,
-        );
-        this.deleteOverlayEntry(this.mountPoint);
-      }
-    }
 
     return {
       revision: lastRevision,
