@@ -239,6 +239,25 @@ function createFlushMock(options?: {
 }
 
 describe("VercelDriveFs flush protocol", () => {
+  it("rejects chmod of the drive root without staging a mode change", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await expect(fs.chmod("/", 0o700)).rejects.toThrow("ENOTSUP");
+    expect((await fs.stat("/")).mode).toBe(0o755);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
+
+  it("rejects changing an existing remote directory's mode", async () => {
+    const mock = createFlushMock({
+      initial: [["/private", { type: "dir", mode: 0o700 }]],
+    });
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await expect(fs.chmod("/private", 0o755)).rejects.toThrow("ENOTSUP");
+    await fs.writeFile("/private/child", "new");
+    await fs.flush();
+    expect(mock.entries.get("/private")?.mode).toBe(0o700);
+  });
+
   it("does not delete a moved directory before an extracted child can be written", async () => {
     const mock = createFlushMock({
       initial: [
