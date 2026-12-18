@@ -56,10 +56,10 @@ await snapshotFs.preload();
 
 ## Key Properties
 
-- **Read-after-write consistency**: `flush()` promotes confirmed mutations into the clean cache. Listings merge those changes with remote siblings until `invalidateCache()` or `cacheTtlMs` expiry. If flushed contents have been evicted and the remote read still returns different bytes, the adapter reports `ESTALE`.
+- **Read-after-write consistency**: Until commit, acknowledged writes stay in the local overlay and count toward `maxMemoryBytes`. After commit, `flush()` moves them into the clean cache. Listings merge committed changes with remote siblings until `invalidateCache()` or `cacheTtlMs` expiry. If flushed contents have been evicted and the remote read still returns different bytes, the adapter reports `ESTALE`.
 - **Ordering and retries**: Mutations and flushes run in call order. A failed commit leaves `hasPendingChanges()` true. Retry `flush()` to commit acknowledged operations without replaying them. Moves commit copied data before removing the source, so interruption can leave both copies. Split cyclic moves across flushes.
 - **Unsupported operations**: The adapter rejects hard links, symbolic link writes, changes to existing directory modes, and timestamp changes. Atomic exclusive creation is unavailable; commands such as `mktemp` fail instead of staging a non-atomic write.
 - **Efficient remote I/O**: `readdir()` caches full child `stat` metadata so `ls -la`, `find`, and `stat` avoid N+1 RPCs.
 - **Batched flush with large-file tar import**: `flush()` deduplicates deletes, skips default-mode implied directories, and batches up to 50 operations per call. Clients with `batch()` also need `flush()` to recover acknowledged writes after a failed commit. Files over 3.5 MiB require `import()`.
-- **Defense-in-depth safe**: Remote `drive.fs` calls run inside `DefenseInDepthBox.runTrustedAsync` so `Bash({ defenseInDepth: true })` works seamlessly while untrusted commands remain blocked.
+- **Trusted client required**: Supply a `DriveFsLike` implementation you trust. The adapter invokes client methods and iterates directory listings through `DefenseInDepthBox.runTrustedAsync`.
 - **Default-deny symlinks & memory budgets**: `allowSymlinks` defaults to `false` (blocking symlink traversal with `EACCES`), and `maxMemoryBytes` (default 64 MiB) evicts clean cached remote file contents LRU-first while failing dirty overflows with `ENOSPC`.
