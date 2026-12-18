@@ -239,6 +239,39 @@ function createFlushMock(options?: {
 }
 
 describe("VercelDriveFs flush protocol", () => {
+  it("does not delete a moved directory before an extracted child can be written", async () => {
+    const mock = createFlushMock({
+      initial: [
+        ["/d", { type: "dir" }],
+        ["/d/x", { type: "file", data: enc.encode("keep") }],
+      ],
+    });
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.mv("/d", "/out");
+    await fs.mv("/out/x", "/d/renamed");
+
+    await expect(fs.flush()).rejects.toThrow("ENOTSUP");
+    expect(mock.batchLog).toEqual([]);
+    expect(mock.entries.get("/d/x")?.data).toEqual(enc.encode("keep"));
+    expect(await fs.readFile("/d/renamed")).toBe("keep");
+  });
+
+  it("flushes a directory deletion after a move within it is discarded", async () => {
+    const mock = createFlushMock({
+      initial: [
+        ["/d", { type: "dir" }],
+        ["/d/x", { type: "file", data: enc.encode("old") }],
+      ],
+    });
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.mv("/d/x", "/d/y");
+    await fs.rm("/d", { recursive: true });
+
+    expect((await fs.flush()).opsApplied).toBe(1);
+    expect(mock.entries.has("/d/x")).toBe(false);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
+
   it("refreshes child types when flushed metadata expires before its parent listing", async () => {
     const mock = createFlushMock({ initial: [["/d", { type: "dir" }]] });
     const batch = mock.driveFs.batch;
