@@ -121,7 +121,7 @@ function findCommandSubstitutionEnd(
  * Execute a command substitution from a raw command string.
  * Parses and executes the command, returning stdout with trailing newlines stripped.
  */
-async function executeCommandSubstitutionFromString(
+export async function executeCommandSubstitutionFromString(
   ctx: InterpreterContext,
   commandStr: string,
 ): Promise<string> {

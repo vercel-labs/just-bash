@@ -33,6 +33,7 @@ import {
   ExitError,
   NounsetError,
 } from "./errors.js";
+import { executeCommandSubstitutionFromString } from "./expansion/pattern-expansion.js";
 import { getArrayElements, getVariable } from "./expansion.js";
 import {
   getArrayElement,
@@ -526,20 +527,12 @@ async function evaluateArithmeticInternal(
       return await evaluate(expr.expression);
 
     case "ArithCommandSubst": {
-      // Execute the command and parse the result as a number
-      if (ctx.execFn) {
-        const result = await ctx.execFn(expr.command, {
-          signal: ctx.state.signal,
-        });
-        // Command substitution stderr should go to the shell's stderr at expansion time
-        if (result.stderr) {
-          ctx.state.expansionStderr =
-            (ctx.state.expansionStderr || "") + result.stderr;
-        }
-        const output = result.stdout.trim();
-        return Number.parseInt(output, 10) || 0;
-      }
-      return 0;
+      // Run it like any other command substitution: in the current shell's
+      // (isolated) state, so it sees the shell's cwd and only its exported env.
+      const output = (
+        await executeCommandSubstitutionFromString(ctx, expr.command)
+      ).trim();
+      return Number.parseInt(output, 10) || 0;
     }
 
     case "ArithBracedExpansion": {
@@ -1072,13 +1065,9 @@ async function evalConcatPartToStringAsync(
     case "ArithBracedExpansion":
       return await expandBracedContent(ctx, expr.content);
     case "ArithCommandSubst": {
-      if (ctx.execFn) {
-        const result = await ctx.execFn(expr.command, {
-          signal: ctx.state.signal,
-        });
-        return result.stdout.trim();
-      }
-      return "0";
+      return (
+        await executeCommandSubstitutionFromString(ctx, expr.command)
+      ).trim();
     }
     case "ArithConcat": {
       let result = "";
