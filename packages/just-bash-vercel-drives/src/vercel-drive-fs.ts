@@ -177,7 +177,8 @@ export class VercelDriveFs implements IFileSystem {
   private nextIdentity = 1;
   private mutationTail: Promise<void> = Promise.resolve();
   private commitPending = false;
-  private readonly moves = new Map<string, string>();
+  /** Remote sources and destinations that must survive before their removal. */
+  private readonly moves = new Map<string, Set<string>>();
 
   // A flush owns the overlay until it finishes acknowledging operations.
   // Compound mutations call their unlocked helpers inside the same turn.
@@ -1807,7 +1808,11 @@ export class VercelDriveFs implements IFileSystem {
     return this.serialize(() => this.rmUnlocked(path, options));
   }
 
-  private async rmUnlocked(path: string, options?: RmOptions): Promise<void> {
+  private async rmUnlocked(
+    path: string,
+    options?: RmOptions,
+    movingTo?: string,
+  ): Promise<void> {
     validatePath(path, "rm");
     this.assertWritable(`rm '${path}'`);
 
@@ -1877,6 +1882,29 @@ export class VercelDriveFs implements IFileSystem {
         this.whiteouts.add(target);
         this.pendingRemoteDeletes.set(target, remoteStat.type);
       }
+    }
+
+    for (const [source, destinations] of this.moves) {
+      for (const destination of [...destinations]) {
+        if (isSameOrDescendantPath(target, destination)) {
+          destinations.delete(destination);
+          if (movingTo !== undefined) {
+            destinations.add(movingTo + destination.slice(target.length));
+          }
+        } else if (
+          movingTo !== undefined &&
+          isSameOrDescendantPath(destination, target)
+        ) {
+          // A child left this destination tree. Its copy must also survive.
+          destinations.add(movingTo);
+        }
+      }
+      if (destinations.size === 0) this.moves.delete(source);
+    }
+    if (movingTo !== undefined && this.pendingRemoteDeletes.has(target)) {
+      const destinations = this.moves.get(target) ?? new Set<string>();
+      destinations.add(movingTo);
+      this.moves.set(target, destinations);
     }
   }
 
@@ -2051,18 +2079,7 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     await this.cpUnlocked(srcResolved, destResolved, { recursive: true });
-    await this.rmUnlocked(srcResolved, { recursive: true });
-    for (const [source, destination] of this.moves) {
-      if (isSameOrDescendantPath(srcResolved, destination)) {
-        this.moves.set(
-          source,
-          destResolved + destination.slice(srcResolved.length),
-        );
-      }
-    }
-    if (this.pendingRemoteDeletes.has(srcResolved)) {
-      this.moves.set(srcResolved, destResolved);
-    }
+    await this.rmUnlocked(srcResolved, { recursive: true }, destResolved);
   }
 
   resolvePath(base: string, path: string): string {
@@ -2612,39 +2629,59 @@ export class VercelDriveFs implements IFileSystem {
     // A move can include locally edited files and imported children, so a
     // remote rename alone cannot reproduce it. Commit the destination first.
     // Keep a recreated source together with its prerequisite recursive rm.
-    const protectedPaths = new Map<string, string>();
-    for (const source of this.moves.keys()) {
-      protectedPaths.set(
+    // Plan every stage before submitting any operation, so a cycle fails
+    // without partially changing the drive.
+    const deleteRoots = new Map(
+      [...this.moves.keys()].map((source) => [
         source,
-        dedupedDeletes.find((path) => isSameOrDescendantPath(path, source)) ??
-          source,
-      );
-    }
+        dedupedDeletes.find((path) => isSameOrDescendantPath(path, source)),
+      ]),
+    );
+    const pendingSources = new Set(this.moves.keys());
+    const stages: Array<{
+      ops: PlannedBatchOp[];
+      imports: PlannedLargeFile[];
+      sources: string[];
+    }> = [];
     let remainingOps = plannedOps;
     let remainingImports = largeFiles;
-    while (protectedPaths.size > 0) {
-      const deferred = (path: string) => {
-        for (const root of protectedPaths.values()) {
-          if (isSameOrDescendantPath(root, path)) return true;
-        }
-        return false;
-      };
+    while (pendingSources.size > 0) {
+      const roots = [...pendingSources].map(
+        (source) => deleteRoots.get(source) ?? source,
+      );
+      const deferred = (path: string) =>
+        roots.some((root) => isSameOrDescendantPath(root, path));
       const ready = [...this.moves].filter(
-        ([source, dest]) => source === dest || !deferred(dest),
+        ([source, destinations]) =>
+          pendingSources.has(source) &&
+          [...destinations].every(
+            (dest) =>
+              (source === dest && !deleteRoots.get(source)) ||
+              !roots.some(
+                (root) =>
+                  isSameOrDescendantPath(root, dest) ||
+                  isSameOrDescendantPath(dest, root),
+              ),
+          ),
       );
       if (!ready.length) {
         throw new Error("ENOTSUP: cyclic moves require an intermediate flush");
       }
-      await apply(
-        remainingOps.filter((item) => !deferred(item.virtualPath)),
-        remainingImports.filter((item) => !deferred(item.virtualPath)),
-      );
+      const sources = ready.map(([source]) => source);
+      stages.push({
+        ops: remainingOps.filter((item) => !deferred(item.virtualPath)),
+        imports: remainingImports.filter((item) => !deferred(item.virtualPath)),
+        sources,
+      });
       remainingOps = remainingOps.filter((item) => deferred(item.virtualPath));
       remainingImports = remainingImports.filter((item) =>
         deferred(item.virtualPath),
       );
-      for (const [source] of ready) {
-        protectedPaths.delete(source);
+      for (const source of sources) pendingSources.delete(source);
+    }
+    for (const { ops, imports, sources } of stages) {
+      await apply(ops, imports);
+      for (const source of sources) {
         this.moves.delete(source);
       }
       guard = lastRevision ?? guard;
