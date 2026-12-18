@@ -1,7 +1,5 @@
 /**
- * Structural interfaces matching `@vercel/drives`'s `drive.fs` API.
- *
- * Accepts a `{ fs }` wrapper or a `DriveFsLike` object directly.
+ * Structural interfaces for clients supplied to the adapter.
  */
 
 export interface DriveFsStatLike {
@@ -106,7 +104,7 @@ export interface DriveFsLike {
 }
 
 /**
- * Structural shape of a `@vercel/drives` `Drive` instance exposing `.fs`.
+ * Optional wrapper for supplying a filesystem client.
  */
 export interface DriveLike {
   fs: DriveFsLike;
@@ -114,7 +112,7 @@ export interface DriveLike {
 
 export interface VercelDriveFsOptions {
   /**
-   * A client exposing `{ fs: DriveFsLike }` or `drive.fs` directly.
+   * A `DriveFsLike` client, directly or wrapped as `{ fs: client }`.
    */
   drive: DriveLike | DriveFsLike;
 
@@ -169,33 +167,6 @@ export interface VercelDriveFsOptions {
    * Optional default AbortSignal forwarded to underlying `drive.fs` calls.
    */
   signal?: AbortSignal;
-}
-
-/**
- * Lookup parameters forwarded to `Drive.get(...)` by {@link VercelDriveFs.open}.
- */
-export interface VercelDriveFsDriveParams {
-  /** Drive name. */
-  name: string;
-  /** Optional explicit Vercel API token (requires `projectId` and `teamId`). */
-  token?: string;
-  /** Optional Vercel project ID (requires `token` and `teamId`). */
-  projectId?: string;
-  /** Optional Vercel team ID (requires `token` and `projectId`). */
-  teamId?: string;
-  /** Optional custom `fetch` implementation passed to `@vercel/drives`. */
-  fetch?: typeof globalThis.fetch;
-  /** Optional AbortSignal for the `Drive.get()` lookup. */
-  signal?: AbortSignal;
-}
-
-export interface VercelDriveFsOpenOptions
-  extends Omit<VercelDriveFsOptions, "drive"> {
-  /**
-   * Drive name or lookup parameters passed to `Drive.get(...)`. Requires a
-   * version exposing `drive.fs`, which is unavailable in 1.2.9.
-   */
-  drive: string | VercelDriveFsDriveParams;
 }
 
 export interface VercelDriveFsFlushOptions {

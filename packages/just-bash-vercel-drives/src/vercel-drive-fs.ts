@@ -1,7 +1,7 @@
 /**
- * VercelDriveFs - Buffered copy-on-write IFileSystem backed by `@vercel/drives`.
+ * VercelDriveFs - Buffered copy-on-write IFileSystem for injected drive clients.
  *
- * - Node ESM; only open() loads the optional Drive client at runtime
+ * - Node ESM
  * - Local copy-on-write overlay provides instant read-after-write consistency despite
  *   remote live `head` read lag, plus lazy metadata/directory/content caching
  * - Explicit `flush()` commits batched mutations (chunked to <= 50 ops & conservative body
@@ -48,7 +48,6 @@ import type {
   DriveFsStatLike,
   VercelDriveFsFlushOptions,
   VercelDriveFsFlushResult,
-  VercelDriveFsOpenOptions,
   VercelDriveFsOptions,
   VercelDriveFsPendingSummary,
   VercelDriveFsPreloadOptions,
@@ -178,61 +177,6 @@ export class VercelDriveFs implements IFileSystem {
       () => undefined,
     );
     return result;
-  }
-
-  /**
-   * Look up a Vercel Drive via `Drive.get(...)` and wrap it in a `VercelDriveFs`.
-   */
-  static async open(options: VercelDriveFsOpenOptions): Promise<VercelDriveFs> {
-    const driveInput =
-      typeof options.drive === "string"
-        ? { name: options.drive }
-        : options.drive;
-    const { signal, cleanup } = combineAbortSignals(
-      options.signal,
-      driveInput.signal,
-    );
-    try {
-      const hasExplicitCredentials =
-        driveInput.token !== undefined ||
-        driveInput.projectId !== undefined ||
-        driveInput.teamId !== undefined;
-      if (
-        hasExplicitCredentials &&
-        (!driveInput.token || !driveInput.projectId || !driveInput.teamId)
-      ) {
-        throw new TypeError(
-          "VercelDriveFs.open: token, projectId, and teamId must all be provided together",
-        );
-      }
-
-      const params =
-        driveInput.token && driveInput.projectId && driveInput.teamId
-          ? {
-              name: driveInput.name,
-              token: driveInput.token,
-              projectId: driveInput.projectId,
-              teamId: driveInput.teamId,
-              fetch: driveInput.fetch,
-              signal,
-            }
-          : {
-              name: driveInput.name,
-              fetch: driveInput.fetch,
-              signal,
-            };
-
-      const drive = await DefenseInDepthBox.runTrustedAsync(async () => {
-        const { Drive } = await import("@vercel/drives");
-        return Drive.get(params);
-      });
-      return new VercelDriveFs({
-        ...options,
-        drive: unwrapDriveFs(drive),
-      });
-    } finally {
-      cleanup();
-    }
   }
 
   constructor(options: VercelDriveFsOptions) {

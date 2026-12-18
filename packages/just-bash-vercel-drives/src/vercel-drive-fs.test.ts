@@ -1,6 +1,5 @@
-import { Drive } from "@vercel/drives";
 import { Bash, InMemoryFs, latin1FromBytes, MountableFs } from "just-bash";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type {
   DriveFsBatchOpLike,
   DriveFsFlushResultLike,
@@ -9,21 +8,6 @@ import type {
   DriveFsStatLike,
 } from "./types.js";
 import { VercelDriveFs } from "./vercel-drive-fs.js";
-
-// The SDK requires Node 22.19. Exercise the same lookup contract with a
-// structural stand-in on older runtimes that support injected filesystems.
-vi.mock("@vercel/drives", async (importOriginal) => {
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  if (major > 22 || (major === 22 && minor >= 19)) return importOriginal();
-  return {
-    Drive: class {
-      driveId = "drv_123";
-      name = "my-drive";
-      projectId = "prj_123";
-      static get = vi.fn();
-    },
-  };
-});
 
 interface MockEntry {
   type: "file" | "dir" | "symlink";
@@ -248,7 +232,7 @@ class MockDriveFs implements DriveFsLike {
 }
 
 describe("VercelDriveFs core operations", () => {
-  it("accepts either a Drive object { fs } or drive.fs directly and gives a helpful error on Drive without .fs", async () => {
+  it("accepts a filesystem client directly or wrapped in { fs }", async () => {
     const mock = new MockDriveFs([
       [
         "/hello.txt",
@@ -262,79 +246,13 @@ describe("VercelDriveFs core operations", () => {
     expect(await viaDrive.readFile("/hello.txt")).toBe("world");
     expect(await viaDriveFs.readFile("/hello.txt")).toBe("world");
 
-    // Drive instances without .fs explain how to supply a compatible client.
-    const driveWithoutFs = new Drive({
-      projectId: "prj_123",
-      drive: {
-        id: "drv_123",
-        name: "my-drive",
-        projectId: "prj_123",
-        region: "iad1",
-        maxSizeBytes: 1024 * 1024,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    });
     expect(
       () =>
         new VercelDriveFs({
-          // @ts-expect-error The SDK's Drive currently has no filesystem.
-          drive: driveWithoutFs,
+          // @ts-expect-error Exercise JavaScript callers with a malformed wrapper.
+          drive: { fs: {} },
         }),
-    ).toThrow(
-      "drive.fs is not available on this Drive instance; pass a compatible DriveFsLike client",
-    );
-  });
-
-  it("supports VercelDriveFs.open() delegating to Drive.get()", async () => {
-    const mock = new MockDriveFs([
-      [
-        "/workspace/readme.md",
-        { type: "file", data: enc.encode("hi\n"), mode: 0o644, mtime: 1000 },
-      ],
-    ]);
-
-    const getSpy = vi.spyOn(Drive, "get").mockResolvedValue({
-      fs: mock,
-    } as unknown as Drive);
-
-    try {
-      const fs = await VercelDriveFs.open({
-        drive: {
-          name: "my-drive",
-          token: "tok",
-          projectId: "prj_1",
-          teamId: "team_1",
-        },
-        root: "/workspace",
-      });
-
-      expect(getSpy).toHaveBeenCalledWith({
-        name: "my-drive",
-        token: "tok",
-        projectId: "prj_1",
-        teamId: "team_1",
-        fetch: undefined,
-        signal: undefined,
-      });
-      expect(await fs.readFile("/readme.md")).toBe("hi\n");
-
-      // String shorthand
-      const fsShort = await VercelDriveFs.open({ drive: "short-drive" });
-      expect(getSpy).toHaveBeenLastCalledWith({
-        name: "short-drive",
-        fetch: undefined,
-        signal: undefined,
-      });
-      expect(await fsShort.readFile("/workspace/readme.md")).toBe("hi\n");
-
-      // Rejects partial credentials
-      await expect(
-        VercelDriveFs.open({ drive: { name: "bad", token: "only-token" } }),
-      ).rejects.toThrow("token, projectId, and teamId must all be provided");
-    } finally {
-      getSpy.mockRestore();
-    }
+    ).toThrow("drive.fs must implement stat(), readdir(), and readFile()");
   });
 
   it("caches paginated readdir stats to avoid N+1 stat RPCs", async () => {
