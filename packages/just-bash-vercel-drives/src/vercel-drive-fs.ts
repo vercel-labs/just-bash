@@ -1665,7 +1665,10 @@ export class VercelDriveFs implements IFileSystem {
     }
   }
 
-  private async readdirCore(path: string): Promise<Map<string, DirentEntry>> {
+  private async readdirCore(
+    path: string,
+    withFileTypes = false,
+  ): Promise<Map<string, DirentEntry>> {
     const resolved = await this.resolvePathComponents(path, {
       followFinal: true,
       operation: "scandir",
@@ -1720,7 +1723,11 @@ export class VercelDriveFs implements IFileSystem {
       for (const name of names) {
         const childPath = joinPath(resolved, name);
         if (this.whiteouts.has(childPath)) continue;
-        const cachedStat = this.statCache.get(childPath)?.stat;
+        const cached = this.statCache.get(childPath);
+        let cachedStat = cached?.stat;
+        if (withFileTypes && cached && !this.isCacheFresh(cached.fetchedAt)) {
+          cachedStat = await this.getRemoteStat(childPath);
+        }
         if (cachedStat) {
           entries.set(name, {
             name,
@@ -1777,7 +1784,7 @@ export class VercelDriveFs implements IFileSystem {
 
   async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
     validatePath(path, "scandir");
-    const entries = await this.readdirCore(path);
+    const entries = await this.readdirCore(path, true);
     return Array.from(entries.values()).sort((a, b) =>
       compareCodeUnits(a.name, b.name),
     );
