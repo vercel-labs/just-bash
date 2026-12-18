@@ -15,9 +15,6 @@ export const DEFAULT_DIR_MODE: number = 0o755;
 /** Default file permissions. */
 export const DEFAULT_FILE_MODE: number = 0o644;
 
-/** Default symlink permissions. */
-export const SYMLINK_MODE: number = 0o777;
-
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -99,18 +96,6 @@ export function resolvePath(base: string, path: string): string {
 /** Join a parent path with a child name. */
 export function joinPath(parent: string, child: string): string {
   return parent === "/" ? `/${child}` : `${parent}/${child}`;
-}
-
-/** Resolve a symlink target relative to the symlink's location. */
-export function resolveSymlinkTarget(
-  symlinkPath: string,
-  target: string,
-): string {
-  if (target.startsWith("/")) {
-    return normalizePath(target);
-  }
-  const dir = dirname(symlinkPath);
-  return normalizePath(joinPath(dir, target));
 }
 
 /** Code-unit ascending order matching POSIX/InMemoryFs/OverlayFs sorting. */

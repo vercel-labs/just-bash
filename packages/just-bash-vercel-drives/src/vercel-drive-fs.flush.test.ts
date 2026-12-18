@@ -541,17 +541,35 @@ describe("VercelDriveFs flush protocol", () => {
     expect(fs.hasPendingChanges()).toBe(false);
   });
 
-  it("throws ENOTSUP on flush if dirty symlinks remain in overlay", async () => {
+  it("rejects symlink writes without interfering with other pending writes", async () => {
     const mock = createFlushMock();
+    const stat = mock.driveFs.stat;
+    mock.driveFs.stat = async (path, options) =>
+      path === "/link.txt"
+        ? {
+            path,
+            type: "symlink",
+            linkTarget: "target.txt",
+            mode: 0o777,
+            size: 10,
+            mtime: 1000,
+          }
+        : stat(path, options);
     const fs = new VercelDriveFs({ drive: mock.driveFs, allowSymlinks: true });
 
     await fs.writeFile("/target.txt", "ok");
-    await fs.symlink("/target.txt", "/link.txt");
-    await expect(fs.flush()).rejects.toThrow("ENOTSUP");
+    expect(await fs.readFile("/link.txt")).toBe("ok");
+    await expect(fs.symlink("/target.txt", "/new.txt")).rejects.toThrow(
+      "ENOTSUP",
+    );
+    await expect(
+      fs.cp("/link.txt", "/copy.txt", { recursive: true }),
+    ).rejects.toThrow("ENOTSUP");
 
-    await fs.rm("/link.txt");
     const res = await fs.flush();
     expect(res.opsApplied).toBe(1);
+    expect(await fs.exists("/new.txt")).toBe(false);
+    expect(await fs.exists("/copy.txt")).toBe(false);
     expect(fs.hasPendingChanges()).toBe(false);
   });
 });

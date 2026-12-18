@@ -85,6 +85,10 @@ function createSymlinkMock(
       await onCall?.();
       return { revision: "rev_1" };
     },
+    async flush() {
+      await onCall?.();
+      return { revision: "rev_1" };
+    },
   };
 }
 

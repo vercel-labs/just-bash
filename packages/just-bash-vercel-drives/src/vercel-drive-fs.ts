@@ -66,10 +66,8 @@ import {
   joinPath,
   MAX_SYMLINK_DEPTH,
   normalizePath,
-  resolveSymlinkTarget,
   resolvePath as resolveVPath,
   rethrowFatalExecutionError,
-  SYMLINK_MODE,
   toBuffer,
   validatePath,
 } from "./utils.js";
@@ -98,15 +96,7 @@ interface OverlayDirEntry {
   ephemeral?: boolean;
 }
 
-interface OverlaySymlinkEntry {
-  type: "symlink";
-  target: string;
-  mode: number;
-  mtime: Date;
-  dirty: boolean;
-}
-
-type OverlayEntry = OverlayFileEntry | OverlayDirEntry | OverlaySymlinkEntry;
+type OverlayEntry = OverlayFileEntry | OverlayDirEntry;
 
 interface CachedStatEntry {
   /** A null stat records a confirmed deletion. */
@@ -301,7 +291,7 @@ export class VercelDriveFs implements IFileSystem {
     return this.readOnly;
   }
 
-  /** True when there are unflushed local writes, mkdirs, deletes, or symlinks. */
+  /** True when there are unflushed local writes, mkdirs, or deletes. */
   hasPendingChanges(): boolean {
     if (this.commitPending || this.pendingRemoteDeletes.size > 0) return true;
     for (const entry of this.overlay.values()) {
@@ -314,7 +304,6 @@ export class VercelDriveFs implements IFileSystem {
   getPendingChanges(): VercelDriveFsPendingSummary {
     const writes: string[] = [];
     const mkdirs: string[] = [];
-    const symlinks: string[] = [];
     const deletes: string[] = Array.from(this.pendingRemoteDeletes.keys()).sort(
       compareCodeUnits,
     );
@@ -323,23 +312,20 @@ export class VercelDriveFs implements IFileSystem {
       if (!entry.dirty) continue;
       if (entry.type === "file") {
         writes.push(vPath);
-      } else if (entry.type === "directory") {
+      } else {
         mkdirs.push(vPath);
-      } else if (entry.type === "symlink") {
-        symlinks.push(vPath);
       }
     }
 
     writes.sort(compareCodeUnits);
     mkdirs.sort(compareCodeUnits);
-    symlinks.sort(compareCodeUnits);
 
     return {
       hasPendingChanges: this.hasPendingChanges(),
       writes,
       mkdirs,
       deletes,
-      symlinks,
+      symlinks: [],
     };
   }
 
@@ -741,7 +727,6 @@ export class VercelDriveFs implements IFileSystem {
   }
 
   private identityForOverlay(entry: OverlayEntry): string {
-    if (entry.type === "symlink") return "";
     if (!entry.identity) {
       entry.identity = `drive-overlay:${this.fsInstanceId}:${this.nextIdentity++}`;
     }
@@ -931,10 +916,6 @@ export class VercelDriveFs implements IFileSystem {
     originalPath: string,
     operation: string,
   ): string {
-    if (rawEntry.source === "overlay" && rawEntry.entry.type === "symlink") {
-      return resolveSymlinkTarget(symlinkVirtualPath, rawEntry.entry.target);
-    }
-
     if (rawEntry.source === "remote" && rawEntry.stat.type === "symlink") {
       const target = rawEntry.stat.linkTarget;
       if (!target) {
@@ -1002,11 +983,7 @@ export class VercelDriveFs implements IFileSystem {
         );
       }
 
-      const isSymlink =
-        (raw.source === "overlay" && raw.entry.type === "symlink") ||
-        (raw.source === "remote" && raw.stat.type === "symlink");
-
-      if (isSymlink) {
+      if (raw.source === "remote" && raw.stat.type === "symlink") {
         if (isFinal && !options.followFinal) {
           return candidate;
         }
@@ -1095,11 +1072,7 @@ export class VercelDriveFs implements IFileSystem {
         continue;
       }
 
-      const isSymlink =
-        (raw.source === "overlay" && raw.entry.type === "symlink") ||
-        (raw.source === "remote" && raw.stat.type === "symlink");
-
-      if (isSymlink) {
+      if (raw.source === "remote" && raw.stat.type === "symlink") {
         if (!this.allowSymlinks) {
           throw new Error(`EACCES: permission denied, ${operation} '${path}'`);
         }
@@ -1189,16 +1162,6 @@ export class VercelDriveFs implements IFileSystem {
 
     if (raw.source === "overlay") {
       const entry = raw.entry;
-      if (entry.type === "symlink") {
-        return {
-          isFile: false,
-          isDirectory: false,
-          isSymbolicLink: true,
-          mode: entry.mode,
-          size: entry.target.length,
-          mtime: entry.mtime,
-        };
-      }
       const size = entry.type === "file" ? this.overlayEntryBytes(entry) : 0;
       return {
         isFile: entry.type === "file",
@@ -1242,11 +1205,7 @@ export class VercelDriveFs implements IFileSystem {
         return { targetPath: candidate, existingMode: undefined };
       }
 
-      const isSymlink =
-        (raw.source === "overlay" && raw.entry.type === "symlink") ||
-        (raw.source === "remote" && raw.stat.type === "symlink");
-
-      if (isSymlink) {
+      if (raw.source === "remote" && raw.stat.type === "symlink") {
         if (!this.allowSymlinks) {
           throw new Error(`EACCES: permission denied, ${operation} '${path}'`);
         }
@@ -1590,12 +1549,10 @@ export class VercelDriveFs implements IFileSystem {
       if (!options?.recursive) {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
-      const isSymlink =
-        (existingRaw.source === "overlay" &&
-          existingRaw.entry.type === "symlink") ||
-        (existingRaw.source === "remote" &&
-          existingRaw.stat.type === "symlink");
-      if (isSymlink) {
+      if (
+        existingRaw.source === "remote" &&
+        existingRaw.stat.type === "symlink"
+      ) {
         if (!this.allowSymlinks) {
           throw new Error(`EACCES: permission denied, mkdir '${path}'`);
         }
@@ -1711,7 +1668,7 @@ export class VercelDriveFs implements IFileSystem {
         name: rest,
         isFile: entry.type === "file",
         isDirectory: entry.type === "directory",
-        isSymbolicLink: entry.type === "symlink",
+        isSymbolicLink: false,
       });
     }
 
@@ -1898,47 +1855,9 @@ export class VercelDriveFs implements IFileSystem {
           `EACCES: permission denied, cp '${src}' contains a symlink`,
         );
       }
-      this.resolveSymlinkEntryTarget(srcResolved, srcRaw, src, "cp");
-
-      if (dest.endsWith("/")) {
-        throw new Error(
-          `EISDIR: illegal operation on a directory, cp '${dest}'`,
-        );
-      }
-      const { parent, name } = await this.resolveParentForCreate(
-        dest,
-        "cp",
-        true,
+      throw new Error(
+        `ENOTSUP: drive does not support copying symbolic links, cp '${src}'`,
       );
-      const destTarget = joinPath(parent, name);
-      const existingDest = await this.inspectRawEntry(destTarget);
-      if (existingDest) {
-        const destIsDir =
-          existingDest.source === "synthetic-root" ||
-          (existingDest.source === "overlay" &&
-            existingDest.entry.type === "directory") ||
-          (existingDest.source === "remote" &&
-            existingDest.stat.type === "dir");
-        if (destIsDir) {
-          throw new Error(
-            `EISDIR: illegal operation on a directory, cp '${dest}'`,
-          );
-        }
-        if (existingDest.source === "remote" && this.isUnderMount(destTarget)) {
-          this.pendingRemoteDeletes.set(destTarget, existingDest.stat.type);
-        }
-      }
-
-      const linkTarget = await this.readlink(srcResolved);
-      this.setOverlayEntry(destTarget, {
-        type: "symlink",
-        target: linkTarget,
-        mode: SYMLINK_MODE,
-        mtime: new Date(),
-        dirty: this.isUnderMount(destTarget),
-      });
-      this.whiteouts.delete(destTarget);
-      return;
     }
 
     if (srcStat.isFile) {
@@ -2123,14 +2042,7 @@ export class VercelDriveFs implements IFileSystem {
     );
   }
 
-  symlink(target: string, linkPath: string): Promise<void> {
-    return this.serialize(() => this.symlinkUnlocked(target, linkPath));
-  }
-
-  private async symlinkUnlocked(
-    target: string,
-    linkPath: string,
-  ): Promise<void> {
+  async symlink(target: string, linkPath: string): Promise<void> {
     validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     if (!this.allowSymlinks) {
@@ -2138,25 +2050,9 @@ export class VercelDriveFs implements IFileSystem {
     }
     this.assertWritable(`symlink '${linkPath}'`);
 
-    const { parent, name } = await this.resolveParentForCreate(
-      linkPath,
-      "symlink",
-      true,
+    throw new Error(
+      `ENOTSUP: drive does not support creating symbolic links, symlink '${linkPath}'`,
     );
-    const dest = joinPath(parent, name);
-    const existing = await this.inspectRawEntry(dest);
-    if (existing) {
-      throw new Error(`EEXIST: file already exists, symlink '${linkPath}'`);
-    }
-
-    this.setOverlayEntry(dest, {
-      type: "symlink",
-      target,
-      mode: SYMLINK_MODE,
-      mtime: new Date(),
-      dirty: this.isUnderMount(dest),
-    });
-    this.whiteouts.delete(dest);
   }
 
   async link(existingPath: string, newPath: string): Promise<void> {
@@ -2178,13 +2074,6 @@ export class VercelDriveFs implements IFileSystem {
     const raw = await this.inspectRawEntry(resolved);
     if (!raw) {
       throw new Error(`ENOENT: no such file or directory, readlink '${path}'`);
-    }
-
-    if (raw.source === "overlay") {
-      if (raw.entry.type !== "symlink") {
-        throw new Error(`EINVAL: invalid argument, readlink '${path}'`);
-      }
-      return raw.entry.target;
     }
 
     if (raw.source === "remote") {
@@ -2289,11 +2178,6 @@ export class VercelDriveFs implements IFileSystem {
     for (const [vPath, entry] of this.overlay) {
       if (!entry.dirty) continue;
       if (!this.isUnderMount(vPath)) continue;
-      if (entry.type === "symlink") {
-        throw new Error(
-          `ENOTSUP: remote drive does not support persisting symbolic links, flush '${vPath}'`,
-        );
-      }
       if (entry.type === "file") {
         dirtyFiles.push({ virtualPath: vPath, entry });
       } else if (entry.type === "directory") {
