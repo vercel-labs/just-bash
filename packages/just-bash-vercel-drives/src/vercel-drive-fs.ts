@@ -164,7 +164,9 @@ export class VercelDriveFs implements IFileSystem {
   private cachedContentBytes = 0;
   private nextIdentity = 1;
   private mutationTail: Promise<void> = Promise.resolve();
-  private commitPending = false;
+  // Acknowledged operations need a commit, not a replay. Their bytes stay
+  // in the overlay (and count against its budget) until then. Null means rm.
+  private readonly applied = new Map<string, "file" | "dir" | null>();
   /** Remote sources and destinations that must survive before their removal. */
   private readonly moves = new Map<string, Set<string>>();
 
@@ -237,7 +239,8 @@ export class VercelDriveFs implements IFileSystem {
 
   /** True when there are unflushed local writes, mkdirs, or deletes. */
   hasPendingChanges(): boolean {
-    if (this.commitPending || this.pendingRemoteDeletes.size > 0) return true;
+    if (this.applied.size > 0 || this.pendingRemoteDeletes.size > 0)
+      return true;
     for (const entry of this.overlay.values()) {
       if (entry.dirty) return true;
     }
@@ -1056,8 +1059,7 @@ export class VercelDriveFs implements IFileSystem {
 
   private insertOverlayDir(path: string, mode: number, mtime: Date): void {
     const dirty = this.isUnderMount(path);
-    const wasWhiteout = this.whiteouts.delete(path);
-    if (wasWhiteout && this.pendingRemoteDeletes.has(path)) {
+    if (this.whiteouts.delete(path)) {
       this.opaqueDirs.add(path);
     }
     this.setOverlayEntry(path, {
@@ -1712,8 +1714,9 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     // Finish fallible lookups before discarding any staged changes.
-    const remoteType =
-      this.isUnderMount(target) && !this.hasBlockedAncestor(target)
+    const remoteType = this.applied.has(target)
+      ? this.applied.get(target)
+      : this.isUnderMount(target) && !this.hasBlockedAncestor(target)
         ? (await this.getRemoteStat(target))?.type
         : undefined;
 
@@ -1738,10 +1741,8 @@ export class VercelDriveFs implements IFileSystem {
       }
     }
 
-    if (remoteType) {
-      this.whiteouts.add(target);
-      this.pendingRemoteDeletes.set(target, remoteType);
-    }
+    if (remoteType !== undefined) this.whiteouts.add(target);
+    if (remoteType) this.pendingRemoteDeletes.set(target, remoteType);
 
     for (const [source, destinations] of this.moves) {
       for (const destination of [...destinations]) {
@@ -1954,7 +1955,10 @@ export class VercelDriveFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
     }
 
-    if (raw.source === "overlay") {
+    if (
+      raw.source === "overlay" &&
+      (raw.entry.type === "file" || raw.entry.dirty)
+    ) {
       raw.entry.mode = mode;
       if (this.isUnderMount(resolved)) {
         raw.entry.dirty = true;
@@ -2170,9 +2174,6 @@ export class VercelDriveFs implements IFileSystem {
         smallWrites.push({
           kind: "writeFile",
           virtualPath,
-          mode: entry.mode,
-          mtime: entry.mtime,
-          bytes,
           op: {
             op: "writeFile",
             path: drivePath,
@@ -2240,8 +2241,6 @@ export class VercelDriveFs implements IFileSystem {
       mkdirOps.push({
         kind: "mkdir",
         virtualPath,
-        mode: entry.mode,
-        mtime: entry.mtime,
         op: {
           op: "mkdir",
           path: drivePath,
@@ -2309,7 +2308,7 @@ export class VercelDriveFs implements IFileSystem {
       }
       const flush = this.driveFs.flush.bind(this.driveFs);
       const res = await this.runDriveCall(() => flush({ signal }));
-      this.commitPending = false;
+      this.markCommitted();
       lastRevision = res.revision;
     };
 
@@ -2335,10 +2334,10 @@ export class VercelDriveFs implements IFileSystem {
                   signal,
                 }),
               );
-              this.commitPending = !isFinalChunk;
               for (const item of chunk) {
                 this.markBatchOpApplied(item);
               }
+              if (isFinalChunk) this.markCommitted();
               opsApplied += chunk.length;
               if (res && typeof res.revision === "string") {
                 lastRevision = res.revision;
@@ -2351,10 +2350,11 @@ export class VercelDriveFs implements IFileSystem {
                 Math.floor(appliedOps ?? opIndex ?? 0),
                 chunk.length,
               );
-              if (confirmedCount > 0)
-                this.commitPending = revision === undefined;
               for (let k = 0; k < confirmedCount; k++) {
                 this.markBatchOpApplied(chunk[k]);
+              }
+              if (confirmedCount > 0 && typeof revision === "string") {
+                this.markCommitted();
               }
               throw error;
             }
@@ -2388,8 +2388,8 @@ export class VercelDriveFs implements IFileSystem {
                 });
               });
             }
-            this.commitPending = !!this.driveFs.flush;
             this.markBatchOpApplied(item);
+            if (!this.driveFs.flush) this.markCommitted();
             opsApplied++;
           }
         }
@@ -2405,16 +2405,16 @@ export class VercelDriveFs implements IFileSystem {
             signal,
           }),
         );
-        this.commitPending = false;
         for (const largeFile of imports) {
-          this.markFileApplied(largeFile);
+          this.markOverlayApplied(largeFile.virtualPath);
         }
+        this.markCommitted();
         opsApplied += imports.length;
         importedFiles += imports.length;
         if (importRes && typeof importRes.revision === "string") {
           lastRevision = importRes.revision;
         }
-      } else if (this.commitPending) {
+      } else if (this.applied.size > 0) {
         await commit();
       }
     };
@@ -2489,61 +2489,70 @@ export class VercelDriveFs implements IFileSystem {
   }
 
   private markBatchOpApplied(item: PlannedBatchOp): void {
-    const now = Date.now();
-    if (item.kind === "rm") {
-      const target = item.virtualPath;
-      for (const key of Array.from(this.pendingRemoteDeletes.keys())) {
-        if (isSameOrDescendantPath(target, key)) {
-          this.pendingRemoteDeletes.delete(key);
-        }
-      }
-      this.whiteouts.delete(target);
-
-      for (const key of Array.from(this.statCache.keys())) {
-        if (isSameOrDescendantPath(target, key)) {
-          this.statCache.delete(key);
-        }
-      }
-      for (const key of Array.from(this.dirCache.keys())) {
-        if (isSameOrDescendantPath(target, key)) {
-          this.dirCache.delete(key);
-        }
-      }
-      for (const [key, cached] of Array.from(this.contentCache.entries())) {
-        if (isSameOrDescendantPath(target, key)) {
-          this.cachedContentBytes -= cached.data.byteLength;
-          this.contentCache.delete(key);
-        }
-      }
-
-      this.statCache.set(target, {
-        stat: null,
-        fetchedAt: now,
-        committed: true,
-      });
+    const target = item.virtualPath;
+    if (item.kind !== "rm") {
+      this.markOverlayApplied(target);
       return;
     }
-
-    if (item.kind === "mkdir") {
-      this.promoteDirToCache(item.virtualPath, item.mode, item.mtime, now);
-      this.deleteOverlayEntry(item.virtualPath);
-      this.ensureAncestorsCached(item.virtualPath, now);
-      return;
+    for (const key of this.pendingRemoteDeletes.keys()) {
+      if (isSameOrDescendantPath(target, key)) {
+        this.pendingRemoteDeletes.delete(key);
+      }
     }
-
-    this.markFileApplied(item);
+    for (const key of this.applied.keys()) {
+      if (isSameOrDescendantPath(target, key)) this.applied.delete(key);
+    }
+    this.invalidateCache(target);
+    this.applied.set(target, null);
   }
 
-  private markFileApplied(file: PlannedLargeFile | PlannedWriteOp): void {
+  private markOverlayApplied(path: string): void {
+    // A child operation also creates any implied default-mode parents.
+    let current = path;
+    while (true) {
+      const entry = this.overlay.get(current);
+      if (
+        entry?.dirty &&
+        (current === path ||
+          (entry.type === "directory" && entry.mode === DEFAULT_DIR_MODE))
+      ) {
+        entry.dirty = false;
+        this.applied.set(current, entry.type === "file" ? "file" : "dir");
+      }
+      if (current === this.mountPoint || current === "/") break;
+      current = dirname(current);
+    }
+  }
+
+  private markCommitted(): void {
     const now = Date.now();
-    this.deleteOverlayEntry(file.virtualPath);
-    this.promoteFileToCache(
-      file.virtualPath,
-      file.bytes,
-      file.mode,
-      file.mtime,
-      now,
-    );
+    for (const [path, type] of this.applied) {
+      if (type === null) {
+        this.whiteouts.delete(path);
+        this.statCache.set(path, {
+          stat: null,
+          fetchedAt: now,
+          committed: true,
+        });
+        continue;
+      }
+      // A later edit may have superseded the acknowledged version.
+      const entry = this.overlay.get(path);
+      if (!entry || entry.dirty) continue;
+      this.deleteOverlayEntry(path);
+      if (entry.type === "directory") {
+        this.promoteDirToCache(path, entry.mode, entry.mtime, now);
+      } else {
+        this.promoteFileToCache(
+          path,
+          entry.content,
+          entry.mode,
+          entry.mtime,
+          now,
+        );
+      }
+    }
+    this.applied.clear();
   }
 
   private promoteDirToCache(
@@ -2599,27 +2608,5 @@ export class VercelDriveFs implements IFileSystem {
     });
     this.cacheFileContent(virtualPath, bytes, now);
     this.opaqueDirs.delete(virtualPath);
-    this.ensureAncestorsCached(virtualPath, now);
-  }
-
-  private ensureAncestorsCached(virtualPath: string, now: number): void {
-    let cur = virtualPath;
-    while (cur !== this.mountPoint && cur !== "/") {
-      const parent = dirname(cur);
-      const entry = this.overlay.get(parent);
-      // A confirmed child creates missing parents, even when the final
-      // commit fails. Retrying must not emit mkdir for these directories.
-      if (
-        entry?.type === "directory" &&
-        entry.dirty &&
-        entry.mode === DEFAULT_DIR_MODE
-      ) {
-        this.promoteDirToCache(parent, entry.mode, entry.mtime, now);
-        this.deleteOverlayEntry(parent);
-      }
-
-      if (parent === cur) break;
-      cur = parent;
-    }
   }
 }
