@@ -109,6 +109,7 @@ interface OverlaySymlinkEntry {
 type OverlayEntry = OverlayFileEntry | OverlayDirEntry | OverlaySymlinkEntry;
 
 interface CachedStatEntry {
+  /** A null stat records a confirmed deletion. */
   stat: DriveFsStatLike | null;
   fetchedAt: number;
   /** A confirmed mutation takes precedence over lagging head listings. */
@@ -799,13 +800,7 @@ export class VercelDriveFs implements IFileSystem {
       const cachedParentDir = this.dirCache.get(parent);
       if (cachedParentDir && this.isCacheFresh(cachedParentDir.fetchedAt)) {
         const name = basename(virtualNormalized);
-        if (!cachedParentDir.children.includes(name)) {
-          this.statCache.set(virtualNormalized, {
-            stat: null,
-            fetchedAt: cachedParentDir.fetchedAt,
-          });
-          return null;
-        }
+        if (!cachedParentDir.children.includes(name)) return null;
       }
     }
 
@@ -828,13 +823,7 @@ export class VercelDriveFs implements IFileSystem {
       rethrowFatalExecutionError(error);
       const { code } = getDriveErrorDetails(error);
       if (code === "ENOENT" || code === "ENOTDIR") {
-        const committed = this.committedStat(virtualNormalized);
-        if (committed) return committed.stat;
-        this.statCache.set(virtualNormalized, {
-          stat: null,
-          fetchedAt: Date.now(),
-        });
-        return null;
+        return this.committedStat(virtualNormalized)?.stat ?? null;
       }
       throw error;
     }
