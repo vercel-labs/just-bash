@@ -1156,7 +1156,6 @@ export class VercelDriveFs implements IFileSystem {
     content: Uint8Array,
     mode: number,
     mtime: Date,
-    identity?: string,
   ): void {
     const dirty = this.isUnderMount(path);
     this.setOverlayEntry(path, {
@@ -1164,7 +1163,6 @@ export class VercelDriveFs implements IFileSystem {
       content,
       mode,
       mtime,
-      identity,
       dirty,
     });
     const wasWhiteout = this.whiteouts.delete(path);
@@ -2185,51 +2183,13 @@ export class VercelDriveFs implements IFileSystem {
     this.whiteouts.delete(dest);
   }
 
-  link(existingPath: string, newPath: string): Promise<void> {
-    return this.serialize(() => this.linkUnlocked(existingPath, newPath));
-  }
-
-  private async linkUnlocked(
-    existingPath: string,
-    newPath: string,
-  ): Promise<void> {
+  async link(existingPath: string, newPath: string): Promise<void> {
     validatePath(existingPath, "link");
     validatePath(newPath, "link");
     this.assertWritable(`link '${newPath}'`);
 
-    const existingResolved = await this.resolvePathComponents(existingPath, {
-      followFinal: true,
-      operation: "link",
-    });
-    const existingRaw = await this.inspectRawEntry(existingResolved);
-    if (!existingRaw) {
-      throw new Error(
-        `ENOENT: no such file or directory, link '${existingPath}'`,
-      );
-    }
-    const existingStat = this.rawEntryToStat(existingResolved, existingRaw);
-    if (!existingStat.isFile) {
-      throw new Error(`EPERM: operation not permitted, link '${existingPath}'`);
-    }
-
-    const { parent, name } = await this.resolveParentForCreate(
-      newPath,
-      "link",
-      true,
-    );
-    const dest = joinPath(parent, name);
-    const destExisting = await this.inspectRawEntry(dest);
-    if (destExisting) {
-      throw new Error(`EEXIST: file already exists, link '${newPath}'`);
-    }
-
-    const data = await this.readFileBuffer(existingResolved);
-    this.insertOverlayFile(
-      dest,
-      data,
-      existingStat.mode,
-      new Date(),
-      existingStat.identity,
+    throw new Error(
+      `ENOTSUP: drive does not support hard links, link '${newPath}'`,
     );
   }
 

@@ -241,6 +241,10 @@ class MockDriveFs implements DriveFsLike {
       revision: options?.flush ? `rev_${this.revisionCounter++}` : null,
     };
   }
+
+  async flush(): Promise<DriveFsFlushResultLike> {
+    return { revision: `rev_${this.revisionCounter++}` };
+  }
 }
 
 describe("VercelDriveFs core operations", () => {
@@ -555,7 +559,7 @@ describe("VercelDriveFs core operations", () => {
     expect(mock.calls.readdir).toBe(readdirBefore);
   });
 
-  it("supports cp, mv, chmod, link, createExclusive and readFileBytes, and rejects utimes", async () => {
+  it("supports cp, mv, chmod, createExclusive and readFileBytes, and rejects link and utimes", async () => {
     const mock = new MockDriveFs([
       [
         "/src/a.txt",
@@ -588,11 +592,10 @@ describe("VercelDriveFs core operations", () => {
     await expect(fs.utimes("/moved/a.txt", ts, ts)).rejects.toThrow("ENOTSUP");
     expect((await fs.stat("/moved/a.txt")).mtime).toEqual(previous);
 
-    await fs.link("/moved/a.txt", "/linked-a.txt");
-    expect(await fs.readFile("/linked-a.txt")).toBe("alpha");
     await expect(fs.link("/moved/a.txt", "/linked-a.txt")).rejects.toThrow(
-      "EEXIST",
+      "ENOTSUP",
     );
+    expect(await fs.exists("/linked-a.txt")).toBe(false);
 
     await fs.createExclusive("/secret.tmp", { mode: 0o600 });
     expect((await fs.stat("/secret.tmp")).mode).toBe(0o600);
