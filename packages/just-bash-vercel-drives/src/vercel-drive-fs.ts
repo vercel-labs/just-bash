@@ -1711,6 +1711,12 @@ export class VercelDriveFs implements IFileSystem {
       }
     }
 
+    // Finish fallible lookups before discarding any staged changes.
+    const remoteType =
+      this.isUnderMount(target) && !this.hasBlockedAncestor(target)
+        ? (await this.getRemoteStat(target))?.type
+        : undefined;
+
     for (const key of Array.from(this.overlay.keys())) {
       if (isSameOrDescendantPath(target, key)) {
         this.deleteOverlayEntry(key);
@@ -1732,12 +1738,9 @@ export class VercelDriveFs implements IFileSystem {
       }
     }
 
-    if (this.isUnderMount(target) && !this.hasBlockedAncestor(target)) {
-      const remoteStat = await this.getRemoteStat(target);
-      if (remoteStat) {
-        this.whiteouts.add(target);
-        this.pendingRemoteDeletes.set(target, remoteStat.type);
-      }
+    if (remoteType) {
+      this.whiteouts.add(target);
+      this.pendingRemoteDeletes.set(target, remoteType);
     }
 
     for (const [source, destinations] of this.moves) {
@@ -1892,6 +1895,9 @@ export class VercelDriveFs implements IFileSystem {
           (destRaw.source === "remote" && destRaw.stat.type === "dir");
         if (!destIsDir) {
           throw new Error(`ENOTDIR: not a directory, mv '${dest}'`);
+        }
+        if ((await this.readdir(destResolved)).length > 0) {
+          throw new Error(`ENOTEMPTY: directory not empty, mv '${dest}'`);
         }
       }
     }

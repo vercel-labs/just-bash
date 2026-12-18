@@ -37,7 +37,7 @@
   ],
   "scripts": {
     "build": "rm -rf dist && tsc && pnpm build:clean",
-    "build:clean": "find dist -name '*.test.js' -delete && find dist -name '*.test.d.ts' -delete",
+    "build:clean": "find dist -name '*.test*.js' -delete && find dist -name '*.test*.d.ts' -delete",
     "typecheck": "tsc --noEmit",
     "test": "vitest",
     "test:run": "vitest run",
