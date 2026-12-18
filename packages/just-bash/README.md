@@ -335,6 +335,8 @@ const fs = new MountableFs({
 });
 ```
 
+For a buffered copy-on-write filesystem backed by `@vercel/drives`, use the companion package [**`@just-bash/vercel-drives`**](../just-bash-vercel-drives/README.md).
+
 ## Optional Capabilities
 
 ### Network Access

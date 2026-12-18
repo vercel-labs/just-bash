@@ -57,6 +57,7 @@ export type {
   CpOptions,
   CreateExclusiveOptions,
   DirectoryEntry,
+  DirentEntry,
   FileContent,
   FileEntry,
   FileInit,
@@ -67,8 +68,10 @@ export type {
   LazyFileEntry,
   LazyFileProvider,
   MkdirOptions,
+  ReadFileOptions,
   RmOptions,
   SymlinkEntry,
+  WriteFileOptions,
 } from "./fs/interface.js";
 export {
   MountableFs,

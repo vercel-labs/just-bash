@@ -1,0 +1,460 @@
+import { unpackTar } from "modern-tar";
+import { describe, expect, it } from "vitest";
+import { MAX_DIRECT_WRITE_BYTES } from "./helpers.js";
+import type {
+  DriveFsBatchOpLike,
+  DriveFsFlushResultLike,
+  DriveFsLike,
+  DriveFsReaddirResultLike,
+  DriveFsStatLike,
+} from "./types.js";
+import { VercelDriveFs } from "./vercel-drive-fs.js";
+
+class MockDriveError extends Error {
+  code: string;
+  appliedOps?: number;
+  opIndex?: number;
+  revision?: string;
+
+  constructor(
+    code: string,
+    extra?: { appliedOps?: number; opIndex?: number; revision?: string },
+  ) {
+    super(`${code}: mock error`);
+    this.code = code;
+    this.appliedOps = extra?.appliedOps;
+    this.opIndex = extra?.opIndex;
+    this.revision = extra?.revision;
+  }
+}
+
+const enc = new TextEncoder();
+
+function createFlushMock(options?: {
+  withBatch?: boolean;
+  withImport?: boolean;
+  initial?: Array<
+    [string, { type: "file" | "dir"; data?: Uint8Array; mode?: number }]
+  >;
+}) {
+  const entries = new Map<
+    string,
+    { type: "file" | "dir"; data?: Uint8Array; mode: number; mtime: number }
+  >();
+  entries.set("/", { type: "dir", mode: 0o755, mtime: 1000 });
+  for (const [p, e] of options?.initial ?? []) {
+    entries.set(p, {
+      type: e.type,
+      data: e.data,
+      mode: e.mode ?? (e.type === "dir" ? 0o755 : 0o644),
+      mtime: 1000,
+    });
+  }
+
+  const batchLog: Array<{
+    ops: DriveFsBatchOpLike[];
+    ifRevision?: string;
+    flush?: boolean;
+  }> = [];
+  const importLog: Array<{
+    archive: Uint8Array;
+    path?: string;
+    ifRevision?: string;
+  }> = [];
+  const singleLog: Array<{ op: string; path: string; ifRevision?: string }> =
+    [];
+
+  let revision = "rev_0";
+  let revNum = 1;
+  let nextBatchFailure: {
+    callIndex: number;
+    error: MockDriveError;
+  } | null = null;
+  let batchCallCount = 0;
+
+  const applyOp = (op: DriveFsBatchOpLike): void => {
+    if (op.op === "rm") {
+      const prefix = `${op.path}/`;
+      for (const k of Array.from(entries.keys())) {
+        if (k === op.path || k.startsWith(prefix)) {
+          entries.delete(k);
+        }
+      }
+    } else if (op.op === "mkdir") {
+      entries.set(op.path, {
+        type: "dir",
+        mode: op.mode ?? 0o755,
+        mtime: Date.now(),
+      });
+    } else if (op.op === "writeFile") {
+      const bytes =
+        typeof op.data === "string"
+          ? enc.encode(op.data)
+          : new Uint8Array(op.data);
+      entries.set(op.path, {
+        type: "file",
+        data: bytes,
+        mode: op.mode ?? 0o644,
+        mtime: Date.now(),
+      });
+    }
+  };
+
+  const driveFs: DriveFsLike = {
+    async stat(path: string): Promise<DriveFsStatLike> {
+      const e = entries.get(path);
+      if (!e) throw new MockDriveError("ENOENT");
+      return {
+        path,
+        type: e.type,
+        size: e.data?.byteLength ?? 0,
+        mode: e.mode,
+        mtime: e.mtime,
+      };
+    },
+    async readdir(path = "/"): Promise<DriveFsReaddirResultLike> {
+      const dir = entries.get(path);
+      if (!dir) throw new MockDriveError("ENOENT");
+      const prefix = path === "/" ? "/" : `${path}/`;
+      const items: DriveFsStatLike[] = [];
+      for (const [k, v] of entries) {
+        if (k === path || !k.startsWith(prefix)) continue;
+        if (k.slice(prefix.length).includes("/")) continue;
+        items.push({
+          path: k,
+          type: v.type,
+          size: v.data?.byteLength ?? 0,
+          mode: v.mode,
+          mtime: v.mtime,
+        });
+      }
+      return {
+        async *[Symbol.asyncIterator]() {
+          for (const item of items) yield item;
+        },
+      };
+    },
+    async readFile(path: string): Promise<Uint8Array> {
+      const e = entries.get(path);
+      if (!e) throw new MockDriveError("ENOENT");
+      if (e.type === "dir") throw new MockDriveError("EISDIR");
+      return new Uint8Array(e.data ?? new Uint8Array(0));
+    },
+    async writeFile(path, data, opts) {
+      singleLog.push({ op: "writeFile", path, ifRevision: opts?.ifRevision });
+      applyOp({ op: "writeFile", path, data, mode: opts?.mode });
+    },
+    async mkdir(path, opts) {
+      singleLog.push({ op: "mkdir", path, ifRevision: opts?.ifRevision });
+      applyOp({
+        op: "mkdir",
+        path,
+        recursive: opts?.recursive,
+        mode: opts?.mode,
+      });
+    },
+    async rm(path, opts) {
+      singleLog.push({ op: "rm", path, ifRevision: opts?.ifRevision });
+      applyOp({ op: "rm", path, recursive: opts?.recursive });
+    },
+    async flush(): Promise<DriveFsFlushResultLike> {
+      revision = `rev_${revNum++}`;
+      return { revision };
+    },
+  };
+
+  if (options?.withBatch !== false) {
+    driveFs.batch = async (ops, opts) => {
+      const idx = batchCallCount++;
+      batchLog.push({
+        ops: [...ops],
+        ifRevision: opts?.ifRevision,
+        flush: opts?.flush,
+      });
+
+      if (opts?.ifRevision && opts.ifRevision !== revision) {
+        throw new MockDriveError("revision_conflict", { revision });
+      }
+
+      if (nextBatchFailure && nextBatchFailure.callIndex === idx) {
+        const failure = nextBatchFailure;
+        nextBatchFailure = null;
+        const applied = failure.error.appliedOps ?? failure.error.opIndex ?? 0;
+        for (let i = 0; i < applied; i++) {
+          applyOp(ops[i]);
+        }
+        throw failure.error;
+      }
+
+      for (const op of ops) {
+        applyOp(op);
+      }
+      if (opts?.flush) {
+        revision = `rev_${revNum++}`;
+        return { revision };
+      }
+      return { revision: null };
+    };
+  }
+
+  if (options?.withImport !== false) {
+    driveFs.import = async (archive, opts) => {
+      if (!(archive instanceof Uint8Array)) {
+        throw new Error("expected Uint8Array archive");
+      }
+      if (opts?.ifRevision && opts.ifRevision !== revision) {
+        throw new MockDriveError("revision_conflict", { revision });
+      }
+      importLog.push({
+        archive: new Uint8Array(archive),
+        path: opts?.path,
+        ifRevision: opts?.ifRevision,
+      });
+      const parsed = await unpackTar(archive);
+      const base = opts?.path && opts.path !== "/" ? opts.path : "";
+      for (const item of parsed) {
+        const full = `${base}/${item.header.name}`.replace(/\/+/g, "/");
+        entries.set(full, {
+          type: "file",
+          data: item.data ?? new Uint8Array(0),
+          mode: item.header.mode ?? 0o644,
+          mtime: Date.now(),
+        });
+      }
+      revision = `rev_${revNum++}`;
+      return { revision };
+    };
+  }
+
+  return {
+    driveFs,
+    entries,
+    batchLog,
+    importLog,
+    singleLog,
+    failBatchOnce(callIndex: number, error: MockDriveError) {
+      nextBatchFailure = { callIndex, error };
+    },
+  };
+}
+
+describe("VercelDriveFs flush protocol", () => {
+  it("returns no-op result when there are no pending changes unless force: true", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+
+    expect(await fs.flush()).toEqual({
+      revision: null,
+      opsApplied: 0,
+      importedFiles: 0,
+    });
+    expect(mock.batchLog.length).toBe(0);
+
+    const forced = await fs.flush({ force: true });
+    expect(forced).toEqual({
+      revision: "rev_1",
+      opsApplied: 0,
+      importedFiles: 0,
+    });
+  });
+
+  it("emits minimal ordered ops: deduplicated rm -> non-implied mkdir -> writeFile", async () => {
+    const mock = createFlushMock({
+      initial: [
+        ["/old", { type: "dir" }],
+        ["/old/a.txt", { type: "file", data: enc.encode("a") }],
+        ["/old/b.txt", { type: "file", data: enc.encode("b") }],
+      ],
+    });
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+
+    await fs.rm("/old/a.txt");
+    await fs.rm("/old", { recursive: true });
+
+    await fs.mkdir("/nested", { recursive: true });
+    await fs.writeFile("/nested/file.txt", "content");
+
+    await fs.mkdir("/empty-dir");
+
+    await fs.mkdir("/private");
+    await fs.chmod("/private", 0o700);
+    await fs.writeFile("/private/secret.txt", "shh");
+
+    const result = await fs.flush({ ifRevision: "rev_0" });
+    expect(result.revision).toBe("rev_1");
+    expect(mock.batchLog.length).toBe(1);
+    expect(mock.batchLog[0].flush).toBe(true);
+    expect(mock.batchLog[0].ifRevision).toBe("rev_0");
+
+    const opSummary = mock.batchLog[0].ops.map((o) =>
+      o.op === "mkdir"
+        ? `${o.op}:${o.path}:${o.mode}`
+        : o.op === "rename"
+          ? `${o.op}:${o.oldPath}->${o.newPath}`
+          : `${o.op}:${o.path}`,
+    );
+    expect(opSummary).toEqual([
+      "rm:/old",
+      `mkdir:/empty-dir:${0o755}`,
+      `mkdir:/private:${0o700}`,
+      "writeFile:/nested/file.txt",
+      "writeFile:/private/secret.txt",
+    ]);
+  });
+
+  it("chunks batch() calls at <= 50 ops and <= 10 MiB raw body ceiling", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+
+    for (let i = 0; i < 120; i++) {
+      await fs.writeFile(`/f_${String(i).padStart(3, "0")}.txt`, `v${i}`);
+    }
+    const res = await fs.flush();
+    expect(res.opsApplied).toBe(120);
+    expect(mock.batchLog.map((b) => b.ops.length)).toEqual([50, 50, 20]);
+    expect(mock.batchLog.map((b) => b.flush)).toEqual([false, false, true]);
+
+    mock.batchLog.length = 0;
+    const threeMiB = new Uint8Array(3 * 1024 * 1024);
+    threeMiB.fill(65);
+    for (let i = 0; i < 4; i++) {
+      await fs.writeFile(`/big_${i}.bin`, threeMiB);
+    }
+    const bigRes = await fs.flush();
+    expect(bigRes.opsApplied).toBe(4);
+    expect(mock.batchLog.map((b) => b.ops.length)).toEqual([3, 1]);
+    expect(mock.batchLog.map((b) => b.flush)).toEqual([false, true]);
+  });
+
+  it("preserves unapplied dirty state on partial batch failure and retries cleanly", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+
+    await fs.writeFile("/a.txt", "A");
+    await fs.writeFile("/b.txt", "B");
+    await fs.writeFile("/c.txt", "C");
+
+    mock.failBatchOnce(
+      0,
+      new MockDriveError("drive_busy", { appliedOps: 1, opIndex: 1 }),
+    );
+
+    await expect(fs.flush()).rejects.toMatchObject({
+      code: "drive_busy",
+      appliedOps: 1,
+      opIndex: 1,
+    });
+
+    expect(fs.hasPendingChanges()).toBe(true);
+    expect(fs.getPendingChanges().writes).toEqual(["/b.txt", "/c.txt"]);
+    expect(await fs.readFile("/a.txt")).toBe("A");
+    expect(await fs.readFile("/b.txt")).toBe("B");
+    expect(await fs.readFile("/c.txt")).toBe("C");
+
+    const retryRes = await fs.flush();
+    expect(retryRes.opsApplied).toBe(2);
+    expect(fs.hasPendingChanges()).toBe(false);
+    expect(mock.entries.has("/b.txt")).toBe(true);
+    expect(mock.entries.has("/c.txt")).toBe(true);
+  });
+
+  it("propagates revision_conflict errors without dropping dirty state", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.writeFile("/conflict.txt", "data");
+
+    await expect(fs.flush({ ifRevision: "stale_rev" })).rejects.toMatchObject({
+      code: "revision_conflict",
+      revision: "rev_0",
+    });
+
+    expect(fs.hasPendingChanges()).toBe(true);
+    expect(fs.getPendingChanges().writes).toEqual(["/conflict.txt"]);
+  });
+
+  it("packs files > 3.5 MiB into a tar archive and uploads via drive.fs.import()", async () => {
+    const mock = createFlushMock({ withBatch: true, withImport: true });
+    const fs = new VercelDriveFs({
+      drive: mock.driveFs,
+      root: "/project",
+      maxMemoryBytes: 32 * 1024 * 1024,
+    });
+
+    const largeData = new Uint8Array(MAX_DIRECT_WRITE_BYTES + 1024);
+    for (let i = 0; i < largeData.length; i += 4096) {
+      largeData[i] = i & 0xff;
+    }
+
+    await fs.writeFile("/small.txt", "tiny");
+    await fs.writeFile("/assets/huge.bin", largeData);
+    await fs.chmod("/assets/huge.bin", 0o640);
+
+    const res = await fs.flush({ ifRevision: "rev_0" });
+    expect(res.opsApplied).toBe(2);
+    expect(res.importedFiles).toBe(1);
+    expect(res.revision).toBe("rev_1");
+
+    expect(mock.batchLog.length).toBe(1);
+    expect(mock.batchLog[0].flush).toBe(false);
+    expect(
+      mock.batchLog[0].ops.map((o) => (o.op === "rename" ? o.oldPath : o.path)),
+    ).toEqual(["/project/small.txt"]);
+
+    expect(mock.importLog.length).toBe(1);
+    expect(mock.importLog[0].path).toBe("/project");
+    const stored = mock.entries.get("/project/assets/huge.bin");
+    expect(stored?.data?.byteLength).toBe(largeData.byteLength);
+    expect(stored?.mode).toBe(0o640);
+    expect(stored?.data?.[0]).toBe(largeData[0]);
+    expect(stored?.data?.[4096]).toBe(largeData[4096]);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
+
+  it("throws EFBIG when flushing a file > 3.5 MiB without drive.fs.import()", async () => {
+    const mock = createFlushMock({ withImport: false });
+    const fs = new VercelDriveFs({
+      drive: mock.driveFs,
+      maxMemoryBytes: 32 * 1024 * 1024,
+    });
+    await fs.writeFile("/huge.bin", new Uint8Array(MAX_DIRECT_WRITE_BYTES + 1));
+
+    await expect(fs.flush()).rejects.toThrow("EFBIG");
+    expect(fs.hasPendingChanges()).toBe(true);
+  });
+
+  it("falls back to individual rm/mkdir/writeFile + flush when batch() is absent", async () => {
+    const mock = createFlushMock({
+      withBatch: false,
+      initial: [["/old.txt", { type: "file", data: enc.encode("old") }]],
+    });
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+
+    await fs.rm("/old.txt");
+    await fs.mkdir("/empty");
+    await fs.writeFile("/new.txt", "hello");
+
+    const res = await fs.flush({ ifRevision: "rev_0" });
+    expect(res.opsApplied).toBe(3);
+    expect(res.revision).toBe("rev_1");
+    expect(mock.singleLog).toEqual([
+      { op: "rm", path: "/old.txt", ifRevision: "rev_0" },
+      { op: "mkdir", path: "/empty", ifRevision: undefined },
+      { op: "writeFile", path: "/new.txt", ifRevision: undefined },
+    ]);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
+
+  it("throws ENOTSUP on flush if dirty symlinks remain in overlay", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({ drive: mock.driveFs, allowSymlinks: true });
+
+    await fs.writeFile("/target.txt", "ok");
+    await fs.symlink("/target.txt", "/link.txt");
+    await expect(fs.flush()).rejects.toThrow("ENOTSUP");
+
+    await fs.rm("/link.txt");
+    const res = await fs.flush();
+    expect(res.opsApplied).toBe(1);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
+});
