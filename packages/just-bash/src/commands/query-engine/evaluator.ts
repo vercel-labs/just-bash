@@ -138,6 +138,7 @@ export type ResolvedQueryExecutionLimits = Required<QueryExecutionLimits>;
 
 export interface EvalContext {
   vars: Map<string, QueryValue>;
+  inputFilename?: { readonly value: string | null };
   limits: ResolvedQueryExecutionLimits;
   env?: Map<string, string>;
   /** Named arguments (bare names) exposed via $ARGS.named */
@@ -257,6 +258,7 @@ function createContext(options?: EvaluateOptions): EvalContext {
       maxArrayElements: options?.limits?.maxArrayElements ?? 100_000,
     },
     env: options?.env,
+    inputFilename: options?.inputFilename,
     namedArgs: options?.namedArgs,
     positionalArgs: options?.positionalArgs,
     coverage: options?.coverage,
@@ -277,6 +279,7 @@ function withVar(
     vars: newVars,
     limits: ctx.limits,
     env: ctx.env,
+    inputFilename: ctx.inputFilename,
     namedArgs: ctx.namedArgs,
     positionalArgs: ctx.positionalArgs,
     requireDefenseContext: ctx.requireDefenseContext,
@@ -486,6 +489,8 @@ function applyPathTransform(
 }
 
 export interface EvaluateOptions {
+  /** Current source, shared with the command as it advances the input stream. */
+  inputFilename?: { readonly value: string | null };
   limits?: QueryExecutionLimits;
   env?: Map<string, string>;
   /** Named arguments (bare names) bound to $NAME and exposed via $ARGS.named */
@@ -1885,6 +1890,8 @@ function evalBuiltin(
   args: AstNode[],
   ctx: EvalContext,
 ): QueryValue[] {
+  if (name === "input_filename" && args.length === 0)
+    return [ctx.inputFilename?.value ?? null];
   // Handle simple single-argument math functions via lookup table
   const simpleMathFn = SIMPLE_MATH_FUNCTIONS.get(name);
   if (simpleMathFn) {
@@ -2073,6 +2080,7 @@ function evalBuiltin(
           "index/1",
           "indices/1",
           "infinite/0",
+          "input_filename/0",
           "inside/1",
           "isempty/1",
           "isnan/0",
