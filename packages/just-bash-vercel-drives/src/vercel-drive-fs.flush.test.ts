@@ -239,6 +239,21 @@ function createFlushMock(options?: {
 }
 
 describe("VercelDriveFs flush protocol", () => {
+  it("changes a directory's mode outside the drive mount without staging a write", async () => {
+    const mock = createFlushMock();
+    const fs = new VercelDriveFs({
+      drive: mock.driveFs,
+      mountPoint: "/workspace",
+    });
+
+    await fs.mkdir("/tmp");
+    await fs.chmod("/tmp", 0o700);
+
+    expect((await fs.stat("/tmp")).mode).toBe(0o700);
+    expect(fs.hasPendingChanges()).toBe(false);
+    expect((await fs.flush()).opsApplied).toBe(0);
+  });
+
   it("rejects chmod of the drive root without staging a mode change", async () => {
     const mock = createFlushMock();
     const fs = new VercelDriveFs({ drive: mock.driveFs });
