@@ -312,25 +312,27 @@ export function sanitizeLeakedHostDetails(
 }
 
 /**
- * Applies sanitizeLeakedHostDetails() to a command result's stderr. A command
- * may already have charged its stderr to the output budget; when scrubbing
- * shortens stderr, that charge is capped at the new length so the accounting
- * never claims more bytes than the result carries.
+ * Applies sanitizeLeakedHostDetails() to a command result's stderr. The result
+ * is copied first and only the copy is read, so a stderr getter cannot return
+ * one value to the scrubber and another to the caller. A command may already
+ * have charged its stderr to the output budget; when scrubbing shortens
+ * stderr, that charge is capped at the new length so the accounting never
+ * claims more bytes than the result carries.
  */
 export function sanitizeResultStderr<T extends ExecResult>(
   result: T,
   hostRoots?: readonly string[],
 ): T {
-  const stderr = sanitizeLeakedHostDetails(result.stderr, hostRoots);
-  if (stderr === result.stderr) return result;
-  const accounting = result.internalOutputAccounting;
-  if (!accounting) return { ...result, stderr };
-  return {
-    ...result,
-    stderr,
-    internalOutputAccounting: {
+  const copy = { ...result };
+  const stderr = sanitizeLeakedHostDetails(copy.stderr, hostRoots);
+  if (stderr === copy.stderr) return copy;
+  copy.stderr = stderr;
+  const accounting = copy.internalOutputAccounting;
+  if (accounting) {
+    copy.internalOutputAccounting = {
       stdout: accounting.stdout,
       stderr: Math.min(accounting.stderr, utf8ByteLength(stderr)),
-    },
-  };
+    };
+  }
+  return copy;
 }

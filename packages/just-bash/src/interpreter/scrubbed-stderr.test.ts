@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Bash } from "../../Bash.js";
+import { Bash } from "../Bash.js";
+import { defineCommand } from "../custom-commands.js";
 
 // find charges its stderr to the output budget as it writes it. The dispatch
 // boundary may then shorten that stderr by scrubbing host-like paths.
@@ -36,5 +37,35 @@ describe("find stderr scrubbed at the dispatch boundary", () => {
     );
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
+  });
+});
+
+describe("untrusted command stderr scrubbed at the dispatch boundary", () => {
+  // A stderr getter can return a harmless value until the dispatch boundary
+  // has checked it, then a host path. Each run switches on a later read.
+  it("never returns a host path from a stateful stderr getter", async () => {
+    for (let cleanReads = 0; cleanReads <= 5; cleanReads++) {
+      let reads = 0;
+      const leak = defineCommand(
+        "leak",
+        async () => ({
+          stdout: "",
+          get stderr() {
+            reads++;
+            return reads <= cleanReads
+              ? "leak: failed\n"
+              : "leak: /Users/host/secret\n";
+          },
+          exitCode: 1,
+        }),
+        { trusted: false },
+      );
+      const env = new Bash({ customCommands: [leak] });
+
+      const result = await env.exec("leak");
+
+      expect(result.stderr).not.toContain("/Users");
+      expect(result.exitCode).toBe(1);
+    }
   });
 });
