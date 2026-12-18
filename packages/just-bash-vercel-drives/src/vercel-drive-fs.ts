@@ -10,6 +10,7 @@
  *   `fetch()` calls succeed when `Bash({ defenseInDepth: true })` is enabled
  */
 
+import { createHash } from "node:crypto";
 import {
   type BufferEncoding,
   type ByteString,
@@ -116,6 +117,8 @@ interface CachedStatEntry {
   committed?: boolean;
   /** This directory replaced a deleted tree. Ignore its old descendants. */
   replaced?: boolean;
+  /** Confirmed file contents, for verifying remote reads after byte eviction. */
+  contentHash?: string;
 }
 
 interface CachedDirEntry {
@@ -1368,6 +1371,7 @@ export class VercelDriveFs implements IFileSystem {
       return new Uint8Array(cached);
     }
 
+    const expectedHash = this.committedStat(resolved)?.contentHash;
     let rawData: string | Uint8Array;
     try {
       rawData = await this.runDriveCall(() =>
@@ -1387,6 +1391,17 @@ export class VercelDriveFs implements IFileSystem {
         : rawData instanceof Uint8Array
           ? new Uint8Array(rawData)
           : new Uint8Array(rawData);
+
+    // A flush revision is not a readable snapshot ID. Verify the fallback
+    // against the confirmed bytes before returning or caching it.
+    if (
+      expectedHash !== undefined &&
+      createHash("sha256").update(bytes).digest("hex") !== expectedHash
+    ) {
+      throw new Error(
+        `ESTALE: remote file differs from flushed data, read '${path}'`,
+      );
+    }
 
     if (this.statCache.get(resolved)?.stat === remoteStat) {
       this.cacheFileContent(resolved, bytes, Date.now());
@@ -2781,6 +2796,7 @@ export class VercelDriveFs implements IFileSystem {
 
     this.statCache.set(virtualPath, {
       committed: true,
+      contentHash: createHash("sha256").update(bytes).digest("hex"),
       stat: {
         path: drivePath,
         type: "file",
