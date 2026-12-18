@@ -617,7 +617,9 @@ describe("VercelDriveFs core operations", () => {
     const result = await bash.exec("mktemp /secret.XXXXXX");
     expect(result.exitCode).toBe(1);
     expect(result.stdout).toBe("");
-    expect(result.stderr).toContain("filesystem cannot create entries atomically");
+    expect(result.stderr).toContain(
+      "filesystem cannot create entries atomically",
+    );
     expect(await fs.readdir("/")).toEqual([]);
     expect(fs.hasPendingChanges()).toBe(false);
   });

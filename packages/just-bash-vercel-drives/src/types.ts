@@ -144,7 +144,7 @@ export interface VercelDriveFsOptions {
   readOnly?: boolean;
 
   /**
-   * Whether to allow following and creating symlinks.
+   * Whether to allow following remote symlinks. Creating them is unsupported.
    * Defaults to `false` (matching `OverlayFs` and `ReadWriteFs` security posture).
    * When `false`, remote symlinks fail with `EACCES` on follow/read/write while
    * `lstat()` and `readdirWithFileTypes()` still report them cleanly.
