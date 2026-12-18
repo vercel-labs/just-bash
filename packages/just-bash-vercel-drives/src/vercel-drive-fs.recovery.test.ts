@@ -3,6 +3,66 @@ import { expect, it, vi } from "vitest";
 import { bytes, fixture } from "./lagging-drive.test-utils.js";
 import { VercelDriveFs } from "./vercel-drive-fs.js";
 
+it.each([
+  true,
+  false,
+])("keeps applied bytes until the commit succeeds (batch: %s)", async (batch) => {
+  const { drive, remote } = fixture({ "/": null, "/x": bytes("old") });
+  if (!batch) drive.batch = undefined;
+  const write = vi.spyOn(drive, "writeFile");
+  vi.spyOn(drive, "flush").mockRejectedValueOnce({ appliedOps: 1 });
+  const fs = new VercelDriveFs({ drive, cacheTtlMs: 0, maxMemoryBytes: 4 });
+  await fs.writeFile("/x", "new");
+  await expect(fs.flush()).rejects.toMatchObject({ appliedOps: 1 });
+  fs.invalidateCache();
+  expect(await fs.readFile("/x")).toBe("new");
+  await expect(fs.writeFile("/tmp", "ab")).rejects.toThrow("ENOSPC");
+  await fs.appendFile("/x", "!");
+  await fs.flush();
+  expect(remote.get("/x")).toEqual(bytes("new!"));
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(fs.hasPendingChanges()).toBe(false);
+  await fs.writeFile("/tmp", "abcd");
+});
+
+it.each([
+  null,
+  "saved",
+])("retries only an unconfirmed batch commit (revision: %s)", async (revision) => {
+  const { drive } = fixture();
+  const flush = vi
+    .spyOn(drive, "flush")
+    .mockRejectedValueOnce({ appliedOps: 1, revision });
+  const fs = new VercelDriveFs({ drive });
+  await fs.writeFile("/x", "new");
+  await expect(fs.flush()).rejects.toMatchObject({ appliedOps: 1, revision });
+  expect(fs.hasPendingChanges()).toBe(revision === null);
+  expect(await fs.flush()).toEqual({
+    revision: revision === null ? "committed" : null,
+    opsApplied: 0,
+    importedFiles: 0,
+  });
+  expect(flush).toHaveBeenCalledTimes(revision === null ? 2 : 1);
+  expect(fs.hasPendingChanges()).toBe(false);
+});
+
+it("keeps applied deletes and implied parents visible through commit recovery", async () => {
+  const { drive, remote } = fixture({ "/": null, "/old": bytes("old") });
+  const fs = new VercelDriveFs({ drive, cacheTtlMs: 0 });
+  await fs.rm("/old");
+  await fs.writeFile("/dir/file", "new");
+  vi.spyOn(drive, "flush").mockRejectedValueOnce({ appliedOps: 2 });
+  await expect(fs.flush()).rejects.toMatchObject({ appliedOps: 2 });
+  fs.invalidateCache();
+  expect(await fs.readdir("/")).toEqual(["dir"]);
+  expect(await fs.readdir("/dir")).toEqual(["file"]);
+  await expect(fs.chmod("/dir", 0o700)).rejects.toThrow("ENOTSUP");
+  await fs.rm("/dir/file");
+  expect(fs.getPendingChanges().deletes).toEqual(["/dir/file"]);
+  expect((await fs.flush()).opsApplied).toBe(1);
+  expect(remote.has("/dir/file")).toBe(false);
+});
+
 it("preserves a pending write when rm cannot check the remote path", async () => {
   const { drive, remote } = fixture();
   const fs = new VercelDriveFs({ drive });

@@ -33,8 +33,6 @@ export interface PlannedRmOp {
 export interface PlannedMkdirOp {
   kind: "mkdir";
   virtualPath: string;
-  mode: number;
-  mtime: Date;
   op: { op: "mkdir"; path: string; recursive: true; mode: number };
   rawBytes: 0;
   encodedBytes: number;
@@ -43,9 +41,6 @@ export interface PlannedMkdirOp {
 export interface PlannedWriteOp {
   kind: "writeFile";
   virtualPath: string;
-  mode: number;
-  mtime: Date;
-  bytes: Uint8Array;
   op: { op: "writeFile"; path: string; data: Uint8Array; mode: number };
   rawBytes: number;
   encodedBytes: number;
