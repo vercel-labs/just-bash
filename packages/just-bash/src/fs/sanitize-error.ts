@@ -5,6 +5,9 @@
  * safely be imported in browser bundles.
  */
 
+import { utf8ByteLength } from "../encoding.js";
+import type { ExecResult } from "../types.js";
+
 function isHorizontalSpace(code: number): boolean {
   return code === 0x20 || code === 0x09;
 }
@@ -306,4 +309,28 @@ export function sanitizeLeakedHostDetails(
     sanitized = sanitized.replace(/\\\\[^\s\\]+\\[^\s'",)}\]:]+/g, "<path>");
   }
   return sanitized;
+}
+
+/**
+ * Applies sanitizeLeakedHostDetails() to a command result's stderr. A command
+ * may already have charged its stderr to the output budget; when scrubbing
+ * shortens stderr, that charge is capped at the new length so the accounting
+ * never claims more bytes than the result carries.
+ */
+export function sanitizeResultStderr<T extends ExecResult>(
+  result: T,
+  hostRoots?: readonly string[],
+): T {
+  const stderr = sanitizeLeakedHostDetails(result.stderr, hostRoots);
+  if (stderr === result.stderr) return result;
+  const accounting = result.internalOutputAccounting;
+  if (!accounting) return { ...result, stderr };
+  return {
+    ...result,
+    stderr,
+    internalOutputAccounting: {
+      stdout: accounting.stdout,
+      stderr: Math.min(accounting.stderr, utf8ByteLength(stderr)),
+    },
+  };
 }

@@ -2,10 +2,7 @@
 // Each command has an explicit loader function for bundler compatibility (Next.js, etc.)
 
 import { raceCancellation } from "../abort-signals.js";
-import {
-  getHostRoots,
-  sanitizeLeakedHostDetails,
-} from "../fs/sanitize-error.js";
+import { getHostRoots, sanitizeResultStderr } from "../fs/sanitize-error.js";
 import { ExecutionAbortedError } from "../interpreter/errors.js";
 import { DefenseInDepthBox } from "../security/defense-in-depth-box.js";
 import type {
@@ -623,17 +620,9 @@ function createLazyCommand(def: LazyCommandDef): RuntimeCommand {
       // Dispatch-boundary stderr scrubbing for unambiguous host leaks (JS stack
       // frames, node:internal/, file://, macOS/Windows host roots) with zero
       // allocations on normal virtual bash stderr.
-      if (result.stderr) {
-        const sanitizedStderr = sanitizeLeakedHostDetails(
-          result.stderr,
-          getHostRoots(ctx.fs),
-        );
-        if (sanitizedStderr !== result.stderr) {
-          return { ...result, stderr: sanitizedStderr };
-        }
-      }
-
-      return result;
+      return result.stderr
+        ? sanitizeResultStderr(result, getHostRoots(ctx.fs))
+        : result;
     },
   };
 }
