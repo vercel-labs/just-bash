@@ -149,7 +149,10 @@ export function evalArrayBuiltin(
         ctx.limits.maxStringLength,
         ctx.limits.maxOutputSize,
       );
-      const groups = new Map<string, { key: QueryValue; items: QueryValue[] }>();
+      const groups = new Map<
+        string,
+        { key: QueryValue; items: QueryValue[] }
+      >();
       for (const item of value) {
         const keyVal = evaluate(item, args[0], ctx);
         const key = formatJsonValue(keyVal, maxBytes, {
