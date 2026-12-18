@@ -2,9 +2,9 @@
 
 Buffered copy-on-write `IFileSystem` adapter for [`just-bash`](../just-bash) and a compatible `DriveFsLike` client.
 
-**Node.js ESM only.** Inject a filesystem client on Node.js 20.19 or later. The adapter uses the Node entry point of `just-bash` for defense in depth. It does not support browser or Edge bundles.
+**Node.js ESM only, Node.js 20.19 or later.** Supply a client that implements `DriveFsLike`, either directly or wrapped as `{ fs: client }`. The adapter uses the Node entry point of `just-bash` for defense in depth.
 
-`VercelDriveFs.open({ drive: "name" })` loads `@vercel/drives` and calls `Drive.get`. This requires an SDK that exposes `drive.fs`. The SDK removed that API in 1.2.1. Version 1.2.9 requires Node.js 22.19 or later and **cannot be used with `open()`**. Use the constructor with a compatible client instead. Package managers enforcing strict engine checks may require Node.js 22.19 even for installation.
+The public `@vercel/drives` SDK does not provide a client that implements this interface. The adapter does not look up drives by name.
 
 ## Installation
 
@@ -30,16 +30,18 @@ async function saveNotes(drive: DriveFsLike) {
 
 ```typescript
 import { Bash, InMemoryFs, MountableFs } from "just-bash";
-import { VercelDriveFs } from "@just-bash/vercel-drives";
+import { type DriveFsLike, VercelDriveFs } from "@just-bash/vercel-drives";
 
-const driveFs = new VercelDriveFs({ drive });
-const fs = new MountableFs({
-  base: new InMemoryFs(),
-  mounts: [{ mountPoint: "/mnt/drive", filesystem: driveFs }],
-});
+async function listNotes(drive: DriveFsLike) {
+  const driveFs = new VercelDriveFs({ drive });
+  const fs = new MountableFs({
+    base: new InMemoryFs(),
+    mounts: [{ mountPoint: "/mnt/drive", filesystem: driveFs }],
+  });
 
-const bash = new Bash({ fs, cwd: "/mnt/drive" });
-await bash.exec("ls -la && cat README.md");
+  const bash = new Bash({ fs, cwd: "/mnt/drive" });
+  return bash.exec("ls -la && cat README.md");
+}
 ```
 
 ### Read-Only Snapshots & Preloading
@@ -54,10 +56,10 @@ await snapshotFs.preload();
 
 ## Key Properties
 
-- **Read-after-write consistency**: `flush()` promotes confirmed mutations into the clean cache. Listings merge those changes with remote siblings until `invalidateCache()` or `cacheTtlMs` expiry. File contents can also be evicted under memory pressure.
+- **Read-after-write consistency**: `flush()` promotes confirmed mutations into the clean cache. Listings merge those changes with remote siblings until `invalidateCache()` or `cacheTtlMs` expiry. If flushed contents have been evicted and the remote read still returns different bytes, the adapter reports `ESTALE`.
 - **Ordering and retries**: Mutations and flushes run in call order. A failed commit leaves `hasPendingChanges()` true. Retry `flush()` to commit acknowledged operations without replaying them. Moves commit copied data before removing the source, so interruption can leave both copies. Split cyclic moves across flushes.
-- **Timestamps**: `utimes()` throws `ENOTSUP` because the filesystem API has no timestamp setter. Commands such as `touch` can create a file and then report this error.
+- **Unsupported operations**: The adapter rejects hard links, symbolic link writes, changes to existing directory modes, and timestamp changes. Atomic exclusive creation is unavailable; commands such as `mktemp` fail instead of staging a non-atomic write.
 - **Efficient remote I/O**: `readdir()` caches full child `stat` metadata so `ls -la`, `find`, and `stat` avoid N+1 RPCs.
-- **Batched flush with large-file tar import**: `flush()` deduplicates deletes, skips default-mode implied directories, chunks `drive.fs.batch()` calls to `<= 50` ops and conservative body ceilings, packs files `> 3.5 MiB` with `modern-tar` for `drive.fs.import()`, and preserves unapplied dirty state on partial failures.
+- **Batched flush with large-file tar import**: `flush()` deduplicates deletes, skips default-mode implied directories, and batches up to 50 operations per call. Clients with `batch()` also need `flush()` to recover acknowledged writes after a failed commit. Files over 3.5 MiB require `import()`.
 - **Defense-in-depth safe**: Remote `drive.fs` calls run inside `DefenseInDepthBox.runTrustedAsync` so `Bash({ defenseInDepth: true })` works seamlessly while untrusted commands remain blocked.
 - **Default-deny symlinks & memory budgets**: `allowSymlinks` defaults to `false` (blocking symlink traversal with `EACCES`), and `maxMemoryBytes` (default 64 MiB) evicts clean cached remote file contents LRU-first while failing dirty overflows with `ENOSPC`.

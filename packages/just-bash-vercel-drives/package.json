@@ -1,7 +1,7 @@
 {
   "name": "@just-bash/vercel-drives",
   "version": "0.1.0",
-  "description": "Buffered copy-on-write IFileSystem adapter for just-bash backed by @vercel/drives.",
+  "description": "Buffered copy-on-write IFileSystem adapter for just-bash and injected drive clients.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/vercel-labs/just-bash.git",
@@ -46,7 +46,6 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "@vercel/drives": "^1.2.9",
     "modern-tar": "^0.7.7"
   },
   "peerDependencies": {

@@ -83,7 +83,7 @@ function hasDriveFsMethods(value: unknown): value is DriveFsLike {
 }
 
 /**
- * Extract `DriveFsLike` from a `Drive` instance, a `{ fs }` wrapper, or a raw `DriveFsLike`.
+ * Accept a `DriveFsLike` client directly or in an `{ fs }` wrapper.
  */
 export function unwrapDriveFs(drive: unknown): DriveFsLike {
   if (!drive || typeof drive !== "object") {
@@ -101,12 +101,6 @@ export function unwrapDriveFs(drive: unknown): DriveFsLike {
     }
     throw new TypeError(
       "VercelDriveFs: drive.fs must implement stat(), readdir(), and readFile()",
-    );
-  }
-
-  if ("driveId" in drive && "name" in drive && "projectId" in drive) {
-    throw new TypeError(
-      "VercelDriveFs: drive.fs is not available on this Drive instance; pass a compatible DriveFsLike client",
     );
   }
 
