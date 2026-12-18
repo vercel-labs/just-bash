@@ -1,5 +1,5 @@
 import { unpackTar } from "modern-tar";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MAX_DIRECT_WRITE_BYTES } from "./helpers.js";
 import type {
   DriveFsBatchOpLike,
@@ -239,6 +239,35 @@ function createFlushMock(options?: {
 }
 
 describe("VercelDriveFs flush protocol", () => {
+  it("refreshes child types when flushed metadata expires before its parent listing", async () => {
+    const mock = createFlushMock({ initial: [["/d", { type: "dir" }]] });
+    const batch = mock.driveFs.batch;
+    mock.driveFs.batch = async (ops, options) => {
+      const result = await batch?.(ops, options);
+      // Reads still see the old head.
+      mock.entries.set("/d", { type: "dir", mode: 0o755, mtime: 1000 });
+      return result;
+    };
+    const fs = new VercelDriveFs({ drive: mock.driveFs, cacheTtlMs: 100 });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+    try {
+      await fs.rm("/d");
+      await fs.writeFile("/d", "new");
+      await fs.flush();
+      clock.mockReturnValue(50);
+      expect(await fs.readdirWithFileTypes("/")).toMatchObject([
+        { name: "d", isFile: true, isDirectory: false },
+      ]);
+      clock.mockReturnValue(100);
+      expect(await fs.readdirWithFileTypes("/")).toMatchObject([
+        { name: "d", isFile: false, isDirectory: true },
+      ]);
+      expect((await fs.stat("/d")).isDirectory).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("returns no-op result when there are no pending changes unless force: true", async () => {
     const mock = createFlushMock();
     const fs = new VercelDriveFs({ drive: mock.driveFs });
