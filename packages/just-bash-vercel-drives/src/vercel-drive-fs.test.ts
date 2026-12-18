@@ -10,6 +10,21 @@ import type {
 } from "./types.js";
 import { VercelDriveFs } from "./vercel-drive-fs.js";
 
+// The SDK requires Node 22.19. Exercise the same lookup contract with a
+// structural stand-in on older runtimes that support injected filesystems.
+vi.mock("@vercel/drives", async (importOriginal) => {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major > 22 || (major === 22 && minor >= 19)) return importOriginal();
+  return {
+    Drive: class {
+      driveId = "drv_123";
+      name = "my-drive";
+      projectId = "prj_123";
+      static get = vi.fn();
+    },
+  };
+});
+
 interface MockEntry {
   type: "file" | "dir" | "symlink";
   data?: Uint8Array;
@@ -243,7 +258,7 @@ describe("VercelDriveFs core operations", () => {
     expect(await viaDrive.readFile("/hello.txt")).toBe("world");
     expect(await viaDriveFs.readFile("/hello.txt")).toBe("world");
 
-    // Real @vercel/drives Drive instance without .fs throws a clear upgrade message
+    // Drive instances without .fs explain how to supply a compatible client.
     const driveWithoutFs = new Drive({
       projectId: "prj_123",
       drive: {
@@ -256,8 +271,14 @@ describe("VercelDriveFs core operations", () => {
         updatedAt: Date.now(),
       },
     });
-    expect(() => new VercelDriveFs({ drive: driveWithoutFs })).toThrow(
-      "drive.fs is not available on this Drive instance; upgrade @vercel/drives to a release that exports the filesystem API",
+    expect(
+      () =>
+        new VercelDriveFs({
+          // @ts-expect-error The SDK's Drive currently has no filesystem.
+          drive: driveWithoutFs,
+        }),
+    ).toThrow(
+      "drive.fs is not available on this Drive instance; pass a compatible DriveFsLike client",
     );
   });
 
@@ -534,7 +555,7 @@ describe("VercelDriveFs core operations", () => {
     expect(mock.calls.readdir).toBe(readdirBefore);
   });
 
-  it("supports cp, mv, chmod, utimes, link, createExclusive, and readFileBytes", async () => {
+  it("supports cp, mv, chmod, link, createExclusive and readFileBytes, and rejects utimes", async () => {
     const mock = new MockDriveFs([
       [
         "/src/a.txt",
@@ -563,10 +584,9 @@ describe("VercelDriveFs core operations", () => {
     await fs.chmod("/moved/a.txt", 0o755);
     expect((await fs.stat("/moved/a.txt")).mode).toBe(0o755);
     const ts = new Date(1_700_000_000_000);
-    await fs.utimes("/moved/a.txt", ts, ts);
-    expect((await fs.stat("/moved/a.txt")).mtime.getTime()).toBe(
-      1_700_000_000_000,
-    );
+    const previous = (await fs.stat("/moved/a.txt")).mtime;
+    await expect(fs.utimes("/moved/a.txt", ts, ts)).rejects.toThrow("ENOTSUP");
+    expect((await fs.stat("/moved/a.txt")).mtime).toEqual(previous);
 
     await fs.link("/moved/a.txt", "/linked-a.txt");
     expect(await fs.readFile("/linked-a.txt")).toBe("alpha");

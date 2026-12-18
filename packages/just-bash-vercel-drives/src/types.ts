@@ -1,10 +1,7 @@
-import type { Drive } from "@vercel/drives";
-
 /**
  * Structural interfaces matching `@vercel/drives`'s `drive.fs` API.
  *
- * Allows passing either a `Drive` instance from `@vercel/drives`, a `{ fs }`
- * wrapper, or a `DriveFs` / custom `DriveFsLike` object directly.
+ * Accepts a `{ fs }` wrapper or a `DriveFsLike` object directly.
  */
 
 export interface DriveFsStatLike {
@@ -116,10 +113,9 @@ export interface DriveLike {
 
 export interface VercelDriveFsOptions {
   /**
-   * Either a `Drive` instance from `@vercel/drives`, an object `{ fs: DriveFsLike }`,
-   * or `drive.fs` directly.
+   * A client exposing `{ fs: DriveFsLike }` or `drive.fs` directly.
    */
-  drive: Drive | DriveLike | DriveFsLike;
+  drive: DriveLike | DriveFsLike;
 
   /**
    * Optional prefix path inside the drive to scope access.
@@ -164,7 +160,7 @@ export interface VercelDriveFsOptions {
 
   /**
    * Optional TTL in milliseconds for remote metadata and content cache entries.
-   * Defaults to `Infinity` (session-scoped until `invalidateCache()` or `flush()`).
+   * Defaults to `Infinity` (session-scoped until `invalidateCache()`).
    */
   cacheTtlMs?: number;
 
@@ -195,7 +191,8 @@ export interface VercelDriveFsDriveParams {
 export interface VercelDriveFsOpenOptions
   extends Omit<VercelDriveFsOptions, "drive"> {
   /**
-   * Drive name or lookup parameters passed to `Drive.get(...)`.
+   * Drive name or lookup parameters passed to `Drive.get(...)`. Requires a
+   * version exposing `drive.fs`, which is unavailable in 1.2.9.
    */
   drive: string | VercelDriveFsDriveParams;
 }

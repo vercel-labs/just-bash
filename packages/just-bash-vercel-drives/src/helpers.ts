@@ -1,11 +1,9 @@
-import { Drive } from "@vercel/drives";
 import { packTar, type TarEntry } from "modern-tar";
 import type {
   DriveFsBatchOpLike,
   DriveFsLike,
   DriveFsReaddirResultLike,
   DriveFsStatLike,
-  DriveLike,
 } from "./types.js";
 import { rethrowFatalExecutionError } from "./utils.js";
 
@@ -67,6 +65,7 @@ export interface DriveErrorDetails {
   code?: string;
   appliedOps?: number;
   opIndex?: number;
+  revision?: string | null;
 }
 
 function hasDriveFsMethods(value: unknown): value is DriveFsLike {
@@ -86,9 +85,7 @@ function hasDriveFsMethods(value: unknown): value is DriveFsLike {
 /**
  * Extract `DriveFsLike` from a `Drive` instance, a `{ fs }` wrapper, or a raw `DriveFsLike`.
  */
-export function unwrapDriveFs(
-  drive: Drive | DriveLike | DriveFsLike,
-): DriveFsLike {
+export function unwrapDriveFs(drive: unknown): DriveFsLike {
   if (!drive || typeof drive !== "object") {
     throw new TypeError("VercelDriveFs: drive option must be an object");
   }
@@ -107,12 +104,9 @@ export function unwrapDriveFs(
     );
   }
 
-  if (
-    drive instanceof Drive ||
-    ("driveId" in drive && "name" in drive && "projectId" in drive)
-  ) {
+  if ("driveId" in drive && "name" in drive && "projectId" in drive) {
     throw new TypeError(
-      "VercelDriveFs: drive.fs is not available on this Drive instance; upgrade @vercel/drives to a release that exports the filesystem API",
+      "VercelDriveFs: drive.fs is not available on this Drive instance; pass a compatible DriveFsLike client",
     );
   }
 
@@ -132,9 +126,14 @@ export function getDriveErrorDetails(error: unknown): DriveErrorDetails {
     code?: unknown;
     appliedOps?: unknown;
     opIndex?: unknown;
+    revision?: unknown;
   };
   return {
     code: typeof obj.code === "string" ? obj.code : undefined,
+    revision:
+      typeof obj.revision === "string" || obj.revision === null
+        ? obj.revision
+        : undefined,
     appliedOps:
       typeof obj.appliedOps === "number" && Number.isFinite(obj.appliedOps)
         ? obj.appliedOps
