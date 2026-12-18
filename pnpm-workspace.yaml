@@ -12,7 +12,11 @@ onlyBuiltDependencies:
   - sharp
   - unrs-resolver
 
-# `run` is maintained by this repository's owners and may be consumed
+# `run` and `@vercel/drives` are maintained by Vercel and may be consumed
 # immediately after publication.
 minimumReleaseAgeExclude:
   - run
+  - "@vercel/drives"
+  - "@vercel/cli-config"
+  - "@vercel/cli-exec"
+  - "@vercel/oidc"
