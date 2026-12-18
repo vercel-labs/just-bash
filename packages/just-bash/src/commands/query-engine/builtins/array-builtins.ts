@@ -76,11 +76,10 @@ export function evalArrayBuiltin(
 
     case "sort_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
-      const sorted = [...value].sort((a, b) => {
-        const aKey = evaluate(a, args[0], ctx)[0];
-        const bKey = evaluate(b, args[0], ctx)[0];
-        return compareJq(aKey, bKey);
-      });
+      // jq sorts by [f], so `sort_by(.a, .b)` orders by .a and then .b.
+      const sorted = [...value].sort((a, b) =>
+        compareJq(evaluate(a, args[0], ctx), evaluate(b, args[0], ctx)),
+      );
       return [sorted];
     }
 
@@ -129,7 +128,7 @@ export function evalArrayBuiltin(
       );
       const seen = new Map<string, { item: QueryValue; key: QueryValue }>();
       for (const item of value) {
-        const keyVal = evaluate(item, args[0], ctx)[0];
+        const keyVal = evaluate(item, args[0], ctx);
         const keyStr = formatJsonValue(keyVal, maxBytes, {
           compact: true,
           limitKind: "string_length",
@@ -150,16 +149,23 @@ export function evalArrayBuiltin(
         ctx.limits.maxStringLength,
         ctx.limits.maxOutputSize,
       );
-      const groups = new Map<string, QueryValue[]>();
+      const groups = new Map<string, { key: QueryValue; items: QueryValue[] }>();
       for (const item of value) {
-        const key = formatJsonValue(evaluate(item, args[0], ctx)[0], maxBytes, {
+        const keyVal = evaluate(item, args[0], ctx);
+        const key = formatJsonValue(keyVal, maxBytes, {
           compact: true,
           limitKind: "string_length",
         });
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key)?.push(item);
+        const group = groups.get(key);
+        if (group) group.items.push(item);
+        else groups.set(key, { key: keyVal, items: [item] });
       }
-      return [[...groups.values()]];
+      // jq returns the groups ordered by key.
+      return [
+        [...groups.values()]
+          .sort((a, b) => compareJq(a.key, b.key))
+          .map((group) => group.items),
+      ];
     }
 
     case "max":
@@ -173,8 +179,8 @@ export function evalArrayBuiltin(
         return [null];
       return [
         value.reduce((a, b) => {
-          const aKey = evaluate(a, args[0], ctx)[0];
-          const bKey = evaluate(b, args[0], ctx)[0];
+          const aKey = evaluate(a, args[0], ctx);
+          const bKey = evaluate(b, args[0], ctx);
           return compareJq(aKey, bKey) > 0 ? a : b;
         }),
       ];
@@ -191,8 +197,8 @@ export function evalArrayBuiltin(
         return [null];
       return [
         value.reduce((a, b) => {
-          const aKey = evaluate(a, args[0], ctx)[0];
-          const bKey = evaluate(b, args[0], ctx)[0];
+          const aKey = evaluate(a, args[0], ctx);
+          const bKey = evaluate(b, args[0], ctx);
           return compareJq(aKey, bKey) < 0 ? a : b;
         }),
       ];
