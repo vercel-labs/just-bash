@@ -96,6 +96,24 @@ describe("metadata cache", () => {
 });
 
 describe("flush consistency", () => {
+  it("does not append to stale remote bytes after evicting a flushed file", async () => {
+    const { drive, head, remote } = fixture({ "/": null, "/x": bytes("abc") });
+    const fs = new VercelDriveFs({ drive, maxMemoryBytes: 4 });
+    await fs.writeFile("/x", "new");
+    await fs.flush();
+    await fs.writeFile("/temp", "tmp");
+    await fs.rm("/temp");
+
+    await expect(fs.appendFile("/x", "!")).rejects.toThrow("ESTALE");
+    expect(fs.hasPendingChanges()).toBe(false);
+    expect(remote.get("/x")).toEqual(bytes("new"));
+
+    head.set("/x", bytes("new"));
+    await fs.appendFile("/x", "!");
+    await fs.flush();
+    expect(remote.get("/x")).toEqual(bytes("new!"));
+  });
+
   it("lists implied parents before head catches up and refuses nonempty rmdir", async () => {
     const { drive } = fixture();
     const fs = new VercelDriveFs({ drive });
