@@ -88,6 +88,7 @@ export interface DriveFsLike {
     newPath: string,
     options?: { ifRevision?: string; signal?: AbortSignal },
   ): Promise<void>;
+  /** Batched mutations require standalone `flush()` to recover partial batches. */
   batch?(
     ops: DriveFsBatchOpLike[],
     options?: { ifRevision?: string; flush?: boolean; signal?: AbortSignal },

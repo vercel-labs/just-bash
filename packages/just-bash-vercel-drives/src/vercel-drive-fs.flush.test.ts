@@ -287,6 +287,22 @@ describe("VercelDriveFs flush protocol", () => {
     });
   });
 
+  it("requires standalone flush before a batch can leave uncommitted writes", async () => {
+    const mock = createFlushMock();
+    mock.driveFs.flush = undefined;
+    const batch = vi
+      .spyOn(mock.driveFs, "batch")
+      .mockRejectedValueOnce(
+        Object.assign(new Error("commit failed"), { appliedOps: 1 }),
+      );
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.writeFile("/x", "new");
+
+    await expect(fs.flush()).rejects.toThrow("ENOTSUP");
+    expect(batch).not.toHaveBeenCalled();
+    expect(fs.getPendingChanges().writes).toEqual(["/x"]);
+  });
+
   it("emits minimal ordered ops: deduplicated rm -> non-implied mkdir -> writeFile", async () => {
     const mock = createFlushMock({
       initial: [

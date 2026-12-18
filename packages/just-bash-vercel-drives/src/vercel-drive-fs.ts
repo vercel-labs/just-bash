@@ -2490,6 +2490,14 @@ export class VercelDriveFs implements IFileSystem {
     ];
     const hasBatch = typeof this.driveFs.batch === "function";
 
+    if (
+      hasBatch &&
+      plannedOps.length > 0 &&
+      typeof this.driveFs.flush !== "function"
+    ) {
+      throw new Error("ENOTSUP: drive batch writes require standalone flush()");
+    }
+
     if (!hasBatch) {
       for (const item of plannedOps) {
         if (item.kind === "rm" && typeof this.driveFs.rm !== "function") {
