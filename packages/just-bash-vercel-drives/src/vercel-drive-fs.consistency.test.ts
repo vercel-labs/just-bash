@@ -62,8 +62,38 @@ function fixture(initial: Record<string, Uint8Array | null> = { "/": null }) {
       if (options?.flush) return drive.flush?.();
     },
   };
-  return { drive, remote };
+  return { drive, head, remote };
 }
+
+describe("metadata cache", () => {
+  it("uses the parent listing for misses only while it is cached", async () => {
+    const { drive, head } = fixture();
+    const stat = vi.spyOn(drive, "stat");
+    const fs = new VercelDriveFs({ drive });
+    expect(await fs.readdir("/")).toEqual([]);
+    stat.mockClear();
+
+    expect(await fs.exists("/new.txt")).toBe(false);
+    expect(stat).not.toHaveBeenCalled();
+
+    head.set("/new.txt", bytes("new"));
+    fs.invalidateCache("/other.txt"); // Invalidates the shared parent listing.
+    expect(await fs.exists("/new.txt")).toBe(true);
+  });
+
+  it.each([
+    "ENOENT",
+    "ENOTDIR",
+  ])("rechecks a remote stat after %s", async (code) => {
+    const { drive, head } = fixture();
+    vi.spyOn(drive, "stat").mockRejectedValueOnce({ code });
+    const fs = new VercelDriveFs({ drive });
+
+    expect(await fs.exists("/new.txt")).toBe(false);
+    head.set("/new.txt", bytes("new"));
+    expect(await fs.exists("/new.txt")).toBe(true);
+  });
+});
 
 describe("flush consistency", () => {
   it("lists implied parents before head catches up and refuses nonempty rmdir", async () => {
