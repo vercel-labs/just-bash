@@ -216,7 +216,7 @@ describe("InMemoryFs symlink path regressions", () => {
     await expect(fs.writeFile("/other", "x")).rejects.toThrow("ENOSPC:");
   });
 
-  it("ignores missing symlink parents with force, but not invalid ones", async () => {
+  it("ignores missing and non-directory symlink parents with force, but not loops", async () => {
     const fs = new InMemoryFs({ "/file": "keep" });
     await fs.symlink("/missing", "/dangling");
     await fs.symlink("/file", "/notdir");
@@ -227,9 +227,10 @@ describe("InMemoryFs symlink path regressions", () => {
       fs.rm("/dangling/child", { force: true }),
     ).resolves.toBeUndefined();
     await expect(fs.rm("/dangling/child")).rejects.toThrow("ENOENT:");
-    await expect(fs.rm("/notdir/child", { force: true })).rejects.toThrow(
-      "ENOTDIR:",
-    );
+    await expect(
+      fs.rm("/notdir/child", { force: true }),
+    ).resolves.toBeUndefined();
+    await expect(fs.rm("/notdir/child")).rejects.toThrow("ENOTDIR:");
     await expect(fs.rm("/loop/child", { force: true })).rejects.toThrow(
       "ELOOP:",
     );

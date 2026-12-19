@@ -854,7 +854,7 @@ export class InMemoryFs implements IFileSystem {
       if (
         options?.force &&
         error instanceof Error &&
-        error.message.startsWith("ENOENT:")
+        /^(ENOENT|ENOTDIR):/.test(error.message)
       ) {
         return;
       }
