@@ -2,7 +2,9 @@
  * cd - Change directory builtin
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { ExecResult } from "../../types.js";
+import { isReadonly } from "../helpers/readonly.js";
 import { failure, success } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -91,7 +93,8 @@ export async function handleCd(
             }
             break;
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // Directory doesn't exist in this CDPATH entry, continue
         }
       }
@@ -116,7 +119,8 @@ export async function handleCd(
         if (!stat.isDirectory) {
           return failure(`bash: cd: ${target}: Not a directory\n`);
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return failure(`bash: cd: ${target}: No such file or directory\n`);
       }
     }
@@ -128,15 +132,20 @@ export async function handleCd(
   if (physical) {
     try {
       newDir = await ctx.fs.realpath(newDir);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // If realpath fails, use the logical path (matches bash behavior)
     }
   }
 
   ctx.state.previousDir = ctx.state.cwd;
   ctx.state.cwd = newDir;
-  ctx.state.env.set("PWD", ctx.state.cwd);
-  ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  if (!isReadonly(ctx, "PWD")) {
+    ctx.state.env.set("PWD", ctx.state.cwd);
+  }
+  if (!isReadonly(ctx, "OLDPWD")) {
+    ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  }
 
   // cd - prints the new directory
   // An empty OLDPWD keeps cwd unchanged and cd - prints an empty line.

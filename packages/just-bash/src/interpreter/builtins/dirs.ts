@@ -6,7 +6,10 @@
  * dirs [-clpv] - Display directory stack
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { ExecResult } from "../../types.js";
+import { ExecutionLimitError } from "../errors.js";
+import { isReadonly } from "../helpers/readonly.js";
 import { failure, OK, success } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -120,8 +123,16 @@ export async function handlePushd(
     if (!stat.isDirectory) {
       return failure(`bash: pushd: ${targetDir}: Not a directory\n`, 1);
     }
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return failure(`bash: pushd: ${targetDir}: No such file or directory\n`, 1);
+  }
+
+  if (stack.length >= ctx.limits.maxArrayElements) {
+    throw new ExecutionLimitError(
+      `pushd: directory stack limit exceeded (${ctx.limits.maxArrayElements})`,
+      "string_length",
+    );
   }
 
   // Push current directory onto stack
@@ -130,8 +141,12 @@ export async function handlePushd(
   // Change to new directory
   ctx.state.previousDir = ctx.state.cwd;
   ctx.state.cwd = resolvedDir;
-  ctx.state.env.set("PWD", resolvedDir);
-  ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  if (!isReadonly(ctx, "PWD")) {
+    ctx.state.env.set("PWD", resolvedDir);
+  }
+  if (!isReadonly(ctx, "OLDPWD")) {
+    ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  }
 
   // Output the stack (pushd DOES do tilde substitution)
   const home = ctx.state.env.get("HOME") || "";
@@ -174,8 +189,12 @@ export function handlePopd(
   // Change to the popped directory
   ctx.state.previousDir = ctx.state.cwd;
   ctx.state.cwd = newDir;
-  ctx.state.env.set("PWD", newDir);
-  ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  if (!isReadonly(ctx, "PWD")) {
+    ctx.state.env.set("PWD", newDir);
+  }
+  if (!isReadonly(ctx, "OLDPWD")) {
+    ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  }
 
   // Output the stack (popd DOES do tilde substitution)
   const home = ctx.state.env.get("HOME") || "";

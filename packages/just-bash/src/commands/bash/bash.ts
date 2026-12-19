@@ -1,4 +1,5 @@
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { mergeToNullPrototype } from "../../helpers/env.js";
 import type {
   ExecResult,
@@ -58,17 +59,19 @@ export const bashCommand: RuntimeCommand = {
     const scriptPath = args[0];
     const scriptArgs = args.slice(1);
 
+    let scriptContent: string;
     try {
       const fullPath = ctx.fs.resolvePath(ctx.cwd, scriptPath);
-      const scriptContent = await ctx.fs.readFile(fullPath);
-      return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
-    } catch {
+      scriptContent = await ctx.fs.readFile(fullPath);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `bash: ${scriptPath}: No such file or directory\n`,
         exitCode: 127,
       };
     }
+    return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
   },
 };
 
@@ -112,17 +115,19 @@ export const shCommand: RuntimeCommand = {
     const scriptPath = args[0];
     const scriptArgs = args.slice(1);
 
+    let scriptContent: string;
     try {
       const fullPath = ctx.fs.resolvePath(ctx.cwd, scriptPath);
-      const scriptContent = await ctx.fs.readFile(fullPath);
-      return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
-    } catch {
+      scriptContent = await ctx.fs.readFile(fullPath);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `sh: ${scriptPath}: No such file or directory\n`,
         exitCode: 127,
       };
     }
+    return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
   },
 };
 

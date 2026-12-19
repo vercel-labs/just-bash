@@ -5,8 +5,9 @@
 import { checkedAdd } from "../../bounded-builder.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
-import { type EvaluateOptions, evaluate } from "../query-engine/index.js";
+import { evaluate } from "../query-engine/index.js";
 import { nullPrototypeCopy } from "../query-engine/safe-object.js";
+import { createXanEvalOptions } from "./column-selection.js";
 import {
   type CsvData,
   type CsvRow,
@@ -66,14 +67,7 @@ export async function cmdMap(
     ast: moonbladeToJq(expr, true, moonbladeLimits),
   }));
 
-  const evalOptions: EvaluateOptions = {
-    limits: ctx.limits
-      ? {
-          maxIterations: ctx.limits.maxJqIterations,
-          maxStringLength: ctx.limits.maxStringLength,
-        }
-      : undefined,
-  };
+  const evalOptions = createXanEvalOptions(ctx);
 
   // Build new headers
   let newHeaders: string[];
@@ -208,14 +202,7 @@ export async function cmdTransform(
     moonbladeLimits,
   );
 
-  const evalOptions: EvaluateOptions = {
-    limits: ctx.limits
-      ? {
-          maxIterations: ctx.limits.maxJqIterations,
-          maxStringLength: ctx.limits.maxStringLength,
-        }
-      : undefined,
-  };
+  const evalOptions = createXanEvalOptions(ctx);
 
   // Build new headers (rename if specified)
   const newHeaders = headers.map((h) => {

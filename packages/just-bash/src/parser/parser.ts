@@ -1030,45 +1030,62 @@ export class Parser {
   ): { part: ArithmeticExpansionPart; endIndex: number } {
     // Skip $((
     const exprStart = start + 3;
-    let arithDepth = 1; // Tracks (( and ))
-    let parenDepth = 0; // Tracks single ( and ) for command subs, groups
+    // Track nested $(( / (( vs $( / ( in LIFO order so inner `((...))` inside
+    // `$(...)` closes its own `((` instead of mis-closing the outer `$(`.
+    const openStack: Array<"arith" | "paren"> = ["arith"];
     let i = exprStart;
 
-    while (i < value.length - 1 && arithDepth > 0) {
-      // Check for $( command substitution
-      if (value[i] === "$" && value[i + 1] === "(") {
+    while (i < value.length && openStack.length > 0) {
+      this.checkIterationLimit();
+      const ch = value[i];
+      // Skip quoted strings inside nested command substitutions / arithmetic
+      if (ch === "'" && openStack.length > 1) {
+        i++;
+        while (i < value.length && value[i] !== "'") i++;
+        if (i < value.length) i++;
+        continue;
+      }
+      if (ch === '"' && openStack.length > 1) {
+        i++;
+        while (i < value.length && value[i] !== '"') {
+          if (value[i] === "\\" && i + 1 < value.length) i += 2;
+          else i++;
+        }
+        if (i < value.length) i++;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < value.length && openStack.length > 1) {
+        i += 2;
+        continue;
+      }
+      // Check for $( or $((
+      if (ch === "$" && value[i + 1] === "(") {
         if (value[i + 2] === "(") {
-          // Nested arithmetic $((
-          arithDepth++;
+          openStack.push("arith");
           i += 3;
         } else {
-          // Command substitution $(
-          parenDepth++;
+          openStack.push("paren");
           i += 2;
         }
-      } else if (value[i] === "(" && value[i + 1] === "(") {
-        // Nested arithmetic ((
-        arithDepth++;
+      } else if (ch === "(" && value[i + 1] === "(") {
+        openStack.push("arith");
         i += 2;
-      } else if (value[i] === ")" && value[i + 1] === ")") {
-        // Could be closing arithmetic )) or closing ) followed by something
-        if (parenDepth > 0) {
-          // The first ) closes a command sub
-          parenDepth--;
-          i++;
+      } else if (ch === ")" && value[i + 1] === ")") {
+        const top = openStack[openStack.length - 1];
+        if (top === "arith") {
+          openStack.pop();
+          if (openStack.length > 0) i += 2;
         } else {
-          // Closing arithmetic ))
-          arithDepth--;
-          if (arithDepth > 0) i += 2;
+          // The first `)` closes the innermost `(` / `$(`; re-examine the second `)`.
+          openStack.pop();
+          i++;
         }
-      } else if (value[i] === "(") {
-        // Opening paren (group, subshell, etc.)
-        parenDepth++;
+      } else if (ch === "(") {
+        openStack.push("paren");
         i++;
-      } else if (value[i] === ")") {
-        // Closing paren
-        if (parenDepth > 0) {
-          parenDepth--;
+      } else if (ch === ")") {
+        if (openStack[openStack.length - 1] === "paren") {
+          openStack.pop();
         }
         i++;
       } else {
@@ -1098,6 +1115,7 @@ export class Parser {
 
     let foundClosing = false;
     while (dparenDepth > 0 && !this.check(TokenType.EOF)) {
+      this.checkIterationLimit();
       // First check if we have a pending ) from a previous )) split
       if (pendingRparen) {
         pendingRparen = false;

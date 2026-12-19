@@ -340,7 +340,7 @@ export class ExecutionScope {
     const site =
       typeof maximumOrSite === "string" ? maximumOrSite : (maybeSite ?? kind);
     const current = this.depthByKind.get(kind) ?? 0;
-    if (current >= maximum) {
+    if (!Number.isSafeInteger(maximum) || maximum < 0 || current >= maximum) {
       this.fail(
         new ExecutionLimitError(
           `${site}: maximum depth (${maximum}) exceeded`,
@@ -362,6 +362,9 @@ export class ExecutionScope {
   }
 
   throwIfAborted(site = "execution"): void {
+    if (this.poisoned) {
+      throw this.poisoned;
+    }
     if (this.signal?.aborted) {
       this.fail(new ExecutionAbortedError("", `bash: ${site} aborted\n`));
     }
@@ -445,7 +448,11 @@ export class ExecutionScope {
 
   assertExecDepth(depth: number): void {
     this.assertUsable();
-    if (depth > this.limits.maxExecDepth) {
+    if (
+      !Number.isSafeInteger(depth) ||
+      depth < 0 ||
+      depth > this.limits.maxExecDepth
+    ) {
       this.fail(
         new ExecutionLimitError(
           `maximum nested execution depth (${this.limits.maxExecDepth}) exceeded`,

@@ -44,7 +44,9 @@ export async function handleHash(
     if (arg === "--") {
       i++;
       // Remaining args are names
-      names.push(...args.slice(i));
+      for (let j = i; j < args.length; j++) {
+        names.push(args[j]);
+      }
       break;
     }
     if (arg === "-r") {

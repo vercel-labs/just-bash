@@ -21,6 +21,7 @@ import type {
   CommandExecutionBudget,
   ResourceLease,
 } from "../../execution-scope.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import { CodecBudget } from "../compression/codec-budget.js";
 import { bzip2Compress } from "./bzip2-compress.js";
@@ -376,8 +377,12 @@ export async function createCompressedArchive(
     },
   });
 
-  const compressedStream = stream.pipeThrough(createGzipEncoder());
-  const reader = compressedStream.getReader();
+  // Use modern-tar's gzip encoder via Web Streams.
+  // Drive pipeTo() explicitly and suppress expected abort rejections when
+  // cancelling on budget exceeded so Node.js does not emit unhandledRejection.
+  const encoder = createGzipEncoder();
+  const pipePromise = stream.pipeTo(encoder.writable).catch(() => {});
+  const reader = encoder.readable.getReader();
   const chunks: Uint8Array[] = [];
   const chunkLeases: ResourceLease[] = [];
   let totalLength = 0;
@@ -395,12 +400,14 @@ export async function createCompressedArchive(
         );
         if (chunkLease) chunkLeases.push(chunkLease);
       } catch (error) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
+        await pipePromise;
         throw error;
       }
       totalLength += value.length;
       chunks.push(value);
     }
+    await pipePromise;
 
     // Combining temporarily retains both the stream chunks and output array.
     const resultLease = reserveArchiveBytes(limits, "gzip result", totalLength);
@@ -520,6 +527,7 @@ export async function parseArchive(
 
     return { entries };
   } catch (e) {
+    rethrowFatalExecutionError(e);
     const msg = e instanceof Error ? e.message : "Unknown error";
     return { entries: [], error: msg };
   }
@@ -557,22 +565,31 @@ export async function parseCompressedArchive(
       },
     });
 
-    const decompressedStream = stream.pipeThrough(createGzipDecoder());
-    const reader = decompressedStream.getReader();
+    const decoder = createGzipDecoder();
+    const pipePromise = stream.pipeTo(decoder.writable).catch(() => {});
+    const reader = decoder.readable.getReader();
     const chunks: Uint8Array[] = [];
     let totalLength = 0;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      try {
-        budget.acceptOutput(value.length);
-      } catch (error) {
-        await reader.cancel();
-        throw error;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        try {
+          budget.acceptOutput(value.length);
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          await pipePromise;
+          throw error;
+        }
+        totalLength += value.length;
+        chunks.push(value);
       }
-      totalLength += value.length;
-      chunks.push(value);
+      await pipePromise;
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      await pipePromise;
+      throw error;
     }
 
     // Combine chunks
@@ -585,6 +602,7 @@ export async function parseCompressedArchive(
 
     return parseArchive(tarBuffer, limits);
   } catch (e) {
+    rethrowFatalExecutionError(e);
     const msg = e instanceof Error ? e.message : "Unknown error";
     return { entries: [], error: `Decompression failed: ${msg}` };
   }
@@ -774,6 +792,7 @@ export async function parseBzip2CompressedArchive(
     const tarBuffer = await decompressBzip2(data, limits);
     return parseArchive(tarBuffer, limits);
   } catch (e) {
+    rethrowFatalExecutionError(e);
     const msg = e instanceof Error ? e.message : "Unknown error";
     if (
       msg ===
@@ -830,9 +849,46 @@ export async function parseXzCompressedArchive(
     }
     return parseArchive(tarBuffer, limits);
   } catch (e) {
+    rethrowFatalExecutionError(e);
     const msg = e instanceof Error ? e.message : "Unknown error";
     return { entries: [], error: msg };
   }
+}
+
+/**
+ * Inspect a zstd frame header (RFC 8878 §3.1.1.1) and return its declared
+ * Frame_Content_Size when present so oversized frames are rejected before
+ * whole-buffer native decompression.
+ */
+function readZstdFrameContentSize(data: Uint8Array): bigint | null {
+  if (!isZstdCompressed(data) || data.length < 6) {
+    return null;
+  }
+  const fhd = data[4];
+  const fcsFlag = (fhd >> 6) & 0x03;
+  const singleSegment = ((fhd >> 5) & 0x01) === 1;
+  const dictIdFlag = fhd & 0x03;
+  const dictIdSize =
+    dictIdFlag === 0 ? 0 : dictIdFlag === 1 ? 1 : dictIdFlag === 2 ? 2 : 4;
+  const windowDescSize = singleSegment ? 0 : 1;
+  const offset = 5 + windowDescSize + dictIdSize;
+
+  if (fcsFlag === 0) {
+    if (!singleSegment || data.length < offset + 1) return null;
+    return BigInt(data[offset]);
+  }
+  if (fcsFlag === 1) {
+    if (data.length < offset + 2) return null;
+    return BigInt((data[offset] | (data[offset + 1] << 8)) + 256);
+  }
+  if (fcsFlag === 2) {
+    if (data.length < offset + 4) return null;
+    const view = new DataView(data.buffer, data.byteOffset + offset, 4);
+    return BigInt(view.getUint32(0, true));
+  }
+  if (data.length < offset + 8) return null;
+  const view = new DataView(data.buffer, data.byteOffset + offset, 8);
+  return view.getBigUint64(0, true);
 }
 
 /**
@@ -929,6 +985,14 @@ export async function parseZstdCompressedArchive(
     };
   }
 
+  const declaredSize = readZstdFrameContentSize(data);
+  if (declaredSize !== null && declaredSize > BigInt(limits.maxArchiveSize)) {
+    return {
+      entries: [],
+      error: `Decompressed archive too large (max ${limits.maxArchiveSize} bytes)`,
+    };
+  }
+
   try {
     const tarBuffer = await decompressZstd(data);
     limits.signal?.throwIfAborted();
@@ -940,6 +1004,7 @@ export async function parseZstdCompressedArchive(
     }
     return parseArchive(tarBuffer, limits);
   } catch (e) {
+    rethrowFatalExecutionError(e);
     const msg = e instanceof Error ? e.message : "Unknown error";
     return { entries: [], error: msg };
   }

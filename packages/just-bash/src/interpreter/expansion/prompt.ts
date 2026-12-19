@@ -163,6 +163,7 @@ function simpleStrftime(format: string, date: Date, maxBytes: number): string {
 export function expandPrompt(ctx: InterpreterContext, value: string): string {
   const result = boundedAppender(ctx.limits.maxStringLength);
   let i = 0;
+  let noCloseBrace = false;
 
   // Get environment values for prompt escapes
   const user =
@@ -333,7 +334,7 @@ export function expandPrompt(ctx: InterpreterContext, value: string): string {
         }
         case "D":
           // strftime format: \D{format}
-          if (i + 2 < value.length && value[i + 2] === "{") {
+          if (!noCloseBrace && i + 2 < value.length && value[i + 2] === "{") {
             const closeIdx = value.indexOf("}", i + 3);
             if (closeIdx !== -1) {
               const format = value.slice(i + 3, closeIdx);
@@ -344,6 +345,7 @@ export function expandPrompt(ctx: InterpreterContext, value: string): string {
               i = closeIdx + 1;
             } else {
               // No closing brace - treat literally
+              noCloseBrace = true;
               result.append("\\D");
               i += 2;
             }

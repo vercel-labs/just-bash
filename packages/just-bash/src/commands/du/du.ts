@@ -1,8 +1,5 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { traverseFileTree } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -85,12 +82,7 @@ export const duCommand: RuntimeCommand = {
         grandTotal += result.totalSize;
         stderr += result.stderr;
       } catch (error) {
-        if (
-          error instanceof ExecutionLimitError ||
-          error instanceof ExecutionAbortedError
-        ) {
-          throw error;
-        }
+        rethrowFatalExecutionError(error);
         stderr += `du: cannot access '${target}': No such file or directory\n`;
       }
     }

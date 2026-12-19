@@ -1,14 +1,12 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { isSameOrDescendantPath } from "../../fs/path-utils.js";
+import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import {
   compareCanonicalContainment,
   compareFileIdentity,
   FileTraversalBudget,
   traverseFileTree,
 } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
@@ -87,7 +85,8 @@ export const cpCommand: RuntimeCommand = {
     try {
       const stat = await ctx.fs.stat(destPath);
       destIsDir = stat.isDirectory;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // Dest doesn't exist
     }
 
@@ -145,7 +144,8 @@ export const cpCommand: RuntimeCommand = {
           try {
             await ctx.fs.stat(targetPath);
             continue;
-          } catch {
+          } catch (error) {
+            rethrowFatalExecutionError(error);
             // Target doesn't exist, proceed with copy.
           }
         }
@@ -190,17 +190,12 @@ export const cpCommand: RuntimeCommand = {
           stdout += `'${src}' -> '${targetPath}'\n`;
         }
       } catch (error) {
-        if (
-          error instanceof ExecutionLimitError ||
-          error instanceof ExecutionAbortedError
-        ) {
-          throw error;
-        }
+        rethrowFatalExecutionError(error);
         const message = getErrorMessage(error);
         if (message.includes("ENOENT") || message.includes("no such file")) {
           stderr += `cp: cannot stat '${src}': No such file or directory\n`;
         } else {
-          stderr += `cp: cannot copy '${src}': ${message}\n`;
+          stderr += `cp: cannot copy '${src}': ${sanitizeErrorMessage(message)}\n`;
         }
         exitCode = 1;
       }

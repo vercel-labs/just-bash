@@ -12,6 +12,8 @@
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
+import { sanitizeErrorMessage } from "./sanitize-error.js";
 
 // Re-export path utilities used by callers that import from real-fs-utils.
 export {
@@ -41,32 +43,204 @@ export function isPathWithinRoot(
   );
 }
 
+const MAX_SYMLINK_RESOLUTIONS = 40;
+const MAX_PATH_RESOLUTION_STEPS = 4096;
+
+/**
+ * Use OS-native realpath(3) rather than Node's pure-JS `fs.realpathSync`,
+ * which lexically collapses `symlink/..` segments before resolving symlinks
+ * and can disagree with the kernel's path resolution on chained symlinks.
+ */
+export function nativeRealpathSync(filePath: string): string {
+  return (fs.realpathSync.native ?? fs.realpathSync)(filePath);
+}
+
+/**
+ * Canonicalize the deepest existing ancestor of `filePath` with OS-native
+ * realpath and re-append any non-existent trailing segments. Only called on
+ * `current` inside `resolvePathComponentsWithinRoot`, where all `..` segments
+ * and existing symlinks have already been resolved.
+ */
+function canonicalizeExistingPrefix(filePath: string): string | null {
+  const tail: string[] = [];
+  let probe = filePath;
+  while (true) {
+    try {
+      let canonical = nativeRealpathSync(probe);
+      for (let i = tail.length - 1; i >= 0; i--) {
+        canonical = nodePath.join(canonical, tail[i]);
+      }
+      return canonical;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+        return null;
+      }
+      const parent = nodePath.dirname(probe);
+      if (parent === probe) {
+        return null;
+      }
+      tail.push(nodePath.basename(probe));
+      probe = parent;
+    }
+  }
+}
+
+/**
+ * Resolve a path component-by-component without lexically collapsing
+ * `symlink/..` segments, enforcing bounded symlink/step counts and root
+ * containment. Supports optional `mapLookupPath` so callers (such as pre-rename
+ * `mv` validation) can evaluate a projected directory tree against its current
+ * on-disk location.
+ */
+export function resolvePathComponentsWithinRoot(
+  realPath: string,
+  canonicalRoot: string,
+  mapLookupPath?: (projectedPath: string) => string | null,
+): string | null {
+  if (!realPath) return null;
+  const absolutePath = nodePath.isAbsolute(realPath)
+    ? realPath
+    : nodePath.resolve(realPath);
+  const fsRoot = nodePath.parse(absolutePath).root;
+  if (!fsRoot) return null;
+
+  const sepRe = nodePath.sep === "\\" ? /[/\\]+/ : /\/+/;
+  const stack: string[] = [];
+  const pushParts = (p: string, rootLen: number): void => {
+    if (
+      p.length > rootLen &&
+      (p.endsWith("/") || (nodePath.sep === "\\" && p.endsWith("\\")))
+    ) {
+      stack.push(".");
+    }
+    const parts = p.slice(rootLen).split(sepRe).filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      stack.push(parts[i]);
+    }
+  };
+  pushParts(absolutePath, fsRoot.length);
+
+  let current = fsRoot;
+  let currentIsNonDir = false;
+  let missingDepth = 0;
+  let symlinkCount = 0;
+  let steps = 0;
+
+  const canonicalizeUnmappedCurrent = (): boolean => {
+    const currentLookup = mapLookupPath ? mapLookupPath(current) : current;
+    if (currentLookup !== current) return true;
+    const canonicalCurrent = canonicalizeExistingPrefix(current);
+    if (canonicalCurrent === null) return false;
+    current = canonicalCurrent;
+    return true;
+  };
+
+  const advanceMissing = (seg: string): boolean => {
+    if (missingDepth === 0 && !canonicalizeUnmappedCurrent()) {
+      return false;
+    }
+    current = nodePath.join(current, seg);
+    missingDepth++;
+    return true;
+  };
+
+  while (stack.length > 0) {
+    if (++steps > MAX_PATH_RESOLUTION_STEPS) {
+      return null;
+    }
+    const seg = stack.pop();
+    if (!seg) {
+      continue;
+    }
+    // Traversing past a regular file or other non-directory (including `.` or `..`)
+    // fails with ENOTDIR on the OS; fail closed here so preflight matches realpath.
+    if (currentIsNonDir) {
+      return null;
+    }
+    if (seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      // On POSIX, traversing `..` out of a non-existent directory fails with
+      // ENOENT rather than lexically collapsing to the parent. Fail closed so
+      // broken symlinks such as `missing/../target` cannot resolve to `target`.
+      if (missingDepth > 0) {
+        return null;
+      }
+      current = nodePath.dirname(current);
+      continue;
+    }
+    const next = nodePath.join(current, seg);
+    const lookupPath = mapLookupPath ? mapLookupPath(next) : next;
+    if (missingDepth > 0 && (!mapLookupPath || lookupPath === next)) {
+      current = next;
+      missingDepth++;
+      continue;
+    }
+    if (lookupPath === null) {
+      if (!advanceMissing(seg)) return null;
+      continue;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(lookupPath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        if (!advanceMissing(seg)) return null;
+        continue;
+      }
+      return null;
+    }
+    missingDepth = 0;
+
+    if (stat.isSymbolicLink()) {
+      if (++symlinkCount > MAX_SYMLINK_RESOLUTIONS) {
+        return null;
+      }
+      let target: string;
+      try {
+        target = fs.readlinkSync(lookupPath);
+      } catch {
+        return null;
+      }
+      if (nodePath.isAbsolute(target)) {
+        const targetRoot = nodePath.parse(target).root;
+        if (!targetRoot) return null;
+        current = targetRoot;
+        currentIsNonDir = false;
+        missingDepth = 0;
+        pushParts(target, targetRoot.length);
+      } else {
+        pushParts(target, 0);
+      }
+      continue;
+    }
+
+    current = next;
+    currentIsNonDir = !stat.isDirectory();
+  }
+
+  if (missingDepth === 0 && !canonicalizeUnmappedCurrent()) {
+    return null;
+  }
+
+  return isPathWithinRoot(current, canonicalRoot) ? current : null;
+}
+
 /**
  * Validate that a real filesystem path stays within the sandbox root after
  * resolving all OS-level symlinks (including in parent components).
  *
- * Uses `realpathSync`; when the path does not exist (`ENOENT`) it walks up
- * to the nearest existing parent.  Returns `false` for any path that escapes
- * the sandbox (fail-closed on unexpected errors).
+ * Uses OS-native `realpathSync.native` with component-by-component fallback on
+ * `ENOENT`. Returns `false` for any path that escapes the sandbox (fail-closed
+ * on unexpected errors or symlink cycles).
  */
 export function validateRealPath(
   realPath: string,
   canonicalRoot: string,
 ): boolean {
-  try {
-    const resolved = fs.realpathSync(realPath);
-    return isPathWithinRoot(resolved, canonicalRoot);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      // Path doesn't exist yet - validate parent instead
-      const parent = nodePath.dirname(realPath);
-      if (parent === realPath) return false;
-      return validateRealPath(parent, canonicalRoot);
-    }
-    // For other errors (EACCES, EIO, etc.), fail closed
-    return false;
-  }
+  return resolveCanonicalPath(realPath, canonicalRoot) !== null;
 }
 
 /**
@@ -84,44 +258,11 @@ export function resolveCanonicalPath(
   canonicalRoot: string,
 ): string | null {
   try {
-    const resolved = fs.realpathSync(realPath);
+    const resolved = nativeRealpathSync(realPath);
     return isPathWithinRoot(resolved, canonicalRoot) ? resolved : null;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-      const parent = nodePath.dirname(realPath);
-      if (parent === realPath) return null;
-      const parentCanon = resolveCanonicalPath(parent, canonicalRoot);
-      if (parentCanon === null) return null;
-
-      // Defense-in-depth: the leaf component might be a broken symlink
-      // whose target doesn't exist (causing the ENOENT above).
-      // realpathSync tried to follow it, failed, and we walked up.
-      // Check with lstatSync (which doesn't follow symlinks) whether
-      // the leaf is a symlink, and if so, validate its target stays
-      // within the sandbox by recursing through resolveCanonicalPath
-      // (which handles root canonicalization and ENOENT walk-up).
-      try {
-        const leafStat = fs.lstatSync(realPath);
-        if (leafStat.isSymbolicLink()) {
-          const target = fs.readlinkSync(realPath);
-          const resolvedTarget = nodePath.isAbsolute(target)
-            ? target
-            : nodePath.resolve(nodePath.dirname(realPath), target);
-          const validatedTarget = resolveCanonicalPath(
-            resolvedTarget,
-            canonicalRoot,
-          );
-          if (validatedTarget === null) {
-            return null;
-          }
-          return validatedTarget;
-        }
-      } catch {
-        // lstatSync ENOENT: the leaf truly doesn't exist (not a symlink
-        // entry on disk), so the walk-up basename is correct.
-      }
-
-      return nodePath.join(parentCanon, nodePath.basename(realPath));
+      return resolvePathComponentsWithinRoot(realPath, canonicalRoot);
     }
     return null;
   }
@@ -134,10 +275,9 @@ export function resolveCanonicalPath(
  *
  * Detection: compare the relative path from `root` (unresolved) with the
  * relative path from `canonicalRoot` (resolved).  A mismatch means a
- * symlink was followed somewhere in the path.
- *
- * This piggybacks on the `realpathSync` call inside `resolveCanonicalPath`
- * — the only extra cost is one string comparison.
+ * symlink was followed somewhere in the path (or case-only difference on
+ * macOS/Windows, which is verified by checking each existing component with
+ * `lstatSync` to ensure none is a symlink).
  */
 export function resolveCanonicalPathNoSymlinks(
   realPath: string,
@@ -152,16 +292,39 @@ export function resolveCanonicalPathNoSymlinks(
   const relFromCanonical = canonical.slice(canonicalRoot.length);
 
   if (relFromRoot !== relFromCanonical) {
-    return null; // symlink was traversed
+    const isCaseInsensitivePlatform =
+      process.platform === "darwin" || process.platform === "win32";
+    if (
+      !isCaseInsensitivePlatform ||
+      relFromRoot.normalize("NFC").toLowerCase() !==
+        relFromCanonical.normalize("NFC").toLowerCase()
+    ) {
+      return null; // symlink was traversed
+    }
+    // Verify no component along the relative path is a symlink (so a
+    // case-differing symlink like `foo -> FOO` is still rejected).
+    const sepRe = nodePath.sep === "\\" ? /[/\\]+/ : /\/+/;
+    const parts = relFromRoot.split(sepRe).filter(Boolean);
+    let walk = canonicalRoot;
+    for (const part of parts) {
+      walk = nodePath.join(walk, part);
+      try {
+        if (fs.lstatSync(walk).isSymbolicLink()) {
+          return null;
+        }
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+          break;
+        }
+        return null;
+      }
+    }
   }
 
   // Defense-in-depth: detect broken symlinks at the leaf component.
-  // resolveCanonicalPath's ENOENT walk-up masks broken symlinks: when
-  // realpathSync follows a symlink whose target doesn't exist, it returns
-  // ENOENT and the walk-up appends the literal basename — making the
-  // relative paths match even though the leaf IS a symlink.  Without this
-  // check, writeFile through a broken symlink pointing outside the sandbox
-  // would follow the link and create the target file.
+  // resolveCanonicalPath's ENOENT fallback resolves dangling symlinks; if a
+  // dangling symlink's target happens to share the same path spelling, an
+  // explicit lstatSync still rejects it.
   try {
     const stat = fs.lstatSync(resolvedReal);
     if (stat.isSymbolicLink()) {
@@ -221,7 +384,7 @@ export function sanitizeSymlinkTarget(
   // Absolute target: resolve and check if it's within root
   let resolved: string;
   try {
-    resolved = fs.realpathSync(rawTarget);
+    resolved = nativeRealpathSync(rawTarget);
   } catch {
     resolved = nodePath.resolve(rawTarget);
   }
@@ -253,14 +416,34 @@ export function sanitizeFsError(
   operation: string,
   passthroughPatterns: readonly string[],
 ): never {
-  const err = e as NodeJS.ErrnoException;
-  if (err.path === undefined) {
-    for (const pat of passthroughPatterns) {
-      if (err.message?.includes(pat)) {
-        throw e;
+  rethrowFatalExecutionError(e);
+  // Only pass through plain Error instances constructed by our own FS gates
+  // (never Node.js ErrnoExceptions, Error subclasses such as TypeError, or
+  // non-Error values), and sanitize any real OS paths defensively.
+  if (e instanceof Error) {
+    const err = e as NodeJS.ErrnoException;
+    if (
+      Object.getPrototypeOf(e) === Error.prototype &&
+      err.path === undefined &&
+      err.code === undefined
+    ) {
+      for (const pat of passthroughPatterns) {
+        if (err.message.includes(pat)) {
+          const sanitized = sanitizeErrorMessage(err.message);
+          if (sanitized !== err.message) {
+            throw new Error(sanitized);
+          }
+          throw e;
+        }
       }
     }
+    const code = typeof err.code === "string" && err.code ? err.code : "EIO";
+    throw new Error(`${code}: ${operation} '${virtualPath}'`);
   }
-  const code = err.code || "EIO";
+  const rawCode =
+    typeof e === "object" && e !== null && "code" in e
+      ? (e as { code?: unknown }).code
+      : undefined;
+  const code = typeof rawCode === "string" && rawCode ? rawCode : "EIO";
   throw new Error(`${code}: ${operation} '${virtualPath}'`);
 }

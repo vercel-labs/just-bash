@@ -5,6 +5,7 @@
  */
 
 import type { EvalContext } from "../evaluator.js";
+import { coerceStringBounded, formatJsonValue } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import {
   asQueryRecord,
@@ -48,11 +49,20 @@ export function evalSqlBuiltin(
         return [false];
       }
       // IN(stream1; stream2) - check if any value from stream1 is in stream2
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
+      const keyOf = (v: QueryValue): string =>
+        formatJsonValue(v, maxBytes, {
+          compact: true,
+          limitKind: "string_length",
+        });
       const stream1Vals = evaluate(value, args[0], ctx);
       const stream2Vals = evaluate(value, args[1], ctx);
-      const stream2Set = new Set(stream2Vals.map((v) => JSON.stringify(v)));
+      const stream2Set = new Set(stream2Vals.map(keyOf));
       for (const v of stream1Vals) {
-        if (stream2Set.has(JSON.stringify(v))) return [true];
+        if (stream2Set.has(keyOf(v))) return [true];
       }
       return [false];
     }
@@ -62,12 +72,16 @@ export function evalSqlBuiltin(
       // INDEX(stream; idx_expr) - create object using idx_expr as key
       // INDEX(stream; idx_expr; val_expr) - create object with idx_expr keys and val_expr values
       if (args.length === 0) return [Object.create(null)];
+      const maxKeyBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
       if (args.length === 1) {
         // INDEX(stream) - index by the values themselves (like group_by)
         const streamVals = evaluate(value, args[0], ctx);
         const result: Record<string, unknown> = Object.create(null);
         for (const v of streamVals) {
-          const key = String(v);
+          const key = coerceStringBounded(v, maxKeyBytes);
           // Defense against prototype pollution
           if (isSafeKey(key)) {
             safeSet(result, key, v);
@@ -82,7 +96,7 @@ export function evalSqlBuiltin(
         for (const v of streamVals) {
           const keys = evaluate(v, args[1], ctx);
           if (keys.length > 0) {
-            const key = String(keys[0]);
+            const key = coerceStringBounded(keys[0], maxKeyBytes);
             // Defense against prototype pollution
             if (isSafeKey(key)) {
               safeSet(result, key, v);
@@ -98,7 +112,7 @@ export function evalSqlBuiltin(
         const keys = evaluate(v, args[1], ctx);
         const vals = evaluate(v, args[2], ctx);
         if (keys.length > 0 && vals.length > 0) {
-          const key = String(keys[0]);
+          const key = coerceStringBounded(keys[0], maxKeyBytes);
           // Defense against prototype pollution
           if (isSafeKey(key)) {
             safeSet(result, key, vals[0]);
@@ -116,10 +130,15 @@ export function evalSqlBuiltin(
       const idxObj = asQueryRecord(evaluate(value, args[0], ctx)[0]);
       if (!idxObj) return [null];
       if (!Array.isArray(value)) return [null];
+      const maxKeyBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
       const results: QueryValue[] = [];
       for (const item of value) {
         const keys = evaluate(item, args[1], ctx);
-        const key = keys.length > 0 ? String(keys[0]) : "";
+        const key =
+          keys.length > 0 ? coerceStringBounded(keys[0], maxKeyBytes) : "";
         const lookup = safeHasOwn(idxObj, key) ? idxObj[key] : null;
         results.push([item, lookup]);
       }

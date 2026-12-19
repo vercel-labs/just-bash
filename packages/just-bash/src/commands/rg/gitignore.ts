@@ -11,7 +11,15 @@
 
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { IFileSystem } from "../../fs/interface.js";
-import { createUserRegex, type RegexLike } from "../../regex/index.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+  type RegexLike,
+} from "../../regex/index.js";
+
+// @banned-pattern-ignore: derived directly from DEFAULT_MAX_REGEX_PATTERN_LENGTH before regex conversion
+const MAX_GITIGNORE_PATTERN_LENGTH = DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2;
 
 interface GitignorePattern {
   /** Original pattern string */
@@ -90,6 +98,13 @@ export class GitignoreParser {
    * Convert a gitignore pattern to a regex
    */
   private patternToRegex(pattern: string, rooted: boolean): RegexLike {
+    if (pattern.length > MAX_GITIGNORE_PATTERN_LENGTH) {
+      throw new ExecutionLimitError(
+        `regular expression pattern length limit exceeded (${MAX_GITIGNORE_PATTERN_LENGTH})`,
+        "string_length",
+      );
+    }
+
     let regexStr = "";
 
     // If not rooted, can match at any depth
@@ -100,6 +115,7 @@ export class GitignoreParser {
     }
 
     let i = 0;
+    let noCloseBracket = false;
     while (i < pattern.length) {
       const char = pattern[i];
 
@@ -129,6 +145,11 @@ export class GitignoreParser {
         regexStr += "[^/]";
         i++;
       } else if (char === "[") {
+        if (noCloseBracket) {
+          regexStr += "\\[";
+          i++;
+          continue;
+        }
         // Character class - find the closing ]
         let j = i + 1;
         if (j < pattern.length && pattern[j] === "!") j++;
@@ -145,7 +166,8 @@ export class GitignoreParser {
           regexStr += charClass;
           i = j + 1;
         } else {
-          // No closing ], treat [ as literal
+          // No closing ] anywhere in the remainder of the pattern
+          noCloseBracket = true;
           regexStr += "\\[";
           i++;
         }
@@ -438,7 +460,8 @@ export async function loadGitignores(
       const content = await fs.readFile(absolutePath);
       // Add patterns from custom ignore file at the root level
       manager.addPatternsFromContent(content, startPath);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // Ignore missing files
     }
   }

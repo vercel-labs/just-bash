@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -238,7 +238,7 @@ describe("just-bash CLI", () => {
 
       expect(result.stdout).toBe("");
       expect(result.stderr).toBe(
-        "Error: Cannot read script file: script-name\nEIO: open '<path>'\n",
+        "Error: Cannot read script file: script-name\nEISDIR: illegal operation on a directory, read '<path>'\n",
       );
       expect(result.exitCode).toBe(1);
     });
@@ -349,6 +349,23 @@ describe("just-bash CLI", () => {
       expect(result.stdout).not.toContain("no");
       expect(result.exitCode).not.toBe(0);
     });
+
+    it("rejects combined flags when -c is not last", () => {
+      const result = runCli(["-cx", "'echo hi'", "--root", tempDir]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("-c must be the last flag");
+      expect(result.exitCode).toBe(1);
+    });
+
+    it("rejects positional script file combined with empty -c ''", () => {
+      fs.writeFileSync(path.join(tempDir, "leak.sh"), "echo leaked");
+      const result = runCli(["-c", "''", "leak.sh", "--root", tempDir]);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(
+        "Error: script file cannot be combined with -c\n",
+      );
+      expect(result.exitCode).toBe(1);
+    });
   });
 
   describe("stdin input", () => {
@@ -455,6 +472,48 @@ describe("just-bash CLI", () => {
         "/nonexistent/path/12345",
       ]);
       expect(result.exitCode).toBe(1);
+    });
+  });
+
+  describe("virtual shell CLI argument validation", () => {
+    const SHELL_BIN = path.resolve(__dirname, "../../dist/bin/shell/shell.js");
+
+    it("rejects dangling --cwd and --files flags without values", () => {
+      for (const flag of ["--cwd", "--files"]) {
+        const res = spawnSync("node", [SHELL_BIN, flag], {
+          cwd: tempDir,
+          input: "pwd\n",
+          encoding: "utf-8",
+        });
+        expect(res.status, `expected error for dangling ${flag}`).toBe(1);
+      }
+    });
+
+    it("rejects non-object JSON in --files", () => {
+      for (const [name, content] of [
+        ["str.json", '"hello"'],
+        ["arr.json", '["a","b"]'],
+        ["null.json", "null"],
+        ["num.json", "123"],
+      ]) {
+        const filePath = path.join(tempDir, name);
+        fs.writeFileSync(filePath, content);
+        const res = spawnSync("node", [SHELL_BIN, "--files", filePath], {
+          cwd: tempDir,
+          input: "ls /\n",
+          encoding: "utf-8",
+        });
+        expect(res.status, `expected error for ${name}`).toBe(1);
+      }
+    });
+
+    it("exits with code 2 on non-numeric exit argument", () => {
+      const res = spawnSync("node", [SHELL_BIN], {
+        cwd: tempDir,
+        input: "exit abc\n",
+        encoding: "utf-8",
+      });
+      expect(res.status).toBe(2);
     });
   });
 });
