@@ -7,9 +7,11 @@ import { decodeBytesToUtf8 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex, type RegexLike } from "../../regex/index.js";
+import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import { readFiles } from "../../utils/file-reader.js";
-import { type EvaluateOptions, evaluate } from "../query-engine/index.js";
+import { evaluate } from "../query-engine/index.js";
+import { createXanEvalOptions } from "./column-selection.js";
 import {
   type CsvData,
   type CsvRow,
@@ -357,14 +359,7 @@ export async function cmdFlatmap(
     ast: moonbladeToJq(e, true, moonbladeLimits),
   }));
 
-  const evalOptions: EvaluateOptions = {
-    limits: ctx.limits
-      ? {
-          maxIterations: ctx.limits.maxJqIterations,
-          maxStringLength: ctx.limits.maxStringLength,
-        }
-      : undefined,
-  };
+  const evalOptions = createXanEvalOptions(ctx);
 
   // New headers include mapped columns
   if (
@@ -436,6 +431,8 @@ export async function cmdFmt(
   ctx: RuntimeCommandContext,
 ): Promise<ExecResult> {
   // Fmt is essentially an alias for view
-  const { cmdView } = await import("./xan-view.js");
+  const { cmdView } = await DefenseInDepthBox.runTrustedAsync(
+    () => import("./xan-view.js"),
+  );
   return cmdView(args, ctx);
 }

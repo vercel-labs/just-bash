@@ -30,6 +30,21 @@ describe("html-to-markdown", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("invalid bullet marker");
     });
+
+    it("scans many unclosed tag prefixes before a distant self-closing marker in linear time", async () => {
+      const payload = `${"<div ".repeat(5_000)}${"a".repeat(100_000)}/>`;
+      const env = new Bash({
+        files: { "/bomb.html": payload },
+        executionLimits: {
+          maxStringLength: 1_048_576,
+          maxOutputSize: 1_048_576,
+        },
+      });
+      const t0 = performance.now();
+      const result = await env.exec("html-to-markdown /bomb.html");
+      expect(performance.now() - t0).toBeLessThan(1000);
+      expect(result.exitCode).toBe(0);
+    });
   });
 
   describe("basic conversion", () => {

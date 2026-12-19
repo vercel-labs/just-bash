@@ -23,6 +23,40 @@ const MAX_EXTGLOB_DEPTH = 256;
 interface PatternScanState {
   parenMap: Map<number, number> | null;
   failedBrackets: Set<number>;
+  posixCloses: number[] | null;
+  quotePositions: number[] | null;
+}
+
+function collectPatternMarkerPositions(
+  pattern: string,
+  marker: string,
+): number[] {
+  const positions: number[] = [];
+  const step = marker.length;
+  let pos = pattern.indexOf(marker, 0);
+  while (pos !== -1) {
+    positions.push(pos);
+    pos = pattern.indexOf(marker, pos + step);
+  }
+  return positions;
+}
+
+function findNextPatternMarker(positions: number[], from: number): number {
+  const len = positions.length;
+  if (len === 0 || positions[len - 1] < from) {
+    return -1;
+  }
+  let lo = 0;
+  let hi = len - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid] < from) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return positions[lo];
 }
 
 /**
@@ -45,6 +79,8 @@ export function patternToRegex(
   const state: PatternScanState = {
     parenMap: null,
     failedBrackets: new Set(),
+    posixCloses: null,
+    quotePositions: null,
   };
   return patternToRegexRange(
     pattern,
@@ -171,7 +207,7 @@ function patternToRegexRange(
       const classEnd =
         noCloseBracket || state.failedBrackets.has(i)
           ? -1
-          : findCharClassEnd(pattern, i, end, state.failedBrackets);
+          : findCharClassEnd(pattern, i, end, state);
       if (classEnd === -1) {
         // No matching ], escape the [
         regex += "\\[";
@@ -260,7 +296,7 @@ function findCharClassEnd(
   pattern: string,
   start: number,
   end: number,
-  failedBrackets: Set<number>,
+  state: PatternScanState,
 ): number {
   let i = start + 1;
   const visitedOpenBrackets: number[] = [];
@@ -290,7 +326,10 @@ function findCharClassEnd(
 
     // Handle single quotes inside character class (bash extension)
     if (pattern[i] === "'" && !noCloseQuote) {
-      const closeQuote = pattern.indexOf("'", i + 1);
+      if (state.quotePositions === null) {
+        state.quotePositions = collectPatternMarkerPositions(pattern, "'");
+      }
+      const closeQuote = findNextPatternMarker(state.quotePositions, i + 1);
       if (closeQuote !== -1 && closeQuote < end) {
         i = closeQuote + 1;
         continue;
@@ -301,7 +340,10 @@ function findCharClassEnd(
     // Handle POSIX classes [:name:]
     if (pattern[i] === "[" && i + 1 < end && pattern[i + 1] === ":") {
       if (!noClosePosix) {
-        const closePos = pattern.indexOf(":]", i + 2);
+        if (state.posixCloses === null) {
+          state.posixCloses = collectPatternMarkerPositions(pattern, ":]");
+        }
+        const closePos = findNextPatternMarker(state.posixCloses, i + 2);
         if (closePos !== -1 && closePos + 1 < end) {
           i = closePos + 2;
           continue;
@@ -315,9 +357,9 @@ function findCharClassEnd(
     i++;
   }
 
-  failedBrackets.add(start);
+  state.failedBrackets.add(start);
   for (const idx of visitedOpenBrackets) {
-    failedBrackets.add(idx);
+    state.failedBrackets.add(idx);
   }
   return -1;
 }
@@ -329,6 +371,8 @@ function findCharClassEnd(
 function convertCharClass(content: string): string {
   let result = "[";
   let i = 0;
+  let noCloseQuote = false;
+  let noClosePosix = false;
 
   // Handle negation
   if (content[0] === "^" || content[0] === "!") {
@@ -339,7 +383,7 @@ function convertCharClass(content: string): string {
   while (i < content.length) {
     // Handle single quotes inside character class (bash extension)
     // '...' makes its content literal, including ] and -
-    if (content[i] === "'") {
+    if (content[i] === "'" && !noCloseQuote) {
       const closeQuote = content.indexOf("'", i + 1);
       if (closeQuote !== -1) {
         // Add quoted content as literal characters
@@ -359,10 +403,12 @@ function convertCharClass(content: string): string {
         i = closeQuote + 1;
         continue;
       }
+      noCloseQuote = true;
     }
 
     // Handle POSIX classes like [:alpha:]
     if (
+      !noClosePosix &&
       content[i] === "[" &&
       i + 1 < content.length &&
       content[i + 1] === ":"
@@ -374,6 +420,7 @@ function convertCharClass(content: string): string {
         i = closePos + 2;
         continue;
       }
+      noClosePosix = true;
     }
 
     // Handle literal characters (escape regex special chars inside class)

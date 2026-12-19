@@ -70,6 +70,54 @@ function pushUrlencodePart(options: CurlOptions, value: string): void {
   options.dataParts.push({ value: encodeFormData(value) });
 }
 
+/** RFC 7230 HTTP method token. */
+const HTTP_METHOD_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function validateMethod(method: string): ExecResult | null {
+  if (!HTTP_METHOD_TOKEN_RE.test(method)) {
+    return {
+      stdout: "",
+      stderr: `curl: (3) invalid HTTP method: ${method}\n`,
+      exitCode: 3,
+    };
+  }
+  return null;
+}
+
+/**
+ * Safely apply a header to a Headers object, returning an error ExecResult
+ * instead of throwing an uncaught TypeError on invalid header names/values
+ * (such as CRLF, NUL bytes, whitespace in names, or non-ByteString Unicode).
+ */
+function applyHeader(
+  headers: Headers,
+  name: string,
+  value: string,
+  mode: "append" | "set",
+): ExecResult | null {
+  if (/[\r\n\x00]/.test(name) || /[\r\n\x00]/.test(value)) {
+    return {
+      stdout: "",
+      stderr: "curl: (3) invalid header: control characters not allowed\n",
+      exitCode: 3,
+    };
+  }
+  try {
+    if (mode === "append") {
+      headers.append(name, value);
+    } else {
+      headers.set(name, value);
+    }
+    return null;
+  } catch {
+    return {
+      stdout: "",
+      stderr: `curl: (3) invalid header: ${name}\n`,
+      exitCode: 3,
+    };
+  }
+}
+
 /**
  * Parse curl command line arguments
  */
@@ -93,18 +141,38 @@ export function parseOptions(args: string[]): CurlOptions | ExecResult {
 
   let impliesPost = false;
   let explicitMethod = false;
+  let endOfOptions = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
 
+    if (endOfOptions) {
+      options.url = arg;
+      continue;
+    }
+
+    if (arg === "--") {
+      endOfOptions = true;
+      continue;
+    }
+
     if (arg === "-X" || arg === "--request") {
-      options.method = args[++i] ?? "GET";
+      const method = args[++i] ?? "GET";
+      const err = validateMethod(method);
+      if (err) return err;
+      options.method = method;
       explicitMethod = true;
     } else if (arg.startsWith("-X")) {
-      options.method = arg.slice(2);
+      const method = arg.slice(2);
+      const err = validateMethod(method);
+      if (err) return err;
+      options.method = method;
       explicitMethod = true;
     } else if (arg.startsWith("--request=")) {
-      options.method = arg.slice(10);
+      const method = arg.slice(10);
+      const err = validateMethod(method);
+      if (err) return err;
+      options.method = method;
       explicitMethod = true;
     } else if (arg === "-H" || arg === "--header") {
       const header = args[++i];
@@ -113,7 +181,8 @@ export function parseOptions(args: string[]): CurlOptions | ExecResult {
         if (colonIndex > 0) {
           const name = header.slice(0, colonIndex).trim();
           const value = header.slice(colonIndex + 1).trim();
-          options.headers.append(name, value);
+          const err = applyHeader(options.headers, name, value, "append");
+          if (err) return err;
         }
       }
     } else if (arg.startsWith("--header=")) {
@@ -122,7 +191,8 @@ export function parseOptions(args: string[]): CurlOptions | ExecResult {
       if (colonIndex > 0) {
         const name = header.slice(0, colonIndex).trim();
         const value = header.slice(colonIndex + 1).trim();
-        options.headers.append(name, value);
+        const err = applyHeader(options.headers, name, value, "append");
+        if (err) return err;
       }
     } else if (arg === "-G" || arg === "--get") {
       options.getMode = true;
@@ -184,23 +254,57 @@ export function parseOptions(args: string[]): CurlOptions | ExecResult {
     } else if (arg.startsWith("--user=")) {
       options.user = arg.slice(7);
     } else if (arg === "-A" || arg === "--user-agent") {
-      options.headers.set("User-Agent", args[++i] ?? "");
+      const err = applyHeader(
+        options.headers,
+        "User-Agent",
+        args[++i] ?? "",
+        "set",
+      );
+      if (err) return err;
     } else if (arg.startsWith("-A")) {
-      options.headers.set("User-Agent", arg.slice(2));
+      const err = applyHeader(
+        options.headers,
+        "User-Agent",
+        arg.slice(2),
+        "set",
+      );
+      if (err) return err;
     } else if (arg.startsWith("--user-agent=")) {
-      options.headers.set("User-Agent", arg.slice(13));
+      const err = applyHeader(
+        options.headers,
+        "User-Agent",
+        arg.slice(13),
+        "set",
+      );
+      if (err) return err;
     } else if (arg === "-e" || arg === "--referer") {
-      options.headers.set("Referer", args[++i] ?? "");
+      const err = applyHeader(
+        options.headers,
+        "Referer",
+        args[++i] ?? "",
+        "set",
+      );
+      if (err) return err;
     } else if (arg.startsWith("-e")) {
-      options.headers.set("Referer", arg.slice(2));
+      const err = applyHeader(options.headers, "Referer", arg.slice(2), "set");
+      if (err) return err;
     } else if (arg.startsWith("--referer=")) {
-      options.headers.set("Referer", arg.slice(10));
+      const err = applyHeader(options.headers, "Referer", arg.slice(10), "set");
+      if (err) return err;
     } else if (arg === "-b" || arg === "--cookie") {
-      options.headers.set("Cookie", args[++i] ?? "");
+      const err = applyHeader(
+        options.headers,
+        "Cookie",
+        args[++i] ?? "",
+        "set",
+      );
+      if (err) return err;
     } else if (arg.startsWith("-b")) {
-      options.headers.set("Cookie", arg.slice(2));
+      const err = applyHeader(options.headers, "Cookie", arg.slice(2), "set");
+      if (err) return err;
     } else if (arg.startsWith("--cookie=")) {
-      options.headers.set("Cookie", arg.slice(9));
+      const err = applyHeader(options.headers, "Cookie", arg.slice(9), "set");
+      if (err) return err;
     } else if (arg === "-c" || arg === "--cookie-jar") {
       options.cookieJar = args[++i];
     } else if (arg.startsWith("--cookie-jar=")) {

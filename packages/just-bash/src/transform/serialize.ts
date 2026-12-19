@@ -36,13 +36,17 @@ export function serialize(node: ScriptNode): string {
 export { serializeWord };
 
 function serializeScript(node: ScriptNode): string {
-  return node.statements.map(serializeStatement).join("\n");
+  return serializeBody(node.statements).text;
 }
 
-function serializeStatement(node: StatementNode): string {
+function serializeStatement(node: StatementNode): {
+  text: string;
+  endsWithHeredoc: boolean;
+} {
+  const pendingHeredocs: string[] = [];
   const parts: string[] = [];
   for (let i = 0; i < node.pipelines.length; i++) {
-    parts.push(serializePipeline(node.pipelines[i]));
+    parts.push(serializePipeline(node.pipelines[i], pendingHeredocs));
     if (i < node.operators.length) {
       parts.push(node.operators[i]);
     }
@@ -51,10 +55,17 @@ function serializeStatement(node: StatementNode): string {
   if (node.background) {
     result += " &";
   }
-  return result;
+  if (pendingHeredocs.length > 0) {
+    result += `\n${pendingHeredocs.join("\n")}`;
+    return { text: result, endsWithHeredoc: true };
+  }
+  return { text: result, endsWithHeredoc: false };
 }
 
-function serializePipeline(node: PipelineNode): string {
+function serializePipeline(
+  node: PipelineNode,
+  pendingHeredocs: string[],
+): string {
   const prefix: string[] = [];
   if (node.timed) {
     prefix.push(node.timePosix ? "time -p" : "time");
@@ -65,7 +76,7 @@ function serializePipeline(node: PipelineNode): string {
 
   const cmdParts: string[] = [];
   for (let i = 0; i < node.commands.length; i++) {
-    cmdParts.push(serializeCommand(node.commands[i]));
+    cmdParts.push(serializeCommand(node.commands[i], pendingHeredocs));
     if (i < node.commands.length - 1) {
       const pipeStderr = node.pipeStderr?.[i];
       cmdParts.push(pipeStderr ? "|&" : "|");
@@ -76,32 +87,35 @@ function serializePipeline(node: PipelineNode): string {
   return prefixStr + cmdParts.join(" ");
 }
 
-function serializeCommand(node: CommandNode): string {
+function serializeCommand(
+  node: CommandNode,
+  pendingHeredocs: string[],
+): string {
   switch (node.type) {
     case "SimpleCommand":
-      return serializeSimpleCommand(node);
+      return serializeSimpleCommand(node, pendingHeredocs);
     case "If":
-      return serializeIf(node);
+      return serializeIf(node, pendingHeredocs);
     case "For":
-      return serializeFor(node);
+      return serializeFor(node, pendingHeredocs);
     case "CStyleFor":
-      return serializeCStyleFor(node);
+      return serializeCStyleFor(node, pendingHeredocs);
     case "While":
-      return serializeWhile(node);
+      return serializeWhile(node, pendingHeredocs);
     case "Until":
-      return serializeUntil(node);
+      return serializeUntil(node, pendingHeredocs);
     case "Case":
-      return serializeCase(node);
+      return serializeCase(node, pendingHeredocs);
     case "Subshell":
-      return serializeSubshell(node);
+      return serializeSubshell(node, pendingHeredocs);
     case "Group":
-      return serializeGroup(node);
+      return serializeGroup(node, pendingHeredocs);
     case "ArithmeticCommand":
-      return serializeArithmeticCommand(node);
+      return serializeArithmeticCommand(node, pendingHeredocs);
     case "ConditionalCommand":
-      return serializeConditionalCommand(node);
+      return serializeConditionalCommand(node, pendingHeredocs);
     case "FunctionDef":
-      return serializeFunctionDef(node);
+      return serializeFunctionDef(node, pendingHeredocs);
     default: {
       const _exhaustive: never = node;
       throw new Error(
@@ -111,7 +125,10 @@ function serializeCommand(node: CommandNode): string {
   }
 }
 
-function serializeSimpleCommand(node: SimpleCommandNode): string {
+function serializeSimpleCommand(
+  node: SimpleCommandNode,
+  pendingHeredocs: string[],
+): string {
   const parts: string[] = [];
 
   for (const assign of node.assignments) {
@@ -127,7 +144,7 @@ function serializeSimpleCommand(node: SimpleCommandNode): string {
   }
 
   for (const redir of node.redirections) {
-    parts.push(serializeRedirection(redir));
+    parts.push(serializeRedirection(redir, pendingHeredocs));
   }
 
   return parts.join(" ");
@@ -146,7 +163,7 @@ function serializeAssignment(node: AssignmentNode): string {
 }
 
 function serializeWord(node: WordNode): string {
-  return node.parts.map((p) => serializeWordPart(p, false)).join("");
+  return serializeWordParts(node.parts, false);
 }
 
 /**
@@ -154,7 +171,58 @@ function serializeWord(node: WordNode): string {
  * need escaping (e.g., inside ${...} parameter expansions).
  */
 function serializeWordRaw(node: WordNode): string {
-  return node.parts.map((p) => serializeWordPart(p, true)).join("");
+  return serializeWordParts(node.parts, true);
+}
+
+/**
+ * Serialize a sequence of WordParts, forcing `${VAR}` braces on a bare
+ * parameter expansion whenever the next serialized part begins with an
+ * identifier character (`[A-Za-z0-9_]`) that would otherwise merge into
+ * the variable name (e.g. `"${foo}bar"` must not become `"$foobar"`).
+ */
+function serializeWordParts(
+  parts: WordPart[],
+  inDoubleQuotes: boolean,
+): string {
+  if (parts.length === 0) return "";
+  // Track whether an unclosed `Glob` `[` bracket is open in this word so that
+  // a matching closing `Literal("]")` (e.g. `[[ -v assoc["empty"] ]]`) is not
+  // backslash-escaped into `\]`, which breaks conditional bracket parsing.
+  const closesOpenBracket: boolean[] = new Array(parts.length).fill(false);
+  if (!inDoubleQuotes) {
+    let bracketDepth = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (p.type === "Glob") {
+        for (const ch of p.pattern) {
+          if (ch === "[") bracketDepth++;
+          else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+        }
+      } else if (p.type === "Literal" && bracketDepth > 0 && p.value === "]") {
+        closesOpenBracket[i] = true;
+        bracketDepth--;
+      }
+    }
+  }
+
+  const rendered: string[] = new Array(parts.length);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (closesOpenBracket[i]) {
+      rendered[i] = "]";
+    } else if (
+      part.type === "ParameterExpansion" &&
+      !part.operation &&
+      i + 1 < parts.length &&
+      /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(part.parameter) &&
+      /^[a-zA-Z0-9_]/.test(rendered[i + 1])
+    ) {
+      rendered[i] = `\${${part.parameter}}`;
+    } else {
+      rendered[i] = serializeWordPart(part, inDoubleQuotes);
+    }
+  }
+  return rendered.join("");
 }
 
 function serializeWordPart(part: WordPart, inDoubleQuotes: boolean): string {
@@ -164,24 +232,25 @@ function serializeWordPart(part: WordPart, inDoubleQuotes: boolean): string {
         ? escapeDoubleQuoted(part.value)
         : escapeLiteral(part.value);
     case "SingleQuoted":
+      if (part.value.includes("'")) {
+        return `'${part.value.replace(/'/g, "'\\''")}'`;
+      }
       return `'${part.value}'`;
     case "DoubleQuoted":
-      return `"${part.parts.map((p) => serializeWordPart(p, true)).join("")}"`;
+      return `"${serializeWordParts(part.parts, true)}"`;
     case "Escaped":
       return `\\${part.value}`;
     case "ParameterExpansion":
       return serializeParameterExpansion(part);
     case "CommandSubstitution":
-      if (part.legacy) {
-        return `\`${serializeScript(part.body)}\``;
-      }
-      return `$(${serializeScript(part.body)})`;
+      return serializeCommandSubstitution(part, inDoubleQuotes);
     case "ArithmeticExpansion":
       return `$((${serializeArithExpr(part.expression.expression)}))`;
-    case "ProcessSubstitution":
-      return part.direction === "input"
-        ? `<(${serializeScript(part.body)})`
-        : `>(${serializeScript(part.body)})`;
+    case "ProcessSubstitution": {
+      const inner = serializeBody(part.body.statements);
+      const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
+      return part.direction === "input" ? `<(${bodyStr})` : `>(${bodyStr})`;
+    }
     case "BraceExpansion":
       return serializeBraceExpansion(part);
     case "TildeExpansion":
@@ -197,6 +266,32 @@ function serializeWordPart(part: WordPart, inDoubleQuotes: boolean): string {
   }
 }
 
+const LITERAL_CONTROL_RE = /[\n\r\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+/**
+ * Format a string using ANSI-C `$'...'` quoting so newlines and control bytes
+ * survive round-tripping (backslash-newline in bash is line continuation,
+ * which strips the newline rather than preserving it).
+ */
+function formatAnsiCQuoted(value: string): string {
+  let out = "$'";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    const code = value.charCodeAt(i);
+    if (ch === "\\") out += "\\\\";
+    else if (ch === "'") out += "\\'";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code < 0x20 || code === 0x7f) {
+      out += `\\x${code.toString(16).padStart(2, "0")}`;
+    } else {
+      out += ch;
+    }
+  }
+  return `${out}'`;
+}
+
 /**
  * Escape shell metacharacters in literal values that appear outside of quotes.
  * These characters would otherwise cause word splitting, globbing, or be
@@ -208,6 +303,9 @@ function serializeWordPart(part: WordPart, inDoubleQuotes: boolean): string {
  * from Literal to Escaped without functional benefit.
  */
 function escapeLiteral(value: string): string {
+  if (LITERAL_CONTROL_RE.test(value)) {
+    return formatAnsiCQuoted(value);
+  }
   return value.replace(/[\s\\'"`!|&;()<>{}[\]*?~#]/g, "\\$&");
 }
 
@@ -231,7 +329,25 @@ function escapeDoubleQuoted(value: string): string {
  * escaping) while still handling expansions and other word parts.
  */
 function serializeHeredocContent(node: WordNode, quoted: boolean): string {
-  return node.parts.map((p) => serializeHeredocPart(p, quoted)).join("");
+  if (quoted) {
+    return node.parts.map((p) => serializeHeredocPart(p, true)).join("");
+  }
+  const rendered: string[] = new Array(node.parts.length);
+  for (let i = node.parts.length - 1; i >= 0; i--) {
+    const part = node.parts[i];
+    if (
+      part.type === "ParameterExpansion" &&
+      !part.operation &&
+      i + 1 < node.parts.length &&
+      /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(part.parameter) &&
+      /^[a-zA-Z0-9_]/.test(rendered[i + 1])
+    ) {
+      rendered[i] = `\${${part.parameter}}`;
+    } else {
+      rendered[i] = serializeHeredocPart(part, false);
+    }
+  }
+  return rendered.join("");
 }
 
 function serializeHeredocPart(part: WordPart, quoted: boolean): string {
@@ -247,10 +363,7 @@ function serializeHeredocPart(part: WordPart, quoted: boolean): string {
     case "ParameterExpansion":
       return serializeParameterExpansion(part);
     case "CommandSubstitution":
-      if (part.legacy) {
-        return `\`${serializeScript(part.body)}\``;
-      }
-      return `$(${serializeScript(part.body)})`;
+      return serializeCommandSubstitution(part, false);
     case "ArithmeticExpansion":
       return `$((${serializeArithExpr(part.expression.expression)}))`;
     default:
@@ -258,6 +371,29 @@ function serializeHeredocPart(part: WordPart, quoted: boolean): string {
       // and expansions. For any other part type, fall back to unquoted.
       return serializeWordPart(part, false);
   }
+}
+
+function serializeCommandSubstitution(
+  part: Extract<WordPart, { type: "CommandSubstitution" }>,
+  inDoubleQuotes: boolean,
+): string {
+  const inner = serializeBody(part.body.statements);
+  const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
+  if (part.legacy) {
+    // Legacy backticks unescape `\\`, `` \` ``, `\$`, and (inside double
+    // quotes) `\"` before parsing the inner command. Re-escape `\` and `` ` ``
+    // (plus `"` in double quotes) so round-tripping preserves the exact AST.
+    const escaped = inDoubleQuotes
+      ? bodyStr.replace(/[\\`"]/g, "\\$&")
+      : bodyStr.replace(/[\\`]/g, "\\$&");
+    return `\`${escaped}\``;
+  }
+  // Separate `$(` from a leading `(` (e.g. a nested subshell) so it is not
+  // reparsed as an arithmetic expansion `$((...))`.
+  if (bodyStr.startsWith("(")) {
+    return `$( ${bodyStr} )`;
+  }
+  return `$(${bodyStr})`;
 }
 
 function serializeParameterExpansion(node: ParameterExpansionPart): string {
@@ -366,7 +502,10 @@ function serializeBraceItem(item: BraceItem): string {
   return `${startStr}..${endStr}`;
 }
 
-function serializeRedirection(node: RedirectionNode): string {
+function serializeRedirection(
+  node: RedirectionNode,
+  pendingHeredocs: string[],
+): string {
   const fdStr = node.fdVariable
     ? `{${node.fdVariable}}`
     : node.fd !== null
@@ -379,10 +518,15 @@ function serializeRedirection(node: RedirectionNode): string {
       throw new Error("Cannot serialize an unterminated here-document");
     }
     const delimStr = heredoc.quoted
-      ? `'${heredoc.delimiter}'`
+      ? heredoc.delimiter.includes("'")
+        ? `"${escapeDoubleQuoted(heredoc.delimiter)}"`
+        : `'${heredoc.delimiter}'`
       : heredoc.delimiter;
     const content = serializeHeredocContent(heredoc.content, heredoc.quoted);
-    return `${fdStr}${node.operator}${delimStr}\n${content}${heredoc.delimiter}`;
+    const body =
+      content.length > 0 && !content.endsWith("\n") ? `${content}\n` : content;
+    pendingHeredocs.push(`${body}${heredoc.delimiter}`);
+    return `${fdStr}${node.operator}${delimStr}`;
   }
 
   if (node.operator === "<<<") {
@@ -397,33 +541,50 @@ function serializeRedirection(node: RedirectionNode): string {
   return `${fdStr}${node.operator} ${serializeWord(node.target as WordNode)}`;
 }
 
-function serializeRedirections(redirections: RedirectionNode[]): string {
+function serializeRedirections(
+  redirections: RedirectionNode[],
+  pendingHeredocs: string[],
+): string {
   if (redirections.length === 0) return "";
-  return ` ${redirections.map(serializeRedirection).join(" ")}`;
+  return ` ${redirections.map((r) => serializeRedirection(r, pendingHeredocs)).join(" ")}`;
 }
 
 // Compound commands
 
-function serializeBody(statements: StatementNode[]): string {
-  return statements.map(serializeStatement).join("\n");
+function serializeBody(statements: StatementNode[]): {
+  text: string;
+  endsWithHeredoc: boolean;
+} {
+  if (statements.length === 0) {
+    return { text: "", endsWithHeredoc: false };
+  }
+  const lines: string[] = [];
+  let lastEndedWithHeredoc = false;
+  for (const stmt of statements) {
+    const res = serializeStatement(stmt);
+    lines.push(res.text);
+    lastEndedWithHeredoc = res.endsWithHeredoc;
+  }
+  return { text: lines.join("\n"), endsWithHeredoc: lastEndedWithHeredoc };
 }
 
-function serializeIf(node: IfNode): string {
+function serializeIf(node: IfNode, pendingHeredocs: string[]): string {
   const parts: string[] = [];
   for (let i = 0; i < node.clauses.length; i++) {
     const clause = node.clauses[i];
     const keyword = i === 0 ? "if" : "elif";
-    parts.push(
-      `${keyword} ${serializeBody(clause.condition)}; then\n${serializeBody(clause.body)}`,
-    );
+    const cond = serializeBody(clause.condition);
+    const sep = cond.endsWithHeredoc ? "\n" : "; ";
+    const body = serializeBody(clause.body).text;
+    parts.push(`${keyword} ${cond.text}${sep}then\n${body}`);
   }
   if (node.elseBody) {
-    parts.push(`else\n${serializeBody(node.elseBody)}`);
+    parts.push(`else\n${serializeBody(node.elseBody).text}`);
   }
-  return `${parts.join("\n")}${"\n"}fi${serializeRedirections(node.redirections)}`;
+  return `${parts.join("\n")}${"\n"}fi${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeFor(node: ForNode): string {
+function serializeFor(node: ForNode, pendingHeredocs: string[]): string {
   let header: string;
   if (node.words === null) {
     header = `for ${node.variable}`;
@@ -431,59 +592,85 @@ function serializeFor(node: ForNode): string {
     const words = node.words.map(serializeWord).join(" ");
     header = `for ${node.variable} in ${words}`;
   }
-  return `${header}; do\n${serializeBody(node.body)}\ndone${serializeRedirections(node.redirections)}`;
+  return `${header}; do\n${serializeBody(node.body).text}\ndone${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeCStyleFor(node: CStyleForNode): string {
+function serializeCStyleFor(
+  node: CStyleForNode,
+  pendingHeredocs: string[],
+): string {
   const init = node.init ? serializeArithExpr(node.init.expression) : "";
   const cond = node.condition
     ? serializeArithExpr(node.condition.expression)
     : "";
   const update = node.update ? serializeArithExpr(node.update.expression) : "";
-  return `for ((${init}; ${cond}; ${update})); do\n${serializeBody(node.body)}\ndone${serializeRedirections(node.redirections)}`;
+  return `for ((${init}; ${cond}; ${update})); do\n${serializeBody(node.body).text}\ndone${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeWhile(node: WhileNode): string {
-  return `while ${serializeBody(node.condition)}; do\n${serializeBody(node.body)}\ndone${serializeRedirections(node.redirections)}`;
+function serializeWhile(node: WhileNode, pendingHeredocs: string[]): string {
+  const cond = serializeBody(node.condition);
+  const sep = cond.endsWithHeredoc ? "\n" : "; ";
+  return `while ${cond.text}${sep}do\n${serializeBody(node.body).text}\ndone${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeUntil(node: UntilNode): string {
-  return `until ${serializeBody(node.condition)}; do\n${serializeBody(node.body)}\ndone${serializeRedirections(node.redirections)}`;
+function serializeUntil(node: UntilNode, pendingHeredocs: string[]): string {
+  const cond = serializeBody(node.condition);
+  const sep = cond.endsWithHeredoc ? "\n" : "; ";
+  return `until ${cond.text}${sep}do\n${serializeBody(node.body).text}\ndone${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeCase(node: CaseNode): string {
+function serializeCase(node: CaseNode, pendingHeredocs: string[]): string {
   const items = node.items.map(serializeCaseItem).join("\n");
-  return `case ${serializeWord(node.word)} in\n${items}\nesac${serializeRedirections(node.redirections)}`;
+  return `case ${serializeWord(node.word)} in\n${items}\nesac${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
 function serializeCaseItem(node: CaseItemNode): string {
   const patterns = node.patterns.map(serializeWord).join(" | ");
-  const body = serializeBody(node.body);
+  const body = serializeBody(node.body).text;
   if (body) {
     return `${patterns})\n${body}\n${node.terminator}`;
   }
   return `${patterns})\n${node.terminator}`;
 }
 
-function serializeSubshell(node: SubshellNode): string {
-  return `(${serializeBody(node.body)})${serializeRedirections(node.redirections)}`;
+function serializeSubshell(
+  node: SubshellNode,
+  pendingHeredocs: string[],
+): string {
+  const inner = serializeBody(node.body);
+  const bodyStr = inner.endsWithHeredoc ? `${inner.text}\n` : inner.text;
+  // Separate nested subshells `( ( ... ) )` with spaces so they are not
+  // reparsed as arithmetic commands `(( ... ))`.
+  const wrapped = bodyStr.startsWith("(") ? `( ${bodyStr} )` : `(${bodyStr})`;
+  return `${wrapped}${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeGroup(node: GroupNode): string {
-  return `{ ${serializeBody(node.body)}; }${serializeRedirections(node.redirections)}`;
+function serializeGroup(node: GroupNode, pendingHeredocs: string[]): string {
+  const inner = serializeBody(node.body);
+  const closing = inner.endsWithHeredoc ? "\n}" : "; }";
+  return `{ ${inner.text}${closing}${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeArithmeticCommand(node: ArithmeticCommandNode): string {
-  return `((${serializeArithExpr(node.expression.expression)}))${serializeRedirections(node.redirections)}`;
+function serializeArithmeticCommand(
+  node: ArithmeticCommandNode,
+  pendingHeredocs: string[],
+): string {
+  return `((${serializeArithExpr(node.expression.expression)}))${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeConditionalCommand(node: ConditionalCommandNode): string {
-  return `[[ ${serializeCondExpr(node.expression)} ]]${serializeRedirections(node.redirections)}`;
+function serializeConditionalCommand(
+  node: ConditionalCommandNode,
+  pendingHeredocs: string[],
+): string {
+  return `[[ ${serializeCondExpr(node.expression)} ]]${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
-function serializeFunctionDef(node: FunctionDefNode): string {
-  const body = serializeCommand(node.body);
-  return `${node.name}() ${body}${serializeRedirections(node.redirections)}`;
+function serializeFunctionDef(
+  node: FunctionDefNode,
+  pendingHeredocs: string[],
+): string {
+  const body = serializeCommand(node.body, pendingHeredocs);
+  return `${node.name}() ${body}${serializeRedirections(node.redirections, pendingHeredocs)}`;
 }
 
 // Arithmetic expressions
@@ -498,11 +685,19 @@ function serializeArithExpr(expr: ArithExpr): string {
       return `$${expr.name}`;
     case "ArithBinary":
       return `${serializeArithExpr(expr.left)} ${expr.operator} ${serializeArithExpr(expr.right)}`;
-    case "ArithUnary":
+    case "ArithUnary": {
+      const operandStr = serializeArithExpr(expr.operand);
       if (expr.prefix) {
-        return `${expr.operator}${serializeArithExpr(expr.operand)}`;
+        if (
+          (expr.operator === "-" || expr.operator === "+") &&
+          operandStr.startsWith(expr.operator)
+        ) {
+          return `${expr.operator} ${operandStr}`;
+        }
+        return `${expr.operator}${operandStr}`;
       }
-      return `${serializeArithExpr(expr.operand)}${expr.operator}`;
+      return `${operandStr}${expr.operator}`;
+    }
     case "ArithTernary":
       return `${serializeArithExpr(expr.condition)} ? ${serializeArithExpr(expr.consequent)} : ${serializeArithExpr(expr.alternate)}`;
     case "ArithAssignment": {
@@ -547,7 +742,9 @@ function serializeArithExpr(expr: ArithExpr): string {
     case "ArithDoubleSubscript":
       return `${expr.array}[${serializeArithExpr(expr.index)}]`;
     case "ArithNumberSubscript":
-      return `${expr.number}[${expr.errorToken}]`;
+      return expr.errorToken.startsWith("[")
+        ? `${expr.number}${expr.errorToken}`
+        : `${expr.number}[${expr.errorToken}]`;
     case "ArithSyntaxError":
       return expr.errorToken;
     case "ArithSingleQuote":

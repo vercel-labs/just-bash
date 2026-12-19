@@ -20,7 +20,7 @@ import {
 } from "../regex/index.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
-import { ExecutionLimitError } from "./errors.js";
+import { ControlFlowError, ExecutionLimitError } from "./errors.js";
 import {
   escapeRegexChars,
   expandWord,
@@ -118,6 +118,12 @@ export async function evaluateConditional(
       switch (expr.operator) {
         case "=~": {
           try {
+            if (right.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH) {
+              throw new ExecutionLimitError(
+                `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+                "string_length",
+              );
+            }
             const nocasematch = ctx.state.shoptOptions.nocasematch;
             // Convert POSIX ERE syntax to JavaScript regex syntax
             const jsPattern = posixEreToJsRegex(right);
@@ -415,24 +421,47 @@ async function evaluateTestAnd(
   return { value, pos: newPos };
 }
 
+const MAX_TEST_EXPR_DEPTH = 200;
+
 async function evaluateTestNot(
   ctx: InterpreterContext,
   args: string[],
   pos: number,
 ): Promise<{ value: boolean; pos: number }> {
-  const depth = ctx.executionScope.enterDepth(
-    "test_expression",
-    ctx.limits.maxCallDepth,
-    "test expression",
-  );
+  // Cap recursion below V8's async call-stack ceiling even when maxCallDepth is high,
+  // while still charging one depth unit per leading `!` so `test ! ! ! ...` enforces maxCallDepth.
+  const maxDepth = Math.min(ctx.limits.maxCallDepth, MAX_TEST_EXPR_DEPTH);
+  const leases: Array<{ release(): void }> = [];
+  let negated = false;
+  let cur = pos;
   try {
-    if (args[pos] === "!") {
-      const { value, pos: newPos } = await evaluateTestNot(ctx, args, pos + 1);
-      return { value: !value, pos: newPos };
+    while (args[cur] === "!") {
+      ctx.executionScope.consumeWork(1, "test expression");
+      leases.push(
+        ctx.executionScope.enterDepth(
+          "test_expression",
+          maxDepth,
+          "test expression",
+        ),
+      );
+      negated = !negated;
+      cur++;
     }
-    return evaluateTestPrimary(ctx, args, pos);
+    if (leases.length === 0) {
+      leases.push(
+        ctx.executionScope.enterDepth(
+          "test_expression",
+          maxDepth,
+          "test expression",
+        ),
+      );
+    }
+    const { value, pos: newPos } = await evaluateTestPrimary(ctx, args, cur);
+    return { value: negated ? !value : value, pos: newPos };
   } finally {
-    depth.release();
+    for (let i = leases.length - 1; i >= 0; i--) {
+      leases[i].release();
+    }
   }
 }
 
@@ -537,7 +566,12 @@ export function matchPattern(
   // Use 's' flag (dotAll) so that * matches newlines in the value
   // This matches bash behavior where patterns like *foo* match multiline values
   const flags = nocasematch ? "is" : "s";
-  return createUserRegex(regex, flags).test(value);
+  try {
+    return createUserRegex(regex, flags).test(value);
+  } catch (error) {
+    rethrowFatalExecutionError(error);
+    return false;
+  }
 }
 
 function assertExtglobDepth(pattern: string, maximum: number): void {
@@ -931,7 +965,9 @@ async function evalArithExpr(
     const parser = new Parser();
     const arithAst = parseArithmeticExpression(parser, expr);
     return await evaluateArithmetic(ctx, arithAst.expression);
-  } catch {
+  } catch (error) {
+    rethrowFatalExecutionError(error);
+    if (error instanceof ControlFlowError) throw error;
     // If parsing fails, try simple numeric
     return parseNumeric(expr);
   }
@@ -1056,6 +1092,42 @@ function parseNumericDecimal(value: string): { value: number; valid: boolean } {
   return { value: negative ? -result : result, valid: true };
 }
 
+interface PosixEreScanState {
+  noCloseBracket: boolean;
+  failedLoopPositions: Set<number> | null;
+  posixCloses: number[] | null;
+  dotCloses: number[] | null;
+  eqCloses: number[] | null;
+}
+
+function collectMarkerPositions(pattern: string, marker: string): number[] {
+  const positions: number[] = [];
+  let pos = pattern.indexOf(marker, 0);
+  while (pos !== -1) {
+    positions.push(pos);
+    pos = pattern.indexOf(marker, pos + 2);
+  }
+  return positions;
+}
+
+function findNextMarkerPosition(positions: number[], from: number): number {
+  const len = positions.length;
+  if (len === 0 || positions[len - 1] < from) {
+    return -1;
+  }
+  let lo = 0;
+  let hi = len - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid] < from) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return positions[lo];
+}
+
 /**
  * Convert a POSIX Extended Regular Expression to JavaScript RegExp syntax.
  *
@@ -1070,6 +1142,13 @@ function parseNumericDecimal(value: string): { value: number; valid: boolean } {
 function posixEreToJsRegex(pattern: string): string {
   let result = "";
   let i = 0;
+  const state: PosixEreScanState = {
+    noCloseBracket: false,
+    failedLoopPositions: null,
+    posixCloses: null,
+    dotCloses: null,
+    eqCloses: null,
+  };
 
   while (i < pattern.length) {
     // Handle backslash escapes - skip the escaped character
@@ -1077,10 +1156,15 @@ function posixEreToJsRegex(pattern: string): string {
       result += pattern[i] + pattern[i + 1];
       i += 2;
     } else if (pattern[i] === "[") {
-      // Found start of character class
-      const classResult = convertPosixCharClass(pattern, i);
-      result += classResult.converted;
-      i = classResult.endIndex;
+      if (state.noCloseBracket) {
+        result += "\\[";
+        i++;
+      } else {
+        // Found start of character class
+        const classResult = convertPosixCharClass(pattern, i, state);
+        result += classResult.converted;
+        i = classResult.endIndex;
+      }
     } else {
       result += pattern[i];
       i++;
@@ -1099,6 +1183,7 @@ function posixEreToJsRegex(pattern: string): string {
 function convertPosixCharClass(
   pattern: string,
   startIndex: number,
+  state: PosixEreScanState,
 ): { converted: string; endIndex: number } {
   let i = startIndex + 1;
   let result = "[";
@@ -1132,8 +1217,15 @@ function convertPosixCharClass(
   // Collect the rest of the character class content
   let classContent = "";
   let foundClose = false;
+  let skippedBracketConstruct = false;
+  const visited: number[] = [];
 
   while (i < pattern.length) {
+    if (state.failedLoopPositions?.has(i)) {
+      skippedBracketConstruct = true;
+      break;
+    }
+    visited.push(i);
     const ch = pattern[i];
 
     if (ch === "]") {
@@ -1145,10 +1237,14 @@ function convertPosixCharClass(
 
     // Handle POSIX character classes like [:alpha:]
     if (ch === "[" && i + 1 < pattern.length && pattern[i + 1] === ":") {
-      const endPos = pattern.indexOf(":]", i + 2);
+      if (state.posixCloses === null) {
+        state.posixCloses = collectMarkerPositions(pattern, ":]");
+      }
+      const endPos = findNextMarkerPosition(state.posixCloses, i + 2);
       if (endPos !== -1) {
         const className = pattern.slice(i + 2, endPos);
         classContent += posixClassToJsClass(className);
+        skippedBracketConstruct = true;
         i = endPos + 2;
         continue;
       }
@@ -1159,12 +1255,24 @@ function convertPosixCharClass(
     if (ch === "[" && i + 1 < pattern.length) {
       const next = pattern[i + 1];
       if (next === "." || next === "=") {
-        const endMarker = `${next}]`;
-        const endPos = pattern.indexOf(endMarker, i + 2);
+        let positions: number[];
+        if (next === ".") {
+          if (state.dotCloses === null) {
+            state.dotCloses = collectMarkerPositions(pattern, ".]");
+          }
+          positions = state.dotCloses;
+        } else {
+          if (state.eqCloses === null) {
+            state.eqCloses = collectMarkerPositions(pattern, "=]");
+          }
+          positions = state.eqCloses;
+        }
+        const endPos = findNextMarkerPosition(positions, i + 2);
         if (endPos !== -1) {
           // For now, just include the content as literal
           const content = pattern.slice(i + 2, endPos);
           classContent += content;
+          skippedBracketConstruct = true;
           i = endPos + 2;
           continue;
         }
@@ -1183,6 +1291,16 @@ function convertPosixCharClass(
   }
 
   if (!foundClose) {
+    if (!skippedBracketConstruct) {
+      state.noCloseBracket = true;
+    } else {
+      if (state.failedLoopPositions === null) {
+        state.failedLoopPositions = new Set<number>();
+      }
+      for (const pos of visited) {
+        state.failedLoopPositions.add(pos);
+      }
+    }
     // No closing bracket found - return as literal [
     return { converted: "\\[", endIndex: startIndex + 1 };
   }

@@ -1,5 +1,23 @@
 # just-bash
 
+## 3.6.5
+
+### Patch Changes
+
+- [#810](https://github.com/vercel-labs/just-bash/pull/810) [`d4b8733`](https://github.com/vercel-labs/just-bash/commit/d4b87333903fe8a62cac62bc53867160b69402ed) Thanks [@cramforce](https://github.com/cramforce)! - Optimize parser, lexer, glob/pattern, regex, and command scanners to run in linear time:
+
+  - Share compact typed-array delimiter caches across `parseWordParts` (including recursive brace items) and memoize `findCharacterClassEnd`, `findExtglobClose`, `findSquareBracketClose`, and `tryParseBraceExpansion`.
+  - Cache span scans for extglobs, braces, and `((` disambiguation in `Lexer`, convert `looksLikeNestedSubshells` to an iterative loop, and avoid repeated string flattening in `Lexer.readWord()`.
+  - Eliminate quadratic/cubic rescans and enforce upfront pattern-length/edit bounds in `conditionals.ts` (`[[ =~ ]]`), `shell/glob.ts`, `shell/glob-to-regex.ts`, `interpreter/expansion/{pattern,pattern-expansion,prompt}.ts`, `regex/user-regex.ts`, `commands/search-engine/regex.ts`, `commands/sed/{sed-regex,executor}.ts`, `commands/rg/{gitignore,rg-search}.ts`, and `commands/diff/format.ts`.
+
+- [#812](https://github.com/vercel-labs/just-bash/pull/812) [`0841633`](https://github.com/vercel-labs/just-bash/commit/0841633914f508a2da411b4c440a6c7536ab6e36) Thanks [@cramforce](https://github.com/cramforce)! - Add deterministic structured fuzz suites, static architectural guards, and broad hardening across the runtime, filesystem, network, parser/interpreter, commands, and worker bridges:
+
+  - **Defense-in-depth & worker isolation**: Unify shared defense tables across `DefenseInDepthBox`, `WorkerDefenseInDepth`, `python3`, and `sqlite3` workers; add a fail-closed strict-mode violation latch and abort/host-root stderr scrubbing at the command dispatch boundary; harden dynamic `import()` scheme/query/path normalization, function-target `Object`/`Reflect` descriptor guards, `Object.prototype.__proto__` setter, `Error.prepareStackTrace`, `Module.*`, `process.*`, `AbortSignal.timeout`, `Buffer.allocUnsafe`/`poolSize`, `undici.globalDispatcher`, legacy static `RegExp` properties, and exotic built-in prototypes; route all worker threads through `createIsolatedWorker()` with stripped `{ TZ }` env and lazy `undici` cleanup; add automated main-thread + worker global/process surface canary tests.
+  - **Filesystem & archive sandboxing**: Centralize `writeFileReplacingSymlink` with a single-lock atomic fast path on `ReadWriteFs`/`MountableFs` across `tar`, `gzip`, `sed`, `yq`, `xan`, and `sort -o`; implement `MountableFs.readdirWithFileTypes()`; harden `OverlayFs` FIFO reads, symlink depth limits, and case/Unicode NFC-NFD whiteouts; enforce trailing-slash `EISDIR`, symlink-policy `mv`/`cp`/`rm`/`ln`/`chmod -R`, RFC 8878 `zstd` pre-decompression frame size checks, and `sanitizeFsError` fatal-error preservation.
+  - **Network & `curl`**: Restrict allow-list matching to `http:`/`https:` non-opaque origins with NFKC/control-char path checks and RFC 7230 method validation; fix IPv6 `::` + IPv4-tail parsing and special-purpose IP/hostname ranges; bound cumulative redirect/response headers and duplicate `Content-Length`; harden `curl` header parsing, multipart boundary/escaping, and single-pass `-w` formatting.
+  - **Parser, interpreter, regex, & commands**: Fix arithmetic parser/evaluator recursion, OOM, DAG expansion, and nested `((...))` handling; isolate subshell/pipeline/substitution state; enforce readonly/nameref, array, FD, and `catch`/`.catch` fatal-error propagation across `src/` (backed by codebase-wide AST hygiene tests); add construction-time DAG node budgets and `lint:banned` rules in `query-engine`/`yq`; fix `UserRegex`/`ConstantRegex` zero-length surrogate handling and `matchGlob` bracket/cache bugs; bound eager output in `rg`, `fold`, `comm`, `rev`, `unexpand`, `uniq`, and `sqlite3` formatters; harden `transform/serialize.ts`, `Sandbox`, CLI option parsing, `js-exec` polyfills/ESM resolution, `worker-bridge` SAB bounds/UTF-8 limits/shutdown, and `@just-bash/executor` argument handling.
+  - **Structured fuzzing scripts**: Add `pnpm test:fuzz:structured` (19 deterministic unit fuzz suites with `FUZZ_SEED` / `FUZZ_SCALE`) and `pnpm test:fuzz:structured:deep`, plus 3 WASM fuzz suites.
+
 ## 3.6.4
 
 ### Patch Changes

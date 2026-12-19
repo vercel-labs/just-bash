@@ -4,6 +4,7 @@
  * Handles PATH-based command resolution and lookup for external commands.
  */
 
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import type { Command, CommandRegistry } from "../types.js";
 import type { InterpreterState } from "./types.js";
@@ -71,7 +72,8 @@ export async function resolveCommand(
       // Explicit non-system paths always denote the file, never a same-basename
       // registered command.
       return { script: true, path: resolvedPath };
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // If stat fails, treat as not found
       return { error: "not_found", path: resolvedPath };
     }
@@ -92,7 +94,8 @@ export async function resolveCommand(
             return { script: true, path: cachedPath };
           }
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Invalid cached entries are evicted before doing a fresh PATH search.
       }
       ctx.state.hashTable.delete(commandName);
@@ -141,7 +144,8 @@ export async function resolveCommand(
             return { script: true, path: fullPath };
           }
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // If stat fails, continue searching
       }
     }
@@ -184,7 +188,8 @@ export async function findCommandInPath(
             paths.push(commandName);
           }
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // If stat fails, skip
       }
     }
@@ -219,7 +224,8 @@ export async function findCommandInPath(
         if (stat.isDirectory || (stat.mode & 0o111) === 0) {
           continue;
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         continue;
       }
       // Return the original path format (relative if relative was given)

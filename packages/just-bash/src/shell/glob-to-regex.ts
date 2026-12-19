@@ -4,7 +4,12 @@
  * Pure helper functions for glob pattern parsing and regex conversion.
  */
 
-import { createUserRegex, type RegexLike } from "../regex/index.js";
+import { ExecutionLimitError } from "../interpreter/errors.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+  type RegexLike,
+} from "../regex/index.js";
 
 /** POSIX character class name to regex equivalent mapping (Map prevents prototype pollution) */
 const POSIX_CLASSES = new Map<string, string>([
@@ -40,6 +45,7 @@ export function splitGlobignorePatterns(globignore: string): string[] {
   const patterns: string[] = [];
   let current = "";
   let i = 0;
+  let noClosePosix = false;
 
   while (i < globignore.length) {
     const c = globignore[i];
@@ -69,6 +75,7 @@ export function splitGlobignorePatterns(globignore: string): string[] {
       while (i < globignore.length && globignore[i] !== "]") {
         // Check for POSIX class [: ... :]
         if (
+          !noClosePosix &&
           globignore[i] === "[" &&
           i + 1 < globignore.length &&
           globignore[i + 1] === ":"
@@ -81,6 +88,7 @@ export function splitGlobignorePatterns(globignore: string): string[] {
             i = posixEnd + 2;
             continue;
           }
+          noClosePosix = true;
         }
 
         // Handle escaped characters
@@ -129,7 +137,14 @@ export function splitGlobignorePatterns(globignore: string): string[] {
  * Unlike regular glob patterns, * does NOT match /.
  */
 export function globignorePatternToRegex(pattern: string): RegexLike {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
   let regex = "^";
+  let noClosePosixFrom = Number.POSITIVE_INFINITY;
 
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
@@ -167,18 +182,26 @@ export function globignorePatternToRegex(pattern: string): RegexLike {
         if (
           pattern[classEnd] === "[" &&
           classEnd + 1 < pattern.length &&
-          pattern[classEnd + 1] === ":"
+          pattern[classEnd + 1] === ":" &&
+          classEnd + 2 < noClosePosixFrom
         ) {
           const posixEnd = pattern.indexOf(":]", classEnd + 2);
           if (posixEnd !== -1) {
             classEnd = posixEnd + 2;
             continue;
           }
+          noClosePosixFrom = Math.min(noClosePosixFrom, classEnd + 2);
         }
         if (pattern[classEnd] === "]") {
           break;
         }
         classEnd++;
+      }
+
+      // If there is no closing ']', treat '[' as a literal character (matches bash)
+      if (classEnd >= pattern.length) {
+        regex += "\\[";
+        continue;
       }
 
       // Track position in class content (for determining if dash is at start/end)
@@ -190,7 +213,8 @@ export function globignorePatternToRegex(pattern: string): RegexLike {
         if (
           pattern[j] === "[" &&
           j + 1 < pattern.length &&
-          pattern[j + 1] === ":"
+          pattern[j + 1] === ":" &&
+          j + 2 < noClosePosixFrom
         ) {
           const posixEnd = pattern.indexOf(":]", j + 2);
           if (posixEnd !== -1) {
@@ -200,6 +224,7 @@ export function globignorePatternToRegex(pattern: string): RegexLike {
             j = posixEnd + 2;
             continue;
           }
+          noClosePosixFrom = Math.min(noClosePosixFrom, j + 2);
         }
 
         // Handle escaped characters in character class

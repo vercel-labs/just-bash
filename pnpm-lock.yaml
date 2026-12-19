@@ -208,8 +208,8 @@ importers:
         specifier: ^2.10.0
         version: 2.10.0
       run:
-        specifier: 3.0.0
-        version: 3.0.0(typescript@5.9.3)
+        specifier: 2.1.14
+        version: 2.1.14(typescript@5.9.3)
       seek-bzip:
         specifier: ^2.0.0
         version: 2.0.0
@@ -4061,8 +4061,8 @@ packages:
   run-parallel@1.2.0:
     resolution: {integrity: sha512-5l4VyZR86LZ/lDxZTR6jqL8AFE2S0IFLMP26AbjsLVADxHdhB/c0GUsH+y39UfCi3dzz8OlQuPmnaJOMoDHQBA==}
 
-  run@3.0.0:
-    resolution: {integrity: sha512-M3hOxzocBgjgXZD9RgRsQzcORoDS64LqGe5eMDV2NT+iN0+UQ3G0aWGkHwZWddKdhnuzDy+x3aOfvMl5CV7C4A==}
+  run@2.1.14:
+    resolution: {integrity: sha512-CdWDShmrc2rUbIgq+2c34Z9yhuOniyrX0aAW5JUR8EbJ7OK30LLoqjUflFuUcn2WuETuXSkHRgPBEicdTJbBRQ==}
     engines: {node: '>=20.19.0'}
     peerDependencies:
       typescript: '>=5.1.6 <7'
@@ -8626,7 +8626,7 @@ snapshots:
     dependencies:
       queue-microtask: 1.2.3
 
-  run@3.0.0(typescript@5.9.3):
+  run@2.1.14(typescript@5.9.3):
     optionalDependencies:
       typescript: 5.9.3
 

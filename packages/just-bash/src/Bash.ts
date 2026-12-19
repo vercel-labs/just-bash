@@ -32,6 +32,7 @@ import { InMemoryFs } from "./fs/in-memory-fs/in-memory-fs.js";
 import { initFilesystem } from "./fs/init.js";
 import type { IFileSystem, InitialFiles } from "./fs/interface.js";
 import { MountableFs } from "./fs/mountable-fs/mountable-fs.js";
+import { normalizePath, validatePath } from "./fs/path-utils.js";
 import { sanitizeErrorMessage } from "./fs/sanitize-error.js";
 import {
   mapToRecord,
@@ -379,7 +380,13 @@ export class Bash {
     this.fs = fs;
 
     this.useDefaultLayout = !options.cwd && !options.files;
-    const cwd = options.cwd || (this.useDefaultLayout ? "/home/user" : "/");
+    let cwd: string;
+    if (options.cwd) {
+      validatePath(options.cwd, "set working directory");
+      cwd = normalizePath(options.cwd);
+    } else {
+      cwd = this.useDefaultLayout ? "/home/user" : "/";
+    }
     // Use Map for env to prevent prototype pollution attacks
     const env = new Map<string, string>([
       ["HOME", this.useDefaultLayout ? "/home/user" : "/"],
@@ -710,7 +717,14 @@ export class Bash {
 
       // Each exec call gets an isolated state copy - like starting a new shell
       // This ensures exec calls never interfere with each other
-      const effectiveCwd = effectiveOptions.cwd ?? this.state.cwd;
+      let effectiveCwd = this.state.cwd;
+      if (effectiveOptions.cwd) {
+        validatePath(effectiveOptions.cwd, "set working directory");
+        effectiveCwd = this.fs.resolvePath(
+          this.state.cwd,
+          effectiveOptions.cwd,
+        );
+      }
 
       // Determine PWD and cwd for the new shell context
       // If PWD is in the provided env, use it (inherited from parent)

@@ -7,6 +7,7 @@
  * If no FILE is specified, standard input is read.
  */
 
+import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
 import type {
   ExecResult,
@@ -43,13 +44,18 @@ interface UnexpandOptions {
  * - A single number: "4" -> use that as uniform tab width
  * - A comma-separated list: "4,8,12" -> explicit tab stop positions
  */
-function parseTabStops(spec: string): number[] | null {
+function parseTabStops(
+  spec: string,
+  maxTabStop: number,
+  maxStops: number,
+): number[] | null {
   const parts = spec.split(",").map((s) => s.trim());
+  if (parts.length > maxStops) return null;
   const stops: number[] = [];
 
   for (const part of parts) {
-    const num = parseInt(part, 10);
-    if (Number.isNaN(num) || num < 1) {
+    const num = /^\d+$/.test(part) ? Number(part) : Number.NaN;
+    if (!Number.isSafeInteger(num) || num < 1 || num > maxTabStop) {
       return null;
     }
     stops.push(num);
@@ -167,9 +173,13 @@ function unexpandLine(line: string, options: UnexpandOptions): string {
   return result;
 }
 
-function processContent(content: string, options: UnexpandOptions): string {
+function processContent(
+  content: string,
+  options: UnexpandOptions,
+  output: BoundedStringBuilder,
+): void {
   if (content === "") {
-    return "";
+    return;
   }
 
   const lines = content.split("\n");
@@ -179,8 +189,13 @@ function processContent(content: string, options: UnexpandOptions): string {
     lines.pop();
   }
 
-  const unexpandedLines = lines.map((line) => unexpandLine(line, options));
-  return unexpandedLines.join("\n") + (hasTrailingNewline ? "\n" : "");
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) output.append("\n");
+    output.append(unexpandLine(lines[i], options));
+  }
+  if (hasTrailingNewline) {
+    output.append("\n");
+  }
 }
 
 export const unexpand: RuntimeCommand = {
@@ -199,13 +214,18 @@ export const unexpand: RuntimeCommand = {
     };
 
     const files: string[] = [];
+    const maxTabStop = Math.min(
+      ctx.limits.maxStringLength,
+      ctx.limits.maxOutputSize,
+    );
+    const maxStops = ctx.limits.maxArrayElements;
     let i = 0;
 
     while (i < args.length) {
       const arg = args[i];
 
       if (arg === "-t" && i + 1 < args.length) {
-        const stops = parseTabStops(args[i + 1]);
+        const stops = parseTabStops(args[i + 1], maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -216,7 +236,7 @@ export const unexpand: RuntimeCommand = {
         options.tabStops = stops;
         i += 2;
       } else if (arg.startsWith("-t") && arg.length > 2) {
-        const stops = parseTabStops(arg.slice(2));
+        const stops = parseTabStops(arg.slice(2), maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -227,7 +247,7 @@ export const unexpand: RuntimeCommand = {
         options.tabStops = stops;
         i++;
       } else if (arg === "--tabs" && i + 1 < args.length) {
-        const stops = parseTabStops(args[i + 1]);
+        const stops = parseTabStops(args[i + 1], maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -238,7 +258,7 @@ export const unexpand: RuntimeCommand = {
         options.tabStops = stops;
         i += 2;
       } else if (arg.startsWith("--tabs=")) {
-        const stops = parseTabStops(arg.slice(7));
+        const stops = parseTabStops(arg.slice(7), maxTabStop, maxStops);
         if (!stops) {
           return {
             exitCode: 1,
@@ -262,13 +282,16 @@ export const unexpand: RuntimeCommand = {
       }
     }
 
-    let output = "";
+    const output = new BoundedStringBuilder(
+      Math.min(ctx.limits.maxOutputSize, ctx.limits.maxStringLength),
+      "unexpand",
+    );
 
     if (files.length === 0) {
       // unexpand counts column positions for tab-stop math; decode bytes so
       // a multibyte char doesn't pretend to be several columns wide.
       const input = decodeBytesToUtf8(ctx.stdin) ?? "";
-      output = processContent(input, options);
+      processContent(input, options, output);
     } else {
       for (const file of files) {
         const filePath = ctx.fs.resolvePath(ctx.cwd, file);
@@ -276,18 +299,18 @@ export const unexpand: RuntimeCommand = {
         if (content === null) {
           return {
             exitCode: 1,
-            stdout: output,
+            stdout: output.build(),
             stderr: `unexpand: ${file}: No such file or directory\n`,
           };
         }
-        output += processContent(content, options);
+        processContent(content, options, output);
       }
     }
 
     // unexpand emits text; the pipeline handles encoding.
     return {
       exitCode: 0,
-      stdout: output,
+      stdout: output.build(),
       stderr: "",
     };
   },

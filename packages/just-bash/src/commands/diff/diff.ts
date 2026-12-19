@@ -3,6 +3,7 @@
  */
 
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -100,7 +101,8 @@ export const diffCommand: RuntimeCommand = {
         f1 === "-"
           ? decodeBytesToUtf8(ctx.stdin)
           : await ctx.fs.readFile(ctx.fs.resolvePath(ctx.cwd, f1));
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `diff: ${f1}: No such file or directory\n`,
@@ -113,7 +115,8 @@ export const diffCommand: RuntimeCommand = {
         f2 === "-"
           ? decodeBytesToUtf8(ctx.stdin)
           : await ctx.fs.readFile(ctx.fs.resolvePath(ctx.cwd, f2));
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `diff: ${f2}: No such file or directory\n`,

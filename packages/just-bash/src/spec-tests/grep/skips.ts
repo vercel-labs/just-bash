@@ -149,10 +149,6 @@ const SKIP_TESTS: Map<string, string> = new Map<string, string>([
   ],
 
   // -o option (only matching) - edge cases
-  [
-    "busybox-grep.tests:grep -o does not loop forever",
-    "-o option not implemented",
-  ],
 
   // Recursive grep with symlinks (requires mkdir/symlink setup)
   [

@@ -9,7 +9,7 @@
 export const EVENTS_MODULE_SOURCE = `
 var EventEmitter = (function() {
   function EE() {
-    this._events = {};
+    this._events = Object.create(null);
     this._maxListeners = 10;
   }
   EE.prototype.on = function(event, listener) {
@@ -41,7 +41,7 @@ var EventEmitter = (function() {
   };
   EE.prototype.removeAllListeners = function(event) {
     if (event) delete this._events[event];
-    else this._events = {};
+    else this._events = Object.create(null);
     return this;
   };
   EE.prototype.emit = function(event) {
@@ -116,6 +116,7 @@ var _urlMod = {
   format: function(obj) {
     if (typeof obj === 'string') return obj;
     if (obj instanceof URL) return obj.href;
+    if (!obj || typeof obj !== 'object') return '';
     var auth = obj.auth ? obj.auth + '@' : '';
     var host = obj.host || ((obj.hostname || '') + (obj.port ? ':' + obj.port : ''));
     return (obj.protocol ? obj.protocol + '//' : '') + auth + host +
@@ -127,15 +128,21 @@ globalThis[Symbol.for('jb:url')] = _urlMod;
 
 /** Assert module — pure JS */
 export const ASSERT_MODULE_SOURCE = `
-var _deepEqual = function(a, b) {
+var _deepEqual = function(a, b, seen) {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
-  var ka = Object.keys(a), kb = Object.keys(b);
-  if (ka.length !== kb.length) return false;
-  for (var i = 0; i < ka.length; i++) {
-    if (!_deepEqual(a[ka[i]], b[ka[i]])) return false;
+  seen = seen || [];
+  for (var s = 0; s < seen.length; s += 2) {
+    if (seen[s] === a && seen[s + 1] === b) return true;
   }
+  seen.push(a, b);
+  var ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) { seen.length -= 2; return false; }
+  for (var i = 0; i < ka.length; i++) {
+    if (!Object.prototype.hasOwnProperty.call(b, ka[i]) || !_deepEqual(a[ka[i]], b[ka[i]], seen)) { seen.length -= 2; return false; }
+  }
+  seen.length -= 2;
   return true;
 };
 var _assert = function(val, msg) {
@@ -489,15 +496,26 @@ Buffer.alloc = function(size, fill) {
 Buffer.allocUnsafe = Buffer.alloc;
 Buffer.isBuffer = function(obj) { return obj instanceof Buffer; };
 Buffer.concat = function(list, totalLength) {
-  if (!totalLength) {
+  if (totalLength === undefined) {
     totalLength = 0;
     for (var i = 0; i < list.length; i++) totalLength += list[i].length;
+  } else {
+    if (typeof totalLength !== 'number' || !Number.isFinite(totalLength) || !Number.isInteger(totalLength) || totalLength < 0) {
+      throw new RangeError('The value of "totalLength" is out of range.');
+    }
   }
   var result = new Uint8Array(totalLength);
   var offset = 0;
-  for (var i = 0; i < list.length; i++) {
-    result.set(list[i]._data, offset);
-    offset += list[i].length;
+  for (var i = 0; i < list.length && offset < totalLength; i++) {
+    var chunk = list[i]._data;
+    var remaining = totalLength - offset;
+    if (chunk.length > remaining) {
+      result.set(chunk.subarray(0, remaining), offset);
+      offset += remaining;
+    } else {
+      result.set(chunk, offset);
+      offset += chunk.length;
+    }
   }
   return new Buffer(result);
 };
@@ -545,10 +563,16 @@ Buffer.prototype.slice = function(start, end) {
   return new Buffer(this._data.slice(start, end));
 };
 Buffer.prototype.copy = function(target, targetStart, sourceStart, sourceEnd) {
-  targetStart = targetStart || 0;
-  sourceStart = sourceStart || 0;
-  sourceEnd = sourceEnd || this.length;
-  var sub = this._data.subarray(sourceStart, sourceEnd);
+  targetStart = targetStart === undefined ? 0 : targetStart | 0;
+  sourceStart = sourceStart === undefined ? 0 : sourceStart | 0;
+  sourceEnd = sourceEnd === undefined ? this.length : sourceEnd | 0;
+  if (targetStart < 0) targetStart = 0;
+  if (sourceStart < 0) sourceStart = 0;
+  if (sourceEnd > this.length) sourceEnd = this.length;
+  if (targetStart >= target._data.length || sourceStart >= sourceEnd) return 0;
+  var available = target._data.length - targetStart;
+  var count = Math.min(sourceEnd - sourceStart, available);
+  var sub = this._data.subarray(sourceStart, sourceStart + count);
   target._data.set(sub, targetStart);
   return sub.length;
 };
@@ -716,6 +740,9 @@ globalThis[Symbol.for('jb:string_decoder')] = { StringDecoder: StringDecoder };
 
 /** Querystring module — pure JS */
 export const QUERYSTRING_MODULE_SOURCE = `
+function _safeDecodeQs(s) {
+  try { return decodeURIComponent(s); } catch (_) { return s; }
+}
 var _qs = {
   parse: function(str, sep, eq) {
     sep = sep || '&'; eq = eq || '=';
@@ -726,10 +753,10 @@ var _qs = {
       var idx = pairs[i].indexOf(eq);
       var key, val;
       if (idx >= 0) {
-        key = decodeURIComponent(pairs[i].slice(0, idx).replace(/\\+/g, ' '));
-        val = decodeURIComponent(pairs[i].slice(idx + 1).replace(/\\+/g, ' '));
+        key = _safeDecodeQs(pairs[i].slice(0, idx).replace(/\\+/g, ' '));
+        val = _safeDecodeQs(pairs[i].slice(idx + 1).replace(/\\+/g, ' '));
       } else {
-        key = decodeURIComponent(pairs[i].replace(/\\+/g, ' '));
+        key = _safeDecodeQs(pairs[i].replace(/\\+/g, ' '));
         val = '';
       }
       if (result[key] !== undefined) {

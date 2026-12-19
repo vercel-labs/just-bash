@@ -14,7 +14,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import type { Worker } from "node:worker_threads";
 import initSqlJs from "sql.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
 import type { ResourceLease } from "../../execution-scope.js";
@@ -23,15 +23,23 @@ import {
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { resolveFileIdentity } from "../../fs/traversal.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import { bindDefenseContextCallback } from "../../security/defense-context.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import type {
   ExecResult,
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
 import { hasHelpFlag, showHelp } from "../help.js";
+import { createIsolatedWorker } from "../worker-bridge/isolated-worker.js";
 import { WorkerRequestController } from "../worker-request-controller.js";
 
 import {
@@ -218,7 +226,7 @@ interface SqliteOptions {
   readonly: boolean;
   bail: boolean;
   echo: boolean;
-  cmd: string | null;
+  cmds: string[];
 }
 
 function parseArgs(args: string[]):
@@ -238,7 +246,7 @@ function parseArgs(args: string[]):
     readonly: false,
     bail: false,
     echo: false,
-    cmd: null,
+    cmds: [],
   };
 
   let database: string | null = null;
@@ -315,7 +323,7 @@ function parseArgs(args: string[]):
           exitCode: 1,
         };
       }
-      options.cmd = args[++i];
+      options.cmds.push(args[++i]);
     } else if (arg.startsWith("-")) {
       // Real sqlite3 treats --xyz as -xyz and says "unknown option: -xyz"
       const optName = arg.startsWith("--") ? arg.slice(1) : arg;
@@ -414,9 +422,11 @@ export const _internals: {
   ): Promise<() => void>;
 } = {
   createWorker(workerPath: string, input: WorkerInput): Worker {
-    // @banned-pattern-ignore: factory result is immediately owned by the per-request WorkerRequestController
-    return new Worker(workerPath, {
+    // createIsolatedWorker always passes a stripped null-prototype env ({ TZ })
+    // so host process.env secrets are never inherited by the sqlite3 worker.
+    return createIsolatedWorker(workerPath, {
       workerData: input,
+      tz: "UTC",
       // This bounds V8-managed allocations in addition to the explicit
       // result/database bridge budgets. WASM linear memory still requires the
       // application-level checks enforced inside the worker.
@@ -495,6 +505,63 @@ function normalizeWorkerResult(
       error: "Malformed worker response: missing results array",
     };
   }
+  const validatedResults: StatementResult[] = [];
+  for (const entry of raw.results) {
+    if (!entry || typeof entry !== "object") {
+      return {
+        success: false,
+        error: "Malformed worker response: invalid statement result",
+      };
+    }
+    const stmt = entry as {
+      type?: unknown;
+      columns?: unknown;
+      rows?: unknown;
+      error?: unknown;
+    };
+    if (stmt.type === "error") {
+      if (stmt.error !== undefined && typeof stmt.error !== "string") {
+        return {
+          success: false,
+          error: "Malformed worker response: invalid statement error",
+        };
+      }
+      validatedResults.push({
+        type: "error",
+        error: stmt.error,
+      });
+    } else if (stmt.type === "data") {
+      if (
+        stmt.columns !== undefined &&
+        (!Array.isArray(stmt.columns) ||
+          !stmt.columns.every((c) => typeof c === "string"))
+      ) {
+        return {
+          success: false,
+          error: "Malformed worker response: invalid statement columns",
+        };
+      }
+      if (
+        stmt.rows !== undefined &&
+        (!Array.isArray(stmt.rows) || !stmt.rows.every((r) => Array.isArray(r)))
+      ) {
+        return {
+          success: false,
+          error: "Malformed worker response: invalid statement rows",
+        };
+      }
+      validatedResults.push({
+        type: "data",
+        columns: stmt.columns as string[] | undefined,
+        rows: stmt.rows as unknown[][] | undefined,
+      });
+    } else {
+      return {
+        success: false,
+        error: "Malformed worker response: unknown statement result type",
+      };
+    }
+  }
   if (typeof raw.hasModifications !== "boolean") {
     return {
       success: false,
@@ -513,7 +580,7 @@ function normalizeWorkerResult(
 
   return {
     success: true,
-    results: raw.results as StatementResult[],
+    results: validatedResults,
     hasModifications: raw.hasModifications,
     dbBuffer:
       (raw.dbBuffer as Uint8Array | null | undefined) === undefined
@@ -762,8 +829,9 @@ export const sqlite3Command: RuntimeCommand = {
     // Get SQL from argument or stdin. SQL is text — decode bytes to UTF-8 so
     // string literals containing multibyte characters survive intact.
     let sql = sqlArg || decodeBytesToUtf8(ctx.stdin).trim();
-    if (options.cmd) {
-      sql = options.cmd + (sql ? `; ${sql}` : "");
+    if (options.cmds.length > 0) {
+      const cmdPrefix = options.cmds.join("; ");
+      sql = cmdPrefix + (sql ? `; ${sql}` : "");
     }
     if (!sql) {
       return {
@@ -828,6 +896,13 @@ export const sqlite3Command: RuntimeCommand = {
       }
     } catch (e) {
       releaseLock?.();
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionLimitError ||
+        e instanceof ExecutionAbortedError
+      ) {
+        throw e;
+      }
       const message = sanitizeErrorMessage((e as Error).message);
       return {
         stdout: "",
@@ -887,6 +962,13 @@ export const sqlite3Command: RuntimeCommand = {
           ctx.requireDefenseContext,
         );
       } catch (e) {
+        if (
+          e instanceof SecurityViolationError ||
+          e instanceof ExecutionLimitError ||
+          e instanceof ExecutionAbortedError
+        ) {
+          throw e;
+        }
         const message = sanitizeHostErrorMessage((e as Error).message);
         return {
           stdout: "",
@@ -934,19 +1016,33 @@ export const sqlite3Command: RuntimeCommand = {
 
       let stdout = "";
 
-      // Echo SQL if requested
+      // Echo SQL if requested (bounded by maxFormattedOutput)
       if (options.echo) {
-        stdout += `${sql}\n`;
+        const echoed = `${sql}\n`;
+        if (Buffer.byteLength(echoed, "utf8") > maxFormattedOutput) {
+          return {
+            stdout: "",
+            stderr: `sqlite3: formatted output exceeds ${maxFormattedOutput} byte limit\n`,
+            exitCode: 1,
+          };
+        }
+        stdout += echoed;
       }
 
       // Process results. Real sqlite3 reports a failed statement on stderr and
       // exits 1 whether or not -bail is set; -bail only decides whether the
       // remaining statements still run.
       let stderr = "";
+      let stderrBytes = 0;
       let hadError = false;
       for (const stmtResult of result.results) {
         if (stmtResult.type === "error") {
-          stderr += `Error: ${stmtResult.error ?? "SQL error"}\n`;
+          const line = `Error: ${stmtResult.error ?? "SQL error"}\n`;
+          const lineBytes = Buffer.byteLength(line, "utf8");
+          if (stderrBytes + lineBytes <= maxFormattedOutput) {
+            stderr += line;
+            stderrBytes += lineBytes;
+          }
           hadError = true;
           if (options.bail) break;
         } else if (stmtResult.columns && stmtResult.rows) {
@@ -961,6 +1057,13 @@ export const sqlite3Command: RuntimeCommand = {
                 maxOutputSize: remainingOutput,
               });
             } catch (error) {
+              if (
+                error instanceof SecurityViolationError ||
+                error instanceof ExecutionLimitError ||
+                error instanceof ExecutionAbortedError
+              ) {
+                throw error;
+              }
               const message = sanitizeErrorMessage((error as Error).message);
               return {
                 stdout,
@@ -987,6 +1090,13 @@ export const sqlite3Command: RuntimeCommand = {
           );
           await ctx.fs.writeFile(dbPath, result.dbBuffer);
         } catch (e) {
+          if (
+            e instanceof SecurityViolationError ||
+            e instanceof ExecutionLimitError ||
+            e instanceof ExecutionAbortedError
+          ) {
+            throw e;
+          }
           const message = sanitizeErrorMessage((e as Error).message);
           return {
             stdout,

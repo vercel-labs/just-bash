@@ -4,12 +4,15 @@
  * Handles string manipulation functions like join, split, test, match, gsub, etc.
  */
 
+import { BoundedStringBuilder } from "../../../bounded-builder.js";
 import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
-import { createUserRegex } from "../../../regex/index.js";
+import { createUserRegex, type UserRegex } from "../../../regex/index.js";
 import { utf8ByteLength } from "../../printf/escapes.js";
-import type { EvalContext } from "../evaluator.js";
+import { chargeQueryWork, type EvalContext } from "../evaluator.js";
+import { coerceStringBounded, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
+import { isSafeKey, nullPrototype, safeSet } from "../safe-object.js";
 import type { QueryValue } from "../value-operations.js";
 
 type EvalFn = (
@@ -54,6 +57,163 @@ function countLiteralSplit(
   }
 }
 
+const REPLACEMENT_SCAN_CHUNK = 64;
+
+/**
+ * Scan forward for `>` in bounded chunks, charging query work before each
+ * chunk so long closed or unclosed `$<...>` named references cannot perform
+ * unbudgeted multi-megabyte scans across matches.
+ */
+function findCloseAngleBudgeted(
+  replacement: string,
+  start: number,
+  limit: number,
+  ctx: EvalContext,
+): number {
+  for (let pos = start; pos < limit; pos += REPLACEMENT_SCAN_CHUNK) {
+    chargeQueryWork(ctx);
+    const end = Math.min(pos + REPLACEMENT_SCAN_CHUNK, limit);
+    for (let k = pos; k < end; k++) {
+      if (replacement.charCodeAt(k) === 62 /* '>' */) {
+        return k;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Stream a JS-style regex replacement directly into `output` with zero
+ * intermediate token-array allocation, a monotonic `>` cursor (O(n) even on
+ * unterminated `$<` markers), and proportional chunked work accounting.
+ */
+function appendJsReplacement(
+  output: BoundedStringBuilder,
+  replacement: string,
+  input: string,
+  match: RegExpMatchArray,
+  matchIndex: number,
+  ctx: EvalContext,
+  closeAngleCutoff: { noCloseFrom: number },
+): void {
+  const matched = match[0];
+  let literalStart = 0;
+  let nextCloseAngle = -2;
+
+  for (let i = 0; i < replacement.length; i++) {
+    if ((i & 0x3f) === 0) {
+      chargeQueryWork(ctx);
+    }
+    if (replacement[i] !== "$" || i + 1 >= replacement.length) continue;
+    chargeQueryWork(ctx);
+    const next = replacement[i + 1];
+    let substitution: string | null = null;
+    let advance = 1;
+
+    if (next === "$") {
+      substitution = "$";
+    } else if (next === "&") {
+      substitution = matched;
+    } else if (next === "`") {
+      substitution = input.slice(0, matchIndex);
+    } else if (next === "'") {
+      substitution = input.slice(matchIndex + matched.length);
+    } else if (next >= "0" && next <= "9") {
+      const twoDigit =
+        i + 2 < replacement.length &&
+        replacement[i + 2] >= "0" &&
+        replacement[i + 2] <= "9"
+          ? Number(replacement.slice(i + 1, i + 3))
+          : -1;
+      const oneDigit = Number(next);
+      if (twoDigit >= 1 && twoDigit < match.length) {
+        substitution = match[twoDigit] ?? "";
+        advance = 2;
+      } else if (oneDigit >= 1 && oneDigit < match.length) {
+        substitution = match[oneDigit] ?? "";
+      }
+    } else if (next === "<" && match.groups) {
+      if (
+        nextCloseAngle !== -1 &&
+        nextCloseAngle <= i + 1 &&
+        i + 2 < closeAngleCutoff.noCloseFrom
+      ) {
+        nextCloseAngle = findCloseAngleBudgeted(
+          replacement,
+          i + 2,
+          closeAngleCutoff.noCloseFrom,
+          ctx,
+        );
+        if (nextCloseAngle === -1) {
+          closeAngleCutoff.noCloseFrom = i + 2;
+        }
+      }
+      if (nextCloseAngle > i + 2) {
+        const groupName = replacement.slice(i + 2, nextCloseAngle);
+        substitution = Object.hasOwn(match.groups, groupName)
+          ? (match.groups[groupName] ?? "")
+          : "";
+        advance = nextCloseAngle - i;
+      }
+    }
+
+    if (substitution !== null) {
+      if (i > literalStart) {
+        output.append(replacement.slice(literalStart, i));
+      }
+      output.append(substitution);
+      i += advance;
+      literalStart = i + 1;
+    }
+  }
+  if (literalStart < replacement.length) {
+    output.append(replacement.slice(literalStart));
+  }
+}
+
+function boundedRegexReplace(
+  input: string,
+  regex: UserRegex,
+  replacement: string,
+  global: boolean,
+  maxBytes: number,
+  ctx: EvalContext,
+): string {
+  const output = new BoundedStringBuilder(
+    maxBytes,
+    "query string",
+    () =>
+      new ExecutionLimitError(
+        `query string size limit exceeded (${maxBytes} bytes)`,
+        "string_length",
+      ),
+  );
+  let cursor = 0;
+  const closeAngleCutoff = { noCloseFrom: replacement.length };
+  for (const match of regex.matchAll(input)) {
+    chargeQueryWork(ctx);
+    const matchIndex = match.index ?? 0;
+    if (matchIndex > cursor) {
+      output.append(input.slice(cursor, matchIndex));
+    }
+    appendJsReplacement(
+      output,
+      replacement,
+      input,
+      match,
+      matchIndex,
+      ctx,
+      closeAngleCutoff,
+    );
+    cursor = matchIndex + match[0].length;
+    if (!global) break;
+  }
+  if (cursor < input.length) {
+    output.append(input.slice(cursor));
+  }
+  return output.build();
+}
+
 /**
  * Handle string builtins that need evaluate function for arguments.
  * Returns null if the builtin name is not a string builtin handled here.
@@ -79,7 +239,8 @@ export function evalStringBuiltin(
       // Handle generator args - each separator produces its own output
       assertResultCount(ctx, seps.length);
       return seps.map((sep) => {
-        const separator = String(sep);
+        const maxBytes = stringLimit(ctx);
+        const separator = coerceStringBounded(sep, maxBytes);
         let bytes = 0;
         for (let i = 0; i < value.length; i++) {
           const text =
@@ -90,9 +251,9 @@ export function evalStringBuiltin(
                 : String(value[i]);
           bytes += utf8ByteLength(text as string);
           if (i > 0) bytes += utf8ByteLength(separator);
-          if (bytes > stringLimit(ctx)) {
+          if (bytes > maxBytes) {
             throw new ExecutionLimitError(
-              `query string size limit exceeded (${stringLimit(ctx)} bytes)`,
+              `query string size limit exceeded (${maxBytes} bytes)`,
               "string_length",
             );
           }
@@ -108,7 +269,7 @@ export function evalStringBuiltin(
     case "split": {
       if (typeof value !== "string" || args.length === 0) return [null];
       const seps = evaluate(value, args[0], ctx);
-      const sep = String(seps[0]);
+      const sep = coerceStringBounded(seps[0], stringLimit(ctx));
       assertResultCount(ctx, countLiteralSplit(value, sep, resultLimit(ctx)));
       return [value.split(sep)];
     }
@@ -117,10 +278,15 @@ export function evalStringBuiltin(
       // Split string by regex, return each part as separate output
       if (typeof value !== "string" || args.length === 0) return [];
       const patterns = evaluate(value, args[0], ctx);
-      const pattern = String(patterns[0]);
+      const pattern = coerceStringBounded(patterns[0], stringLimit(ctx));
       try {
         const flags =
-          args.length > 1 ? String(evaluate(value, args[1], ctx)[0]) : "g";
+          args.length > 1
+            ? coerceStringBounded(
+                evaluate(value, args[1], ctx)[0],
+                stringLimit(ctx),
+              )
+            : "g";
         // Ensure global flag is set for split
         const regex = createUserRegex(
           pattern,
@@ -135,7 +301,7 @@ export function evalStringBuiltin(
         assertResultCount(ctx, split.length);
         return split;
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         return [];
       }
     }
@@ -144,10 +310,15 @@ export function evalStringBuiltin(
       // Find all regex matches in string
       if (typeof value !== "string" || args.length === 0) return [];
       const patterns = evaluate(value, args[0], ctx);
-      const pattern = String(patterns[0]);
+      const pattern = coerceStringBounded(patterns[0], stringLimit(ctx));
       try {
         const flags =
-          args.length > 1 ? String(evaluate(value, args[1], ctx)[0]) : "";
+          args.length > 1
+            ? coerceStringBounded(
+                evaluate(value, args[1], ctx)[0],
+                stringLimit(ctx),
+              )
+            : "";
         // Ensure global flag is set for matchAll
         const regex = createUserRegex(
           pattern,
@@ -167,7 +338,7 @@ export function evalStringBuiltin(
         }
         return results;
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         return [];
       }
     }
@@ -175,10 +346,15 @@ export function evalStringBuiltin(
     case "test": {
       if (typeof value !== "string" || args.length === 0) return [false];
       const patterns = evaluate(value, args[0], ctx);
-      const pattern = String(patterns[0]);
+      const pattern = coerceStringBounded(patterns[0], stringLimit(ctx));
       try {
         const flags =
-          args.length > 1 ? String(evaluate(value, args[1], ctx)[0]) : "";
+          args.length > 1
+            ? coerceStringBounded(
+                evaluate(value, args[1], ctx)[0],
+                stringLimit(ctx),
+              )
+            : "";
         return [createUserRegex(pattern, flags).test(value)];
       } catch (error) {
         rethrowFatalExecutionError(error);
@@ -189,10 +365,15 @@ export function evalStringBuiltin(
     case "match": {
       if (typeof value !== "string" || args.length === 0) return [null];
       const patterns = evaluate(value, args[0], ctx);
-      const pattern = String(patterns[0]);
+      const pattern = coerceStringBounded(patterns[0], stringLimit(ctx));
       try {
         const flags =
-          args.length > 1 ? String(evaluate(value, args[1], ctx)[0]) : "";
+          args.length > 1
+            ? coerceStringBounded(
+                evaluate(value, args[1], ctx)[0],
+                stringLimit(ctx),
+              )
+            : "";
         const re = createUserRegex(pattern, `${flags}d`);
         const m = re.exec(value);
         if (!m) return [];
@@ -200,20 +381,20 @@ export function evalStringBuiltin(
           m as RegExpExecArray & { indices?: [number, number][] }
         ).indices;
         return [
-          {
+          nullPrototype({
             offset: m.index,
             length: m[0].length,
             string: m[0],
             captures: m.slice(1).map((c, i) => {
               const captureIndices = indices?.[i + 1];
-              return {
+              return nullPrototype({
                 offset: captureIndices?.[0] ?? null,
                 length: c?.length ?? 0,
                 string: c ?? "",
                 name: null,
-              };
+              });
             }),
-          },
+          }),
         ];
       } catch (error) {
         rethrowFatalExecutionError(error);
@@ -224,14 +405,25 @@ export function evalStringBuiltin(
     case "capture": {
       if (typeof value !== "string" || args.length === 0) return [null];
       const patterns = evaluate(value, args[0], ctx);
-      const pattern = String(patterns[0]);
+      const pattern = coerceStringBounded(patterns[0], stringLimit(ctx));
       try {
         const flags =
-          args.length > 1 ? String(evaluate(value, args[1], ctx)[0]) : "";
+          args.length > 1
+            ? coerceStringBounded(
+                evaluate(value, args[1], ctx)[0],
+                stringLimit(ctx),
+              )
+            : "";
         const re = createUserRegex(pattern, flags);
         const m = re.match(value);
         if (!m || !m.groups) return [Object.create(null)];
-        return [m.groups];
+        const safeGroups: Record<string, unknown> = Object.create(null);
+        for (const [k, v] of Object.entries(m.groups)) {
+          if (isSafeKey(k)) {
+            safeSet(safeGroups, k, v ?? null);
+          }
+        }
+        return [safeGroups];
       } catch (error) {
         rethrowFatalExecutionError(error);
         return [null];
@@ -242,12 +434,19 @@ export function evalStringBuiltin(
       if (typeof value !== "string" || args.length < 2) return [null];
       const patterns = evaluate(value, args[0], ctx);
       const replacements = evaluate(value, args[1], ctx);
-      const pattern = String(patterns[0]);
-      const replacement = String(replacements[0]);
+      const maxBytes = stringLimit(ctx);
+      const pattern = coerceStringBounded(patterns[0], maxBytes);
+      const replacement = coerceStringBounded(replacements[0], maxBytes);
       try {
         const flags =
-          args.length > 2 ? String(evaluate(value, args[2], ctx)[0]) : "";
-        return [createUserRegex(pattern, flags).replace(value, replacement)];
+          args.length > 2
+            ? coerceStringBounded(evaluate(value, args[2], ctx)[0], maxBytes)
+            : "";
+        const scanFlags = flags.includes("g") ? flags : `${flags}g`;
+        const regex = createUserRegex(pattern, scanFlags);
+        return [
+          boundedRegexReplace(value, regex, replacement, false, maxBytes, ctx),
+        ];
       } catch (error) {
         rethrowFatalExecutionError(error);
         return [value];
@@ -258,14 +457,18 @@ export function evalStringBuiltin(
       if (typeof value !== "string" || args.length < 2) return [null];
       const patterns = evaluate(value, args[0], ctx);
       const replacements = evaluate(value, args[1], ctx);
-      const pattern = String(patterns[0]);
-      const replacement = String(replacements[0]);
+      const maxBytes = stringLimit(ctx);
+      const pattern = coerceStringBounded(patterns[0], maxBytes);
+      const replacement = coerceStringBounded(replacements[0], maxBytes);
       try {
         const flags =
-          args.length > 2 ? String(evaluate(value, args[2], ctx)[0]) : "g";
+          args.length > 2
+            ? coerceStringBounded(evaluate(value, args[2], ctx)[0], maxBytes)
+            : "g";
         const effectiveFlags = flags.includes("g") ? flags : `${flags}g`;
+        const regex = createUserRegex(pattern, effectiveFlags);
         return [
-          createUserRegex(pattern, effectiveFlags).replace(value, replacement),
+          boundedRegexReplace(value, regex, replacement, true, maxBytes, ctx),
         ];
       } catch (error) {
         rethrowFatalExecutionError(error);
@@ -296,14 +499,14 @@ export function evalStringBuiltin(
     case "ltrimstr": {
       if (typeof value !== "string" || args.length === 0) return [value];
       const prefixes = evaluate(value, args[0], ctx);
-      const prefix = String(prefixes[0]);
+      const prefix = coerceStringBounded(prefixes[0], stringLimit(ctx));
       return [value.startsWith(prefix) ? value.slice(prefix.length) : value];
     }
 
     case "rtrimstr": {
       if (typeof value !== "string" || args.length === 0) return [value];
       const suffixes = evaluate(value, args[0], ctx);
-      const suffix = String(suffixes[0]);
+      const suffix = coerceStringBounded(suffixes[0], stringLimit(ctx));
       // Handle empty suffix case (slice(0, -0) = slice(0, 0) = "")
       if (suffix === "") return [value];
       return [value.endsWith(suffix) ? value.slice(0, -suffix.length) : value];
@@ -312,7 +515,7 @@ export function evalStringBuiltin(
     case "trimstr": {
       if (typeof value !== "string" || args.length === 0) return [value];
       const strs = evaluate(value, args[0], ctx);
-      const str = String(strs[0]);
+      const str = coerceStringBounded(strs[0], stringLimit(ctx));
       if (str === "") return [value];
       let result = value;
       if (result.startsWith(str)) result = result.slice(str.length);
@@ -335,13 +538,17 @@ export function evalStringBuiltin(
     case "startswith": {
       if (typeof value !== "string" || args.length === 0) return [false];
       const prefixes = evaluate(value, args[0], ctx);
-      return [value.startsWith(String(prefixes[0]))];
+      return [
+        value.startsWith(coerceStringBounded(prefixes[0], stringLimit(ctx))),
+      ];
     }
 
     case "endswith": {
       if (typeof value !== "string" || args.length === 0) return [false];
       const suffixes = evaluate(value, args[0], ctx);
-      return [value.endsWith(String(suffixes[0]))];
+      return [
+        value.endsWith(coerceStringBounded(suffixes[0], stringLimit(ctx))),
+      ];
     }
 
     case "ascii":
@@ -368,11 +575,22 @@ export function evalStringBuiltin(
       {
         // jq: Invalid code points get replaced with Unicode replacement character (0xFFFD)
         const REPLACEMENT_CHAR = 0xfffd;
-        const chars = (value as QueryValue[]).map((cp) => {
+        const maxBytes = stringLimit(ctx);
+        const builder = new BoundedStringBuilder(
+          maxBytes,
+          "query implode",
+          () =>
+            new ExecutionLimitError(
+              `query string size limit exceeded (${maxBytes} bytes)`,
+              "string_length",
+            ),
+        );
+        for (const cp of value as QueryValue[]) {
+          chargeQueryWork(ctx);
           // Check for non-numeric values
           if (typeof cp === "string") {
             throw new Error(
-              `string (${JSON.stringify(cp)}) can't be imploded, unicode codepoint needs to be numeric`,
+              `string (${formatValueForError(cp)}) can't be imploded, unicode codepoint needs to be numeric`,
             );
           }
           if (typeof cp !== "number" || Number.isNaN(cp)) {
@@ -384,15 +602,17 @@ export function evalStringBuiltin(
           const code = Math.trunc(cp);
           // Check for valid Unicode code point
           // Valid range: 0 to 0x10FFFF, excluding surrogate pairs (0xD800-0xDFFF)
-          if (code < 0 || code > 0x10ffff) {
-            return String.fromCodePoint(REPLACEMENT_CHAR);
+          if (
+            code < 0 ||
+            code > 0x10ffff ||
+            (code >= 0xd800 && code <= 0xdfff)
+          ) {
+            builder.append(String.fromCodePoint(REPLACEMENT_CHAR));
+          } else {
+            builder.append(String.fromCodePoint(code));
           }
-          if (code >= 0xd800 && code <= 0xdfff) {
-            return String.fromCodePoint(REPLACEMENT_CHAR);
-          }
-          return String.fromCodePoint(code);
-        });
-        return [chars.join("")];
+        }
+        return [builder.build()];
       }
 
     default:
