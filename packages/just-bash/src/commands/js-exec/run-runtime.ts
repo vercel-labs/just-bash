@@ -5,12 +5,15 @@ import {
   getHostFunctionContext,
   RunAbortedError,
   RunBridgeLimitError,
+  RunConcurrencyError,
+  RunCpuTimeoutError,
   RunError,
   type RunModuleLoader,
   RunTimeoutError,
 } from "run";
 import { combineAbortSignals } from "../../abort-signals.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { isPrivateMemoryFs } from "../../fs/identity.js";
 import {
   sanitizeErrorMessage,
   sanitizeHostErrorMessage,
@@ -73,12 +76,15 @@ interface GuestSourceLocation {
 
 const jsExecContext = new AsyncLocalStorage<boolean>();
 interface QueuedExecution {
-  canceled: boolean;
+  fsIdentity: object;
+  exclusive: boolean;
   start(): void;
 }
 
 const executionQueue: QueuedExecution[] = [];
-let executionActive = false;
+
+const activeFilesystems = new Set<object>();
+let runningExclusively = false;
 const RUN_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
 const RUN_SYNC_BRIDGE_PAYLOAD_BYTES = 8 * 1024 * 1024;
 const RUN_MAX_LIMIT_VALUE = 2_147_483_647;
@@ -619,47 +625,74 @@ const guestSetupSource = (
 `;
 
 const processNextExecution = (): void => {
-  if (executionActive) return;
-  const next = executionQueue.shift();
-  if (next === undefined) return;
-  if (next.canceled) {
-    processNextExecution();
-    return;
+  // Different adapters can share a backing store. Only overlap distinct
+  // in-memory filesystems created by Bash itself.
+  if (runningExclusively) return;
+  while (activeFilesystems.size < 2) {
+    const next = executionQueue.find(
+      (item) => !activeFilesystems.has(item.fsIdentity),
+    );
+    if (!next || (next.exclusive && activeFilesystems.size > 0)) return;
+    activeFilesystems.add(next.fsIdentity);
+    runningExclusively = next.exclusive;
+    next.start();
+    if (next.exclusive) return;
   }
-  executionActive = true;
-  next.start();
 };
 
 const enqueue = <T>(
+  fsIdentity: QueuedExecution["fsIdentity"],
   operation: () => Promise<T>,
   signal: AbortSignal | undefined,
 ): Promise<T> => {
-  const boundOperation = DefenseInDepthBox.bindCurrentContext(operation);
+  const boundOperation = AsyncLocalStorage.bind(
+    DefenseInDepthBox.bindCurrentContext(operation),
+  );
   return new Promise<T>((resolve, reject) => {
     const queued: QueuedExecution = {
-      canceled: false,
+      fsIdentity,
+      exclusive: !isPrivateMemoryFs(fsIdentity),
       start() {
         signal?.removeEventListener("abort", cancel);
         void (async () => {
+          let retry = false;
           try {
             resolve(await boundOperation());
           } catch (error) {
-            // leaf-catch: forwards every error to the outer Promise via reject(error)
-            reject(error);
+            // run can admit just one worker under memory pressure. It rejects
+            // before starting the guest, so wait for the other slot once.
+            if (
+              error instanceof RunConcurrencyError &&
+              !queued.exclusive &&
+              !signal?.aborted
+            ) {
+              queued.exclusive = true;
+              signal?.addEventListener("abort", cancel, { once: true });
+              retry = true;
+            } else {
+              // leaf-catch: forwards every other error to the outer Promise via reject(error)
+              reject(error);
+            }
           } finally {
-            executionActive = false;
+            if (!retry) removeQueued();
+            activeFilesystems.delete(fsIdentity);
+            runningExclusively = false;
             processNextExecution();
           }
         })();
       },
     };
-    const cancel = () => {
+    const removeQueued = () => {
       const index = executionQueue.indexOf(queued);
-      if (index === -1) return;
+      if (index === -1) return false;
       executionQueue.splice(index, 1);
-      queued.canceled = true;
+      return true;
+    };
+    const cancel = () => {
+      if (!removeQueued()) return;
       signal?.removeEventListener("abort", cancel);
       reject(new JsExecQueueCanceledError());
+      processNextExecution();
     };
     signal?.addEventListener("abort", cancel, { once: true });
     if (signal?.aborted) {
@@ -667,11 +700,13 @@ const enqueue = <T>(
       reject(new JsExecQueueCanceledError());
       return;
     }
-    if (executionQueue.length >= 1024) {
+    // Running guests keep their place in the queue, so leave them out.
+    if (executionQueue.length - activeFilesystems.size >= 1024) {
       signal?.removeEventListener("abort", cancel);
       reject(new Error("too many concurrent js-exec executions"));
       return;
     }
+    // Keep the original position until the guest completes or is canceled.
     executionQueue.push(queued);
     processNextExecution();
   });
@@ -1263,6 +1298,9 @@ ${bootstrap}
             ),
             maxSourceBytes: maxRunSourceBytes,
             memoryLimitBytes: RUN_MEMORY_LIMIT_BYTES,
+            // run's CPU budget defaults to 10 seconds. Give it the wall-clock
+            // limit so it can't stop a guest within maxJsTimeoutMs.
+            cpuTimeoutMs: runTimeoutMs,
             timeoutMs: runTimeoutMs,
           },
           moduleLoader,
@@ -1273,7 +1311,9 @@ ${bootstrap}
       await runPromise;
     });
   } catch (error) {
+    // The other worker may already have finished. Never replay a host call.
     if (
+      (error instanceof RunConcurrencyError && bridgeRequests === 0) ||
       error instanceof SecurityViolationError ||
       error instanceof ExecutionLimitError ||
       error instanceof ExecutionAbortedError
@@ -1304,16 +1344,17 @@ ${bootstrap}
       );
     } else if (
       error instanceof RunTimeoutError ||
+      error instanceof RunCpuTimeoutError ||
       error instanceof RunAbortedError
     ) {
       output.exitCode = 124;
       appendDiagnostic(
-        `js-exec: ${error instanceof RunTimeoutError || deadlineSignal.aborted ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
+        `js-exec: ${error instanceof RunTimeoutError || error instanceof RunCpuTimeoutError || deadlineSignal.aborted ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
       );
     } else {
       output.exitCode = 1;
       const isGuestError =
-        RunError.isInstance(error) && error.code === "RUN_ERROR";
+        RunError.isInstance(error) && error.code === "RUN_USER_SOURCE_ERROR";
       const guestMessage = isGuestError
         ? formatGuestError(error, options, sourceLineOffset)
         : sanitizeHostErrorMessage(message);
@@ -1379,6 +1420,7 @@ export async function executeWithRun(
   );
   try {
     return await enqueue(
+      ctx.fsIdentity ?? ctx.fs,
       async () =>
         await executeWithRunInner(
           options,
@@ -1391,7 +1433,17 @@ export async function executeWithRun(
     );
   } catch (error) {
     rethrowFatalExecutionError(error);
-    if (!(error instanceof JsExecQueueCanceledError)) throw error;
+    if (error instanceof RunConcurrencyError) {
+      if (!combinedAbort.signal?.aborted) {
+        return diagnosticResult(
+          `js-exec: ${sanitizeHostErrorMessage(error.message)}\n`,
+          1,
+          ctx.limits.maxOutputSize,
+        );
+      }
+    } else if (!(error instanceof JsExecQueueCanceledError)) {
+      throw error;
+    }
     const timedOut = timeoutController.signal.aborted;
     return diagnosticResult(
       `js-exec: ${timedOut ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
