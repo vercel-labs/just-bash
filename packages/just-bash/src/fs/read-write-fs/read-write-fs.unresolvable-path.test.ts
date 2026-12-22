@@ -91,4 +91,43 @@ describe("ReadWriteFs unresolvable paths inside the root", () => {
       }
     },
   );
+
+  it.skipIf(posixOnly)(
+    "follows '..' after a symlink the way the OS does",
+    async () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), "rwfs-outside-"));
+      const name = path.basename(outside);
+      try {
+        fs.writeFileSync(path.join(outside, "file.txt"), "x");
+        // Normalized as text, the link below points at this in-root look-alike.
+        fs.mkdirSync(path.join(root, "d", name), { recursive: true });
+        fs.writeFileSync(path.join(root, "d", name, "file.txt"), "x");
+        fs.mkdirSync(path.join(root, "d", "sub"));
+        fs.symlinkSync("..", path.join(root, "d", "up"));
+        fs.symlinkSync(
+          `../up/../${name}/file.txt/child`,
+          path.join(root, "d", "sub", "escape"),
+        );
+        const rwfs = new ReadWriteFs({ root, allowSymlinks: true });
+        const error = await rwfs.stat("/d/sub/escape").catch((e) => e);
+        expect(error.message).toContain("resolves outside sandbox");
+        expect(error.message).not.toContain("ENOTDIR");
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(posixOnly)(
+    "reports ELOOP for a cycle that '..' follows in a link target",
+    async () => {
+      fs.symlinkSync("loop", path.join(root, "loop"));
+      fs.symlinkSync("loop/../notes.txt", path.join(root, "link"));
+      const rwfs = new ReadWriteFs({ root, allowSymlinks: true });
+      const error = await rwfs.stat("/link").catch((e) => e);
+      expect(error.message).toBe(
+        "ELOOP: too many symbolic links encountered, '/link'",
+      );
+    },
+  );
 });

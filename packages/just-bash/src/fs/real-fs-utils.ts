@@ -270,19 +270,35 @@ export function classifyUnresolvablePath(
     .filter(Boolean)
     .reverse();
   let current = canonicalRoot;
+  let currentIsNonDir = false;
   let hops = 0;
   while (pending.length > 0) {
     const segment = pending.pop() as string;
+    // Like the kernel, nothing (not even "..") can follow a non-directory.
+    if (currentIsNonDir) return code === "ENOTDIR" ? code : null;
+    if (segment === ".") continue;
+    if (segment === "..") {
+      // `current` has no symlinks left in it, so its parent is its dirname.
+      if (current === canonicalRoot) return null;
+      current = nodePath.dirname(current);
+      continue;
+    }
     const next = nodePath.join(current, segment);
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(next);
     } catch (e) {
-      // The lookup stops at this component, so its parent was a plain directory.
-      return (e as NodeJS.ErrnoException).code === code ? code : null;
+      if ((e as NodeJS.ErrnoException).code !== code) return null;
+      // Recheck that no directory on the way was swapped for a symlink.
+      try {
+        return nativeRealpathSync(current) === current ? code : null;
+      } catch {
+        return null;
+      }
     }
     if (!stat.isSymbolicLink()) {
       current = next;
+      currentIsNonDir = !stat.isDirectory();
       continue;
     }
     if (!allowSymlinks) return null;
@@ -291,18 +307,19 @@ export function classifyUnresolvablePath(
     }
     let target: string;
     try {
-      target = nodePath.resolve(nodePath.dirname(next), fs.readlinkSync(next));
+      target = fs.readlinkSync(next);
     } catch {
       return null;
     }
-    if (!isPathWithinRoot(target, canonicalRoot)) return null;
-    // Restart from the root along the link target, then the remaining parts.
-    const targetParts = target
-      .slice(canonicalRoot.length)
-      .split(sepRe)
-      .filter(Boolean);
-    pending.push(...targetParts.reverse());
-    current = canonicalRoot;
+    // Follow the target one component at a time. Normalizing it first would
+    // drop a ".." together with the symlink before it.
+    if (nodePath.isAbsolute(target)) {
+      // Compare as written: a normalizing check would hide a ".." in the target.
+      if (!target.startsWith(canonicalRoot + nodePath.sep)) return null;
+      target = target.slice(canonicalRoot.length);
+      current = canonicalRoot;
+    }
+    pending.push(...target.split(sepRe).filter(Boolean).reverse());
   }
   return null;
 }
