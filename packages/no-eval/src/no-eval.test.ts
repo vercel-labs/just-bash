@@ -562,4 +562,138 @@ describe("no-eval core scoped API", () => {
       },
     );
   });
+
+  it("sanitizes Error.prepareStackTrace CallSites by default (depd/source-map-support compatible) and blocks bypass/block mode", async () => {
+    // Default mode: "sanitize"
+    await withNoEval(() => {
+      const prev = Error.prepareStackTrace;
+      Error.prepareStackTrace = (_err, sites) => sites;
+      const sites = new Error("depd-style").stack as unknown as Array<{
+        getFunction(): unknown;
+        getThis(): unknown;
+        getFileName(): string | null | undefined;
+        getLineNumber(): number | null | undefined;
+        getFunctionName(): string | null | undefined;
+        toString(): string;
+      }>;
+
+      // Even while depd-style Error.prepareStackTrace returns an Array (non-string),
+      // no-eval's own violation stack capture and allowCallers still work cleanly!
+      let innerViolation: NoEvalViolationError | undefined;
+      try {
+        new Function("return 1")();
+      } catch (err) {
+        if (err instanceof NoEvalViolationError) {
+          innerViolation = err;
+        }
+      }
+      expect(innerViolation).toBeInstanceOf(NoEvalViolationError);
+      expect(typeof innerViolation?.violation.stack).toBe("string");
+
+      // Restore previous value
+      Error.prepareStackTrace = prev;
+
+      expect(Array.isArray(sites)).toBe(true);
+      expect(sites.length).toBeGreaterThan(0);
+      expect(sites[0]?.getFunction()).toBeUndefined();
+      expect(sites[0]?.getThis()).toBeUndefined();
+      expect(typeof sites[0]?.getLineNumber()).toBe("number");
+      expect(typeof sites[0]?.toString()).toBe("string");
+
+      // source-map-support / Vitest CallSite prototype cloning compatibility
+      const clonedSite = Object.create(Object.getPrototypeOf(sites[0])) as {
+        getFileName(): string | null | undefined;
+        getLineNumber(): number | null | undefined;
+        isNative(): boolean;
+        getFunction(): unknown;
+        getThis(): unknown;
+      };
+      expect(typeof clonedSite.getFileName()).toBe("string");
+      expect(clonedSite.getLineNumber()).toBe(sites[0]?.getLineNumber());
+      expect(typeof clonedSite.isNative()).toBe("boolean");
+      expect(clonedSite.getFunction()).toBeUndefined();
+      expect(clonedSite.getThis()).toBeUndefined();
+
+      // Restoring saved sanitized wrapper does NOT double-wrap
+      let invocations = 0;
+      const firstFn: NonNullable<typeof Error.prepareStackTrace> = (_e, s) => {
+        invocations++;
+        return s.map((c) => c.getLineNumber());
+      };
+      Error.prepareStackTrace = firstFn;
+      const savedWrapped = Error.prepareStackTrace;
+      Error.prepareStackTrace = (_e, s) => s;
+      Error.prepareStackTrace = savedWrapped;
+      const lines = new Error("nested-restore").stack as unknown as number[];
+      Error.prepareStackTrace = prev;
+      expect(invocations).toBe(1);
+      expect(Array.isArray(lines)).toBe(true);
+      expect(Error.prepareStackTrace).toBe(prev);
+
+      // Normal Error.stack still returns a string
+      expect(typeof new Error("normal-ok").stack).toBe("string");
+
+      // Attempting to bypass sanitization via defineProperty or delete throws tamper_attempt
+      for (const tamperFn of [
+        () =>
+          Object.defineProperty(Error, "prepareStackTrace", {
+            value: (_e: unknown, s: unknown) => s,
+            configurable: true,
+          }),
+        () =>
+          Reflect.defineProperty(Error, "prepareStackTrace", {
+            value: (_e: unknown, s: unknown) => s,
+            configurable: true,
+          }),
+        () => {
+          delete (Error as unknown as Record<string, unknown>)
+            .prepareStackTrace;
+        },
+        () => Reflect.deleteProperty(Error, "prepareStackTrace"),
+      ]) {
+        let caught: unknown;
+        try {
+          tamperFn();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(NoEvalViolationError);
+        expect((caught as NoEvalViolationError).violation.type).toBe(
+          "tamper_attempt",
+        );
+      }
+    });
+
+    // Explicit `prepareStackTraceMode: "block"` still blocks writes outright
+    await withNoEval(
+      () => {
+        for (const blockFn of [
+          () => {
+            Error.prepareStackTrace = (_e, s) => s;
+          },
+          () => {
+            (
+              TypeError as unknown as Record<string, unknown>
+            ).prepareStackTrace = (_e: unknown, s: unknown) => s;
+          },
+          () => {
+            delete (Error as unknown as Record<string, unknown>)
+              .prepareStackTrace;
+          },
+        ]) {
+          let caught: unknown;
+          try {
+            blockFn();
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(NoEvalViolationError);
+          expect((caught as NoEvalViolationError).violation.type).toBe(
+            "error_prepare_stack_trace",
+          );
+        }
+      },
+      { prepareStackTraceMode: "block" },
+    );
+  });
 });

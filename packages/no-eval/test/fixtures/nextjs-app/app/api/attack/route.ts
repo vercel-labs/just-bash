@@ -48,11 +48,40 @@ export async function GET(): Promise<Response> {
     runProbe("define_property_function", () =>
       Object.defineProperty(globalThis, "Function", { value: () => {} }),
     ),
-    runProbe("error_prepare_stack_trace", () => {
-      Error.prepareStackTrace = (_err, stack) => stack;
-    }),
+    runProbe("define_property_prepare_stack_trace", () =>
+      Object.defineProperty(Error, "prepareStackTrace", {
+        value: (_err: unknown, stack: unknown) => stack,
+      }),
+    ),
   ];
 
+  // Verify default `prepareStackTraceMode: "sanitize"` allows depd/source-map-support
+  // while stripping CallSite.getFunction() and CallSite.getThis() to undefined.
+  const prevPrepare = Error.prepareStackTrace;
+  let prepareStackTraceSanitized = false;
+  try {
+    Error.prepareStackTrace = (_err, stack) => stack;
+    const sites = new Error("nextjs-depd-probe").stack as unknown as Array<{
+      getFunction(): unknown;
+      getThis(): unknown;
+      getLineNumber(): number | null | undefined;
+      toString(): string;
+    }>;
+    prepareStackTraceSanitized =
+      Array.isArray(sites) &&
+      sites.length > 0 &&
+      sites[0]?.getFunction() === undefined &&
+      sites[0]?.getThis() === undefined &&
+      typeof sites[0]?.getLineNumber() === "number" &&
+      typeof sites[0]?.toString() === "string";
+  } finally {
+    Error.prepareStackTrace = prevPrepare;
+  }
+
   const allBlocked = results.every((r) => r.blocked);
-  return NextResponse.json({ allBlocked, results });
+  return NextResponse.json({
+    allBlocked,
+    prepareStackTraceSanitized,
+    results,
+  });
 }

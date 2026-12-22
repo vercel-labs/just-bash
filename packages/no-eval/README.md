@@ -85,6 +85,7 @@ const guard = installNoEval({
   blockShadowRealm: true, // default: true
   blockWebAssembly: false, // default: false — opt-in
   blockErrorPrepareStackTrace: true, // default: true
+  prepareStackTraceMode: "sanitize", // default: "sanitize" (strips getFunction/getThis; or "block")
   allowOptOut: true, // default: true (`no-eval/lock` sets this to `false`)
 });
 
@@ -203,7 +204,7 @@ In environments without `AsyncLocalStorage`, `NoEvalBox.getInstance().getStatus(
 | `AsyncGeneratorFunction.prototype.constructor` & `Object.getPrototypeOf(AsyncGeneratorFunction)` | `"async_generator_function_constructor"` | Blocked |
 | Non-function first argument to `setTimeout` / `setInterval` (strings, `new String()`, `{ toString() {} }`) | `"timer_string_eval"` | Blocked (`blockStringTimers: true`) |
 | `ShadowRealm` construction/invocation (when present in runtime) | `"shadow_realm"` | Blocked (`blockShadowRealm: true`) |
-| `Error.prepareStackTrace` mutation/deletion (blocks V8 `CallSite.getFunction()` escapes) | `"error_prepare_stack_trace"` | Blocked (`blockErrorPrepareStackTrace: true`) |
+| `Error.prepareStackTrace` V8 `CallSite.getFunction()` / `getThis()` escapes (`depd`/`source-map-support`/`callsites` stay compatible in default `"sanitize"` mode; set `prepareStackTraceMode: "block"` to throw on writes) | `"error_prepare_stack_trace"` / `"tamper_attempt"` | Sanitized (`prepareStackTraceMode: "sanitize"`) |
 | `WebAssembly.compile` / `compileStreaming` / `instantiate` / `instantiateStreaming` / `Module` | `"webassembly"` | Opt-in (`blockWebAssembly: true`) |
 | Tampering with protected globals/descriptors (`Object.defineProperty`, `Reflect.defineProperty`, `Reflect.deleteProperty`, `Object.setPrototypeOf`, `Object.freeze`/`seal`/`preventExtensions`, `Object.assign`, `Object.prototype.__proto__`) | `"tamper_attempt"` | Blocked |
 

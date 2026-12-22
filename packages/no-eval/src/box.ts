@@ -11,6 +11,7 @@ import {
 import {
   type AppliedPatchSession,
   applyNoEvalPatches,
+  captureSafeStackString,
   configsEqual,
   type FeatureFlag,
   generateExecutionId,
@@ -26,12 +27,12 @@ import {
 import type {
   NoEvalConfig,
   NoEvalHandle,
+  NoEvalPrepareStackTraceMode,
   NoEvalStatus,
   NoEvalViolation,
   NoEvalViolationType,
 } from "./types.js";
 
-const nativeError = Error;
 const MAX_STORED_VIOLATIONS = 1000;
 
 /**
@@ -190,6 +191,9 @@ export class NoEvalBox {
           blockErrorPrepareStackTrace:
             scopeOptions.blockErrorPrepareStackTrace ??
             this.config.blockErrorPrepareStackTrace,
+          prepareStackTraceMode:
+            scopeOptions.prepareStackTraceMode ??
+            this.config.prepareStackTraceMode,
           allowCallers: scopeOptions.allowCallers,
         })
       : this.config;
@@ -358,6 +362,10 @@ export class NoEvalBox {
         }
         return store.config[feature];
       },
+      getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
+        const store = als.getStore();
+        return store?.config.prepareStackTraceMode ?? "sanitize";
+      },
       recordViolation(
         type: NoEvalViolationType,
         path: string,
@@ -369,7 +377,7 @@ export class NoEvalBox {
           type,
           path,
           message,
-          stack: new nativeError().stack,
+          stack: captureSafeStackString(),
           executionId: store?.executionId,
         };
         if (box.violations.length < MAX_STORED_VIOLATIONS) {

@@ -27,6 +27,10 @@
   ],
   "exports": {
     ".": {
+      "edge-light": {
+        "types": "./dist/browser.d.ts",
+        "import": "./dist/browser.js"
+      },
       "browser": {
         "types": "./dist/browser.d.ts",
         "import": "./dist/browser.js"
@@ -41,6 +45,10 @@
       }
     },
     "./lock": {
+      "edge-light": {
+        "types": "./dist/lock.d.ts",
+        "import": "./dist/lock.browser.js"
+      },
       "browser": {
         "types": "./dist/lock.d.ts",
         "import": "./dist/lock.browser.js"
@@ -55,6 +63,10 @@
       }
     },
     "./audit": {
+      "edge-light": {
+        "types": "./dist/audit.d.ts",
+        "import": "./dist/audit.browser.js"
+      },
       "browser": {
         "types": "./dist/audit.d.ts",
         "import": "./dist/audit.browser.js"

@@ -296,15 +296,32 @@ async function runScopedEscapeMatrix(): Promise<{
   }
 
   // 4. Error.prepareStackTrace V8 CallSite escape & tamper probes
-  await assertBlocked("Error.prepareStackTrace =", () => {
-    Error.prepareStackTrace = (_err, stack) => stack;
-  });
-  await assertBlocked("TypeError.prepareStackTrace =", () => {
-    (TypeError as unknown as Record<string, unknown>).prepareStackTrace = (
-      _err: unknown,
-      stack: unknown,
-    ) => stack;
-  });
+  // Default mode ("sanitize"): Error.prepareStackTrace assignment works for
+  // depd/source-map-support while stripping getFunction() & getThis() to undefined,
+  // and descriptor tampering/deletion remains blocked.
+  totalProbes++;
+  {
+    const prevPrepare = Error.prepareStackTrace;
+    try {
+      Error.prepareStackTrace = (_err, stack) => stack;
+      const sites = new Error("sanitize-probe").stack as unknown as Array<{
+        getFunction(): unknown;
+        getThis(): unknown;
+      }>;
+      if (
+        !Array.isArray(sites) ||
+        sites.length === 0 ||
+        sites[0]?.getFunction() !== undefined ||
+        sites[0]?.getThis() !== undefined
+      ) {
+        failures.push(
+          "Error.prepareStackTrace sanitize mode leaked getFunction/getThis",
+        );
+      }
+    } finally {
+      Error.prepareStackTrace = prevPrepare;
+    }
+  }
   await assertBlocked("delete Error.prepareStackTrace", () => {
     delete (Error as unknown as Record<string, unknown>).prepareStackTrace;
   });
@@ -516,13 +533,22 @@ describe("no-eval exhaustive escape matrix", () => {
       check("(() => {}).bind(null).constructor", () => runCtor((() => {}).bind(null).constructor));
       check("setTimeout string", () => setTimeout("1+1", 0));
       check("setInterval string", () => setInterval("1+1", 1000));
-      check("Error.prepareStackTrace =", () => { Error.prepareStackTrace = (_, s) => s; });
+      check("Object.defineProperty(Error, prepareStackTrace)", () => Object.defineProperty(Error, "prepareStackTrace", { value: () => 1 }));
       check("Object.defineProperty(globalThis, Function)", () => Object.defineProperty(globalThis, "Function", { value: () => 1 }));
       check("Object.defineProperty(Function.prototype, constructor)", () => Object.defineProperty(Function.prototype, "constructor", { value: () => 1 }));
       check("Reflect.deleteProperty(globalThis, eval)", () => Reflect.deleteProperty(globalThis, "eval"));
       check("Object.freeze(Function.prototype)", () => Object.freeze(Function.prototype));
       check("Object.setPrototypeOf(Function.prototype, null)", () => Object.setPrototypeOf(Function.prototype, null));
       check("globalThis.eval = ...", () => { globalThis.eval = () => 1; });
+
+      // Default prepareStackTraceMode ("sanitize") works for depd while stripping getFunction()/getThis()
+      const prevPrepare = Error.prepareStackTrace;
+      Error.prepareStackTrace = (_, sites) => sites;
+      const sites = new Error("depd-probe").stack;
+      Error.prepareStackTrace = prevPrepare;
+      if (!Array.isArray(sites) || sites[0].getFunction() !== undefined || sites[0].getThis() !== undefined) {
+        failures.push("Error.prepareStackTrace sanitize mode failed in lock.js");
+      }
 
       // delete globalThis.eval must NOT delete non-configurable descriptor
       let deleteSucceeded = false;
@@ -577,13 +603,25 @@ describe("no-eval exhaustive escape matrix", () => {
         () => (async () => {}).constructor("return 1")(),
         () => Object.getPrototypeOf((async () => {}).constructor)("return 1")(),
         () => setTimeout("1+1", 0),
-        () => { Error.prepareStackTrace = (_, s) => s; },
+        () => Object.defineProperty(Error, "prepareStackTrace", { value: () => 1 }),
       ]) {
         let caught;
         try { fn(); } catch (e) { caught = e; }
         if (!(caught instanceof NoEvalViolationError)) {
           throw new Error("Expected NoEvalViolationError, got " + String(caught));
         }
+      }
+      // Sloppy-mode CJS depd-style Error.prepareStackTrace must strip getFunction() & getThis()
+      function sloppyProbe() {
+        const prev = Error.prepareStackTrace;
+        Error.prepareStackTrace = (_, sites) => sites;
+        const sites = new Error("cjs-depd").stack;
+        Error.prepareStackTrace = prev;
+        return sites;
+      }
+      const cjsSites = sloppyProbe();
+      if (!Array.isArray(cjsSites) || cjsSites[0].getFunction() !== undefined || cjsSites[0].getThis() !== undefined || cjsSites[0].getFunctionName() !== "sloppyProbe") {
+        throw new Error("CJS prepareStackTrace sanitize failed");
       }
       console.log("CJS_LOCK_OK");
     `;
@@ -642,7 +680,7 @@ describe("no-eval exhaustive escape matrix", () => {
         () => (async () => {}).constructor("return 1")(),
         () => Object.getPrototypeOf((async () => {}).constructor)("return 1")(),
         () => setTimeout("1+1", 0),
-        () => { Error.prepareStackTrace = (_, s) => s; },
+        () => Object.defineProperty(Error, "prepareStackTrace", { value: () => 1 }),
       ]) {
         let caught;
         try { fn(); } catch (e) { caught = e; }
@@ -870,5 +908,32 @@ describe("no-eval exhaustive escape matrix", () => {
       { encoding: "utf8" },
     );
     expect(output.trim()).toBe("PERMANENT_ALLOW_CALLERS_OK");
+  });
+
+  it("blocks Error.prepareStackTrace writes outright when prepareStackTraceMode: 'block' is configured", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+
+    const script = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      installNoEval({ prepareStackTraceMode: "block" });
+      let caught;
+      try {
+        Error.prepareStackTrace = (_, s) => s;
+      } catch (e) {
+        caught = e;
+      }
+      if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "error_prepare_stack_trace") {
+        throw new Error("Expected error_prepare_stack_trace, got " + String(caught));
+      }
+      console.log("PREPARE_BLOCK_MODE_OK");
+    `;
+
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(output.trim()).toBe("PREPARE_BLOCK_MODE_OK");
   });
 });

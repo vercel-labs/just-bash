@@ -189,11 +189,12 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       expect(html).toContain("no-eval Next.js SSR OK");
       expect(html).toContain("Error: ssr-probe");
 
-      // 2. Verify all 7 attack vectors throw NoEvalViolationError in API Route Handler
+      // 2. Verify all attack vectors throw NoEvalViolationError & CallSite sanitization in API Route Handler
       const attackRes = await fetch(`${baseUrl}/api/attack`);
       expect(attackRes.status).toBe(200);
       const attackJson = (await attackRes.json()) as {
         allBlocked: boolean;
+        prepareStackTraceSanitized: boolean;
         results: Array<{
           name: string;
           blocked: boolean;
@@ -205,6 +206,7 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       expect(attackJson.allBlocked, JSON.stringify(attackJson, null, 2)).toBe(
         true,
       );
+      expect(attackJson.prepareStackTraceSanitized).toBe(true);
       expect(attackJson.results).toEqual([
         {
           name: "indirect_eval",
@@ -243,9 +245,9 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
           errorName: "NoEvalViolationError",
         },
         {
-          name: "error_prepare_stack_trace",
+          name: "define_property_prepare_stack_trace",
           blocked: true,
-          violationType: "error_prepare_stack_trace",
+          violationType: "tamper_attempt",
           errorName: "NoEvalViolationError",
         },
       ]);

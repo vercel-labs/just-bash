@@ -26,6 +26,7 @@ export {
   type NoEvalConfig,
   type NoEvalHandle,
   type NoEvalLockHandle,
+  type NoEvalPrepareStackTraceMode,
   type NoEvalStatus,
   type NoEvalViolation,
   NoEvalViolationError,

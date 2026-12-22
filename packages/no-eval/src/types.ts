@@ -86,6 +86,8 @@ export interface NoEvalCallerAllowRule {
   match?: "caller" | "stack";
 }
 
+export type NoEvalPrepareStackTraceMode = "sanitize" | "block";
+
 export interface InstallNoEvalOptions {
   /** Log/record violations without throwing (default: `false`). */
   auditMode?: boolean;
@@ -101,6 +103,16 @@ export interface InstallNoEvalOptions {
   blockWebAssembly?: boolean;
   /** Guard `Error.prepareStackTrace` against V8 CallSite escapes (default: `true`). */
   blockErrorPrepareStackTrace?: boolean;
+  /**
+   * How `Error.prepareStackTrace` is hardened when `blockErrorPrepareStackTrace`
+   * is enabled (default: `"sanitize"`):
+   * - `"sanitize"`: allows libraries like `depd`, `source-map-support`, and
+   *   `callsites` to assign `Error.prepareStackTrace`, while wrapping every V8
+   *   `CallSite` so `getFunction()` and `getThis()` always return `undefined`.
+   * - `"block"`: throws `NoEvalViolationError` (`"error_prepare_stack_trace"`)
+   *   on any write/deletion of `Error.prepareStackTrace`.
+   */
+  prepareStackTraceMode?: NoEvalPrepareStackTraceMode;
   /**
    * Whether the capability handle returned by `installNoEval()` may temporarily
    * opt out scoped executions via `handle.allowEval()` / `handle.allowEvalAsync()`

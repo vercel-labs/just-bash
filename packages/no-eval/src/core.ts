@@ -14,6 +14,7 @@ import {
   type NoEvalAllowOptions,
   type NoEvalCallerAllowRule,
   type NoEvalLockHandle,
+  type NoEvalPrepareStackTraceMode,
   type NoEvalViolation,
   NoEvalViolationError,
   type NoEvalViolationType,
@@ -139,21 +140,100 @@ function parseStackLines(rawStack: string): string[] {
   return frames;
 }
 
+const SAFE_CALLSITE_METHODS = [
+  "getTypeName",
+  "getFunctionName",
+  "getMethodName",
+  "getFileName",
+  "getScriptNameOrSourceURL",
+  "getScriptHash",
+  "getLineNumber",
+  "getColumnNumber",
+  "getEvalOrigin",
+  "isToplevel",
+  "isEval",
+  "isNative",
+  "isConstructor",
+  "isAsync",
+  "isPromiseAll",
+  "getPromiseIndex",
+  "getPosition",
+  "getEnclosingLineNumber",
+  "getEnclosingColumnNumber",
+  "toString",
+] as const;
+
+/**
+ * Wrap a V8 CallSite object in a frozen facade whose frozen null-prototype
+ * prototype exposes bound safe CallSite delegators (preserving compatibility
+ * with Vite/Vitest `Object.getOwnPropertyNames(Object.getPrototypeOf(site))`
+ * and `source-map-support` `Object.create(Object.getPrototypeOf(site))`),
+ * while `getFunction()` and `getThis()` always return `undefined`.
+ */
+function sanitizeCallSite(site: unknown): unknown {
+  if (!isObjectLike(site)) {
+    return site;
+  }
+  const rawSite = site as Record<string, unknown>;
+  const proto = nativeObject.create(null) as Record<string, unknown>;
+  proto.getFunction = (): undefined => undefined;
+  proto.getThis = (): undefined => undefined;
+  for (const methodName of SAFE_CALLSITE_METHODS) {
+    const fn = rawSite[methodName];
+    if (typeof fn === "function") {
+      proto[methodName] = (...args: unknown[]): unknown =>
+        nativeReflectApply(fn as (...a: unknown[]) => unknown, site, args);
+    }
+  }
+  nativeObject.freeze(proto);
+  return nativeObject.freeze(nativeObject.create(proto));
+}
+
+let internalStackCaptureDepth = 0;
+
+function withNativeStackFormat<T>(fn: () => T): T {
+  internalStackCaptureDepth++;
+  try {
+    return fn();
+  } finally {
+    internalStackCaptureDepth--;
+  }
+}
+
+export function captureSafeStackString(): string | undefined {
+  const raw = new nativeError().stack;
+  if (typeof raw === "string") {
+    return raw;
+  }
+  return withNativeStackFormat(() => {
+    const fallback = new nativeError().stack;
+    return typeof fallback === "string" ? fallback : undefined;
+  });
+}
+
 function captureExternalStackFrames(
   boundaryFn?: (...args: never[]) => unknown,
 ): string[] {
   if (nativeCaptureStackTrace && boundaryFn) {
-    const holder: { stack?: string } = {};
+    const holder: { stack?: unknown } = {};
     nativeCaptureStackTrace(holder, boundaryFn);
-    if (typeof holder.stack !== "string") {
+    let raw = holder.stack;
+    if (typeof raw !== "string") {
+      raw = withNativeStackFormat(() => {
+        const fallbackHolder: { stack?: unknown } = {};
+        nativeCaptureStackTrace(fallbackHolder, boundaryFn);
+        return fallbackHolder.stack;
+      });
+    }
+    if (typeof raw !== "string") {
       return [];
     }
-    return parseStackLines(holder.stack);
+    return parseStackLines(raw);
   }
   // Fallback for engines without Error.captureStackTrace (e.g. Firefox/Safari):
   // skip exact fixed internal depth: captureExternalStackFrames ->
   // isAllowedByCaller -> shouldBlock/shouldAudit -> trap.
-  const raw = new nativeError().stack;
+  const raw = captureSafeStackString();
   if (typeof raw !== "string") {
     return [];
   }
@@ -237,6 +317,7 @@ export interface ResolvedNoEvalConfig {
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
   readonly blockErrorPrepareStackTrace: boolean;
+  readonly prepareStackTraceMode: NoEvalPrepareStackTraceMode;
   readonly allowOptOut: boolean;
   readonly allowCallers: readonly ResolvedCallerAllowRule[];
 }
@@ -253,6 +334,7 @@ export function resolveNoEvalConfig(
     blockShadowRealm: options?.blockShadowRealm ?? true,
     blockWebAssembly: options?.blockWebAssembly ?? false,
     blockErrorPrepareStackTrace: options?.blockErrorPrepareStackTrace ?? true,
+    prepareStackTraceMode: options?.prepareStackTraceMode ?? "sanitize",
     allowOptOut: options?.allowOptOut ?? true,
     allowCallers: resolveCallerAllowRules(options?.allowCallers),
   };
@@ -298,6 +380,7 @@ export function configsEqual(
     left.blockShadowRealm !== right.blockShadowRealm ||
     left.blockWebAssembly !== right.blockWebAssembly ||
     left.blockErrorPrepareStackTrace !== right.blockErrorPrepareStackTrace ||
+    left.prepareStackTraceMode !== right.prepareStackTraceMode ||
     left.allowOptOut !== right.allowOptOut
   ) {
     return false;
@@ -333,6 +416,7 @@ export interface PatchController {
   shouldBlock(type: NoEvalViolationType, boundaryFn?: StackBoundaryFn): boolean;
   shouldAudit(type: NoEvalViolationType, boundaryFn?: StackBoundaryFn): boolean;
   isFeatureEnabled(feature: FeatureFlag): boolean;
+  getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode;
   recordViolation(
     type: NoEvalViolationType,
     path: string,
@@ -876,7 +960,12 @@ export function applyNoEvalPatches(
         addProtectedProperty(nativeError, "prepareStackTrace");
         structuralProtectedTargets.add(nativeError);
 
-        let currentValue = originalDescriptor
+        type PrepareFn = (
+          err: unknown,
+          structuredStackTrace: unknown,
+        ) => unknown;
+
+        let rawPrepareValue: unknown = originalDescriptor
           ? "value" in originalDescriptor
             ? originalDescriptor.value
             : typeof originalDescriptor.get === "function"
@@ -884,47 +973,92 @@ export function applyNoEvalPatches(
               : undefined
           : undefined;
 
+        const rawToSanitized = new WeakMap<PrepareFn, PrepareFn>();
+        const sanitizedToRaw = new WeakMap<PrepareFn, PrepareFn>();
+
+        const getOrCreateSanitizedPrepare = (fn: PrepareFn): PrepareFn => {
+          const existing = rawToSanitized.get(fn);
+          if (existing) {
+            return existing;
+          }
+          const wrapped: PrepareFn = function noEvalSanitizedPrepareStackTrace(
+            this: unknown,
+            err: unknown,
+            structuredStackTrace: unknown,
+          ): unknown {
+            const safeSites = Array.isArray(structuredStackTrace)
+              ? structuredStackTrace.map(sanitizeCallSite)
+              : structuredStackTrace;
+            return nativeReflectApply(fn, this, [err, safeSites]);
+          };
+          rawToSanitized.set(fn, wrapped);
+          sanitizedToRaw.set(wrapped, fn);
+          return wrapped;
+        };
+
         const prepareStackTraceSet = function noEvalPrepareStackTraceSet(
           value: unknown,
         ): void {
           if (
             controller.isActive() &&
             controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
-            controller.shouldBlock(
-              "error_prepare_stack_trace",
-              prepareStackTraceSet as StackBoundaryFn,
-            )
+            controller.getPrepareStackTraceMode() === "block"
           ) {
-            const message =
-              "Error.prepareStackTrace modification is blocked by no-eval";
-            const violation = controller.recordViolation(
-              "error_prepare_stack_trace",
-              "Error.prepareStackTrace",
-              message,
-            );
-            throw new NoEvalViolationError(message, violation);
+            if (
+              controller.shouldBlock(
+                "error_prepare_stack_trace",
+                prepareStackTraceSet as StackBoundaryFn,
+              )
+            ) {
+              const message =
+                "Error.prepareStackTrace modification is blocked by no-eval";
+              const violation = controller.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              throw new NoEvalViolationError(message, violation);
+            }
+            if (
+              controller.shouldAudit(
+                "error_prepare_stack_trace",
+                prepareStackTraceSet as StackBoundaryFn,
+              )
+            ) {
+              controller.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                "Error.prepareStackTrace set (audit mode)",
+              );
+            }
           }
-          if (
-            controller.isActive() &&
-            controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
-            controller.shouldAudit(
-              "error_prepare_stack_trace",
-              prepareStackTraceSet as StackBoundaryFn,
-            )
-          ) {
-            controller.recordViolation(
-              "error_prepare_stack_trace",
-              "Error.prepareStackTrace",
-              "Error.prepareStackTrace set (audit mode)",
-            );
+          if (typeof value === "function") {
+            const fn = value as PrepareFn;
+            rawPrepareValue = sanitizedToRaw.get(fn) ?? fn;
+          } else {
+            rawPrepareValue = value;
           }
-          currentValue = value;
         };
 
         nativeDefineProperty(nativeError, "prepareStackTrace", {
           get() {
-            // V8 reads Error.prepareStackTrace internally when formatting .stack
-            return currentValue;
+            if (internalStackCaptureDepth > 0) {
+              return undefined;
+            }
+            if (typeof rawPrepareValue !== "function") {
+              return rawPrepareValue;
+            }
+            const shouldSanitize = withNativeStackFormat(
+              () =>
+                controller.isActive() &&
+                controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
+                controller.getPrepareStackTraceMode() === "sanitize" &&
+                controller.shouldBlock("error_prepare_stack_trace"),
+            );
+            if (shouldSanitize) {
+              return getOrCreateSanitizedPrepare(rawPrepareValue as PrepareFn);
+            }
+            return rawPrepareValue;
           },
           set: prepareStackTraceSet,
           enumerable: originalDescriptor?.enumerable ?? false,
@@ -953,16 +1087,20 @@ export function applyNoEvalPatches(
             controller.isActive() &&
             controller.isFeatureEnabled("blockErrorPrepareStackTrace")
           ) {
+            const violationType: NoEvalViolationType =
+              controller.getPrepareStackTraceMode() === "block"
+                ? "error_prepare_stack_trace"
+                : "tamper_attempt";
             if (
               controller.shouldBlock(
-                "error_prepare_stack_trace",
+                violationType,
                 errorDeleteTrap as StackBoundaryFn,
               )
             ) {
               const message =
                 "Error.prepareStackTrace deletion is blocked by no-eval";
               const violation = controller.recordViolation(
-                "error_prepare_stack_trace",
+                violationType,
                 "Error.prepareStackTrace",
                 message,
               );
@@ -970,12 +1108,12 @@ export function applyNoEvalPatches(
             }
             if (
               controller.shouldAudit(
-                "error_prepare_stack_trace",
+                violationType,
                 errorDeleteTrap as StackBoundaryFn,
               )
             ) {
               controller.recordViolation(
-                "error_prepare_stack_trace",
+                violationType,
                 "Error.prepareStackTrace",
                 "Error.prepareStackTrace deleted (audit mode)",
               );
@@ -994,16 +1132,20 @@ export function applyNoEvalPatches(
             controller.isActive() &&
             controller.isFeatureEnabled("blockErrorPrepareStackTrace")
           ) {
+            const violationType: NoEvalViolationType =
+              controller.getPrepareStackTraceMode() === "block"
+                ? "error_prepare_stack_trace"
+                : "tamper_attempt";
             if (
               controller.shouldBlock(
-                "error_prepare_stack_trace",
+                violationType,
                 errorDefineTrap as StackBoundaryFn,
               )
             ) {
               const message =
                 "Error.prepareStackTrace redefinition is blocked by no-eval";
               const violation = controller.recordViolation(
-                "error_prepare_stack_trace",
+                violationType,
                 "Error.prepareStackTrace",
                 message,
               );
@@ -1011,12 +1153,12 @@ export function applyNoEvalPatches(
             }
             if (
               controller.shouldAudit(
-                "error_prepare_stack_trace",
+                violationType,
                 errorDefineTrap as StackBoundaryFn,
               )
             ) {
               controller.recordViolation(
-                "error_prepare_stack_trace",
+                violationType,
                 "Error.prepareStackTrace",
                 "Error.prepareStackTrace redefined (audit mode)",
               );
@@ -1703,6 +1845,9 @@ export function installNoEval(
     isFeatureEnabled(feature: FeatureFlag): boolean {
       return resolved[feature];
     },
+    getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
+      return resolved.prepareStackTraceMode;
+    },
     recordViolation(
       type: NoEvalViolationType,
       path: string,
@@ -1713,7 +1858,7 @@ export function installNoEval(
         type,
         path,
         message,
-        stack: new nativeError().stack,
+        stack: captureSafeStackString(),
       };
       if (violations.length < MAX_STORED_VIOLATIONS) {
         violations.push(violation);
