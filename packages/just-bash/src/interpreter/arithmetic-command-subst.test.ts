@@ -73,3 +73,20 @@ describe("command substitution inside arithmetic expansion", () => {
     expect(result.stderr).toBe("oops\n");
   });
 });
+
+describe("failures inside $(( $(...) ))", () => {
+  it("keeps stderr when the inner command calls exit", async () => {
+    const env = new Bash();
+    const result = await env.exec(
+      'echo "$(( $(echo oops >&2; echo 4; exit 3) + 1 ))"; echo "$?"',
+    );
+    expect(result.stderr).toBe("oops\n");
+    expect(result.stdout).toBe("5\n0\n");
+  });
+
+  it("reports a syntax error instead of silently using 0", async () => {
+    const env = new Bash();
+    const result = await env.exec('x=$(( $(echo ")) )); echo done');
+    expect(result.stderr).toContain("syntax error");
+  });
+});
