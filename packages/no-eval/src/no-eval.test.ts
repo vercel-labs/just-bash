@@ -1,0 +1,468 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createConsoleViolationCallback,
+  NoEvalBox,
+  type NoEvalViolation,
+  NoEvalViolationError,
+  runTrusted,
+  runTrustedAsync,
+  withNoEval,
+  withNoEvalSync,
+} from "./index.js";
+
+function callEval(code: string): unknown {
+  return (Reflect.get(globalThis, "eval") as (src: string) => unknown)(code);
+}
+
+describe("no-eval core scoped API", () => {
+  afterEach(() => {
+    NoEvalBox.resetInstance();
+  });
+
+  it("blocks eval and Function inside withNoEval / withNoEvalSync and restores cleanly afterwards", async () => {
+    expect(NoEvalBox.isInProtectedContext()).toBe(false);
+
+    await withNoEval(async () => {
+      expect(NoEvalBox.isInProtectedContext()).toBe(true);
+      expect(() => callEval("1 + 1")).toThrow(NoEvalViolationError);
+      expect(() => new Function("return 1 + 1")()).toThrow(
+        NoEvalViolationError,
+      );
+      expect(() => Function("return 1 + 1")()).toThrow(NoEvalViolationError);
+      expect(() => ({}).constructor.constructor("return 1 + 1")()).toThrow(
+        NoEvalViolationError,
+      );
+    });
+
+    expect(NoEvalBox.isInProtectedContext()).toBe(false);
+    expect(NoEvalBox.getInstance().isActive()).toBe(false);
+    expect(NoEvalBox.getInstance().getPatchFailures()).toEqual([]);
+
+    // Cleanly restored outside scope
+    expect(callEval("2 + 3")).toBe(5);
+    expect(new Function("return 6 * 7")()).toBe(42);
+
+    // Sync variant
+    const syncResult = withNoEvalSync(() => {
+      expect(NoEvalBox.isInProtectedContext()).toBe(true);
+      expect(() => new Function("return 1")()).toThrow(NoEvalViolationError);
+      return "ok-sync";
+    });
+    expect(syncResult).toBe("ok-sync");
+    expect(NoEvalBox.isInProtectedContext()).toBe(false);
+    expect(new Function("return 99")()).toBe(99);
+  });
+
+  it("supports reference-counted nested activations and rejects reused deactivated handles", async () => {
+    const box = NoEvalBox.getInstance();
+    const outer = box.activate();
+    const inner = box.activate();
+
+    try {
+      expect(box.isActive()).toBe(true);
+      outer.run(() => {
+        expect(() => callEval("1")).toThrow(NoEvalViolationError);
+        inner.run(() => {
+          expect(() => new Function("return 1")()).toThrow(
+            NoEvalViolationError,
+          );
+        });
+      });
+
+      inner.deactivate();
+      expect(box.isActive()).toBe(true);
+      expect(() => inner.run(() => 123)).toThrow(/deactivated/);
+
+      outer.run(() => {
+        expect(() => callEval("1")).toThrow(NoEvalViolationError);
+      });
+    } finally {
+      inner.deactivate();
+      outer.deactivate();
+    }
+
+    expect(box.isActive()).toBe(false);
+    expect(callEval("10 + 20")).toBe(30);
+  });
+
+  it("supports auditMode and onViolation without throwing", async () => {
+    const violations: NoEvalViolation[] = [];
+
+    const result = await withNoEval(
+      async () => {
+        const a = callEval("2 + 2");
+        const b = new Function("return 3 * 3")();
+        const c = (async () => {}).constructor("return 4")();
+        return [a, b, await c];
+      },
+      {
+        auditMode: true,
+        onViolation: (v) => violations.push(v),
+      },
+    );
+
+    expect(result).toEqual([4, 9, 4]);
+    expect(violations.map((v) => v.type)).toEqual([
+      "eval",
+      "function_constructor",
+      "async_function_constructor",
+    ]);
+    for (const v of violations) {
+      expect(typeof v.timestamp).toBe("number");
+      expect(v.executionId).toBeTruthy();
+      expect(v.stack).toBeTruthy();
+    }
+  });
+
+  it("createConsoleViolationCallback logs structured warnings", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await withNoEval(
+        () => {
+          callEval("1 + 1");
+        },
+        {
+          auditMode: true,
+          onViolation: createConsoleViolationCallback("[test-no-eval]"),
+        },
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("[test-no-eval]");
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("eval");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("respects excludeViolationTypes", async () => {
+    await withNoEval(
+      () => {
+        // eval excluded -> allowed
+        expect(callEval("7 + 8")).toBe(15);
+        // Function still blocked
+        expect(() => new Function("return 1")()).toThrow(NoEvalViolationError);
+      },
+      { excludeViolationTypes: ["eval"] },
+    );
+  });
+
+  it("supports runTrusted and runTrustedAsync without leaking trust to outer or sibling scopes", async () => {
+    await withNoEval(async () => {
+      expect(NoEvalBox.isInProtectedContext()).toBe(true);
+      expect(() => callEval("1")).toThrow(NoEvalViolationError);
+
+      const syncVal = runTrusted(() => {
+        expect(NoEvalBox.isInProtectedContext()).toBe(false);
+        return new Function("return 100")();
+      });
+      expect(syncVal).toBe(100);
+
+      // Immediately protected again after runTrusted
+      expect(NoEvalBox.isInProtectedContext()).toBe(true);
+      expect(() => new Function("return 100")()).toThrow(NoEvalViolationError);
+
+      const asyncVal = await runTrustedAsync(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(NoEvalBox.isInProtectedContext()).toBe(false);
+        return callEval("21 * 2");
+      });
+      expect(asyncVal).toBe(42);
+
+      // Immediately protected again after runTrustedAsync
+      expect(NoEvalBox.isInProtectedContext()).toBe(true);
+      expect(() => callEval("21 * 2")).toThrow(NoEvalViolationError);
+    });
+  });
+
+  it("isolates concurrent protected, audit, and unprotected async tasks", async () => {
+    const auditViolations: NoEvalViolation[] = [];
+
+    const delay = (ms: number): Promise<void> =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+
+    const [strictResult, auditResult, unprotectedResult] = await Promise.all([
+      withNoEval(async () => {
+        await delay(10);
+        let blocked = false;
+        try {
+          new Function("return 1")();
+        } catch (err) {
+          blocked = err instanceof NoEvalViolationError;
+        }
+        await delay(10);
+        return blocked;
+      }),
+      withNoEval(
+        async () => {
+          await delay(5);
+          const val = new Function("return 77")();
+          await delay(15);
+          return val;
+        },
+        { auditMode: true, onViolation: (v) => auditViolations.push(v) },
+      ),
+      (async () => {
+        await delay(8);
+        return new Function("return 88")();
+      })(),
+    ]);
+
+    expect(strictResult).toBe(true);
+    expect(auditResult).toBe(77);
+    expect(unprotectedResult).toBe(88);
+    expect(auditViolations).toHaveLength(1);
+    expect(auditViolations[0]?.type).toBe("function_constructor");
+  });
+
+  it("blocks string-form setTimeout/setInterval while allowing normal function callbacks", async () => {
+    await withNoEval(async () => {
+      // Non-function arguments must throw timer_string_eval
+      for (const badArg of [
+        "1 + 1",
+        new String("1 + 1"),
+        { toString: () => "1 + 1" },
+        { [Symbol.toPrimitive]: () => "1 + 1" },
+        123,
+      ]) {
+        let caughtTimeout: unknown;
+        try {
+          setTimeout(badArg as unknown as () => void, 0);
+        } catch (err) {
+          caughtTimeout = err;
+        }
+        expect(caughtTimeout).toBeInstanceOf(NoEvalViolationError);
+        expect((caughtTimeout as NoEvalViolationError).violation.type).toBe(
+          "timer_string_eval",
+        );
+
+        let caughtInterval: unknown;
+        try {
+          setInterval(badArg as unknown as () => void, 1000);
+        } catch (err) {
+          caughtInterval = err;
+        }
+        expect(caughtInterval).toBeInstanceOf(NoEvalViolationError);
+        expect((caughtInterval as NoEvalViolationError).violation.type).toBe(
+          "timer_string_eval",
+        );
+      }
+
+      // Legitimate function callbacks work cleanly with arguments & timer methods
+      const received = await new Promise<number>((resolve) => {
+        const handle = setTimeout(
+          (a: number, b: number) => resolve(a + b),
+          5,
+          20,
+          22,
+        );
+        expect(typeof handle.unref).toBe("function");
+        expect(typeof handle.ref).toBe("function");
+      });
+      expect(received).toBe(42);
+
+      let ticks = 0;
+      await new Promise<void>((resolve) => {
+        const interval = setInterval(() => {
+          ticks++;
+          clearInterval(interval);
+          resolve();
+        }, 5);
+      });
+      expect(ticks).toBe(1);
+    });
+  });
+
+  it("blocks ShadowRealm by default when present and supports blockShadowRealm: false", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const originalShadowRealm = g.ShadowRealm;
+    class MockShadowRealm {
+      public evaluate(code: string): string {
+        return `evaluated:${code}`;
+      }
+    }
+    g.ShadowRealm = MockShadowRealm;
+
+    try {
+      await withNoEval(() => {
+        let caught: unknown;
+        try {
+          const SR = g.ShadowRealm as new () => MockShadowRealm;
+          new SR();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(NoEvalViolationError);
+        expect((caught as NoEvalViolationError).violation.type).toBe(
+          "shadow_realm",
+        );
+      });
+
+      await withNoEval(
+        () => {
+          const SR = g.ShadowRealm as new () => MockShadowRealm;
+          const realm = new SR();
+          expect(realm.evaluate("1+1")).toBe("evaluated:1+1");
+        },
+        { blockShadowRealm: false },
+      );
+    } finally {
+      if (originalShadowRealm === undefined) {
+        delete g.ShadowRealm;
+      } else {
+        g.ShadowRealm = originalShadowRealm;
+      }
+    }
+  });
+
+  it("leaves WebAssembly enabled by default and blocks it when blockWebAssembly: true", async () => {
+    // Minimal valid empty wasm module header
+    const minimalWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ]);
+
+    // Default: WebAssembly allowed
+    await withNoEval(async () => {
+      const mod = await WebAssembly.compile(minimalWasm);
+      expect(mod).toBeInstanceOf(WebAssembly.Module);
+      const inst = await WebAssembly.instantiate(minimalWasm);
+      expect(inst.instance).toBeInstanceOf(WebAssembly.Instance);
+    });
+
+    // Opt-in blockWebAssembly: true
+    await withNoEval(
+      async () => {
+        for (const fn of [
+          () => WebAssembly.compile(minimalWasm),
+          () => WebAssembly.instantiate(minimalWasm),
+          () => new WebAssembly.Module(minimalWasm),
+        ]) {
+          let caught: unknown;
+          try {
+            await fn();
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(NoEvalViolationError);
+          expect((caught as NoEvalViolationError).violation.type).toBe(
+            "webassembly",
+          );
+        }
+      },
+      { blockWebAssembly: true },
+    );
+  });
+
+  it("has zero false positives for everyday JavaScript app & framework patterns", async () => {
+    await withNoEval(async () => {
+      // Proxy & Proxy.revocable
+      const target = { count: 1 };
+      const p = new Proxy(target, {
+        get(t, k) {
+          return Reflect.get(t, k);
+        },
+      });
+      expect(p.count).toBe(1);
+      const rev = Proxy.revocable({ ok: true }, {});
+      expect(rev.proxy.ok).toBe(true);
+      rev.revoke();
+
+      // Object.defineProperty, freeze, seal, preventExtensions, setPrototypeOf on user objects
+      const obj: Record<string, unknown> = {};
+      Object.defineProperty(obj, "k", { value: 42, configurable: true });
+      expect(obj.k).toBe(42);
+      const base = { inherited: "yes" };
+      Object.setPrototypeOf(obj, base);
+      expect(obj.inherited).toBe("yes");
+      Object.freeze(obj);
+      expect(Object.isFrozen(obj)).toBe(true);
+
+      // globalThis custom app properties allowed
+      const g = globalThis as Record<string, unknown>;
+      Object.defineProperty(g, "__noEvalTestAppState__", {
+        value: "alive",
+        configurable: true,
+        writable: true,
+      });
+      expect(g.__noEvalTestAppState__).toBe("alive");
+      Reflect.deleteProperty(g, "__noEvalTestAppState__");
+      expect(g.__noEvalTestAppState__).toBeUndefined();
+
+      // Classes, inheritance, instanceof Function, Function.prototype methods
+      class Base {
+        public x = 1;
+      }
+      class Sub extends Base {
+        public y = 2;
+      }
+      const sub = new Sub();
+      expect(sub instanceof Sub).toBe(true);
+      expect(sub instanceof Base).toBe(true);
+
+      const fn = (a: number, b: number) => a + b;
+      expect(typeof fn).toBe("function");
+      expect(fn instanceof Function).toBe(true);
+      expect(fn.constructor === Function).toBe(true);
+      expect(fn.constructor.name).toBe("Function");
+      expect(fn.call(null, 2, 3)).toBe(5);
+      expect(fn.apply(null, [3, 4])).toBe(7);
+      expect(fn.bind(null, 10)(5)).toBe(15);
+
+      // Legitimate subclass/instance `.constructor` assignment works
+      function CustomFn() {}
+      (CustomFn as unknown as { constructor: unknown }).constructor = Base;
+      expect(
+        (CustomFn as unknown as { constructor: unknown }).constructor,
+      ).toBe(Base);
+
+      // Errors, stack traces, Error.captureStackTrace, custom Error subclasses
+      const err = new Error("hello");
+      expect(err instanceof Error).toBe(true);
+      expect(typeof err.stack).toBe("string");
+      expect(new TypeError("t") instanceof Error).toBe(true);
+      class AppError extends Error {}
+      const appErr = new AppError("app");
+      expect(appErr instanceof Error).toBe(true);
+      expect(appErr instanceof AppError).toBe(true);
+      const customStackObj: { stack?: string } = {};
+      Error.captureStackTrace(customStackObj);
+      expect(typeof customStackObj.stack).toBe("string");
+
+      // async/await, generators, async generators, Promises, process.env
+      const asyncFn = async (n: number) => n * 2;
+      expect(await asyncFn(21)).toBe(42);
+
+      function* gen() {
+        yield 1;
+        yield 2;
+      }
+      expect([...gen()]).toEqual([1, 2]);
+
+      async function* asyncGen() {
+        yield "a";
+        yield "b";
+      }
+      const collected: string[] = [];
+      for await (const item of asyncGen()) {
+        collected.push(item);
+      }
+      expect(collected).toEqual(["a", "b"]);
+      expect(typeof process.env).toBe("object");
+    });
+  });
+
+  it("throws on conflicting singleton NoEvalBox.getInstance config while active", () => {
+    const box = NoEvalBox.getInstance({ auditMode: false });
+    const handle = box.activate();
+    try {
+      expect(() => NoEvalBox.getInstance({ auditMode: true })).toThrow(
+        /config conflict/i,
+      );
+      // Matching config succeeds
+      expect(NoEvalBox.getInstance({ auditMode: false })).toBe(box);
+    } finally {
+      handle.deactivate();
+    }
+    // After deactivation, updating config via getInstance succeeds cleanly
+    expect(NoEvalBox.getInstance({ auditMode: true })).toBe(box);
+  });
+});

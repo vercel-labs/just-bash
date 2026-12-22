@@ -1,0 +1,418 @@
+/**
+ * Scoped / reversible `AsyncLocalStorage`-based protection (`NoEvalBox` and
+ * ergonomic helpers `withNoEval`, `withNoEvalSync`, `runTrusted`, `runTrustedAsync`).
+ */
+
+import {
+  type AsyncScopeStore,
+  getAsyncContextStorage,
+  isAsyncContextSupported,
+} from "./async-context.js";
+import {
+  type AppliedPatchSession,
+  applyNoEvalPatches,
+  configsEqual,
+  type FeatureFlag,
+  generateExecutionId,
+  getSafeTimestamp,
+  isNoEvalLocked,
+  type PatchController,
+  type ResolvedNoEvalConfig,
+  registerBeforePermanentLockHook,
+  resolveNoEvalConfig,
+} from "./core.js";
+import type {
+  NoEvalConfig,
+  NoEvalHandle,
+  NoEvalStatus,
+  NoEvalViolation,
+  NoEvalViolationType,
+} from "./types.js";
+
+const nativeError = Error;
+const MAX_STORED_VIOLATIONS = 1000;
+
+/**
+ * Managed, reference-counted reversible protection box backed by
+ * `AsyncLocalStorage`.
+ *
+ * Only code executing inside `handle.run(...)` (and async continuations spawned
+ * within it) is blocked; unrelated concurrent work in the same process remains
+ * unaffected, and all global descriptors are restored cleanly when the final
+ * handle deactivates (unless permanent `installNoEval()` is active).
+ */
+export class NoEvalBox {
+  private static instance: NoEvalBox | null = null;
+
+  private config: ResolvedNoEvalConfig;
+  private refCount = 0;
+  private session: AppliedPatchSession | null = null;
+  private patchFailures: string[] = [];
+  private violations: NoEvalViolation[] = [];
+
+  private constructor(config: ResolvedNoEvalConfig) {
+    this.config = config;
+  }
+
+  /**
+   * Get or create the singleton `NoEvalBox` instance.
+   *
+   * Throws if called with a conflicting config while protection is actively
+   * running (`refCount > 0`) to prevent silent security downgrades.
+   */
+  public static getInstance(config?: NoEvalConfig): NoEvalBox {
+    if (!NoEvalBox.instance) {
+      NoEvalBox.instance = new NoEvalBox(resolveNoEvalConfig(config));
+      return NoEvalBox.instance;
+    }
+    if (config !== undefined) {
+      const resolved = resolveNoEvalConfig(config);
+      if (NoEvalBox.instance.refCount === 0) {
+        NoEvalBox.instance.config = resolved;
+      } else if (!configsEqual(resolved, NoEvalBox.instance.config)) {
+        throw new Error(
+          "NoEvalBox config conflict: configuration cannot change while protection is active. " +
+            "Call NoEvalBox.resetInstance() between incompatible configurations or pass per-scope options to withNoEval().",
+        );
+      }
+    }
+    return NoEvalBox.instance;
+  }
+
+  /**
+   * Force-deactivate and reset the singleton instance (primarily for tests).
+   */
+  public static resetInstance(): void {
+    if (NoEvalBox.instance) {
+      NoEvalBox.instance.forceDeactivate();
+      NoEvalBox.instance = null;
+    }
+  }
+
+  /**
+   * Returns `true` when the current async context is inside an active
+   * protected scope (and not inside `runTrusted`) or when permanent
+   * `installNoEval()` lockdown is active.
+   */
+  public static isInProtectedContext(): boolean {
+    if (isNoEvalLocked()) {
+      return true;
+    }
+    const als = getAsyncContextStorage();
+    if (!als) return false;
+    const store = als.getStore();
+    return store?.protectedActive === true && store.trusted !== true;
+  }
+
+  /**
+   * Temporarily suspend scoped blocking for trusted infrastructure code inside
+   * the current async context. Does NOT bypass permanent `installNoEval()`.
+   */
+  public static runTrusted<T>(fn: () => T): T {
+    const als = getAsyncContextStorage();
+    if (!als) return fn();
+    const current = als.getStore();
+    if (!current) return fn();
+    return als.run({ ...current, trusted: true }, fn);
+  }
+
+  /**
+   * Async version of `NoEvalBox.runTrusted`.
+   */
+  public static async runTrustedAsync<T>(fn: () => Promise<T>): Promise<T> {
+    const als = getAsyncContextStorage();
+    if (!als) return fn();
+    const current = als.getStore();
+    if (!current) return fn();
+    return await als.run({ ...current, trusted: true }, fn);
+  }
+
+  public isSupported(): boolean {
+    return isAsyncContextSupported();
+  }
+
+  public isActive(): boolean {
+    return this.refCount > 0 || isNoEvalLocked();
+  }
+
+  public getStatus(): NoEvalStatus {
+    const locked = isNoEvalLocked();
+    const supported = isAsyncContextSupported();
+    if (!supported && !locked) {
+      return {
+        supported: false,
+        active: false,
+        permanentlyLocked: false,
+        reason:
+          "AsyncLocalStorage is unavailable in this environment; use installNoEval() for permanent realm lockdown.",
+      };
+    }
+    return {
+      supported,
+      active: this.refCount > 0 || locked,
+      permanentlyLocked: locked,
+    };
+  }
+
+  public getViolations(): readonly NoEvalViolation[] {
+    return [...this.violations];
+  }
+
+  public clearViolations(): void {
+    this.violations.length = 0;
+  }
+
+  public getPatchFailures(): readonly string[] {
+    return [...this.patchFailures];
+  }
+
+  /**
+   * Activate scoped protection (reference-counted) and return a handle whose
+   * `run()` executes callbacks inside an isolated `AsyncLocalStorage` context.
+   */
+  public activate(scopeOptions?: NoEvalConfig): NoEvalHandle {
+    const resolvedScope = scopeOptions
+      ? resolveNoEvalConfig({
+          enabled: scopeOptions.enabled ?? this.config.enabled,
+          auditMode: scopeOptions.auditMode ?? this.config.auditMode,
+          onViolation: scopeOptions.onViolation ?? this.config.onViolation,
+          excludeViolationTypes:
+            scopeOptions.excludeViolationTypes ??
+            Array.from(this.config.excludeViolationTypes),
+          blockStringTimers:
+            scopeOptions.blockStringTimers ?? this.config.blockStringTimers,
+          blockShadowRealm:
+            scopeOptions.blockShadowRealm ?? this.config.blockShadowRealm,
+          blockWebAssembly:
+            scopeOptions.blockWebAssembly ?? this.config.blockWebAssembly,
+          blockErrorPrepareStackTrace:
+            scopeOptions.blockErrorPrepareStackTrace ??
+            this.config.blockErrorPrepareStackTrace,
+        })
+      : this.config;
+
+    const executionId = generateExecutionId();
+    const als = getAsyncContextStorage();
+
+    // Disabled or unsupported environment (e.g. browser without AsyncLocalStorage)
+    if (!resolvedScope.enabled || !als) {
+      let deactivated = false;
+      return {
+        run: <T>(fn: () => T): T => {
+          if (deactivated) {
+            throw new Error(
+              "NoEvalBox handle is deactivated and cannot run new work",
+            );
+          }
+          return fn();
+        },
+        deactivate: (): void => {
+          deactivated = true;
+        },
+        executionId,
+      };
+    }
+
+    this.refCount++;
+    if (!isNoEvalLocked()) {
+      if (this.refCount === 1) {
+        try {
+          this.session = applyNoEvalPatches(
+            this.createController(als),
+            {
+              blockStringTimers: resolvedScope.blockStringTimers,
+              blockShadowRealm: resolvedScope.blockShadowRealm,
+              blockWebAssembly: resolvedScope.blockWebAssembly,
+              blockErrorPrepareStackTrace:
+                resolvedScope.blockErrorPrepareStackTrace,
+            },
+            false,
+          );
+          this.patchFailures = [...this.session.patchFailures];
+        } catch (error) {
+          this.session?.restore();
+          this.session = null;
+          this.refCount = 0;
+          throw error;
+        }
+      } else if (this.session) {
+        // Lazily attach optional feature patches if a nested/concurrent scope
+        // requests a feature that wasn't enabled on the first activation.
+        if (resolvedScope.blockWebAssembly) {
+          this.session.ensureWebAssemblyPatched();
+        }
+        if (resolvedScope.blockShadowRealm) {
+          this.session.ensureShadowRealmPatched();
+        }
+        if (resolvedScope.blockStringTimers) {
+          this.session.ensureStringTimersPatched();
+        }
+        if (resolvedScope.blockErrorPrepareStackTrace) {
+          this.session.ensureErrorPrepareStackTracePatched();
+        }
+        this.patchFailures = [...this.session.patchFailures];
+      }
+    }
+
+    const store: AsyncScopeStore = {
+      protectedActive: true,
+      executionId,
+      config: resolvedScope,
+    };
+    let deactivated = false;
+
+    return {
+      run: <T>(fn: () => T): T => {
+        if (deactivated) {
+          throw new Error(
+            "NoEvalBox handle is deactivated and cannot run new work",
+          );
+        }
+        return als.run(store, fn);
+      },
+      deactivate: (): void => {
+        if (deactivated) return;
+        deactivated = true;
+        this.refCount--;
+        if (this.refCount <= 0) {
+          this.refCount = 0;
+          if (!isNoEvalLocked() && this.session) {
+            this.session.restore();
+            this.session = null;
+          }
+        }
+      },
+      executionId,
+    };
+  }
+
+  /**
+   * Force-restore reversible patches regardless of reference count.
+   * Never affects permanent `installNoEval()` lockdown.
+   */
+  public forceDeactivate(): void {
+    if (!isNoEvalLocked() && this.session) {
+      this.session.restore();
+      this.session = null;
+    }
+    this.refCount = 0;
+  }
+
+  private createController(
+    als: NonNullable<ReturnType<typeof getAsyncContextStorage>>,
+  ): PatchController {
+    const box = this;
+    return {
+      isActive(): boolean {
+        return box.refCount > 0;
+      },
+      shouldBlock(type: NoEvalViolationType): boolean {
+        const store = als.getStore();
+        if (!store || !store.protectedActive || store.trusted === true) {
+          return false;
+        }
+        if (store.config.auditMode) {
+          return false;
+        }
+        return !store.config.excludeViolationTypes.has(type);
+      },
+      shouldAudit(type: NoEvalViolationType): boolean {
+        const store = als.getStore();
+        if (!store || !store.protectedActive || store.trusted === true) {
+          return false;
+        }
+        if (!store.config.auditMode) {
+          return false;
+        }
+        return !store.config.excludeViolationTypes.has(type);
+      },
+      isFeatureEnabled(feature: FeatureFlag): boolean {
+        const store = als.getStore();
+        if (!store || !store.protectedActive) {
+          return false;
+        }
+        return store.config[feature];
+      },
+      recordViolation(
+        type: NoEvalViolationType,
+        path: string,
+        message: string,
+      ): NoEvalViolation {
+        const store = als.getStore();
+        const violation: NoEvalViolation = {
+          timestamp: getSafeTimestamp(),
+          type,
+          path,
+          message,
+          stack: new nativeError().stack,
+          executionId: store?.executionId,
+        };
+        if (box.violations.length < MAX_STORED_VIOLATIONS) {
+          box.violations.push(violation);
+        }
+        const callback = store?.config.onViolation ?? box.config.onViolation;
+        if (callback) {
+          NoEvalBox.runTrusted(() => {
+            try {
+              callback(violation);
+            } catch {
+              // Ignore user callback errors so protection stays intact
+            }
+          });
+        }
+        return violation;
+      },
+    };
+  }
+}
+
+// Ensure permanent `installNoEval()` cleanly restores any active reversible
+// patches first so it wraps the true native descriptors.
+registerBeforePermanentLockHook(() => {
+  NoEvalBox.resetInstance();
+});
+
+/**
+ * Execute an async or sync function inside a scoped, reversible `no-eval`
+ * protection context. Automatically restores patches when finished.
+ */
+export async function withNoEval<T>(
+  fn: () => Promise<T> | T,
+  options?: NoEvalConfig,
+): Promise<T> {
+  const box = NoEvalBox.getInstance();
+  const handle = box.activate(options);
+  try {
+    return await handle.run(fn);
+  } finally {
+    handle.deactivate();
+  }
+}
+
+/**
+ * Execute a synchronous function inside a scoped, reversible `no-eval`
+ * protection context. Automatically restores patches when finished.
+ */
+export function withNoEvalSync<T>(fn: () => T, options?: NoEvalConfig): T {
+  const box = NoEvalBox.getInstance();
+  const handle = box.activate(options);
+  try {
+    return handle.run(fn);
+  } finally {
+    handle.deactivate();
+  }
+}
+
+/**
+ * Suspend scoped `no-eval` blocking for trusted synchronous infrastructure code.
+ */
+export function runTrusted<T>(fn: () => T): T {
+  return NoEvalBox.runTrusted(fn);
+}
+
+/**
+ * Suspend scoped `no-eval` blocking for trusted asynchronous infrastructure code.
+ */
+export function runTrustedAsync<T>(fn: () => Promise<T>): Promise<T> {
+  return NoEvalBox.runTrustedAsync(fn);
+}

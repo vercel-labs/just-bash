@@ -1,0 +1,270 @@
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgDir = path.resolve(__dirname, "..");
+const fixtureDir = path.join(pkgDir, "test", "fixtures", "nextjs-app");
+
+function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("Could not acquire free port")));
+        return;
+      }
+      const { port } = address;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForServer(
+  url: string,
+  child: ChildProcess,
+  getLogs: () => string,
+  timeoutMs = 30_000,
+): Promise<Response> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(
+        `Next.js server exited prematurely with code ${child.exitCode}.\nLogs:\n${getLogs()}`,
+      );
+    }
+    try {
+      const res = await fetch(url);
+      if (res.status < 500) {
+        return res;
+      }
+      lastError = new Error(`HTTP ${res.status}: ${await res.text()}`);
+    } catch (err) {
+      lastError = err;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(
+    `Timed out waiting for Next.js server at ${url}: ${String(lastError)}\nLogs:\n${getLogs()}`,
+  );
+}
+
+async function stopChildProcess(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.killed) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited
+      }
+    }, 5_000);
+    killTimer.unref();
+
+    child.once("exit", () => {
+      clearTimeout(killTimer);
+      resolve();
+    });
+
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      clearTimeout(killTimer);
+      resolve();
+    }
+  });
+}
+
+function linkNodeModules(tmpAppDir: string): void {
+  const targetNodeModules = path.join(tmpAppDir, "node_modules");
+  fs.mkdirSync(targetNodeModules, { recursive: true });
+  // Link the built `no-eval` package itself as `node_modules/no-eval`
+  fs.symlinkSync(pkgDir, path.join(targetNodeModules, "no-eval"), "dir");
+}
+
+describe("Next.js integration with no-eval in instrumentation.ts", () => {
+  let tmpAppDir = "";
+  let nextBin = "";
+
+  beforeAll(() => {
+    // Ensure dist/ is built before Next.js imports `no-eval`
+    if (!fs.existsSync(path.join(pkgDir, "dist", "lock.js"))) {
+      execFileSync(
+        process.execPath,
+        [path.join(pkgDir, "scripts", "build.mjs")],
+        {
+          cwd: pkgDir,
+          stdio: "inherit",
+        },
+      );
+    }
+
+    // Place the temporary build directory inside the monorepo workspace root so
+    // Turbopack's hermetic filesystem root resolves workspace `node_modules`.
+    tmpAppDir = fs.mkdtempSync(path.join(pkgDir, ".nextjs-test-"));
+    fs.cpSync(fixtureDir, tmpAppDir, { recursive: true });
+    linkNodeModules(tmpAppDir);
+
+    nextBin = path.join(pkgDir, "node_modules", ".bin", "next");
+
+    execFileSync(nextBin, ["build"], {
+      cwd: tmpAppDir,
+      env: {
+        ...process.env,
+        NODE_ENV: "production",
+        NEXT_TELEMETRY_DISABLED: "1",
+      },
+      stdio: "pipe",
+    });
+  }, 60_000);
+
+  afterAll(() => {
+    if (tmpAppDir) {
+      fs.rmSync(tmpAppDir, { recursive: true, force: true });
+    }
+  });
+
+  async function verifyNextServer(mode: "lock" | "install"): Promise<void> {
+    const port = await findFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const logs: string[] = [];
+
+    const child = spawn(
+      nextBin,
+      ["start", "-H", "127.0.0.1", "-p", String(port)],
+      {
+        cwd: tmpAppDir,
+        env: {
+          ...process.env,
+          NODE_ENV: "production",
+          NEXT_TELEMETRY_DISABLED: "1",
+          NO_EVAL_MODE: mode,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    child.stdout?.on("data", (chunk: Buffer) =>
+      logs.push(chunk.toString("utf8")),
+    );
+    child.stderr?.on("data", (chunk: Buffer) =>
+      logs.push(chunk.toString("utf8")),
+    );
+
+    try {
+      const healthRes = await waitForServer(
+        `${baseUrl}/api/health`,
+        child,
+        () => logs.join(""),
+      );
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as {
+        ok: boolean;
+        locked: boolean;
+        timerValue: number;
+        hasStack: boolean;
+        patchFailures: string[] | null;
+      };
+      expect(healthJson).toEqual({
+        ok: true,
+        locked: true,
+        timerValue: 42,
+        hasStack: true,
+        patchFailures: [],
+      });
+
+      // 1. Verify SSR App Router page renders cleanly with no-eval locked
+      const ssrRes = await fetch(`${baseUrl}/`);
+      expect(ssrRes.status).toBe(200);
+      const html = await ssrRes.text();
+      expect(html).toContain("no-eval Next.js SSR OK");
+      expect(html).toContain("Error: ssr-probe");
+
+      // 2. Verify all 7 attack vectors throw NoEvalViolationError in API Route Handler
+      const attackRes = await fetch(`${baseUrl}/api/attack`);
+      expect(attackRes.status).toBe(200);
+      const attackJson = (await attackRes.json()) as {
+        allBlocked: boolean;
+        results: Array<{
+          name: string;
+          blocked: boolean;
+          violationType: string | null;
+          errorName: string | null;
+        }>;
+      };
+
+      expect(attackJson.allBlocked, JSON.stringify(attackJson, null, 2)).toBe(
+        true,
+      );
+      expect(attackJson.results).toEqual([
+        {
+          name: "indirect_eval",
+          blocked: true,
+          violationType: "eval",
+          errorName: "NoEvalViolationError",
+        },
+        {
+          name: "new_function",
+          blocked: true,
+          violationType: "function_constructor",
+          errorName: "NoEvalViolationError",
+        },
+        {
+          name: "object_constructor_chain",
+          blocked: true,
+          violationType: "function_constructor",
+          errorName: "NoEvalViolationError",
+        },
+        {
+          name: "async_function_constructor",
+          blocked: true,
+          violationType: "async_function_constructor",
+          errorName: "NoEvalViolationError",
+        },
+        {
+          name: "timer_string_eval",
+          blocked: true,
+          violationType: "timer_string_eval",
+          errorName: "NoEvalViolationError",
+        },
+        {
+          name: "define_property_function",
+          blocked: true,
+          violationType: "tamper_attempt",
+          errorName: "NoEvalViolationError",
+        },
+        {
+          name: "error_prepare_stack_trace",
+          blocked: true,
+          violationType: "error_prepare_stack_trace",
+          errorName: "NoEvalViolationError",
+        },
+      ]);
+
+      // 3. Verify server stays healthy after handling attack probes
+      const postHealthRes = await fetch(`${baseUrl}/api/health`);
+      expect(postHealthRes.status).toBe(200);
+      const postSsrRes = await fetch(`${baseUrl}/`);
+      expect(postSsrRes.status).toBe(200);
+    } finally {
+      await stopChildProcess(child);
+    }
+  }
+
+  it('boots Next.js with `import "no-eval/lock"` in instrumentation.ts, renders SSR, and blocks all attacks', async () => {
+    await verifyNextServer("lock");
+  }, 60_000);
+
+  it("boots Next.js with `installNoEval()` in instrumentation.ts, renders SSR, and blocks all attacks", async () => {
+    await verifyNextServer("install");
+  }, 60_000);
+});

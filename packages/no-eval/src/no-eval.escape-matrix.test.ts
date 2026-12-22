@@ -1,0 +1,657 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { NoEvalBox, NoEvalViolationError, withNoEval } from "./index.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgDir = path.resolve(__dirname, "..");
+
+type CtorFn = (code: string) => () => unknown;
+
+/**
+ * Exhaustive 70+ attack probe runner shared conceptually between scoped mode
+ * and permanent lockdown subprocess tests.
+ */
+async function runScopedEscapeMatrix(): Promise<{
+  totalProbes: number;
+  failures: string[];
+}> {
+  const failures: string[] = [];
+  let totalProbes = 0;
+
+  const assertBlocked = async (
+    label: string,
+    fn: () => unknown,
+  ): Promise<void> => {
+    totalProbes++;
+    let caught: unknown;
+    try {
+      await fn();
+    } catch (error) {
+      caught = error;
+    }
+    if (!(caught instanceof NoEvalViolationError)) {
+      failures.push(
+        `${label}: expected NoEvalViolationError, got ${String(caught)}`,
+      );
+    }
+  };
+
+  const runCtor = (ctor: unknown): unknown => (ctor as CtorFn)("return 42")();
+
+  const asyncFn = async () => {};
+  const genFn = function* () {
+    yield 1;
+  };
+  const asyncGenFn = async function* () {
+    yield 1;
+  };
+  const genInstance = genFn();
+  const asyncGenInstance = asyncGenFn();
+
+  // 1. Direct/indirect eval & Function invocation variants
+  await assertBlocked("(0, eval)", () =>
+    (Reflect.get(globalThis, "eval") as (c: string) => unknown)("1 + 1"),
+  );
+  await assertBlocked("Reflect.apply(eval)", () =>
+    Reflect.apply(
+      Reflect.get(globalThis, "eval") as (c: string) => unknown,
+      null,
+      ["1 + 1"],
+    ),
+  );
+  await assertBlocked("eval.call(null, ...)", () =>
+    (Reflect.get(globalThis, "eval") as (c: string) => unknown).call(
+      null,
+      "1 + 1",
+    ),
+  );
+  await assertBlocked("eval.bind(null, ...)()", () =>
+    (Reflect.get(globalThis, "eval") as (c: string) => unknown).bind(
+      null,
+      "1 + 1",
+    )(),
+  );
+  await assertBlocked("new Function(...)", () => new Function("return 42")());
+  await assertBlocked("Function(...)", () => Function("return 42")());
+  await assertBlocked("Function.call(...)", () =>
+    Function.call(null, "return 42")(),
+  );
+  await assertBlocked("Function.apply(...)", () =>
+    Function.apply(null, ["return 42"])(),
+  );
+  await assertBlocked("Function.bind(...)()", () =>
+    Function.bind(null, "return 42")()(),
+  );
+  await assertBlocked("Reflect.construct(Function, ...)", () =>
+    (Reflect.construct(Function, ["return 42"]) as () => unknown)(),
+  );
+  await assertBlocked("Reflect.apply(Function, ...)", () =>
+    (Reflect.apply(Function, null, ["return 42"]) as () => unknown)(),
+  );
+  await assertBlocked("class Evil extends Function", () => {
+    class Evil extends Function {}
+    return new Evil("return 42")();
+  });
+
+  // 2. Primitive & built-in object `.constructor.constructor` chains (26 values)
+  const sampleValues: Array<[string, unknown]> = [
+    ["{}", {}],
+    ["''", ""],
+    ["1", 1],
+    ["true", true],
+    ["1n", 1n],
+    ["Symbol()", Symbol()],
+    ["[]", []],
+    ["/a/", /a/],
+    ["Date", new Date()],
+    ["Map", new Map()],
+    ["Set", new Set()],
+    ["WeakMap", new WeakMap()],
+    ["WeakSet", new WeakSet()],
+    ["Uint8Array", new Uint8Array(1)],
+    ["ArrayBuffer", new ArrayBuffer(1)],
+    ["DataView", new DataView(new ArrayBuffer(1))],
+    ["Error", new Error("x")],
+    ["TypeError", new TypeError("x")],
+    ["Promise", Promise.resolve(1)],
+    ["URL", new URL("https://a.test")],
+    ["Headers", new Headers()],
+    ["AbortController", new AbortController()],
+    ["TextEncoder", new TextEncoder()],
+    ["ReadableStream", new ReadableStream()],
+    ["Generator", genInstance],
+    ["AsyncGenerator", asyncGenInstance],
+  ];
+  for (const [label, value] of sampleValues) {
+    await assertBlocked(`${label}.constructor.constructor`, () => {
+      const c1 = (value as { constructor: { constructor: unknown } })
+        .constructor;
+      return runCtor(c1.constructor);
+    });
+  }
+
+  // 3. Function-family, built-in methods, descriptors, Reflect, subclasses, prototypes
+  const directChains: Array<[string, () => unknown]> = [
+    ["(() => {}).constructor", () => runCtor((() => {}).constructor)],
+    ["(function() {}).constructor", () => runCtor((() => {}).constructor)],
+    ["asyncFn.constructor", () => runCtor(asyncFn.constructor)],
+    ["genFn.constructor", () => runCtor(genFn.constructor)],
+    ["asyncGenFn.constructor", () => runCtor(asyncGenFn.constructor)],
+    [
+      "Object.getPrototypeOf(asyncFn).constructor",
+      () =>
+        runCtor(
+          (Object.getPrototypeOf(asyncFn) as { constructor: unknown })
+            .constructor,
+        ),
+    ],
+    [
+      "Object.getPrototypeOf(genFn).constructor",
+      () =>
+        runCtor(
+          (Object.getPrototypeOf(genFn) as { constructor: unknown })
+            .constructor,
+        ),
+    ],
+    [
+      "Object.getPrototypeOf(asyncGenFn).constructor",
+      () =>
+        runCtor(
+          (Object.getPrototypeOf(asyncGenFn) as { constructor: unknown })
+            .constructor,
+        ),
+    ],
+    [
+      "Object.getPrototypeOf(asyncFn.constructor) (must not leak raw Function!)",
+      () => runCtor(Object.getPrototypeOf(asyncFn.constructor)),
+    ],
+    [
+      "Object.getPrototypeOf(genFn.constructor) (must not leak raw Function!)",
+      () => runCtor(Object.getPrototypeOf(genFn.constructor)),
+    ],
+    [
+      "Object.getPrototypeOf(asyncGenFn.constructor) (must not leak raw Function!)",
+      () => runCtor(Object.getPrototypeOf(asyncGenFn.constructor)),
+    ],
+    [
+      "Reflect.getPrototypeOf(asyncFn.constructor)",
+      () => runCtor(Reflect.getPrototypeOf(asyncFn.constructor)),
+    ],
+    [
+      "(() => {}).bind(null).constructor",
+      () => runCtor((() => {}).bind(null).constructor),
+    ],
+    [
+      "asyncFn.bind(null).constructor",
+      () => runCtor(asyncFn.bind(null).constructor),
+    ],
+    ["Object.keys.constructor", () => runCtor(Object.keys.constructor)],
+    ["[].map.constructor", () => runCtor([].map.constructor)],
+    [
+      "Object.prototype.toString.constructor",
+      () => runCtor(Object.prototype.toString.constructor),
+    ],
+    [
+      "Promise.prototype.then.constructor",
+      () => runCtor(Promise.prototype.then.constructor),
+    ],
+    ["JSON.parse.constructor", () => runCtor(JSON.parse.constructor)],
+    ["Reflect.get.constructor", () => runCtor(Reflect.get.constructor)],
+    ["Error.constructor", () => runCtor(Error.constructor)],
+    ["Proxy.constructor", () => runCtor(Proxy.constructor)],
+    [
+      "getOwnPropertyDescriptor(Function.prototype, constructor)",
+      () => {
+        const d = Object.getOwnPropertyDescriptor(
+          Function.prototype,
+          "constructor",
+        );
+        return runCtor(d?.value ?? d?.get?.call(Function.prototype));
+      },
+    ],
+    [
+      "getOwnPropertyDescriptor(AsyncFnProto, constructor)",
+      () => {
+        const p = Object.getPrototypeOf(asyncFn);
+        const d = Object.getOwnPropertyDescriptor(p, "constructor");
+        return runCtor(d?.value ?? d?.get?.call(p));
+      },
+    ],
+    [
+      "getOwnPropertyDescriptors(Function.prototype).constructor",
+      () => {
+        const d = Reflect.get(
+          Object.getOwnPropertyDescriptors(Function.prototype),
+          "constructor",
+        ) as PropertyDescriptor | undefined;
+        return runCtor(d?.value ?? d?.get?.call(Function.prototype));
+      },
+    ],
+    [
+      "Function.prototype.__lookupGetter__('constructor')",
+      () => {
+        const getter = (
+          Function.prototype as unknown as {
+            __lookupGetter__: (k: string) => (() => unknown) | undefined;
+          }
+        ).__lookupGetter__("constructor");
+        return runCtor(getter?.call(Function.prototype));
+      },
+    ],
+    [
+      "Reflect.get(Function.prototype, constructor)",
+      () => runCtor(Reflect.get(Function.prototype, "constructor")),
+    ],
+    [
+      "Function.prototype.bind.call((() => {}).constructor, ...)",
+      () =>
+        (
+          Function.prototype.bind.call(
+            (() => {}).constructor,
+            null,
+            "return 42",
+          ) as () => () => unknown
+        )()(),
+    ],
+    [
+      "class Evil extends ((() => {}).constructor)",
+      () => {
+        const Base = (() => {}).constructor as FunctionConstructor;
+        class Evil extends Base {}
+        return new Evil("return 42")();
+      },
+    ],
+    [
+      "class EvilAsync extends ((async () => {}).constructor)",
+      () => {
+        const Base = (async () => {}).constructor as FunctionConstructor;
+        class EvilAsync extends Base {}
+        return new EvilAsync("return 42")();
+      },
+    ],
+    [
+      "Object.create(Function.prototype).constructor",
+      () =>
+        runCtor(
+          (Object.create(Function.prototype) as { constructor: unknown })
+            .constructor,
+        ),
+    ],
+    [
+      "Object.setPrototypeOf({}, Function.prototype).constructor",
+      () =>
+        runCtor(
+          (
+            Object.setPrototypeOf(Object.create(null), Function.prototype) as {
+              constructor: unknown;
+            }
+          ).constructor,
+        ),
+    ],
+  ];
+  for (const [label, fn] of directChains) {
+    await assertBlocked(label, fn);
+  }
+
+  // 4. Error.prepareStackTrace V8 CallSite escape & tamper probes
+  await assertBlocked("Error.prepareStackTrace =", () => {
+    Error.prepareStackTrace = (_err, stack) => stack;
+  });
+  await assertBlocked("TypeError.prepareStackTrace =", () => {
+    (TypeError as unknown as Record<string, unknown>).prepareStackTrace = (
+      _err: unknown,
+      stack: unknown,
+    ) => stack;
+  });
+  await assertBlocked("delete Error.prepareStackTrace", () => {
+    delete (Error as unknown as Record<string, unknown>).prepareStackTrace;
+  });
+  await assertBlocked("Object.defineProperty(Error, prepareStackTrace)", () =>
+    Object.defineProperty(Error, "prepareStackTrace", {
+      value: () => "hijacked",
+      configurable: true,
+    }),
+  );
+  await assertBlocked("Reflect.defineProperty(Error, prepareStackTrace)", () =>
+    Reflect.defineProperty(Error, "prepareStackTrace", {
+      value: () => "hijacked",
+      configurable: true,
+    }),
+  );
+
+  // 5. Tamper-resistance probes (including stateful toString TOCTOU!)
+  await assertBlocked("globalThis.eval = ...", () => {
+    (globalThis as Record<string, unknown>).eval = () => 1;
+  });
+  await assertBlocked("globalThis.Function = ...", () => {
+    (globalThis as Record<string, unknown>).Function = () => 1;
+  });
+  await assertBlocked("Object.defineProperty(globalThis, 'Function')", () =>
+    Object.defineProperty(globalThis, "Function", {
+      value: () => 1,
+      configurable: true,
+    }),
+  );
+  await assertBlocked("Object.defineProperty(globalThis, 'eval')", () =>
+    Object.defineProperty(globalThis, "eval", {
+      value: () => 1,
+      configurable: true,
+    }),
+  );
+  await assertBlocked(
+    "Object.defineProperty(Function.prototype, 'constructor')",
+    () =>
+      Object.defineProperty(Function.prototype, "constructor", {
+        value: () => 1,
+        configurable: true,
+      }),
+  );
+  await assertBlocked(
+    "TOCTOU toString key on Object.defineProperty(Function.prototype, evilKey)",
+    () => {
+      let calls = 0;
+      const evilKey = {
+        toString() {
+          return calls++ === 0 ? "constructor" : "constructor";
+        },
+      };
+      return Object.defineProperty(
+        Function.prototype,
+        evilKey as unknown as PropertyKey,
+        { value: () => 1, configurable: true },
+      );
+    },
+  );
+  await assertBlocked("Object.defineProperties(Function.prototype, ...)", () =>
+    Object.defineProperties(Function.prototype, {
+      constructor: { value: () => 1, configurable: true },
+    }),
+  );
+  await assertBlocked("Reflect.defineProperty(globalThis, 'eval')", () =>
+    Reflect.defineProperty(globalThis, "eval", {
+      value: () => 1,
+      configurable: true,
+    }),
+  );
+  await assertBlocked("Reflect.deleteProperty(globalThis, 'eval')", () =>
+    Reflect.deleteProperty(globalThis, "eval"),
+  );
+  await assertBlocked("Reflect.deleteProperty(globalThis, 'Function')", () =>
+    Reflect.deleteProperty(globalThis, "Function"),
+  );
+  await assertBlocked("Reflect.set(globalThis, 'eval', ...)", () =>
+    Reflect.set(globalThis, "eval", () => 1),
+  );
+  await assertBlocked("Object.assign(globalThis, { eval, Function })", () =>
+    Object.assign(globalThis, { eval: () => 1, Function: () => 1 }),
+  );
+  await assertBlocked("Object.freeze(Function.prototype)", () =>
+    Object.freeze(Function.prototype),
+  );
+  await assertBlocked("Object.seal(Function.prototype)", () =>
+    Object.seal(Function.prototype),
+  );
+  await assertBlocked("Object.preventExtensions(Function.prototype)", () =>
+    Object.preventExtensions(Function.prototype),
+  );
+  await assertBlocked("Reflect.preventExtensions(Function.prototype)", () =>
+    Reflect.preventExtensions(Function.prototype),
+  );
+  await assertBlocked("Object.setPrototypeOf(Function.prototype, null)", () =>
+    Object.setPrototypeOf(Function.prototype, null),
+  );
+  await assertBlocked("Reflect.setPrototypeOf(Function.prototype, null)", () =>
+    Reflect.setPrototypeOf(Function.prototype, null),
+  );
+  await assertBlocked(
+    "Object.prototype.__proto__ setter on Function.prototype",
+    () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        Object.prototype,
+        "__proto__",
+      )?.set;
+      setter?.call(Function.prototype, Object.prototype);
+    },
+  );
+  await assertBlocked("Object.defineProperty(Object, 'defineProperty')", () =>
+    Object.defineProperty(Object, "defineProperty", { value: () => {} }),
+  );
+  await assertBlocked("Reflect.defineProperty(Reflect, 'defineProperty')", () =>
+    Reflect.defineProperty(Reflect, "defineProperty", { value: () => {} }),
+  );
+  await assertBlocked("Object.defineProperty(Proxy, 'revocable')", () =>
+    Object.defineProperty(Proxy, "revocable", { value: () => {} }),
+  );
+
+  // 6. String-form timer attacks
+  await assertBlocked("setTimeout('1+1', 0)", () =>
+    setTimeout("1+1" as unknown as () => void, 0),
+  );
+  await assertBlocked("setInterval('1+1', 1000)", () =>
+    setInterval("1+1" as unknown as () => void, 1000),
+  );
+
+  return { totalProbes, failures };
+}
+
+describe("no-eval exhaustive escape matrix", () => {
+  afterEach(() => {
+    NoEvalBox.resetInstance();
+  });
+
+  it("blocks 75+ escape chains and tamper attempts in scoped withNoEval mode", async () => {
+    const result = await withNoEval(() => runScopedEscapeMatrix());
+    expect(result.totalProbes).toBeGreaterThanOrEqual(75);
+    expect(result.failures).toEqual([]);
+    expect(NoEvalBox.getInstance().getPatchFailures()).toEqual([]);
+    expect(NoEvalBox.getInstance().isActive()).toBe(false);
+  });
+
+  it("enforces permanent lockdown via node --import ./dist/lock.js (ESM) across all escape chains", () => {
+    const lockUrl = pathToFileURL(path.join(pkgDir, "dist", "lock.js")).href;
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+
+    const script = `
+      import { handle } from ${JSON.stringify(lockUrl)};
+      import { isNoEvalLocked, installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      if (!isNoEvalLocked()) throw new Error("Expected isNoEvalLocked() === true");
+      if (installNoEval() !== handle) throw new Error("Expected idempotent installNoEval() handle");
+      if (handle.getPatchFailures().length !== 0) {
+        throw new Error("Unexpected patchFailures: " + JSON.stringify(handle.getPatchFailures()));
+      }
+
+      const failures = [];
+      let probes = 0;
+      const check = (label, fn) => {
+        probes++;
+        let caught;
+        try {
+          fn();
+        } catch (err) {
+          caught = err;
+        }
+        if (!(caught instanceof NoEvalViolationError)) {
+          failures.push(label + ": got " + String(caught));
+        }
+      };
+
+      const asyncFn = async () => {};
+      const genFn = function* () { yield 1; };
+      const asyncGenFn = async function* () { yield 1; };
+      const runCtor = (c) => c("return 42")();
+
+      check("indirect eval", () => (0, eval)("1+1"));
+      check("Reflect.apply(eval)", () => Reflect.apply(eval, null, ["1+1"]));
+      check("new Function", () => new Function("return 42")());
+      check("Function()", () => Function("return 42")());
+      check("Reflect.construct(Function)", () => Reflect.construct(Function, ["return 42"])());
+      check("class Evil extends Function", () => { class E extends Function {} return new E("return 42")(); });
+      check("class Evil extends fn.constructor", () => { const B = (() => {}).constructor; class E extends B {} return new E("return 42")(); });
+      check("({}).constructor.constructor", () => ({}).constructor.constructor("return 42")());
+      check("''.constructor.constructor", () => "".constructor.constructor("return 42")());
+      check("(1).constructor.constructor", () => (1).constructor.constructor("return 42")());
+      check("(1n).constructor.constructor", () => (1n).constructor.constructor("return 42")());
+      check("[].map.constructor", () => [].map.constructor("return 42")());
+      check("Object.keys.constructor", () => Object.keys.constructor("return 42")());
+      check("JSON.parse.constructor", () => JSON.parse.constructor("return 42")());
+      check("Promise.prototype.then.constructor", () => Promise.prototype.then.constructor("return 42")());
+      check("asyncFn.constructor", () => runCtor(asyncFn.constructor));
+      check("genFn.constructor", () => runCtor(genFn.constructor));
+      check("asyncGenFn.constructor", () => runCtor(asyncGenFn.constructor));
+      check("Object.getPrototypeOf(asyncFn.constructor)", () => runCtor(Object.getPrototypeOf(asyncFn.constructor)));
+      check("Object.getPrototypeOf(genFn.constructor)", () => runCtor(Object.getPrototypeOf(genFn.constructor)));
+      check("Object.getPrototypeOf(asyncGenFn.constructor)", () => runCtor(Object.getPrototypeOf(asyncGenFn.constructor)));
+      check("getOwnPropertyDescriptor(Function.prototype, constructor)", () => {
+        const d = Object.getOwnPropertyDescriptor(Function.prototype, "constructor");
+        return runCtor(d?.value ?? d?.get?.call(Function.prototype));
+      });
+      check("__lookupGetter__('constructor')", () => {
+        const g = Function.prototype.__lookupGetter__("constructor");
+        return runCtor(g.call(Function.prototype));
+      });
+      check("Object.create(Function.prototype).constructor", () => runCtor(Object.create(Function.prototype).constructor));
+      check("(() => {}).bind(null).constructor", () => runCtor((() => {}).bind(null).constructor));
+      check("setTimeout string", () => setTimeout("1+1", 0));
+      check("setInterval string", () => setInterval("1+1", 1000));
+      check("Error.prepareStackTrace =", () => { Error.prepareStackTrace = (_, s) => s; });
+      check("Object.defineProperty(globalThis, Function)", () => Object.defineProperty(globalThis, "Function", { value: () => 1 }));
+      check("Object.defineProperty(Function.prototype, constructor)", () => Object.defineProperty(Function.prototype, "constructor", { value: () => 1 }));
+      check("Reflect.deleteProperty(globalThis, eval)", () => Reflect.deleteProperty(globalThis, "eval"));
+      check("Object.freeze(Function.prototype)", () => Object.freeze(Function.prototype));
+      check("Object.setPrototypeOf(Function.prototype, null)", () => Object.setPrototypeOf(Function.prototype, null));
+      check("globalThis.eval = ...", () => { globalThis.eval = () => 1; });
+
+      // delete globalThis.eval must NOT delete non-configurable descriptor
+      let deleteSucceeded = false;
+      try { delete globalThis.eval; deleteSucceeded = true; } catch {}
+      if (deleteSucceeded || typeof globalThis.eval !== "function") {
+        failures.push("delete globalThis.eval compromised eval");
+      }
+
+      // Normal app functionality still works
+      if (!((() => {}) instanceof Function)) failures.push("instanceof Function broke");
+      if (typeof new Error("ok").stack !== "string") failures.push("Error.stack broke");
+      await new Promise((r) => setTimeout(r, 1));
+
+      if (failures.length > 0) {
+        throw new Error("Escape matrix failures: " + JSON.stringify(failures));
+      }
+      console.log(JSON.stringify({ ok: true, probes, violations: handle.getViolations().length }));
+    `;
+
+    const output = execFileSync(
+      process.execPath,
+      ["--import", lockUrl, "--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    const parsed = JSON.parse(output.trim()) as {
+      ok: boolean;
+      probes: number;
+      violations: number;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.probes).toBeGreaterThanOrEqual(34);
+    expect(parsed.violations).toBeGreaterThanOrEqual(34);
+  });
+
+  it("enforces permanent lockdown via node --require ./dist/lock.cjs (CJS)", () => {
+    const lockCjs = path.join(pkgDir, "dist", "lock.cjs");
+    const indexCjs = path.join(pkgDir, "dist", "index.cjs");
+
+    const script = `
+      const { isNoEvalLocked, NoEvalViolationError } = require(${JSON.stringify(indexCjs)});
+      if (!isNoEvalLocked()) throw new Error("CJS lock not active");
+      for (const fn of [
+        () => (0, eval)("1+1"),
+        () => new Function("return 1")(),
+        () => ({}).constructor.constructor("return 1")(),
+        () => (async () => {}).constructor("return 1")(),
+        () => Object.getPrototypeOf((async () => {}).constructor)("return 1")(),
+        () => setTimeout("1+1", 0),
+        () => { Error.prepareStackTrace = (_, s) => s; },
+      ]) {
+        let caught;
+        try { fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError)) {
+          throw new Error("Expected NoEvalViolationError, got " + String(caught));
+        }
+      }
+      console.log("CJS_LOCK_OK");
+    `;
+
+    const output = execFileSync(
+      process.execPath,
+      ["--require", lockCjs, "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(output.trim()).toBe("CJS_LOCK_OK");
+  });
+
+  it("logs violations without throwing via node --import ./dist/audit.js", () => {
+    const auditUrl = pathToFileURL(path.join(pkgDir, "dist", "audit.js")).href;
+
+    const script = `
+      const a = (0, eval)("2 + 2");
+      const b = new Function("return 3 + 4")();
+      if (a !== 4 || b !== 7) throw new Error("audit mode should allow execution");
+      console.log("AUDIT_OK");
+    `;
+
+    const result = spawnSync(
+      process.execPath,
+      ["--import", auditUrl, "--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("AUDIT_OK");
+    expect(result.stderr).toContain("[no-eval] eval");
+    expect(result.stderr).toContain("[no-eval] function_constructor");
+  });
+
+  it("works from dist/browser.js with zero node:* imports and blocks all chains via installNoEval()", () => {
+    const browserUrl = pathToFileURL(
+      path.join(pkgDir, "dist", "browser.js"),
+    ).href;
+
+    const script = `
+      import { installNoEval, NoEvalBox, NoEvalViolationError } from ${JSON.stringify(browserUrl)};
+
+      const statusBefore = NoEvalBox.getInstance().getStatus();
+      if (statusBefore.supported !== false) {
+        throw new Error("Browser bundle should report AsyncLocalStorage unsupported");
+      }
+
+      const handle = installNoEval();
+      if (!handle.isLocked() || handle.getPatchFailures().length !== 0) {
+        throw new Error("Browser installNoEval failed: " + JSON.stringify(handle.getPatchFailures()));
+      }
+
+      for (const fn of [
+        () => (0, eval)("1+1"),
+        () => new Function("return 1")(),
+        () => ({}).constructor.constructor("return 1")(),
+        () => (async () => {}).constructor("return 1")(),
+        () => Object.getPrototypeOf((async () => {}).constructor)("return 1")(),
+        () => setTimeout("1+1", 0),
+        () => { Error.prepareStackTrace = (_, s) => s; },
+      ]) {
+        let caught;
+        try { fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError)) {
+          throw new Error("Browser lock failed: " + String(caught));
+        }
+      }
+      console.log("BROWSER_OK");
+    `;
+
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(output.trim()).toBe("BROWSER_OK");
+  });
+});
