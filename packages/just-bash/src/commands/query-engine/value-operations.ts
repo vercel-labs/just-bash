@@ -208,12 +208,27 @@ export function deepEqual(
 }
 
 /**
+ * Order strings by code point, as jq does. Not `localeCompare`, and not `<`,
+ * which orders surrogate pairs before U+E000..U+FFFF.
+ */
+function compareCodepoints(a: string, b: string): number {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    if (a.charCodeAt(i) !== b.charCodeAt(i)) {
+      return (a.codePointAt(i) as number) - (b.codePointAt(i) as number);
+    }
+  }
+  return a.length - b.length;
+}
+
+/**
  * Compare two values for sorting.
  * Returns negative if a < b, positive if a > b, 0 if equal.
  */
 export function compare(a: QueryValue, b: QueryValue): number {
   if (typeof a === "number" && typeof b === "number") return a - b;
-  if (typeof a === "string" && typeof b === "string") return a.localeCompare(b);
+  if (typeof a === "string" && typeof b === "string")
+    return compareCodepoints(a, b);
   return 0;
 }
 
@@ -389,7 +404,8 @@ export function compareJq(
   if (ta !== tb) return ta - tb;
 
   if (typeof a === "number" && typeof b === "number") return a - b;
-  if (typeof a === "string" && typeof b === "string") return a.localeCompare(b);
+  if (typeof a === "string" && typeof b === "string")
+    return compareCodepoints(a, b);
   if (typeof a === "boolean" && typeof b === "boolean")
     return (a ? 1 : 0) - (b ? 1 : 0);
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -403,11 +419,11 @@ export function compareJq(
   const aObj = asQueryRecord(a);
   const bObj = asQueryRecord(b);
   if (aObj && bObj) {
-    const aKeys = Object.keys(aObj).sort();
-    const bKeys = Object.keys(bObj).sort();
+    const aKeys = Object.keys(aObj).sort(compareCodepoints);
+    const bKeys = Object.keys(bObj).sort(compareCodepoints);
     // First compare keys
     for (let i = 0; i < Math.min(aKeys.length, bKeys.length); i++) {
-      const keyCmp = aKeys[i].localeCompare(bKeys[i]);
+      const keyCmp = compareCodepoints(aKeys[i], bKeys[i]);
       if (keyCmp !== 0) return keyCmp;
     }
     if (aKeys.length !== bKeys.length) return aKeys.length - bKeys.length;

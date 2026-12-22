@@ -272,30 +272,15 @@ export function evalObjectBuiltin(
 
     case "unique":
       if (Array.isArray(value)) {
-        const maxBytes = Math.min(
-          ctx.limits.maxStringLength,
-          ctx.limits.maxOutputSize,
-        );
-        const seen = new Set<string>();
-        const result: QueryValue[] = [];
-        for (const item of value) {
-          const key = formatJsonValue(item, maxBytes, {
-            compact: true,
-            limitKind: "string_length",
+        const compare = (a: QueryValue, b: QueryValue) =>
+          compareJq(a, b, {
+            maxDepth: ctx.limits.maxDepth,
+            visit: () => chargeQueryWork(ctx),
           });
-          if (!seen.has(key)) {
-            seen.add(key);
-            result.push(item);
-          }
-        }
-        // jq returns the unique values in sorted order.
+        // jq sorts, then keeps one of each run of equal values.
+        const sorted = [...value].sort(compare);
         return [
-          result.sort((a, b) =>
-            compareJq(a, b, {
-              maxDepth: ctx.limits.maxDepth,
-              visit: () => chargeQueryWork(ctx),
-            }),
-          ),
+          sorted.filter((v, i) => i === 0 || compare(sorted[i - 1], v) !== 0),
         ];
       }
       return [null];

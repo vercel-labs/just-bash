@@ -14,7 +14,7 @@ import {
   type EvalContext,
   maxLogicalValueNodes,
 } from "../evaluator.js";
-import { formatJsonValue, formatValueForError } from "../json-output.js";
+import { formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
 import { type QueryValue, registerCompoundValue } from "../value-operations.js";
@@ -57,6 +57,16 @@ function assertResultCapacity(
  * Handle array builtins that need evaluate function for arguments.
  * Returns null if the builtin name is not an array builtin handled here.
  */
+// Evaluate each key once, then sort. The sort is stable.
+function sortByKey(
+  items: QueryValue[],
+  keyOf: (item: QueryValue) => QueryValue,
+  compare: CompareFn,
+) {
+  return items
+    .map((item) => ({ item, key: keyOf(item) }))
+    .sort((a, b) => compare(a.key, b.key));
+}
 export function evalArrayBuiltin(
   value: QueryValue,
   name: string,
@@ -76,11 +86,12 @@ export function evalArrayBuiltin(
 
     case "sort_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
-      // jq sorts by [f], so `sort_by(.a, .b)` orders by .a and then .b.
-      const sorted = [...value].sort((a, b) =>
-        compareJq(evaluate(a, args[0], ctx), evaluate(b, args[0], ctx)),
+      const sorted = sortByKey(
+        value,
+        (item) => evaluate(item, args[0], ctx),
+        compareJq,
       );
-      return [sorted];
+      return [sorted.map((entry) => entry.item)];
     }
 
     case "bsearch": {
@@ -120,55 +131,24 @@ export function evalArrayBuiltin(
       });
     }
 
-    case "unique_by": {
-      if (!Array.isArray(value) || args.length === 0) return [null];
-      const maxBytes = Math.min(
-        ctx.limits.maxStringLength,
-        ctx.limits.maxOutputSize,
-      );
-      const seen = new Map<string, { item: QueryValue; key: QueryValue }>();
-      for (const item of value) {
-        const keyVal = evaluate(item, args[0], ctx);
-        const keyStr = formatJsonValue(keyVal, maxBytes, {
-          compact: true,
-          limitKind: "string_length",
-        });
-        if (!seen.has(keyStr)) {
-          seen.set(keyStr, { item, key: keyVal });
-        }
-      }
-      // Sort by key value and return items
-      const entries = [...seen.values()];
-      entries.sort((a, b) => compareJq(a.key, b.key));
-      return [entries.map((e) => e.item)];
-    }
-
+    case "unique_by":
     case "group_by": {
       if (!Array.isArray(value) || args.length === 0) return [null];
-      const maxBytes = Math.min(
-        ctx.limits.maxStringLength,
-        ctx.limits.maxOutputSize,
+      const sorted = sortByKey(
+        value,
+        (item) => evaluate(item, args[0], ctx),
+        compareJq,
       );
-      const groups = new Map<
-        string,
-        { key: QueryValue; items: QueryValue[] }
-      >();
-      for (const item of value) {
-        const keyVal = evaluate(item, args[0], ctx);
-        const key = formatJsonValue(keyVal, maxBytes, {
-          compact: true,
-          limitKind: "string_length",
-        });
-        const group = groups.get(key);
-        if (group) group.items.push(item);
-        else groups.set(key, { key: keyVal, items: [item] });
+      // Equal keys are now adjacent, in input order.
+      const groups: QueryValue[][] = [];
+      for (let i = 0; i < sorted.length; i++) {
+        if (i > 0 && compareJq(sorted[i - 1].key, sorted[i].key) === 0) {
+          groups[groups.length - 1].push(sorted[i].item);
+        } else {
+          groups.push([sorted[i].item]);
+        }
       }
-      // jq returns the groups ordered by key.
-      return [
-        [...groups.values()]
-          .sort((a, b) => compareJq(a.key, b.key))
-          .map((group) => group.items),
-      ];
+      return [name === "group_by" ? groups : groups.map((group) => group[0])];
     }
 
     case "max":
@@ -177,16 +157,17 @@ export function evalArrayBuiltin(
       }
       return [null];
 
-    case "max_by": {
+    case "max_by":
+    case "min_by": {
       if (!Array.isArray(value) || value.length === 0 || args.length === 0)
         return [null];
-      return [
-        value.reduce((a, b) => {
-          const aKey = evaluate(a, args[0], ctx);
-          const bKey = evaluate(b, args[0], ctx);
-          return compareJq(aKey, bKey) > 0 ? a : b;
-        }),
-      ];
+      const sorted = sortByKey(
+        value,
+        (item) => evaluate(item, args[0], ctx),
+        compareJq,
+      );
+      // As in jq: the last of the largest keys, the first of the smallest.
+      return [sorted[name === "max_by" ? sorted.length - 1 : 0].item];
     }
 
     case "min":
@@ -194,18 +175,6 @@ export function evalArrayBuiltin(
         return [value.reduce((a, b) => (compareJq(a, b) < 0 ? a : b))];
       }
       return [null];
-
-    case "min_by": {
-      if (!Array.isArray(value) || value.length === 0 || args.length === 0)
-        return [null];
-      return [
-        value.reduce((a, b) => {
-          const aKey = evaluate(a, args[0], ctx);
-          const bKey = evaluate(b, args[0], ctx);
-          return compareJq(aKey, bKey) < 0 ? a : b;
-        }),
-      ];
-    }
 
     case "add": {
       // Helper to add an array of values

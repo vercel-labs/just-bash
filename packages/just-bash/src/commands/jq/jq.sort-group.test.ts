@@ -65,3 +65,34 @@ describe("jq ordering of group_by, unique, sort_by and friends", () => {
     ).toBe("[1,2]\n");
   });
 });
+
+describe("jq ordering details", () => {
+  it("orders strings by code point, not by locale", async () => {
+    expect(await jq("unique", '["a","B","a","Z"]')).toBe('["B","Z","a"]\n');
+    expect(await jq("sort", '["b","A","a"]')).toBe('["A","a","b"]\n');
+    // U+FF21 comes before U+1F600, although its UTF-16 code unit is larger.
+    expect(await jq("sort", '["\\ud83d\\ude00","\\uff21"]')).toBe(
+      '["\uff21","\ud83d\ude00"]\n',
+    );
+  });
+
+  it("treats objects with the same members as equal", async () => {
+    const input = '[{"a":1,"b":2},{"b":2,"a":1}]';
+    expect(await jq("unique | length", input)).toBe("1\n");
+    expect(await jq("group_by(.) | length", input)).toBe("1\n");
+    expect(await jq("unique_by(.) | length", input)).toBe("1\n");
+  });
+
+  it("evaluates the key even for a single item", async () => {
+    const env = new Bash();
+    const result = await env.exec(`echo '[1]' | jq 'sort_by(error("boom"))'`);
+    expect(result.stderr).toContain("boom");
+    expect(result.exitCode).not.toBe(0);
+  });
+
+  it("min_by takes the first of equal keys and max_by the last", async () => {
+    const input = '[{"k":1,"v":"x"},{"k":1,"v":"y"}]';
+    expect(await jq("min_by(.k) | .v", input)).toBe('"x"\n');
+    expect(await jq("max_by(.k) | .v", input)).toBe('"y"\n');
+  });
+});
