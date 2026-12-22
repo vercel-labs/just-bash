@@ -481,12 +481,6 @@ const SKIP_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: "Slice assignment with multiple values",
   },
 
-  // Sorting/comparison edge cases
-  {
-    pattern: /\[min, max, min_by\(\.\[1\]\)/,
-    reason: "min/max with complex comparison",
-  },
-
   // Dynamic field access
 
   // Keywords as identifiers
