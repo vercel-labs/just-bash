@@ -562,8 +562,14 @@ describe("no-eval exhaustive escape matrix", () => {
     const indexCjs = path.join(pkgDir, "dist", "index.cjs");
 
     const script = `
-      const { isNoEvalLocked, NoEvalViolationError } = require(${JSON.stringify(indexCjs)});
+      const { isNoEvalLocked, installNoEval, NoEvalViolationError } = require(${JSON.stringify(indexCjs)});
       if (!isNoEvalLocked()) throw new Error("CJS lock not active");
+      const lockHandle = installNoEval();
+      let cjsOptOutCaught;
+      try { lockHandle.allowEval(() => 1); } catch (e) { cjsOptOutCaught = e; }
+      if (!(cjsOptOutCaught instanceof NoEvalViolationError) || cjsOptOutCaught.violation.type !== "tamper_attempt") {
+        throw new Error("CJS lock handle must deny allowEval, got " + String(cjsOptOutCaught));
+      }
       for (const fn of [
         () => (0, eval)("1+1"),
         () => new Function("return 1")(),
@@ -644,6 +650,33 @@ describe("no-eval exhaustive escape matrix", () => {
           throw new Error("Browser lock failed: " + String(caught));
         }
       }
+
+      // Synchronous allowEval works via sync stack guard in browser bundle
+      const allowedVal = handle.allowEval(() => new Function("return 42")());
+      if (allowedVal !== 42) throw new Error("Browser allowEval failed: " + String(allowedVal));
+
+      // Re-blocked immediately after synchronous allowEval returns
+      let afterCaught;
+      try { new Function("return 1")(); } catch (e) { afterCaught = e; }
+      if (!(afterCaught instanceof NoEvalViolationError)) {
+        throw new Error("Browser should re-block after allowEval");
+      }
+
+      // allowEvalAsync rejects clearly when AsyncLocalStorage is unavailable
+      let asyncErr;
+      try { await handle.allowEvalAsync(async () => 1); } catch (e) { asyncErr = e; }
+      if (!(asyncErr instanceof Error) || !asyncErr.message.includes("AsyncLocalStorage")) {
+        throw new Error("Browser allowEvalAsync should require AsyncLocalStorage, got " + String(asyncErr));
+      }
+
+      // Second installNoEval() returns a read-only handle without opt-out capability
+      const second = installNoEval();
+      let secondCaught;
+      try { second.allowEval(() => 1); } catch (e) { secondCaught = e; }
+      if (!(secondCaught instanceof NoEvalViolationError) || secondCaught.violation.type !== "tamper_attempt") {
+        throw new Error("Browser secondary handle should deny allowEval, got " + String(secondCaught));
+      }
+
       console.log("BROWSER_OK");
     `;
 
@@ -653,5 +686,189 @@ describe("no-eval exhaustive escape matrix", () => {
       { encoding: "utf8" },
     );
     expect(output.trim()).toBe("BROWSER_OK");
+  });
+
+  it("supports safe-by-default installNoEval() with capability-scoped allowEval/allowEvalAsync and denies secondary handles & no-eval/lock", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+    const lockUrl = pathToFileURL(path.join(pkgDir, "dist", "lock.js")).href;
+
+    // 1. Safe-by-default `installNoEval()` with capability handle
+    const capScript = `
+      import * as noEval from ${JSON.stringify(indexUrl)};
+      const { installNoEval, NoEvalViolationError } = noEval;
+
+      // Invariant: NO global allowEval/allowEvalAsync export on package surface
+      if ("allowEval" in noEval || "allowEvalAsync" in noEval) {
+        throw new Error("Global allowEval export must not exist");
+      }
+
+      const guard = installNoEval();
+      if (!guard.isLocked() || guard.getPatchFailures().length !== 0) {
+        throw new Error("installNoEval failed");
+      }
+
+      // Blocked globally by default
+      const expectBlocked = (label, fn, expectedType) => {
+        let caught;
+        try { fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError)) {
+          throw new Error(label + ": expected NoEvalViolationError, got " + String(caught));
+        }
+        if (expectedType && caught.violation.type !== expectedType) {
+          throw new Error(label + ": expected " + expectedType + ", got " + caught.violation.type);
+        }
+      };
+
+      expectBlocked("global new Function", () => new Function("return 1")(), "function_constructor");
+      expectBlocked("global indirect eval", () => (0, eval)("1+1"), "eval");
+
+      // Synchronous capability opt-out works only inside scope
+      const syncResult = guard.allowEval(() => new Function("return 42")());
+      if (syncResult !== 42) throw new Error("Expected 42, got " + String(syncResult));
+      expectBlocked("re-blocked after allowEval", () => new Function("return 1")(), "function_constructor");
+
+      // Narrow types: allow function_constructor while still blocking eval
+      const narrowResult = guard.allowEval(() => {
+        const v = new Function("return 21 * 2")();
+        expectBlocked("eval still blocked in narrow allowEval", () => (0, eval)("1+1"), "eval");
+        return v;
+      }, { types: ["function_constructor"] });
+      if (narrowResult !== 42) throw new Error("Expected narrow 42");
+
+      // Tamper-resistance: tamper_attempt remains blocked inside allowEval by default
+      guard.allowEval(() => {
+        expectBlocked(
+          "tamper blocked inside allowEval",
+          () => Object.defineProperty(globalThis, "Function", { value: () => 1 }),
+          "tamper_attempt",
+        );
+      });
+
+      // Concurrent AsyncLocalStorage isolation: allowEvalAsync does NOT leak to sibling tasks
+      const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+      const [optedOutVal, siblingBlocked] = await Promise.all([
+        guard.allowEvalAsync(async () => {
+          await delay(15);
+          return new Function("return 77")();
+        }),
+        (async () => {
+          await delay(5);
+          let caught;
+          try { new Function("return 1")(); } catch (e) { caught = e; }
+          return caught instanceof NoEvalViolationError && caught.violation.type === "function_constructor";
+        })(),
+      ]);
+      if (optedOutVal !== 77) throw new Error("allowEvalAsync returned " + String(optedOutVal));
+      if (!siblingBlocked) throw new Error("Concurrent sibling task must stay blocked!");
+
+      // Secondary installNoEval() MUST NOT mint an opt-out capability handle
+      const second = installNoEval();
+      if (second === guard) throw new Error("Secondary installNoEval must return a read-only handle");
+      if (!second.isLocked()) throw new Error("Secondary handle should report locked");
+      expectBlocked("second.allowEval denied", () => second.allowEval(() => 1), "tamper_attempt");
+      let secondAsyncCaught;
+      try { await second.allowEvalAsync(async () => 1); } catch (e) { secondAsyncCaught = e; }
+      if (!(secondAsyncCaught instanceof NoEvalViolationError) || secondAsyncCaught.violation.type !== "tamper_attempt") {
+        throw new Error("second.allowEvalAsync must throw tamper_attempt, got " + String(secondAsyncCaught));
+      }
+
+      console.log("CAPABILITY_OK");
+    `;
+
+    const capOut = execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", capScript],
+      { encoding: "utf8" },
+    );
+    expect(capOut.trim()).toBe("CAPABILITY_OK");
+
+    // 2. `no-eval/lock` sets `allowOptOut: false` — opt-out is permanently disabled
+    const hardLockScript = `
+      import { handle } from ${JSON.stringify(lockUrl)};
+      import { NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      let syncCaught;
+      try { handle.allowEval(() => 1); } catch (e) { syncCaught = e; }
+      if (!(syncCaught instanceof NoEvalViolationError) || syncCaught.violation.type !== "tamper_attempt") {
+        throw new Error("no-eval/lock handle.allowEval must throw tamper_attempt, got " + String(syncCaught));
+      }
+
+      let asyncCaught;
+      try { await handle.allowEvalAsync(async () => 1); } catch (e) { asyncCaught = e; }
+      if (!(asyncCaught instanceof NoEvalViolationError) || asyncCaught.violation.type !== "tamper_attempt") {
+        throw new Error("no-eval/lock handle.allowEvalAsync must throw tamper_attempt, got " + String(asyncCaught));
+      }
+
+      console.log("HARD_LOCK_NO_OPTOUT_OK");
+    `;
+
+    const hardLockOut = execFileSync(
+      process.execPath,
+      ["--import", lockUrl, "--input-type=module", "-e", hardLockScript],
+      { encoding: "utf8" },
+    );
+    expect(hardLockOut.trim()).toBe("HARD_LOCK_NO_OPTOUT_OK");
+  });
+
+  it("enforces allowCallers in permanent installNoEval() mode (allowing direct caller while blocking callback trampoline & tamper)", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+
+    const script = `
+      import * as fs from "node:fs";
+      import * as os from "node:os";
+      import * as path from "node:path";
+      import { pathToFileURL } from "node:url";
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-caller-"));
+      const helperFile = path.join(tmpDir, "fake-ajv-compiler.mjs");
+      fs.writeFileSync(helperFile, [
+        "export function compile(expr) { return new Function('return (' + expr + ')')(); }",
+        "export function runCallback(cb) { return cb(); }",
+        "export function tryTamper() { Object.defineProperty(globalThis, 'Function', { value: () => 1 }); }",
+      ].join("\\n"));
+
+      try {
+        const helper = await import(pathToFileURL(helperFile).href);
+        const guard = installNoEval({
+          allowCallers: [{ pattern: "fake-ajv-compiler.mjs", types: ["function_constructor"] }],
+        });
+
+        // Direct call from allowlisted file succeeds
+        if (helper.compile("20 + 22") !== 42) throw new Error("Expected allowlisted compile to return 42");
+
+        // Unlisted caller fails
+        let directCaught;
+        try { new Function("return 1")(); } catch (e) { directCaught = e; }
+        if (!(directCaught instanceof NoEvalViolationError)) throw new Error("Unlisted caller must be blocked");
+
+        // Callback trampoline through allowlisted file fails in default "caller" mode
+        let trampolineCaught;
+        try { helper.runCallback(() => new Function("return 1")()); } catch (e) { trampolineCaught = e; }
+        if (!(trampolineCaught instanceof NoEvalViolationError)) throw new Error("Callback trampoline must be blocked");
+
+        // Tamper attempt from allowlisted file still blocked
+        let tamperCaught;
+        try { helper.tryTamper(); } catch (e) { tamperCaught = e; }
+        if (!(tamperCaught instanceof NoEvalViolationError) || tamperCaught.violation.type !== "tamper_attempt") {
+          throw new Error("Tamper attempt must stay blocked, got " + String(tamperCaught));
+        }
+
+        // Only the 3 blocked calls were recorded as violations
+        if (guard.getViolations().length !== 3) {
+          throw new Error("Expected 3 violations, got " + guard.getViolations().length);
+        }
+        console.log("PERMANENT_ALLOW_CALLERS_OK");
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    `;
+
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(output.trim()).toBe("PERMANENT_ALLOW_CALLERS_OK");
   });
 });

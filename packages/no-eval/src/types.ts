@@ -54,6 +54,38 @@ export class NoEvalViolationError extends Error {
   }
 }
 
+export interface NoEvalAllowOptions {
+  /**
+   * Optional subset of violation types to allow in this scope.
+   * Defaults to all code-generation types (`tamper_attempt` remains blocked
+   * unless explicitly listed).
+   */
+  types?: readonly NoEvalViolationType[];
+}
+
+export interface NoEvalCallerAllowRule {
+  /**
+   * Pattern matched against normalized caller frame strings (backslashes
+   * normalized to `/`). String patterns match via substring inclusion.
+   */
+  // biome-ignore lint/style/noRestrictedGlobals: public API accepts user-supplied RegExp caller patterns
+  pattern: RegExp | string;
+  /**
+   * Optional subset of violation types permitted for this caller.
+   * Defaults to all code-generation types (`tamper_attempt` remains blocked
+   * unless explicitly listed).
+   */
+  types?: readonly NoEvalViolationType[];
+  /**
+   * `"caller"` (default, safest): matches ONLY the immediate non-`no-eval`
+   * caller frame that directly invoked the blocked API. Prevents an attacker
+   * from invoking `eval`/`Function` inside a callback passed to an allowlisted
+   * library.
+   * `"stack"`: matches any non-`no-eval` frame in the stack trace (use sparingly).
+   */
+  match?: "caller" | "stack";
+}
+
 export interface InstallNoEvalOptions {
   /** Log/record violations without throwing (default: `false`). */
   auditMode?: boolean;
@@ -69,6 +101,17 @@ export interface InstallNoEvalOptions {
   blockWebAssembly?: boolean;
   /** Guard `Error.prepareStackTrace` against V8 CallSite escapes (default: `true`). */
   blockErrorPrepareStackTrace?: boolean;
+  /**
+   * Whether the capability handle returned by `installNoEval()` may temporarily
+   * opt out scoped executions via `handle.allowEval()` / `handle.allowEvalAsync()`
+   * (default: `true`; `no-eval/lock` sets this to `false`).
+   */
+  allowOptOut?: boolean;
+  /**
+   * Minimal stack-trace allow-list for unavoidable third-party callers
+   * (e.g. `{ pattern: "node_modules/ajv/", types: ["function_constructor"] }`).
+   */
+  allowCallers?: readonly NoEvalCallerAllowRule[];
 }
 
 export interface NoEvalLockHandle {
@@ -80,6 +123,24 @@ export interface NoEvalLockHandle {
   clearViolations(): void;
   /** Returns any paths that could not be patched during installation. */
   getPatchFailures(): readonly string[];
+  /**
+   * Opt out of global lockdown for the duration of `fn` (scoped via
+   * `AsyncLocalStorage` when available, or a synchronous stack guard in
+   * browsers). Only holders of the original capability handle returned by
+   * `installNoEval()` can opt out.
+   *
+   * By default, `tamper_attempt` remains blocked unless explicitly listed in
+   * `options.types`.
+   */
+  allowEval<T>(fn: () => T, options?: NoEvalAllowOptions): T;
+  /**
+   * Async variant of `allowEval()` isolated to the current async execution
+   * context via `AsyncLocalStorage`. Concurrent tasks remain blocked.
+   */
+  allowEvalAsync<T>(
+    fn: () => Promise<T>,
+    options?: NoEvalAllowOptions,
+  ): Promise<T>;
 }
 
 export interface NoEvalConfig extends InstallNoEvalOptions {

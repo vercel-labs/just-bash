@@ -59,7 +59,7 @@ fs.writeFileSync(
   [
     '"use strict";',
     'const { installNoEval } = require("./index.cjs");',
-    "const handle = installNoEval();",
+    "const handle = installNoEval({ allowOptOut: false });",
     "module.exports = { handle, default: handle };",
     "",
   ].join("\n"),

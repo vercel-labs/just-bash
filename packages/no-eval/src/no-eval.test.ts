@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  attemptTamperFunction,
+  callIndirectEval,
+  compileWithFunction,
+  compileWithReflectConstruct,
+  invokeCallback,
+} from "./__fixtures__/allowlisted-caller.js";
+import {
   createConsoleViolationCallback,
   NoEvalBox,
   type NoEvalViolation,
@@ -464,5 +471,95 @@ describe("no-eval core scoped API", () => {
     }
     // After deactivation, updating config via getInstance succeeds cleanly
     expect(NoEvalBox.getInstance({ auditMode: true })).toBe(box);
+  });
+
+  it("allowCallers (default match: 'caller') permits matching callers while blocking callback trampolines and tamper attempts", async () => {
+    const recorded: NoEvalViolation[] = [];
+
+    await withNoEval(
+      () => {
+        // Direct call from allowlisted-caller.ts succeeds (including Reflect.construct)
+        expect(compileWithFunction("20 + 22")).toBe(42);
+        expect(compileWithReflectConstruct("6 * 7")).toBe(42);
+
+        // Unlisted caller (this test file) is still blocked
+        expect(() => new Function("return 1")()).toThrow(NoEvalViolationError);
+
+        // Callback trampoline: allowlisted module invokes attacker callback in this file -> BLOCKED!
+        let trampolineCaught: unknown;
+        try {
+          invokeCallback(() => new Function("return 99")());
+        } catch (err) {
+          trampolineCaught = err;
+        }
+        expect(trampolineCaught).toBeInstanceOf(NoEvalViolationError);
+        expect((trampolineCaught as NoEvalViolationError).violation.type).toBe(
+          "function_constructor",
+        );
+
+        // tamper_attempt stays blocked by default even from an allowlisted caller
+        let tamperCaught: unknown;
+        try {
+          attemptTamperFunction();
+        } catch (err) {
+          tamperCaught = err;
+        }
+        expect(tamperCaught).toBeInstanceOf(NoEvalViolationError);
+        expect((tamperCaught as NoEvalViolationError).violation.type).toBe(
+          "tamper_attempt",
+        );
+      },
+      {
+        onViolation: (v) => recorded.push(v),
+        allowCallers: [{ pattern: "__fixtures__\\allowlisted-caller" }],
+      },
+    );
+
+    // Explicitly allowlisted calls did NOT trigger onViolation; only the 3 blocked ones did
+    expect(recorded.map((v) => v.type)).toEqual([
+      "function_constructor",
+      "function_constructor",
+      "tamper_attempt",
+    ]);
+  });
+
+  it("allowCallers respects types restriction, stateful /g RegExp patterns, and explicit match: 'stack'", async () => {
+    const globalRegex = /allowlisted-caller/g;
+
+    await withNoEval(
+      () => {
+        // Repeated calls with /g RegExp must not fail due to lastIndex statefulness
+        expect(compileWithFunction("1 + 1")).toBe(2);
+        expect(compileWithFunction("2 + 2")).toBe(4);
+        expect(compileWithFunction("3 + 3")).toBe(6);
+
+        // `types: ["function_constructor"]` still blocks eval even inside allowlisted-caller.ts
+        let evalCaught: unknown;
+        try {
+          callIndirectEval("1 + 1");
+        } catch (err) {
+          evalCaught = err;
+        }
+        expect(evalCaught).toBeInstanceOf(NoEvalViolationError);
+        expect((evalCaught as NoEvalViolationError).violation.type).toBe(
+          "eval",
+        );
+      },
+      {
+        allowCallers: [
+          { pattern: globalRegex, types: ["function_constructor"] },
+        ],
+      },
+    );
+
+    // Explicit `match: "stack"` permits a callback invoked through an allowlisted frame
+    await withNoEval(
+      () => {
+        expect(invokeCallback(() => new Function("return 123")())).toBe(123);
+      },
+      {
+        allowCallers: [{ pattern: "allowlisted-caller", match: "stack" }],
+      },
+    );
   });
 });

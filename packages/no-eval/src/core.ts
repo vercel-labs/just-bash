@@ -6,7 +6,13 @@
  */
 
 import {
+  type AsyncContextStorage,
+  createAsyncContextStorage,
+} from "./async-context.js";
+import {
   type InstallNoEvalOptions,
+  type NoEvalAllowOptions,
+  type NoEvalCallerAllowRule,
   type NoEvalLockHandle,
   type NoEvalViolation,
   NoEvalViolationError,
@@ -26,6 +32,15 @@ const nativeReflectSetPrototypeOf = Reflect.setPrototypeOf;
 const nativeReflectOwnKeys = Reflect.ownKeys;
 const nativeProxy = Proxy;
 const nativeError = Error;
+const nativeCaptureStackTrace:
+  | ((
+      targetObject: object,
+      constructorOpt?: (...args: never[]) => unknown,
+    ) => void)
+  | undefined =
+  typeof Error.captureStackTrace === "function"
+    ? Error.captureStackTrace.bind(Error)
+    : undefined;
 const nativeFunction = Function;
 const nativeFunctionProto = Function.prototype;
 const nativeObject = Object;
@@ -41,6 +56,153 @@ const nativePerformanceNow =
     : undefined;
 
 const MAX_STORED_VIOLATIONS = 1000;
+
+/**
+ * Default violation types permitted by `handle.allowEval()` / `allowCallers`
+ * when `types` is omitted. Intentionally excludes `"tamper_attempt"` so
+ * opted-out or allowlisted code cannot unpatch global lockdown.
+ */
+const DEFAULT_CODEGEN_VIOLATION_TYPES: ReadonlySet<NoEvalViolationType> =
+  new Set<NoEvalViolationType>([
+    "eval",
+    "function_constructor",
+    "async_function_constructor",
+    "generator_function_constructor",
+    "async_generator_function_constructor",
+    "timer_string_eval",
+    "shadow_realm",
+    "error_prepare_stack_trace",
+    "webassembly",
+  ]);
+
+function resolveAllowTypes(
+  types?: readonly NoEvalViolationType[],
+): ReadonlySet<NoEvalViolationType> {
+  if (types === undefined) {
+    return DEFAULT_CODEGEN_VIOLATION_TYPES;
+  }
+  return new Set(types);
+}
+
+export interface ResolvedCallerAllowRule {
+  // biome-ignore lint/style/noRestrictedGlobals: matches user-supplied RegExp caller patterns
+  readonly pattern: RegExp | string;
+  readonly types: ReadonlySet<NoEvalViolationType>;
+  readonly match: "caller" | "stack";
+}
+
+function resolveCallerAllowRules(
+  rules?: readonly NoEvalCallerAllowRule[],
+): readonly ResolvedCallerAllowRule[] {
+  if (!rules || rules.length === 0) {
+    return [];
+  }
+  return rules.map((rule) => ({
+    pattern:
+      typeof rule.pattern === "string"
+        ? rule.pattern.replaceAll("\\", "/")
+        : rule.pattern,
+    types: resolveAllowTypes(rule.types),
+    match: rule.match ?? "caller",
+  }));
+}
+
+function matchesCallerPattern(
+  frame: string,
+  // biome-ignore lint/style/noRestrictedGlobals: matches user-supplied RegExp caller patterns
+  pattern: RegExp | string,
+): boolean {
+  if (typeof pattern === "string") {
+    return frame.includes(pattern);
+  }
+  if (pattern.global || pattern.sticky) {
+    pattern.lastIndex = 0;
+  }
+  return pattern.test(frame);
+}
+
+function parseStackLines(rawStack: string): string[] {
+  const lines = rawStack.split("\n");
+  const frames: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === "Error" || trimmed.startsWith("Error:")) {
+      continue;
+    }
+    frames.push(trimmed.replaceAll("\\", "/"));
+  }
+  // JavaScriptCore / Bun inserts a synthetic `at unknown` Proxy dispatch frame
+  // immediately before the actual caller frame.
+  while (frames.length > 0 && frames[0] === "at unknown") {
+    frames.shift();
+  }
+  return frames;
+}
+
+function captureExternalStackFrames(
+  boundaryFn?: (...args: never[]) => unknown,
+): string[] {
+  if (nativeCaptureStackTrace && boundaryFn) {
+    const holder: { stack?: string } = {};
+    nativeCaptureStackTrace(holder, boundaryFn);
+    if (typeof holder.stack !== "string") {
+      return [];
+    }
+    return parseStackLines(holder.stack);
+  }
+  // Fallback for engines without Error.captureStackTrace (e.g. Firefox/Safari):
+  // skip exact fixed internal depth: captureExternalStackFrames ->
+  // isAllowedByCaller -> shouldBlock/shouldAudit -> trap.
+  const raw = new nativeError().stack;
+  if (typeof raw !== "string") {
+    return [];
+  }
+  return parseStackLines(raw).slice(4);
+}
+
+/**
+ * Evaluate whether the current call site matches any `allowCallers` rule for
+ * `type`. Only captures a stack trace when at least one rule covers `type`.
+ */
+export function isAllowedByCaller(
+  type: NoEvalViolationType,
+  rules: readonly ResolvedCallerAllowRule[],
+  boundaryFn?: (...args: never[]) => unknown,
+): boolean {
+  if (rules.length === 0) {
+    return false;
+  }
+  let hasCandidate = false;
+  for (const rule of rules) {
+    if (rule.types.has(type)) {
+      hasCandidate = true;
+      break;
+    }
+  }
+  if (!hasCandidate) {
+    return false;
+  }
+  const frames = captureExternalStackFrames(boundaryFn);
+  if (frames.length === 0) {
+    return false;
+  }
+  const immediateCaller = frames[0];
+  for (const rule of rules) {
+    if (!rule.types.has(type)) continue;
+    if (rule.match === "caller") {
+      if (matchesCallerPattern(immediateCaller, rule.pattern)) {
+        return true;
+      }
+    } else {
+      for (const frame of frames) {
+        if (matchesCallerPattern(frame, rule.pattern)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 export function getSafeTimestamp(): number {
   if (
@@ -75,6 +237,8 @@ export interface ResolvedNoEvalConfig {
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
   readonly blockErrorPrepareStackTrace: boolean;
+  readonly allowOptOut: boolean;
+  readonly allowCallers: readonly ResolvedCallerAllowRule[];
 }
 
 export function resolveNoEvalConfig(
@@ -89,7 +253,37 @@ export function resolveNoEvalConfig(
     blockShadowRealm: options?.blockShadowRealm ?? true,
     blockWebAssembly: options?.blockWebAssembly ?? false,
     blockErrorPrepareStackTrace: options?.blockErrorPrepareStackTrace ?? true,
+    allowOptOut: options?.allowOptOut ?? true,
+    allowCallers: resolveCallerAllowRules(options?.allowCallers),
   };
+}
+
+function callerRulesEqual(
+  left: readonly ResolvedCallerAllowRule[],
+  right: readonly ResolvedCallerAllowRule[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i];
+    const b = right[i];
+    if (a.match !== b.match) return false;
+    if (typeof a.pattern !== typeof b.pattern) return false;
+    if (typeof a.pattern === "string") {
+      if (a.pattern !== b.pattern) return false;
+    } else if (typeof b.pattern !== "string") {
+      if (
+        a.pattern.source !== b.pattern.source ||
+        a.pattern.flags !== b.pattern.flags
+      ) {
+        return false;
+      }
+    }
+    if (a.types.size !== b.types.size) return false;
+    for (const t of a.types) {
+      if (!b.types.has(t)) return false;
+    }
+  }
+  return true;
 }
 
 export function configsEqual(
@@ -103,7 +297,8 @@ export function configsEqual(
     left.blockStringTimers !== right.blockStringTimers ||
     left.blockShadowRealm !== right.blockShadowRealm ||
     left.blockWebAssembly !== right.blockWebAssembly ||
-    left.blockErrorPrepareStackTrace !== right.blockErrorPrepareStackTrace
+    left.blockErrorPrepareStackTrace !== right.blockErrorPrepareStackTrace ||
+    left.allowOptOut !== right.allowOptOut
   ) {
     return false;
   }
@@ -115,7 +310,7 @@ export function configsEqual(
       return false;
     }
   }
-  return true;
+  return callerRulesEqual(left.allowCallers, right.allowCallers);
 }
 
 export type FeatureFlag =
@@ -131,10 +326,12 @@ export interface PatchFeatureSet {
   readonly blockErrorPrepareStackTrace: boolean;
 }
 
+export type StackBoundaryFn = (...args: never[]) => unknown;
+
 export interface PatchController {
   isActive(): boolean;
-  shouldBlock(type: NoEvalViolationType): boolean;
-  shouldAudit(type: NoEvalViolationType): boolean;
+  shouldBlock(type: NoEvalViolationType, boundaryFn?: StackBoundaryFn): boolean;
+  shouldAudit(type: NoEvalViolationType, boundaryFn?: StackBoundaryFn): boolean;
   isFeatureEnabled(feature: FeatureFlag): boolean;
   recordViolation(
     type: NoEvalViolationType,
@@ -259,61 +456,73 @@ function createBlockingFunctionProxy<T extends (...args: unknown[]) => unknown>(
   const isGatedEnabled = (): boolean =>
     featureGate === undefined || controller.isFeatureEnabled(featureGate);
 
+  const applyTrap = function noEvalApplyTrap(
+    target: T,
+    thisArg: unknown,
+    args: unknown[],
+  ): unknown {
+    if (
+      controller.isActive() &&
+      isGatedEnabled() &&
+      controller.shouldBlock(violationType, applyTrap as StackBoundaryFn)
+    ) {
+      const message = `${path} is blocked by no-eval`;
+      const violation = controller.recordViolation(
+        violationType,
+        path,
+        message,
+      );
+      throw new NoEvalViolationError(message, violation);
+    }
+    if (
+      controller.isActive() &&
+      isGatedEnabled() &&
+      controller.shouldAudit(violationType, applyTrap as StackBoundaryFn)
+    ) {
+      controller.recordViolation(
+        violationType,
+        path,
+        `${path} called (audit mode)`,
+      );
+    }
+    return nativeReflectApply(target, thisArg, args);
+  };
+
+  const constructTrap = function noEvalConstructTrap(
+    target: T,
+    args: unknown[],
+    newTarget: (...ctorArgs: unknown[]) => unknown,
+  ): object {
+    if (
+      controller.isActive() &&
+      isGatedEnabled() &&
+      controller.shouldBlock(violationType, constructTrap as StackBoundaryFn)
+    ) {
+      const message = `${path} constructor is blocked by no-eval`;
+      const violation = controller.recordViolation(
+        violationType,
+        path,
+        message,
+      );
+      throw new NoEvalViolationError(message, violation);
+    }
+    if (
+      controller.isActive() &&
+      isGatedEnabled() &&
+      controller.shouldAudit(violationType, constructTrap as StackBoundaryFn)
+    ) {
+      controller.recordViolation(
+        violationType,
+        path,
+        `${path} constructor called (audit mode)`,
+      );
+    }
+    return nativeReflectConstruct(target, args, newTarget);
+  };
+
   const handler: ProxyHandler<T> = {
-    apply(target, thisArg, args) {
-      if (
-        controller.isActive() &&
-        isGatedEnabled() &&
-        controller.shouldBlock(violationType)
-      ) {
-        const message = `${path} is blocked by no-eval`;
-        const violation = controller.recordViolation(
-          violationType,
-          path,
-          message,
-        );
-        throw new NoEvalViolationError(message, violation);
-      }
-      if (
-        controller.isActive() &&
-        isGatedEnabled() &&
-        controller.shouldAudit(violationType)
-      ) {
-        controller.recordViolation(
-          violationType,
-          path,
-          `${path} called (audit mode)`,
-        );
-      }
-      return nativeReflectApply(target, thisArg, args);
-    },
-    construct(target, args, newTarget) {
-      if (
-        controller.isActive() &&
-        isGatedEnabled() &&
-        controller.shouldBlock(violationType)
-      ) {
-        const message = `${path} constructor is blocked by no-eval`;
-        const violation = controller.recordViolation(
-          violationType,
-          path,
-          message,
-        );
-        throw new NoEvalViolationError(message, violation);
-      }
-      if (
-        controller.isActive() &&
-        isGatedEnabled() &&
-        controller.shouldAudit(violationType)
-      ) {
-        controller.recordViolation(
-          violationType,
-          path,
-          `${path} constructor called (audit mode)`,
-        );
-      }
-      return nativeReflectConstruct(target, args, newTarget);
-    },
+    apply: applyTrap,
+    construct: constructTrap,
   };
 
   if (prototypeOverride !== undefined) {
@@ -378,6 +587,44 @@ export function applyNoEvalPatches(
 
       let fallbackValue = readOwnValue(target, prop);
 
+      const guardedSet = function noEvalAccessorSet(value: unknown): void {
+        const gated =
+          featureGate === undefined || controller.isFeatureEnabled(featureGate);
+        if (
+          controller.isActive() &&
+          gated &&
+          controller.shouldBlock(
+            "tamper_attempt",
+            guardedSet as StackBoundaryFn,
+          )
+        ) {
+          const message = `${path} modification is blocked by no-eval`;
+          const violation = controller.recordViolation(
+            "tamper_attempt",
+            path,
+            message,
+          );
+          throw new NoEvalViolationError(message, violation);
+        }
+        if (
+          controller.isActive() &&
+          gated &&
+          controller.shouldAudit(
+            "tamper_attempt",
+            guardedSet as StackBoundaryFn,
+          )
+        ) {
+          controller.recordViolation(
+            "tamper_attempt",
+            path,
+            `${path} modification attempted (audit mode)`,
+          );
+        }
+        if (!permanent) {
+          fallbackValue = value;
+        }
+      };
+
       nativeDefineProperty(target, prop, {
         get() {
           if (
@@ -389,38 +636,7 @@ export function applyNoEvalPatches(
           }
           return fallbackValue;
         },
-        set(value: unknown) {
-          const gated =
-            featureGate === undefined ||
-            controller.isFeatureEnabled(featureGate);
-          if (
-            controller.isActive() &&
-            gated &&
-            controller.shouldBlock("tamper_attempt")
-          ) {
-            const message = `${path} modification is blocked by no-eval`;
-            const violation = controller.recordViolation(
-              "tamper_attempt",
-              path,
-              message,
-            );
-            throw new NoEvalViolationError(message, violation);
-          }
-          if (
-            controller.isActive() &&
-            gated &&
-            controller.shouldAudit("tamper_attempt")
-          ) {
-            controller.recordViolation(
-              "tamper_attempt",
-              path,
-              `${path} modification attempted (audit mode)`,
-            );
-          }
-          if (!permanent) {
-            fallbackValue = value;
-          }
-        },
+        set: guardedSet,
         enumerable: originalDescriptor?.enumerable ?? false,
         configurable: !permanent,
       });
@@ -541,53 +757,58 @@ export function applyNoEvalPatches(
       addProtectedProperty(prototype, "constructor");
       structuralProtectedTargets.add(prototype);
 
+      const ctorSet = function noEvalCtorSet(
+        this: unknown,
+        value: unknown,
+      ): void {
+        // Preserve legitimate subclass / instance `this.constructor = ...`
+        // assignments when `this` is NOT the prototype itself.
+        if (this !== prototype && isObjectLike(this)) {
+          nativeDefineProperty(this, "constructor", {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+          return;
+        }
+        if (
+          controller.isActive() &&
+          controller.shouldBlock("tamper_attempt", ctorSet as StackBoundaryFn)
+        ) {
+          const message = `${path} modification is blocked by no-eval`;
+          const violation = controller.recordViolation(
+            "tamper_attempt",
+            path,
+            message,
+          );
+          throw new NoEvalViolationError(message, violation);
+        }
+        if (
+          controller.isActive() &&
+          controller.shouldAudit("tamper_attempt", ctorSet as StackBoundaryFn)
+        ) {
+          controller.recordViolation(
+            "tamper_attempt",
+            path,
+            `${path} modification attempted (audit mode)`,
+          );
+        }
+        if (!permanent) {
+          nativeDefineProperty(prototype, "constructor", {
+            value,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      };
+
       nativeDefineProperty(prototype, "constructor", {
         get() {
           return proxyCtor;
         },
-        set(value: unknown) {
-          // Preserve legitimate subclass / instance `this.constructor = ...`
-          // assignments when `this` is NOT the prototype itself.
-          if (this !== prototype && isObjectLike(this)) {
-            nativeDefineProperty(this, "constructor", {
-              value,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-            return;
-          }
-          if (
-            controller.isActive() &&
-            controller.shouldBlock("tamper_attempt")
-          ) {
-            const message = `${path} modification is blocked by no-eval`;
-            const violation = controller.recordViolation(
-              "tamper_attempt",
-              path,
-              message,
-            );
-            throw new NoEvalViolationError(message, violation);
-          }
-          if (
-            controller.isActive() &&
-            controller.shouldAudit("tamper_attempt")
-          ) {
-            controller.recordViolation(
-              "tamper_attempt",
-              path,
-              `${path} modification attempted (audit mode)`,
-            );
-          }
-          if (!permanent) {
-            nativeDefineProperty(prototype, "constructor", {
-              value,
-              writable: true,
-              enumerable: false,
-              configurable: true,
-            });
-          }
-        },
+        set: ctorSet,
         enumerable: originalDescriptor?.enumerable ?? false,
         configurable: !permanent,
       });
@@ -663,39 +884,49 @@ export function applyNoEvalPatches(
               : undefined
           : undefined;
 
+        const prepareStackTraceSet = function noEvalPrepareStackTraceSet(
+          value: unknown,
+        ): void {
+          if (
+            controller.isActive() &&
+            controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
+            controller.shouldBlock(
+              "error_prepare_stack_trace",
+              prepareStackTraceSet as StackBoundaryFn,
+            )
+          ) {
+            const message =
+              "Error.prepareStackTrace modification is blocked by no-eval";
+            const violation = controller.recordViolation(
+              "error_prepare_stack_trace",
+              "Error.prepareStackTrace",
+              message,
+            );
+            throw new NoEvalViolationError(message, violation);
+          }
+          if (
+            controller.isActive() &&
+            controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
+            controller.shouldAudit(
+              "error_prepare_stack_trace",
+              prepareStackTraceSet as StackBoundaryFn,
+            )
+          ) {
+            controller.recordViolation(
+              "error_prepare_stack_trace",
+              "Error.prepareStackTrace",
+              "Error.prepareStackTrace set (audit mode)",
+            );
+          }
+          currentValue = value;
+        };
+
         nativeDefineProperty(nativeError, "prepareStackTrace", {
           get() {
             // V8 reads Error.prepareStackTrace internally when formatting .stack
             return currentValue;
           },
-          set(value: unknown) {
-            if (
-              controller.isActive() &&
-              controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
-              controller.shouldBlock("error_prepare_stack_trace")
-            ) {
-              const message =
-                "Error.prepareStackTrace modification is blocked by no-eval";
-              const violation = controller.recordViolation(
-                "error_prepare_stack_trace",
-                "Error.prepareStackTrace",
-                message,
-              );
-              throw new NoEvalViolationError(message, violation);
-            }
-            if (
-              controller.isActive() &&
-              controller.isFeatureEnabled("blockErrorPrepareStackTrace") &&
-              controller.shouldAudit("error_prepare_stack_trace")
-            ) {
-              controller.recordViolation(
-                "error_prepare_stack_trace",
-                "Error.prepareStackTrace",
-                "Error.prepareStackTrace set (audit mode)",
-              );
-            }
-            currentValue = value;
-          },
+          set: prepareStackTraceSet,
           enumerable: originalDescriptor?.enumerable ?? false,
           configurable: !permanent,
         });
@@ -713,86 +944,128 @@ export function applyNoEvalPatches(
         errorGlobalDesc?.configurable &&
         typeof currentErrorGlobal === "function"
       ) {
+        const errorDeleteTrap = function noEvalErrorDelete(
+          target: ErrorConstructor,
+          prop: PropertyKey,
+        ): boolean {
+          if (
+            prop === "prepareStackTrace" &&
+            controller.isActive() &&
+            controller.isFeatureEnabled("blockErrorPrepareStackTrace")
+          ) {
+            if (
+              controller.shouldBlock(
+                "error_prepare_stack_trace",
+                errorDeleteTrap as StackBoundaryFn,
+              )
+            ) {
+              const message =
+                "Error.prepareStackTrace deletion is blocked by no-eval";
+              const violation = controller.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              throw new NoEvalViolationError(message, violation);
+            }
+            if (
+              controller.shouldAudit(
+                "error_prepare_stack_trace",
+                errorDeleteTrap as StackBoundaryFn,
+              )
+            ) {
+              controller.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                "Error.prepareStackTrace deleted (audit mode)",
+              );
+            }
+          }
+          return nativeReflectDeleteProperty(target, prop);
+        };
+
+        const errorDefineTrap = function noEvalErrorDefine(
+          target: ErrorConstructor,
+          prop: PropertyKey,
+          descriptor: PropertyDescriptor,
+        ): boolean {
+          if (
+            prop === "prepareStackTrace" &&
+            controller.isActive() &&
+            controller.isFeatureEnabled("blockErrorPrepareStackTrace")
+          ) {
+            if (
+              controller.shouldBlock(
+                "error_prepare_stack_trace",
+                errorDefineTrap as StackBoundaryFn,
+              )
+            ) {
+              const message =
+                "Error.prepareStackTrace redefinition is blocked by no-eval";
+              const violation = controller.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                message,
+              );
+              throw new NoEvalViolationError(message, violation);
+            }
+            if (
+              controller.shouldAudit(
+                "error_prepare_stack_trace",
+                errorDefineTrap as StackBoundaryFn,
+              )
+            ) {
+              controller.recordViolation(
+                "error_prepare_stack_trace",
+                "Error.prepareStackTrace",
+                "Error.prepareStackTrace redefined (audit mode)",
+              );
+            }
+          }
+          return nativeReflectDefineProperty(target, prop, descriptor);
+        };
+
+        const errorSetProtoTrap = function noEvalErrorSetProto(
+          target: ErrorConstructor,
+          proto: object | null,
+        ): boolean {
+          if (
+            controller.isActive() &&
+            controller.shouldBlock(
+              "tamper_attempt",
+              errorSetProtoTrap as StackBoundaryFn,
+            )
+          ) {
+            const message = "Error setPrototypeOf is blocked by no-eval";
+            const violation = controller.recordViolation(
+              "tamper_attempt",
+              "Error",
+              message,
+            );
+            throw new NoEvalViolationError(message, violation);
+          }
+          if (
+            controller.isActive() &&
+            controller.shouldAudit(
+              "tamper_attempt",
+              errorSetProtoTrap as StackBoundaryFn,
+            )
+          ) {
+            controller.recordViolation(
+              "tamper_attempt",
+              "Error",
+              "Error setPrototypeOf attempted (audit mode)",
+            );
+          }
+          return nativeReflectSetPrototypeOf(target, proto);
+        };
+
         const errorProxy = new nativeProxy(
           currentErrorGlobal as ErrorConstructor,
           {
-            deleteProperty(target, prop) {
-              if (
-                prop === "prepareStackTrace" &&
-                controller.isActive() &&
-                controller.isFeatureEnabled("blockErrorPrepareStackTrace")
-              ) {
-                if (controller.shouldBlock("error_prepare_stack_trace")) {
-                  const message =
-                    "Error.prepareStackTrace deletion is blocked by no-eval";
-                  const violation = controller.recordViolation(
-                    "error_prepare_stack_trace",
-                    "Error.prepareStackTrace",
-                    message,
-                  );
-                  throw new NoEvalViolationError(message, violation);
-                }
-                if (controller.shouldAudit("error_prepare_stack_trace")) {
-                  controller.recordViolation(
-                    "error_prepare_stack_trace",
-                    "Error.prepareStackTrace",
-                    "Error.prepareStackTrace deleted (audit mode)",
-                  );
-                }
-              }
-              return nativeReflectDeleteProperty(target, prop);
-            },
-            defineProperty(target, prop, descriptor) {
-              if (
-                prop === "prepareStackTrace" &&
-                controller.isActive() &&
-                controller.isFeatureEnabled("blockErrorPrepareStackTrace")
-              ) {
-                if (controller.shouldBlock("error_prepare_stack_trace")) {
-                  const message =
-                    "Error.prepareStackTrace redefinition is blocked by no-eval";
-                  const violation = controller.recordViolation(
-                    "error_prepare_stack_trace",
-                    "Error.prepareStackTrace",
-                    message,
-                  );
-                  throw new NoEvalViolationError(message, violation);
-                }
-                if (controller.shouldAudit("error_prepare_stack_trace")) {
-                  controller.recordViolation(
-                    "error_prepare_stack_trace",
-                    "Error.prepareStackTrace",
-                    "Error.prepareStackTrace redefined (audit mode)",
-                  );
-                }
-              }
-              return nativeReflectDefineProperty(target, prop, descriptor);
-            },
-            setPrototypeOf(target, proto) {
-              if (
-                controller.isActive() &&
-                controller.shouldBlock("tamper_attempt")
-              ) {
-                const message = "Error setPrototypeOf is blocked by no-eval";
-                const violation = controller.recordViolation(
-                  "tamper_attempt",
-                  "Error",
-                  message,
-                );
-                throw new NoEvalViolationError(message, violation);
-              }
-              if (
-                controller.isActive() &&
-                controller.shouldAudit("tamper_attempt")
-              ) {
-                controller.recordViolation(
-                  "tamper_attempt",
-                  "Error",
-                  "Error setPrototypeOf attempted (audit mode)",
-                );
-              }
-              return nativeReflectSetPrototypeOf(target, proto);
-            },
+            deleteProperty: errorDeleteTrap,
+            defineProperty: errorDefineTrap,
+            setPrototypeOf: errorSetProtoTrap,
           },
         );
         installGuardedAccessor(
@@ -825,36 +1098,49 @@ export function applyNoEvalPatches(
       if (typeof rawTimer !== "function") continue;
 
       const path = `globalThis.${timerName}`;
+      const timerApplyTrap = function noEvalTimerApply(
+        target: (...args: unknown[]) => unknown,
+        thisArg: unknown,
+        args: unknown[],
+      ): unknown {
+        if (
+          controller.isActive() &&
+          controller.isFeatureEnabled("blockStringTimers") &&
+          args.length > 0 &&
+          typeof args[0] !== "function"
+        ) {
+          if (
+            controller.shouldBlock(
+              "timer_string_eval",
+              timerApplyTrap as StackBoundaryFn,
+            )
+          ) {
+            const message = `${path} with a non-function callback is blocked by no-eval`;
+            const violation = controller.recordViolation(
+              "timer_string_eval",
+              path,
+              message,
+            );
+            throw new NoEvalViolationError(message, violation);
+          }
+          if (
+            controller.shouldAudit(
+              "timer_string_eval",
+              timerApplyTrap as StackBoundaryFn,
+            )
+          ) {
+            controller.recordViolation(
+              "timer_string_eval",
+              path,
+              `${path} called with a non-function callback (audit mode)`,
+            );
+          }
+        }
+        return nativeReflectApply(target, thisArg, args);
+      };
       const timerProxy = new nativeProxy(
         rawTimer as (...args: unknown[]) => unknown,
-        {
-          apply(target, thisArg, args) {
-            if (
-              controller.isActive() &&
-              controller.isFeatureEnabled("blockStringTimers") &&
-              args.length > 0 &&
-              typeof args[0] !== "function"
-            ) {
-              if (controller.shouldBlock("timer_string_eval")) {
-                const message = `${path} with a non-function callback is blocked by no-eval`;
-                const violation = controller.recordViolation(
-                  "timer_string_eval",
-                  path,
-                  message,
-                );
-                throw new NoEvalViolationError(message, violation);
-              }
-              if (controller.shouldAudit("timer_string_eval")) {
-                controller.recordViolation(
-                  "timer_string_eval",
-                  path,
-                  `${path} called with a non-function callback (audit mode)`,
-                );
-              }
-            }
-            return nativeReflectApply(target, thisArg, args);
-          },
-        },
+        { apply: timerApplyTrap },
       );
       installGuardedAccessor(
         globalThis,
@@ -960,8 +1246,12 @@ export function applyNoEvalPatches(
   addProtectedProperty(globalThis, "Proxy");
   addProtectedProperty(nativeProxy, "revocable");
 
-  const blockTamper = (path: string, detail: string): void => {
-    if (controller.shouldBlock("tamper_attempt")) {
+  const blockTamper = (
+    path: string,
+    detail: string,
+    boundaryFn?: StackBoundaryFn,
+  ): void => {
+    if (controller.shouldBlock("tamper_attempt", boundaryFn)) {
       const message = `${path} ${detail} is blocked by no-eval`;
       const violation = controller.recordViolation(
         "tamper_attempt",
@@ -970,7 +1260,7 @@ export function applyNoEvalPatches(
       );
       throw new NoEvalViolationError(message, violation);
     }
-    if (controller.shouldAudit("tamper_attempt")) {
+    if (controller.shouldAudit("tamper_attempt", boundaryFn)) {
       controller.recordViolation(
         "tamper_attempt",
         path,
@@ -1003,7 +1293,10 @@ export function applyNoEvalPatches(
 
       const original = descriptor.value as (...args: unknown[]) => unknown;
 
-      const guarded = function (this: unknown, ...args: unknown[]): unknown {
+      const guarded = function noEvalMutationGuard(
+        this: unknown,
+        ...args: unknown[]
+      ): unknown {
         const target = args[0];
         if (controller.isActive() && isObjectLike(target)) {
           if (
@@ -1013,7 +1306,11 @@ export function applyNoEvalPatches(
             prop === "preventExtensions"
           ) {
             if (structuralProtectedTargets.has(target)) {
-              blockTamper(path, "on a protected target");
+              blockTamper(
+                path,
+                "on a protected target",
+                guarded as StackBoundaryFn,
+              );
             }
           } else if (
             prop === "defineProperty" ||
@@ -1024,7 +1321,11 @@ export function applyNoEvalPatches(
             if (props) {
               const key = toPropertyKey(args[1]);
               if (props.has(key)) {
-                blockTamper(path, `on protected property "${String(key)}"`);
+                blockTamper(
+                  path,
+                  `on protected property "${String(key)}"`,
+                  guarded as StackBoundaryFn,
+                );
               }
               // Forward the already-coerced primitive key to prevent TOCTOU
               // via stateful `toString()` / `[Symbol.toPrimitive]()`.
@@ -1047,7 +1348,11 @@ export function applyNoEvalPatches(
                 );
                 if (!descMeta?.enumerable) continue;
                 if (props.has(key)) {
-                  blockTamper(path, `on protected property "${String(key)}"`);
+                  blockTamper(
+                    path,
+                    `on protected property "${String(key)}"`,
+                    guarded as StackBoundaryFn,
+                  );
                 }
                 const entry = (descriptors as Record<PropertyKey, unknown>)[
                   key
@@ -1070,7 +1375,11 @@ export function applyNoEvalPatches(
                     key,
                   );
                   if (sourceMeta?.enumerable && props.has(key)) {
-                    blockTamper(path, `on protected property "${String(key)}"`);
+                    blockTamper(
+                      path,
+                      `on protected property "${String(key)}"`,
+                      guarded as StackBoundaryFn,
+                    );
                   }
                 }
               }
@@ -1129,21 +1438,27 @@ export function applyNoEvalPatches(
         recordOriginal(nativeObjectProto, "__proto__", protoDescriptor);
         addProtectedProperty(nativeObjectProto, "__proto__");
 
+        const protoSet = function noEvalProtoSet(
+          this: unknown,
+          value: unknown,
+        ): unknown {
+          if (
+            controller.isActive() &&
+            isObjectLike(this) &&
+            structuralProtectedTargets.has(this)
+          ) {
+            blockTamper(
+              "Object.prototype.__proto__",
+              "modification on a protected target",
+              protoSet as StackBoundaryFn,
+            );
+          }
+          return nativeReflectApply(originalProtoSet, this, [value]);
+        };
+
         nativeDefineProperty(nativeObjectProto, "__proto__", {
           ...protoDescriptor,
-          set(value: unknown) {
-            if (
-              controller.isActive() &&
-              isObjectLike(this) &&
-              structuralProtectedTargets.has(this)
-            ) {
-              blockTamper(
-                "Object.prototype.__proto__",
-                "modification on a protected target",
-              );
-            }
-            return nativeReflectApply(originalProtoSet, this, [value]);
-          },
+          set: protoSet,
           configurable: !permanent,
         });
       }
@@ -1203,7 +1518,8 @@ const NO_EVAL_LOCKED_SYMBOL: unique symbol = Symbol.for(
   "no-eval.permanentlyLocked",
 ) as never;
 
-let permanentLockHandle: NoEvalLockHandle | null = null;
+let permanentReadOnlyHandle: NoEvalLockHandle | null = null;
+let permanentLocked = false;
 let beforePermanentLockHook: (() => void) | null = null;
 
 function isRealmLockedAcrossBundles(): boolean {
@@ -1243,7 +1559,25 @@ export function registerBeforePermanentLockHook(hook: () => void): void {
  * (including across separate bundled copies in the same JS realm).
  */
 export function isNoEvalLocked(): boolean {
-  return permanentLockHandle !== null || isRealmLockedAcrossBundles();
+  return permanentLocked || isRealmLockedAcrossBundles();
+}
+
+function createDeniedOptOutMethods(
+  recordTamper: (methodName: string) => NoEvalViolation,
+): Pick<NoEvalLockHandle, "allowEval" | "allowEvalAsync"> {
+  return {
+    allowEval<T>(_fn: () => T, _options?: NoEvalAllowOptions): T {
+      const violation = recordTamper("allowEval");
+      throw new NoEvalViolationError(violation.message, violation);
+    },
+    async allowEvalAsync<T>(
+      _fn: () => Promise<T>,
+      _options?: NoEvalAllowOptions,
+    ): Promise<T> {
+      const violation = recordTamper("allowEvalAsync");
+      throw new NoEvalViolationError(violation.message, violation);
+    },
+  };
 }
 
 /**
@@ -1252,19 +1586,34 @@ export function isNoEvalLocked(): boolean {
  * string-form timers, `ShadowRealm`, `Error.prepareStackTrace`, and optional
  * `WebAssembly`).
  *
- * Idempotent: calling `installNoEval()` more than once returns the existing
- * handle without re-patching or corrupting `getPatchFailures()`.
+ * Security invariants:
+ * - Only the **first** caller receives a capability handle with working
+ *   `allowEval()` / `allowEvalAsync()` (when `allowOptOut` is `true`, the
+ *   default). Any subsequent call to `installNoEval()` returns a read-only
+ *   handle whose `allowEval()` / `allowEvalAsync()` throw `NoEvalViolationError`
+ *   (`"tamper_attempt"`), so third-party code cannot mint an opt-out handle.
+ * - When `allowOptOut: false` (used by `no-eval/lock`), even the returned
+ *   handle has opt-out permanently disabled with zero `AsyncLocalStorage`
+ *   allocation.
  */
 export function installNoEval(
   options?: InstallNoEvalOptions,
 ): NoEvalLockHandle {
-  if (permanentLockHandle !== null) {
-    return permanentLockHandle;
+  if (permanentReadOnlyHandle !== null) {
+    return permanentReadOnlyHandle;
   }
 
   // Another bundled copy of `no-eval` (e.g. a separate Next.js server chunk
   // or CJS/ESM pair) already permanently locked this realm.
   if (isRealmLockedAcrossBundles()) {
+    const recordCrossBundleTamper = (methodName: string): NoEvalViolation => ({
+      timestamp: getSafeTimestamp(),
+      type: "tamper_attempt",
+      path: `NoEvalLockHandle.${methodName}`,
+      message: `NoEvalLockHandle.${methodName} is unavailable on a secondary read-only handle`,
+      stack: new nativeError().stack,
+    });
+    const denied = createDeniedOptOutMethods(recordCrossBundleTamper);
     const existingHandle: NoEvalLockHandle = Object.freeze({
       isLocked(): boolean {
         return true;
@@ -1278,8 +1627,11 @@ export function installNoEval(
       getPatchFailures(): readonly string[] {
         return [];
       },
+      allowEval: denied.allowEval,
+      allowEvalAsync: denied.allowEvalAsync,
     });
-    permanentLockHandle = existingHandle;
+    permanentLocked = true;
+    permanentReadOnlyHandle = existingHandle;
     return existingHandle;
   }
 
@@ -1293,15 +1645,60 @@ export function installNoEval(
   const violations: NoEvalViolation[] = [];
   let inCallback = false;
 
+  const allowOptOut = resolved.allowOptOut;
+  const optOutAls: AsyncContextStorage<
+    ReadonlySet<NoEvalViolationType>
+  > | null = allowOptOut
+    ? createAsyncContextStorage<ReadonlySet<NoEvalViolationType>>()
+    : null;
+  const syncAllowStack: Array<ReadonlySet<NoEvalViolationType>> = [];
+
+  const isOptedOut = (type: NoEvalViolationType): boolean => {
+    if (!allowOptOut) {
+      return false;
+    }
+    if (optOutAls !== null) {
+      return optOutAls.getStore()?.has(type) ?? false;
+    }
+    if (syncAllowStack.length > 0) {
+      return syncAllowStack[syncAllowStack.length - 1].has(type);
+    }
+    return false;
+  };
+
   const controller: PatchController = {
     isActive(): boolean {
       return true;
     },
-    shouldBlock(type: NoEvalViolationType): boolean {
-      return !resolved.auditMode && !resolved.excludeViolationTypes.has(type);
+    shouldBlock(
+      type: NoEvalViolationType,
+      boundaryFn?: StackBoundaryFn,
+    ): boolean {
+      if (resolved.auditMode || resolved.excludeViolationTypes.has(type)) {
+        return false;
+      }
+      if (isOptedOut(type)) {
+        return false;
+      }
+      if (isAllowedByCaller(type, resolved.allowCallers, boundaryFn)) {
+        return false;
+      }
+      return true;
     },
-    shouldAudit(type: NoEvalViolationType): boolean {
-      return resolved.auditMode && !resolved.excludeViolationTypes.has(type);
+    shouldAudit(
+      type: NoEvalViolationType,
+      boundaryFn?: StackBoundaryFn,
+    ): boolean {
+      if (!resolved.auditMode || resolved.excludeViolationTypes.has(type)) {
+        return false;
+      }
+      if (isOptedOut(type)) {
+        return false;
+      }
+      if (isAllowedByCaller(type, resolved.allowCallers, boundaryFn)) {
+        return false;
+      }
+      return true;
     },
     isFeatureEnabled(feature: FeatureFlag): boolean {
       return resolved[feature];
@@ -1356,10 +1753,60 @@ export function installNoEval(
       configurable: false,
     });
   } catch {
-    // Non-extensible globalThis; local permanentLockHandle still tracks lock state
+    // Non-extensible globalThis; local permanentLocked still tracks lock state
   }
 
-  const handle: NoEvalLockHandle = Object.freeze({
+  permanentLocked = true;
+
+  const deniedOptOut = createDeniedOptOutMethods((methodName) => {
+    const path = `NoEvalLockHandle.${methodName}`;
+    const message = allowOptOut
+      ? `${path} is unavailable on a secondary read-only handle`
+      : `${path} is disabled because allowOptOut is false`;
+    return controller.recordViolation("tamper_attempt", path, message);
+  });
+
+  if (!allowOptOut) {
+    const lockedHandle: NoEvalLockHandle = Object.freeze({
+      isLocked(): boolean {
+        return true;
+      },
+      getViolations(): readonly NoEvalViolation[] {
+        return [...violations];
+      },
+      clearViolations(): void {
+        violations.length = 0;
+      },
+      getPatchFailures(): readonly string[] {
+        return [...patchFailuresSnapshot];
+      },
+      allowEval: deniedOptOut.allowEval,
+      allowEvalAsync: deniedOptOut.allowEvalAsync,
+    });
+    permanentReadOnlyHandle = lockedHandle;
+    return lockedHandle;
+  }
+
+  // Subsequent calls to installNoEval() get a read-only handle without opt-out
+  // capability so untrusted dependencies cannot mint their own opt-out handle.
+  permanentReadOnlyHandle = Object.freeze({
+    isLocked(): boolean {
+      return true;
+    },
+    getViolations(): readonly NoEvalViolation[] {
+      return [...violations];
+    },
+    clearViolations(): void {
+      // Secondary read-only handles cannot clear the primary owner's violations
+    },
+    getPatchFailures(): readonly string[] {
+      return [...patchFailuresSnapshot];
+    },
+    allowEval: deniedOptOut.allowEval,
+    allowEvalAsync: deniedOptOut.allowEvalAsync,
+  });
+
+  const capabilityHandle: NoEvalLockHandle = Object.freeze({
     isLocked(): boolean {
       return true;
     },
@@ -1372,8 +1819,31 @@ export function installNoEval(
     getPatchFailures(): readonly string[] {
       return [...patchFailuresSnapshot];
     },
+    allowEval<T>(fn: () => T, allowOptions?: NoEvalAllowOptions): T {
+      const allowedTypes = resolveAllowTypes(allowOptions?.types);
+      if (optOutAls !== null) {
+        return optOutAls.run(allowedTypes, fn);
+      }
+      syncAllowStack.push(allowedTypes);
+      try {
+        return fn();
+      } finally {
+        syncAllowStack.pop();
+      }
+    },
+    async allowEvalAsync<T>(
+      fn: () => Promise<T>,
+      allowOptions?: NoEvalAllowOptions,
+    ): Promise<T> {
+      if (optOutAls === null) {
+        throw new nativeError(
+          "no-eval: allowEvalAsync() requires AsyncLocalStorage, which is unavailable in this environment (use synchronous allowEval() or allowCallers instead)",
+        );
+      }
+      const allowedTypes = resolveAllowTypes(allowOptions?.types);
+      return await optOutAls.run(allowedTypes, fn);
+    },
   });
 
-  permanentLockHandle = handle;
-  return handle;
+  return capabilityHandle;
 }

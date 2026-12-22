@@ -18,6 +18,8 @@ export {
 } from "./core.js";
 export {
   type InstallNoEvalOptions,
+  type NoEvalAllowOptions,
+  type NoEvalCallerAllowRule,
   type NoEvalConfig,
   type NoEvalHandle,
   type NoEvalLockHandle,

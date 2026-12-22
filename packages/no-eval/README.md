@@ -70,14 +70,14 @@ import "no-eval/audit";
 node --import no-eval/audit dist/server.js
 ```
 
-### 4. Programmatic permanent lockdown (`installNoEval`)
+### 4. Safe-by-default lockdown with capability-scoped opt-out (`installNoEval`)
 
-`installNoEval()` has zero `AsyncLocalStorage` overhead and works identically in Node.js, Bun, Deno, Edge runtimes, and Browsers. It is idempotent—calling it multiple times returns the existing handle.
+`installNoEval()` locks down the entire realm globally by default and returns an exclusive capability handle to its caller. Use `guard.allowEval()` / `guard.allowEvalAsync()` to opt out a narrow sync or async scope without relaxing protection for concurrent requests:
 
 ```ts
 import { installNoEval, createConsoleViolationCallback } from "no-eval";
 
-const handle = installNoEval({
+const guard = installNoEval({
   auditMode: false, // default: false (set true to log without throwing)
   onViolation: createConsoleViolationCallback("[no-eval]"),
   excludeViolationTypes: [], // e.g. ["error_prepare_stack_trace"]
@@ -85,14 +85,53 @@ const handle = installNoEval({
   blockShadowRealm: true, // default: true
   blockWebAssembly: false, // default: false — opt-in
   blockErrorPrepareStackTrace: true, // default: true
+  allowOptOut: true, // default: true (`no-eval/lock` sets this to `false`)
 });
 
-handle.isLocked(); // true
-handle.getPatchFailures(); // []
-handle.getViolations(); // readonly NoEvalViolation[]
+guard.isLocked(); // true
+guard.getPatchFailures(); // []
+guard.getViolations(); // readonly NoEvalViolation[]
+
+// Temporarily allow code generation for one narrow sync call (isolated via AsyncLocalStorage):
+const validator = guard.allowEval(() => compileSchema(schema), {
+  types: ["function_constructor"], // optional — eval() stays blocked
+});
+
+// Async opt-out — concurrent requests running in parallel remain 100% blocked:
+const result = await guard.allowEvalAsync(async () => {
+  return await loadAndCompileTrustedTemplate();
+});
 ```
 
-### 5. Scoped & reversible protection (`withNoEval` / `NoEvalBox`)
+Security invariants of capability-scoped opt-out:
+- **No global `allowEval()` export**: only code that receives `guard` can opt out. Calling `installNoEval()` a second time returns a **read-only handle** whose `allowEval()` / `allowEvalAsync()` throw `NoEvalViolationError` (`"tamper_attempt"`), preventing untrusted dependencies from minting an opt-out handle.
+- **`no-eval/lock` sets `allowOptOut: false`**: permanent hard lock with zero `AsyncLocalStorage` allocation and opt-out permanently disabled.
+- **Tamper-resistant inside `allowEval`**: by default, `"tamper_attempt"` remains blocked even inside `guard.allowEval(...)` so opted-out code cannot redefine or unpatch global lockdown.
+- **Browsers**: `guard.allowEval(fn)` works synchronously via a `try/finally` stack guard; `guard.allowEvalAsync(fn)` throws when `AsyncLocalStorage` is unavailable so opt-out can never leak across concurrent browser tasks.
+
+### 5. Minimal stack-trace allow-listing (`allowCallers`)
+
+For unavoidable third-party dependencies that compile functions internally (such as `ajv` or `protobufjs`), pass `allowCallers` to `installNoEval()` or `withNoEval()`:
+
+```ts
+import { installNoEval } from "no-eval";
+
+installNoEval({
+  allowCallers: [
+    {
+      pattern: "node_modules/ajv/", // string (substring, `/` normalized) or RegExp
+      types: ["function_constructor"], // defaults to code-gen types (never tamper_attempt)
+      match: "caller", // default (safest): checks ONLY the immediate caller frame
+    },
+  ],
+});
+```
+
+- **Zero overhead on normal code**: stack traces are only inspected when a blocked API is actually called and at least one rule covers that violation type.
+- **Callback-trampoline safe by default**: `match: "caller"` (default) matches **only** the immediate non-`no-eval` caller frame, so an attacker cannot bypass lockdown by passing a malicious callback to an allowlisted library. Set `match: "stack"` only when you intentionally need to match any ancestor frame.
+- **`tamper_attempt` stays blocked** unless explicitly listed in `rule.types`.
+
+### 6. Scoped & reversible protection (`withNoEval` / `NoEvalBox`)
 
 When you only want to harden a specific request, plugin, or untrusted operation (for example, template evaluation or user-supplied data processing), use `withNoEval()` / `withNoEvalSync()` or `NoEvalBox`.
 
@@ -137,7 +176,7 @@ try {
 }
 ```
 
-### 6. Browser & Edge usage
+### 7. Browser & Edge usage
 
 The browser entrypoints (`no-eval/browser`, `no-eval/lock`, `no-eval/audit`) contain **zero `node:*` imports** and work natively in browsers, Cloudflare Workers, and Vercel Edge Runtime:
 

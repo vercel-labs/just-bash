@@ -19,21 +19,24 @@ export interface AsyncContextStorage<T> {
   getStore(): T | undefined;
 }
 
+export function createAsyncContextStorage<T>(): AsyncContextStorage<T> | null {
+  try {
+    const ALS = nodeAsyncHooks.AsyncLocalStorage as
+      | (new <U>() => AsyncContextStorage<U>)
+      | undefined;
+    return typeof ALS === "function" ? new ALS<T>() : null;
+  } catch {
+    return null;
+  }
+}
+
 let cachedStorage: AsyncContextStorage<AsyncScopeStore> | null | undefined;
 
 export function getAsyncContextStorage(): AsyncContextStorage<AsyncScopeStore> | null {
   if (cachedStorage !== undefined) {
     return cachedStorage;
   }
-  try {
-    const ALS = nodeAsyncHooks.AsyncLocalStorage as
-      | (new <T>() => AsyncContextStorage<T>)
-      | undefined;
-    cachedStorage =
-      typeof ALS === "function" ? new ALS<AsyncScopeStore>() : null;
-  } catch {
-    cachedStorage = null;
-  }
+  cachedStorage = createAsyncContextStorage<AsyncScopeStore>();
   return cachedStorage;
 }
 

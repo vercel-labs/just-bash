@@ -15,11 +15,13 @@ import {
   type FeatureFlag,
   generateExecutionId,
   getSafeTimestamp,
+  isAllowedByCaller,
   isNoEvalLocked,
   type PatchController,
   type ResolvedNoEvalConfig,
   registerBeforePermanentLockHook,
   resolveNoEvalConfig,
+  type StackBoundaryFn,
 } from "./core.js";
 import type {
   NoEvalConfig,
@@ -171,7 +173,7 @@ export class NoEvalBox {
    * `run()` executes callbacks inside an isolated `AsyncLocalStorage` context.
    */
   public activate(scopeOptions?: NoEvalConfig): NoEvalHandle {
-    const resolvedScope = scopeOptions
+    const baseResolved = scopeOptions
       ? resolveNoEvalConfig({
           enabled: scopeOptions.enabled ?? this.config.enabled,
           auditMode: scopeOptions.auditMode ?? this.config.auditMode,
@@ -188,8 +190,13 @@ export class NoEvalBox {
           blockErrorPrepareStackTrace:
             scopeOptions.blockErrorPrepareStackTrace ??
             this.config.blockErrorPrepareStackTrace,
+          allowCallers: scopeOptions.allowCallers,
         })
       : this.config;
+    const resolvedScope: ResolvedNoEvalConfig =
+      scopeOptions && scopeOptions.allowCallers === undefined
+        ? { ...baseResolved, allowCallers: this.config.allowCallers }
+        : baseResolved;
 
     const executionId = generateExecutionId();
     const als = getAsyncContextStorage();
@@ -306,7 +313,10 @@ export class NoEvalBox {
       isActive(): boolean {
         return box.refCount > 0;
       },
-      shouldBlock(type: NoEvalViolationType): boolean {
+      shouldBlock(
+        type: NoEvalViolationType,
+        boundaryFn?: StackBoundaryFn,
+      ): boolean {
         const store = als.getStore();
         if (!store || !store.protectedActive || store.trusted === true) {
           return false;
@@ -314,9 +324,18 @@ export class NoEvalBox {
         if (store.config.auditMode) {
           return false;
         }
-        return !store.config.excludeViolationTypes.has(type);
+        if (store.config.excludeViolationTypes.has(type)) {
+          return false;
+        }
+        if (isAllowedByCaller(type, store.config.allowCallers, boundaryFn)) {
+          return false;
+        }
+        return true;
       },
-      shouldAudit(type: NoEvalViolationType): boolean {
+      shouldAudit(
+        type: NoEvalViolationType,
+        boundaryFn?: StackBoundaryFn,
+      ): boolean {
         const store = als.getStore();
         if (!store || !store.protectedActive || store.trusted === true) {
           return false;
@@ -324,7 +343,13 @@ export class NoEvalBox {
         if (!store.config.auditMode) {
           return false;
         }
-        return !store.config.excludeViolationTypes.has(type);
+        if (store.config.excludeViolationTypes.has(type)) {
+          return false;
+        }
+        if (isAllowedByCaller(type, store.config.allowCallers, boundaryFn)) {
+          return false;
+        }
+        return true;
       },
       isFeatureEnabled(feature: FeatureFlag): boolean {
         const store = als.getStore();

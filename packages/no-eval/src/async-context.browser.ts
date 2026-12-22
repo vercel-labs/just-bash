@@ -16,6 +16,10 @@ export interface AsyncContextStorage<T> {
   getStore(): T | undefined;
 }
 
+export function createAsyncContextStorage<T>(): AsyncContextStorage<T> | null {
+  return null;
+}
+
 export function getAsyncContextStorage(): AsyncContextStorage<AsyncScopeStore> | null {
   return null;
 }
