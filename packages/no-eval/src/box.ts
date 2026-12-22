@@ -23,6 +23,8 @@ import {
   registerBeforePermanentLockHook,
   resolveNoEvalConfig,
   type StackBoundaryFn,
+  safeArrayPush,
+  safeSetHas,
 } from "./core.js";
 import type {
   NoEvalConfig,
@@ -328,7 +330,7 @@ export class NoEvalBox {
         if (store.config.auditMode) {
           return false;
         }
-        if (store.config.excludeViolationTypes.has(type)) {
+        if (safeSetHas(store.config.excludeViolationTypes, type)) {
           return false;
         }
         if (isAllowedByCaller(type, store.config.allowCallers, boundaryFn)) {
@@ -347,7 +349,7 @@ export class NoEvalBox {
         if (!store.config.auditMode) {
           return false;
         }
-        if (store.config.excludeViolationTypes.has(type)) {
+        if (safeSetHas(store.config.excludeViolationTypes, type)) {
           return false;
         }
         if (isAllowedByCaller(type, store.config.allowCallers, boundaryFn)) {
@@ -381,7 +383,7 @@ export class NoEvalBox {
           executionId: store?.executionId,
         };
         if (box.violations.length < MAX_STORED_VIOLATIONS) {
-          box.violations.push(violation);
+          safeArrayPush(box.violations, violation);
         }
         const callback = store?.config.onViolation ?? box.config.onViolation;
         if (callback) {

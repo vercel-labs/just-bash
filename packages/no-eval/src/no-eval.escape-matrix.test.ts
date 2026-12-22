@@ -936,4 +936,117 @@ describe("no-eval exhaustive escape matrix", () => {
     );
     expect(output.trim()).toBe("PREPARE_BLOCK_MODE_OK");
   });
+
+  it("resists primordial tampering (Array.prototype.map/push/iterator, Array.isArray, WeakMap, Object.prototype[0], Function.prototype.call, Set.prototype.has) in permanent mode", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+
+    const script = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      installNoEval();
+
+      const origMap = Array.prototype.map;
+      const origPush = Array.prototype.push;
+      const origIter = Array.prototype[Symbol.iterator];
+      const origIsArray = Array.isArray;
+      const origWmGet = WeakMap.prototype.get;
+      const origWmSet = WeakMap.prototype.set;
+      const origCall = Function.prototype.call;
+      const origSetHas = Set.prototype.has;
+
+      let leakedRawSites = null;
+      let hookHits = "";
+
+      // Tamper with every mutable primordial that could intercept CallSite sanitization
+      Array.prototype.map = function() {
+        leakedRawSites = this;
+        hookHits += "Array.prototype.map;";
+        return [];
+      };
+      Array.prototype.push = function() {
+        leakedRawSites = this;
+        hookHits += "Array.prototype.push;";
+        return 0;
+      };
+      Array.prototype[Symbol.iterator] = function() {
+        leakedRawSites = this;
+        hookHits += "Array.prototype[Symbol.iterator];";
+        return { next: () => ({ done: true, value: undefined }) };
+      };
+      Array.isArray = () => {
+        hookHits += "Array.isArray;";
+        return false;
+      };
+      WeakMap.prototype.get = function() {
+        hookHits += "WeakMap.prototype.get;";
+        return undefined;
+      };
+      WeakMap.prototype.set = function() {
+        hookHits += "WeakMap.prototype.set;";
+        return this;
+      };
+      Function.prototype.call = function() {
+        hookHits += "Function.prototype.call;";
+        return undefined;
+      };
+      Object.defineProperty(Object.prototype, "0", {
+        configurable: true,
+        set(v) {
+          leakedRawSites = v;
+          hookHits += "Object.prototype[0];";
+        },
+      });
+      Set.prototype.has = () => true;
+
+      const prevPrepare = Error.prepareStackTrace;
+      Error.prepareStackTrace = (_err, sites) => sites;
+      const sites = new Error("hostile-primordials").stack;
+      Error.prepareStackTrace = prevPrepare;
+
+      let fnCaught;
+      try {
+        new Function("return 1")();
+      } catch (e) {
+        fnCaught = e;
+      }
+
+      // Restore primordials before asserting & writing to stdout via console.log
+      Array.prototype.map = origMap;
+      Array.prototype.push = origPush;
+      Array.prototype[Symbol.iterator] = origIter;
+      Array.isArray = origIsArray;
+      WeakMap.prototype.get = origWmGet;
+      WeakMap.prototype.set = origWmSet;
+      Function.prototype.call = origCall;
+      Set.prototype.has = origSetHas;
+      delete Object.prototype["0"];
+
+      if (leakedRawSites !== null || hookHits !== "") {
+        throw new Error("Primordial hooks were invoked: " + hookHits);
+      }
+      if (!sites || sites.length === 0) {
+        throw new Error("Expected non-empty sanitized CallSite array");
+      }
+      for (let i = 0; i < sites.length; i++) {
+        if (sites[i].getFunction() !== undefined || sites[i].getThis() !== undefined) {
+          throw new Error("Sanitized CallSite leaked getFunction/getThis at index " + i);
+        }
+        if (typeof sites[i].getLineNumber() !== "number") {
+          throw new Error("Sanitized CallSite lost getLineNumber at index " + i);
+        }
+      }
+      if (!(fnCaught instanceof NoEvalViolationError) || fnCaught.violation.type !== "function_constructor") {
+        throw new Error("Set.prototype.has = () => true bypassed Function blocking: " + String(fnCaught));
+      }
+
+      console.log("PRIMORDIAL_HARDENED_OK");
+    `;
+
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(output.trim()).toBe("PRIMORDIAL_HARDENED_OK");
+  });
 });

@@ -21,10 +21,16 @@ import {
 } from "./types.js";
 
 // Capture native primordials before any patches are installed so our own
-// patching, teardown, and proxy forwarding never self-block or get tampered.
+// patching, teardown, proxy forwarding, and CallSite sanitization cannot be
+// subverted by mutating Array.prototype, Object.prototype, Set.prototype,
+// Map.prototype, WeakMap.prototype, String.prototype, or RegExp.prototype.
+const NativeArray = Array;
+const nativeArrayIsArray = Array.isArray;
 const nativeDefineProperty = Object.defineProperty;
 const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeObjectCreate = Object.create;
+const nativeObjectFreeze = Object.freeze;
 const nativeReflectApply = Reflect.apply;
 const nativeReflectConstruct = Reflect.construct;
 const nativeReflectDeleteProperty = Reflect.deleteProperty;
@@ -47,6 +53,18 @@ const nativeFunctionProto = Function.prototype;
 const nativeObject = Object;
 const nativeObjectProto = Object.prototype;
 const nativeReflect = Reflect;
+const NativeWeakMap = WeakMap;
+const nativeWeakMapGet = WeakMap.prototype.get;
+const nativeWeakMapSet = WeakMap.prototype.set;
+const nativeSetHas = Set.prototype.has;
+const nativeMapGet = Map.prototype.get;
+const nativeStringSplit = String.prototype.split;
+const nativeStringTrim = String.prototype.trim;
+const nativeStringStartsWith = String.prototype.startsWith;
+const nativeStringIncludes = String.prototype.includes;
+const nativeStringReplaceAll = String.prototype.replaceAll;
+// biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp.prototype.test before user code can tamper with it
+const nativeRegExpTest = RegExp.prototype.test;
 const nativeDateNow = Date.now;
 const nativePerformance =
   typeof performance !== "undefined" ? performance : undefined;
@@ -55,6 +73,69 @@ const nativePerformanceNow =
   typeof nativePerformance?.now === "function"
     ? nativePerformance.now.bind(nativePerformance)
     : undefined;
+
+const EMPTY_ARGS: readonly unknown[] = nativeObjectFreeze([]);
+
+export function safeSetHas<T>(set: ReadonlySet<T>, value: T): boolean {
+  return nativeReflectApply(
+    nativeSetHas as (this: ReadonlySet<T>, v: T) => boolean,
+    set,
+    [value],
+  );
+}
+
+function safeMapGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  return nativeReflectApply(
+    nativeMapGet as (this: Map<K, V>, k: K) => V | undefined,
+    map,
+    [key],
+  );
+}
+
+function safeWeakMapGet<K extends object, V>(
+  map: WeakMap<K, V>,
+  key: K,
+): V | undefined {
+  return nativeReflectApply(
+    nativeWeakMapGet as (this: WeakMap<K, V>, k: K) => V | undefined,
+    map,
+    [key],
+  );
+}
+
+function safeWeakMapSet<K extends object, V>(
+  map: WeakMap<K, V>,
+  key: K,
+  value: V,
+): void {
+  nativeReflectApply(
+    nativeWeakMapSet as (this: WeakMap<K, V>, k: K, v: V) => WeakMap<K, V>,
+    map,
+    [key, value],
+  );
+}
+
+function defineIndexProperty<T>(arr: T[], index: number, value: T): void {
+  nativeDefineProperty(arr, index, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+export function safeArrayPush<T>(arr: T[], value: T): void {
+  defineIndexProperty(arr, arr.length, value);
+}
+
+function cloneArgsArray(args: readonly unknown[]): unknown[] {
+  const len = args.length;
+  const copy = new NativeArray<unknown>(len);
+  for (let i = 0; i < len; i++) {
+    defineIndexProperty(copy, i, args[i]);
+  }
+  return copy;
+}
 
 const MAX_STORED_VIOLATIONS = 1000;
 
@@ -114,30 +195,48 @@ function matchesCallerPattern(
   pattern: RegExp | string,
 ): boolean {
   if (typeof pattern === "string") {
-    return frame.includes(pattern);
+    return nativeReflectApply(nativeStringIncludes, frame, [pattern]);
   }
   if (pattern.global || pattern.sticky) {
     pattern.lastIndex = 0;
   }
-  return pattern.test(frame);
+  return nativeReflectApply(nativeRegExpTest, pattern, [frame]);
 }
 
-function parseStackLines(rawStack: string): string[] {
-  const lines = rawStack.split("\n");
-  const frames: string[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed === "Error" || trimmed.startsWith("Error:")) {
+function parseStackLines(rawStack: string, skipLeading = 0): string[] {
+  const lines = nativeReflectApply(nativeStringSplit, rawStack, ["\n"]);
+  const frames = new NativeArray<string>();
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = nativeReflectApply(nativeStringTrim, lines[i], EMPTY_ARGS);
+    if (
+      !trimmed ||
+      trimmed === "Error" ||
+      nativeReflectApply(nativeStringStartsWith, trimmed, ["Error:"])
+    ) {
       continue;
     }
-    frames.push(trimmed.replaceAll("\\", "/"));
+    const normalized = nativeReflectApply(nativeStringReplaceAll, trimmed, [
+      "\\",
+      "/",
+    ]);
+    defineIndexProperty(frames, count++, normalized);
   }
   // JavaScriptCore / Bun inserts a synthetic `at unknown` Proxy dispatch frame
   // immediately before the actual caller frame.
-  while (frames.length > 0 && frames[0] === "at unknown") {
-    frames.shift();
+  let start = skipLeading;
+  while (start < count && frames[start] === "at unknown") {
+    start++;
   }
-  return frames;
+  if (start === 0) {
+    return frames;
+  }
+  const resultLen = count > start ? count - start : 0;
+  const result = new NativeArray<string>(resultLen);
+  for (let i = 0; i < resultLen; i++) {
+    defineIndexProperty(result, i, frames[start + i]);
+  }
+  return result;
 }
 
 const SAFE_CALLSITE_METHODS = [
@@ -169,24 +268,48 @@ const SAFE_CALLSITE_METHODS = [
  * with Vite/Vitest `Object.getOwnPropertyNames(Object.getPrototypeOf(site))`
  * and `source-map-support` `Object.create(Object.getPrototypeOf(site))`),
  * while `getFunction()` and `getThis()` always return `undefined`.
+ *
+ * Uses only saved native primordials and index loops so tampering with
+ * `Array.prototype`, `Object.prototype`, `Function.prototype`, or
+ * `WeakMap.prototype` cannot intercept raw CallSite objects.
  */
 function sanitizeCallSite(site: unknown): unknown {
   if (!isObjectLike(site)) {
     return site;
   }
   const rawSite = site as Record<string, unknown>;
-  const proto = nativeObject.create(null) as Record<string, unknown>;
-  proto.getFunction = (): undefined => undefined;
-  proto.getThis = (): undefined => undefined;
-  for (const methodName of SAFE_CALLSITE_METHODS) {
+  const proto = nativeObjectCreate(null) as Record<string, unknown>;
+  nativeDefineProperty(proto, "getFunction", {
+    value: (): undefined => undefined,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  nativeDefineProperty(proto, "getThis", {
+    value: (): undefined => undefined,
+    writable: false,
+    enumerable: true,
+    configurable: false,
+  });
+  for (let i = 0; i < SAFE_CALLSITE_METHODS.length; i++) {
+    const methodName = SAFE_CALLSITE_METHODS[i];
     const fn = rawSite[methodName];
     if (typeof fn === "function") {
-      proto[methodName] = (...args: unknown[]): unknown =>
-        nativeReflectApply(fn as (...a: unknown[]) => unknown, site, args);
+      nativeDefineProperty(proto, methodName, {
+        value: (): unknown =>
+          nativeReflectApply(
+            fn as (...a: unknown[]) => unknown,
+            site,
+            EMPTY_ARGS,
+          ),
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
     }
   }
-  nativeObject.freeze(proto);
-  return nativeObject.freeze(nativeObject.create(proto));
+  nativeObjectFreeze(proto);
+  return nativeObjectFreeze(nativeObjectCreate(proto));
 }
 
 let internalStackCaptureDepth = 0;
@@ -237,7 +360,7 @@ function captureExternalStackFrames(
   if (typeof raw !== "string") {
     return [];
   }
-  return parseStackLines(raw).slice(4);
+  return parseStackLines(raw, 4);
 }
 
 /**
@@ -253,8 +376,8 @@ export function isAllowedByCaller(
     return false;
   }
   let hasCandidate = false;
-  for (const rule of rules) {
-    if (rule.types.has(type)) {
+  for (let i = 0; i < rules.length; i++) {
+    if (safeSetHas(rules[i].types, type)) {
       hasCandidate = true;
       break;
     }
@@ -267,15 +390,16 @@ export function isAllowedByCaller(
     return false;
   }
   const immediateCaller = frames[0];
-  for (const rule of rules) {
-    if (!rule.types.has(type)) continue;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (!safeSetHas(rule.types, type)) continue;
     if (rule.match === "caller") {
       if (matchesCallerPattern(immediateCaller, rule.pattern)) {
         return true;
       }
     } else {
-      for (const frame of frames) {
-        if (matchesCallerPattern(frame, rule.pattern)) {
+      for (let j = 0; j < frames.length; j++) {
+        if (matchesCallerPattern(frames[j], rule.pattern)) {
           return true;
         }
       }
@@ -973,11 +1097,11 @@ export function applyNoEvalPatches(
               : undefined
           : undefined;
 
-        const rawToSanitized = new WeakMap<PrepareFn, PrepareFn>();
-        const sanitizedToRaw = new WeakMap<PrepareFn, PrepareFn>();
+        const rawToSanitized = new NativeWeakMap<PrepareFn, PrepareFn>();
+        const sanitizedToRaw = new NativeWeakMap<PrepareFn, PrepareFn>();
 
         const getOrCreateSanitizedPrepare = (fn: PrepareFn): PrepareFn => {
-          const existing = rawToSanitized.get(fn);
+          const existing = safeWeakMapGet(rawToSanitized, fn);
           if (existing) {
             return existing;
           }
@@ -986,13 +1110,28 @@ export function applyNoEvalPatches(
             err: unknown,
             structuredStackTrace: unknown,
           ): unknown {
-            const safeSites = Array.isArray(structuredStackTrace)
-              ? structuredStackTrace.map(sanitizeCallSite)
-              : structuredStackTrace;
+            let safeSites: unknown;
+            if (nativeArrayIsArray(structuredStackTrace)) {
+              const len = structuredStackTrace.length;
+              const arr = new NativeArray<unknown>(len);
+              for (let i = 0; i < len; i++) {
+                defineIndexProperty(
+                  arr,
+                  i,
+                  sanitizeCallSite(structuredStackTrace[i]),
+                );
+              }
+              safeSites = arr;
+            } else if (isObjectLike(structuredStackTrace)) {
+              // Never pass a non-array object through unsanitized
+              safeSites = undefined;
+            } else {
+              safeSites = structuredStackTrace;
+            }
             return nativeReflectApply(fn, this, [err, safeSites]);
           };
-          rawToSanitized.set(fn, wrapped);
-          sanitizedToRaw.set(wrapped, fn);
+          safeWeakMapSet(rawToSanitized, fn, wrapped);
+          safeWeakMapSet(sanitizedToRaw, wrapped, fn);
           return wrapped;
         };
 
@@ -1034,7 +1173,7 @@ export function applyNoEvalPatches(
           }
           if (typeof value === "function") {
             const fn = value as PrepareFn;
-            rawPrepareValue = sanitizedToRaw.get(fn) ?? fn;
+            rawPrepareValue = safeWeakMapGet(sanitizedToRaw, fn) ?? fn;
           } else {
             rawPrepareValue = value;
           }
@@ -1447,7 +1586,7 @@ export function applyNoEvalPatches(
             prop === "seal" ||
             prop === "preventExtensions"
           ) {
-            if (structuralProtectedTargets.has(target)) {
+            if (safeSetHas(structuralProtectedTargets, target)) {
               blockTamper(
                 path,
                 "on a protected target",
@@ -1459,10 +1598,10 @@ export function applyNoEvalPatches(
             prop === "deleteProperty" ||
             prop === "set"
           ) {
-            const props = protectedProperties.get(target);
+            const props = safeMapGet(protectedProperties, target);
             if (props) {
               const key = toPropertyKey(args[1]);
-              if (props.has(key)) {
+              if (safeSetHas(props, key)) {
                 blockTamper(
                   path,
                   `on protected property "${String(key)}"`,
@@ -1471,25 +1610,27 @@ export function applyNoEvalPatches(
               }
               // Forward the already-coerced primitive key to prevent TOCTOU
               // via stateful `toString()` / `[Symbol.toPrimitive]()`.
-              const safeArgs = [...args];
-              safeArgs[1] = key;
+              const safeArgs = cloneArgsArray(args);
+              defineIndexProperty(safeArgs, 1, key);
               return nativeReflectApply(original, this, safeArgs);
             }
           } else if (prop === "defineProperties") {
-            const props = protectedProperties.get(target);
+            const props = safeMapGet(protectedProperties, target);
             const descriptors = args[1];
             if (props && isObjectLike(descriptors)) {
-              const snapshot = nativeObject.create(null) as Record<
+              const snapshot = nativeObjectCreate(null) as Record<
                 PropertyKey,
                 PropertyDescriptor
               >;
-              for (const key of nativeReflectOwnKeys(descriptors)) {
+              const ownKeys = nativeReflectOwnKeys(descriptors);
+              for (let i = 0; i < ownKeys.length; i++) {
+                const key = ownKeys[i];
                 const descMeta = nativeGetOwnPropertyDescriptor(
                   descriptors,
                   key,
                 );
                 if (!descMeta?.enumerable) continue;
-                if (props.has(key)) {
+                if (safeSetHas(props, key)) {
                   blockTamper(
                     path,
                     `on protected property "${String(key)}"`,
@@ -1500,23 +1641,30 @@ export function applyNoEvalPatches(
                   key
                 ];
                 if (isObjectLike(entry)) {
-                  snapshot[key] = entry as PropertyDescriptor;
+                  nativeDefineProperty(snapshot, key, {
+                    value: entry as PropertyDescriptor,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                  });
                 }
               }
               return nativeReflectApply(original, this, [target, snapshot]);
             }
           } else if (prop === "assign") {
-            const props = protectedProperties.get(target);
+            const props = safeMapGet(protectedProperties, target);
             if (props) {
               for (let i = 1; i < args.length; i++) {
                 const source = args[i];
                 if (!isObjectLike(source)) continue;
-                for (const key of nativeReflectOwnKeys(source)) {
+                const sourceKeys = nativeReflectOwnKeys(source);
+                for (let j = 0; j < sourceKeys.length; j++) {
+                  const key = sourceKeys[j];
                   const sourceMeta = nativeGetOwnPropertyDescriptor(
                     source,
                     key,
                   );
-                  if (sourceMeta?.enumerable && props.has(key)) {
+                  if (sourceMeta?.enumerable && safeSetHas(props, key)) {
                     blockTamper(
                       path,
                       `on protected property "${String(key)}"`,
@@ -1587,7 +1735,7 @@ export function applyNoEvalPatches(
           if (
             controller.isActive() &&
             isObjectLike(this) &&
-            structuralProtectedTargets.has(this)
+            safeSetHas(structuralProtectedTargets, this)
           ) {
             blockTamper(
               "Object.prototype.__proto__",
@@ -1800,10 +1948,11 @@ export function installNoEval(
       return false;
     }
     if (optOutAls !== null) {
-      return optOutAls.getStore()?.has(type) ?? false;
+      const active = optOutAls.getStore();
+      return active !== undefined && safeSetHas(active, type);
     }
     if (syncAllowStack.length > 0) {
-      return syncAllowStack[syncAllowStack.length - 1].has(type);
+      return safeSetHas(syncAllowStack[syncAllowStack.length - 1], type);
     }
     return false;
   };
@@ -1816,7 +1965,10 @@ export function installNoEval(
       type: NoEvalViolationType,
       boundaryFn?: StackBoundaryFn,
     ): boolean {
-      if (resolved.auditMode || resolved.excludeViolationTypes.has(type)) {
+      if (
+        resolved.auditMode ||
+        safeSetHas(resolved.excludeViolationTypes, type)
+      ) {
         return false;
       }
       if (isOptedOut(type)) {
@@ -1831,7 +1983,10 @@ export function installNoEval(
       type: NoEvalViolationType,
       boundaryFn?: StackBoundaryFn,
     ): boolean {
-      if (!resolved.auditMode || resolved.excludeViolationTypes.has(type)) {
+      if (
+        !resolved.auditMode ||
+        safeSetHas(resolved.excludeViolationTypes, type)
+      ) {
         return false;
       }
       if (isOptedOut(type)) {
@@ -1861,7 +2016,7 @@ export function installNoEval(
         stack: captureSafeStackString(),
       };
       if (violations.length < MAX_STORED_VIOLATIONS) {
-        violations.push(violation);
+        safeArrayPush(violations, violation);
       }
       if (resolved.onViolation && !inCallback) {
         inCallback = true;
@@ -1969,11 +2124,13 @@ export function installNoEval(
       if (optOutAls !== null) {
         return optOutAls.run(allowedTypes, fn);
       }
-      syncAllowStack.push(allowedTypes);
+      defineIndexProperty(syncAllowStack, syncAllowStack.length, allowedTypes);
       try {
         return fn();
       } finally {
-        syncAllowStack.pop();
+        if (syncAllowStack.length > 0) {
+          syncAllowStack.length -= 1;
+        }
       }
     },
     async allowEvalAsync<T>(

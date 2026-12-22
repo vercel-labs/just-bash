@@ -696,4 +696,115 @@ describe("no-eval core scoped API", () => {
       { prepareStackTraceMode: "block" },
     );
   });
+
+  it("CallSite sanitizer resists Array.prototype/Array.isArray/WeakMap.prototype/Object.prototype[0] tampering", async () => {
+    const origMap = Array.prototype.map;
+    const origPush = Array.prototype.push;
+    const origIter = Array.prototype[Symbol.iterator];
+    const origIsArray = Array.isArray;
+    const origWmGet = WeakMap.prototype.get;
+    const origWmSet = WeakMap.prototype.set;
+    const origSetHas = Set.prototype.has;
+    const origZeroDesc = Object.getOwnPropertyDescriptor(Object.prototype, "0");
+
+    const leakedHooks: string[] = [];
+
+    try {
+      await withNoEval(() => {
+        const prevPrepare = Error.prepareStackTrace;
+
+        Array.prototype.map = ((..._args: unknown[]): never[] => {
+          leakedHooks.push("Array.prototype.map");
+          return [];
+        }) as unknown as typeof Array.prototype.map;
+        Array.prototype.push = (..._args: unknown[]): number => {
+          leakedHooks.push("Array.prototype.push");
+          return 0;
+        };
+        Array.prototype[Symbol.iterator] = (): ArrayIterator<never> => {
+          leakedHooks.push("Array.prototype[Symbol.iterator]");
+          return origIter.call([]) as ArrayIterator<never>;
+        };
+        Array.isArray = ((_arg: unknown): boolean => {
+          leakedHooks.push("Array.isArray");
+          return false;
+        }) as unknown as typeof Array.isArray;
+        WeakMap.prototype.get = (): undefined => {
+          leakedHooks.push("WeakMap.prototype.get");
+          return undefined;
+        };
+        WeakMap.prototype.set = function () {
+          leakedHooks.push("WeakMap.prototype.set");
+          return this;
+        };
+        Set.prototype.has = () => true;
+        Object.defineProperty(Object.prototype, "0", {
+          configurable: true,
+          set() {
+            leakedHooks.push("Object.prototype[0]");
+          },
+        });
+
+        try {
+          Error.prepareStackTrace = (_err, stack) => stack;
+          const sites = new Error("primordial-tamper")
+            .stack as unknown as Array<{
+            getFunction(): unknown;
+            getThis(): unknown;
+            getLineNumber(): number | null | undefined;
+          }>;
+
+          // Restore before Vitest expect() assertions so Vitest internals can use Array.isArray/map/Set.has
+          Error.prepareStackTrace = prevPrepare;
+          Array.prototype.map = origMap;
+          Array.prototype.push = origPush;
+          Array.prototype[Symbol.iterator] = origIter;
+          Array.isArray = origIsArray;
+          WeakMap.prototype.get = origWmGet;
+          WeakMap.prototype.set = origWmSet;
+          Set.prototype.has = origSetHas;
+          if (origZeroDesc) {
+            Object.defineProperty(Object.prototype, "0", origZeroDesc);
+          } else {
+            delete (Object.prototype as Record<string, unknown>)["0"];
+          }
+
+          expect(leakedHooks).toEqual([]);
+          expect(Array.isArray(sites)).toBe(true);
+          expect(sites.length).toBeGreaterThan(0);
+          for (const site of sites) {
+            expect(site.getFunction()).toBeUndefined();
+            expect(site.getThis()).toBeUndefined();
+          }
+
+          // Also verify Set.prototype.has = () => true did not bypass new Function blocking
+          Set.prototype.has = () => true;
+          let fnBlocked = false;
+          try {
+            new Function("return 1")();
+          } catch (err) {
+            fnBlocked = err instanceof NoEvalViolationError;
+          } finally {
+            Set.prototype.has = origSetHas;
+          }
+          expect(fnBlocked).toBe(true);
+        } finally {
+          Error.prepareStackTrace = prevPrepare;
+        }
+      });
+    } finally {
+      Array.prototype.map = origMap;
+      Array.prototype.push = origPush;
+      Array.prototype[Symbol.iterator] = origIter;
+      Array.isArray = origIsArray;
+      WeakMap.prototype.get = origWmGet;
+      WeakMap.prototype.set = origWmSet;
+      Set.prototype.has = origSetHas;
+      if (origZeroDesc) {
+        Object.defineProperty(Object.prototype, "0", origZeroDesc);
+      } else {
+        delete (Object.prototype as Record<string, unknown>)["0"];
+      }
+    }
+  });
 });
