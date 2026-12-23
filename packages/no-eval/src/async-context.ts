@@ -11,7 +11,7 @@ export interface AsyncScopeStore {
   readonly protectedActive: true;
   readonly executionId: string;
   readonly config: ResolvedNoEvalConfig;
-  readonly trusted?: boolean;
+  readonly trusted: boolean;
 }
 
 export interface AsyncContextStorage<T> {

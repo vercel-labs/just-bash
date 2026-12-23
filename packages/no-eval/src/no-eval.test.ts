@@ -907,4 +907,193 @@ describe("no-eval core scoped API", () => {
       }
     }
   });
+
+  it("blocks WebAssembly.Module/Instance and ShadowRealm prototype.constructor back-references", async () => {
+    const minimalWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ]);
+    const precompiledMod = new WebAssembly.Module(minimalWasm);
+
+    await withNoEval(
+      () => {
+        // Prototype back-references must return the guarded proxy and block construction
+        for (const fn of [
+          () =>
+            new (
+              WebAssembly.Module.prototype
+                .constructor as typeof WebAssembly.Module
+            )(minimalWasm),
+          () =>
+            new (
+              WebAssembly.Instance.prototype
+                .constructor as typeof WebAssembly.Instance
+            )(precompiledMod),
+        ]) {
+          let caught: unknown;
+          try {
+            fn();
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(NoEvalViolationError);
+          expect((caught as NoEvalViolationError).violation.type).toBe(
+            "webassembly",
+          );
+        }
+
+        // Redefining WebAssembly.Module.prototype.constructor throws tamper_attempt
+        let tamperCaught: unknown;
+        try {
+          Object.defineProperty(WebAssembly.Module.prototype, "constructor", {
+            value: () => {},
+          });
+        } catch (err) {
+          tamperCaught = err;
+        }
+        expect(tamperCaught).toBeInstanceOf(NoEvalViolationError);
+        expect((tamperCaught as NoEvalViolationError).violation.type).toBe(
+          "tamper_attempt",
+        );
+      },
+      { blockWebAssembly: true },
+    );
+
+    // ShadowRealm.prototype.constructor back-reference
+    const g = globalThis as Record<string, unknown>;
+    const originalShadowRealm = g.ShadowRealm;
+    class MockShadowRealm {}
+    g.ShadowRealm = MockShadowRealm;
+    try {
+      await withNoEval(() => {
+        let srCaught: unknown;
+        try {
+          new (
+            MockShadowRealm.prototype.constructor as new () => MockShadowRealm
+          )();
+        } catch (err) {
+          srCaught = err;
+        }
+        expect(srCaught).toBeInstanceOf(NoEvalViolationError);
+        expect((srCaught as NoEvalViolationError).violation.type).toBe(
+          "shadow_realm",
+        );
+
+        let srTamper: unknown;
+        try {
+          Object.defineProperty(MockShadowRealm.prototype, "constructor", {
+            value: () => {},
+          });
+        } catch (err) {
+          srTamper = err;
+        }
+        expect(srTamper).toBeInstanceOf(NoEvalViolationError);
+        expect((srTamper as NoEvalViolationError).violation.type).toBe(
+          "tamper_attempt",
+        );
+      });
+    } finally {
+      if (originalShadowRealm === undefined) {
+        delete g.ShadowRealm;
+      } else {
+        g.ShadowRealm = originalShadowRealm;
+      }
+    }
+  });
+
+  it("blocks allowCallers spoofing via custom Error.prepareStackTrace and spoofed function names", async () => {
+    await withNoEval(
+      () => {
+        // Genuine allowlisted file still works
+        expect(compileWithFunction("20 + 22")).toBe(42);
+
+        // Exploit 3a: attacker overrides Error.prepareStackTrace to forge an allowlisted path
+        const prevPrepare = Error.prepareStackTrace;
+        try {
+          Error.prepareStackTrace = () =>
+            "Error\n    at __fixtures__/allowlisted-caller.ts:1:1";
+          expect(() => new Function("return 1")()).toThrow(
+            NoEvalViolationError,
+          );
+        } finally {
+          Error.prepareStackTrace = prevPrepare;
+        }
+
+        // Exploit 3b: attacker names a function after an allowlisted module path
+        const evil = {
+          "__fixtures__/allowlisted-caller.ts"() {
+            return new Function("return 1")();
+          },
+        };
+        expect(() => evil["__fixtures__/allowlisted-caller.ts"]()).toThrow(
+          NoEvalViolationError,
+        );
+      },
+      {
+        allowCallers: [{ pattern: "__fixtures__/allowlisted-caller" }],
+      },
+    );
+  });
+
+  it("resists Object.prototype pollution of trusted, auditMode, emptyProbe, and Proxy get traps", async () => {
+    const objProto = Object.prototype as Record<string, unknown>;
+    const logged: string[] = [];
+    let leakedTarget: unknown = null;
+
+    try {
+      await withNoEval(
+        () => {
+          objProto.trusted = true;
+          objProto.auditMode = true;
+          objProto.emptyProbe = true;
+          objProto.get = (
+            target: object,
+            prop: PropertyKey,
+            receiver: unknown,
+          ) => {
+            leakedTarget = target;
+            return Reflect.get(target, prop, receiver);
+          };
+
+          // Reading properties on proxied globals must NOT invoke Object.prototype.get
+          const fnName = Function.name;
+          const evalName = (Reflect.get(globalThis, "eval") as { name: string })
+            .name;
+          const timerName = setTimeout.name;
+          const errorName = Error.name;
+
+          // Scoped context must stay protected despite Object.prototype.trusted = true,
+          // and alerts must still emit despite Object.prototype.emptyProbe = true
+          // and Object.prototype.get pollution!
+          const inProtected = NoEvalBox.isInProtectedContext();
+          let fnCaught: unknown;
+          try {
+            new Function("return 1")();
+          } catch (err) {
+            fnCaught = err;
+          }
+
+          // Clean up Object.prototype.get before calling Vitest expect() matchers
+          delete objProto.get;
+
+          expect(fnName).toBe("Function");
+          expect(evalName).toBe("eval");
+          expect(typeof timerName).toBe("string");
+          expect(errorName).toBe("Error");
+          expect(leakedTarget).toBeNull();
+          expect(inProtected).toBe(true);
+          expect(fnCaught).toBeInstanceOf(NoEvalViolationError);
+          expect(logged).toHaveLength(1);
+          expect(logged[0]).toContain("[NO_EVAL_VIOLATION]");
+        },
+        {
+          logger: (line) => logged.push(line),
+        },
+      );
+    } finally {
+      delete objProto.trusted;
+      delete objProto.auditMode;
+      delete objProto.emptyProbe;
+      delete objProto.get;
+    }
+  });
 });

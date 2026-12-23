@@ -41,6 +41,22 @@ const NO_EVAL_ERROR_BRAND: unique symbol = Symbol.for(
   "no-eval.NoEvalViolationError",
 ) as never;
 
+const nativeDefineProperty = Object.defineProperty;
+const nativeObjectCreate = Object.create;
+const nativeObjectHasOwn: (obj: object, prop: PropertyKey) => boolean =
+  typeof Object.hasOwn === "function"
+    ? Object.hasOwn
+    : (obj: object, prop: PropertyKey): boolean => Object.hasOwn(obj, prop);
+
+const BRAND_DESCRIPTOR: PropertyDescriptor = (() => {
+  const desc = nativeObjectCreate(null) as PropertyDescriptor;
+  desc.value = true;
+  desc.enumerable = false;
+  desc.writable = false;
+  desc.configurable = false;
+  return Object.freeze(desc);
+})();
+
 export class NoEvalViolationError extends Error {
   public readonly violation: NoEvalViolation;
 
@@ -48,19 +64,14 @@ export class NoEvalViolationError extends Error {
     super(message);
     this.name = "NoEvalViolationError";
     this.violation = violation;
-    Object.defineProperty(this, NO_EVAL_ERROR_BRAND, {
-      value: true,
-      enumerable: false,
-      writable: false,
-      configurable: false,
-    });
+    nativeDefineProperty(this, NO_EVAL_ERROR_BRAND, BRAND_DESCRIPTOR);
   }
 
   public static [Symbol.hasInstance](instance: unknown): boolean {
     return (
       typeof instance === "object" &&
       instance !== null &&
-      NO_EVAL_ERROR_BRAND in instance
+      nativeObjectHasOwn(instance, NO_EVAL_ERROR_BRAND)
     );
   }
 }

@@ -27,6 +27,10 @@ import {
   resolveNoEvalConfig,
   type StackBoundaryFn,
   safeArrayPush,
+  safeCreateNullProtoObject,
+  safeDefineOwnProperty,
+  safeFreeze,
+  safeHasOwn,
   safeSetHas,
 } from "./core.js";
 import type {
@@ -39,6 +43,29 @@ import type {
 } from "./types.js";
 
 const MAX_STORED_VIOLATIONS = 1000;
+
+function createAsyncScopeStore(
+  executionId: string,
+  config: ResolvedNoEvalConfig,
+  trusted: boolean,
+): AsyncScopeStore {
+  const store = safeCreateNullProtoObject();
+  safeDefineOwnProperty(store, "protectedActive", true);
+  safeDefineOwnProperty(store, "executionId", executionId);
+  safeDefineOwnProperty(store, "config", config);
+  safeDefineOwnProperty(store, "trusted", trusted);
+  return safeFreeze(store) as unknown as AsyncScopeStore;
+}
+
+function readOwnConfigProp<K extends keyof NoEvalConfig>(
+  options: NoEvalConfig | undefined,
+  key: K,
+): NoEvalConfig[K] | undefined {
+  if (!options || !safeHasOwn(options, key)) {
+    return undefined;
+  }
+  return options[key];
+}
 
 /**
  * Managed, reference-counted reversible protection box backed by
@@ -109,7 +136,12 @@ export class NoEvalBox {
     const als = getAsyncContextStorage();
     if (!als) return false;
     const store = als.getStore();
-    return store?.protectedActive === true && store.trusted !== true;
+    return (
+      store !== undefined &&
+      safeHasOwn(store, "protectedActive") &&
+      store.protectedActive === true &&
+      store.trusted === false
+    );
   }
 
   /**
@@ -121,7 +153,10 @@ export class NoEvalBox {
     if (!als) return fn();
     const current = als.getStore();
     if (!current) return fn();
-    return als.run({ ...current, trusted: true }, fn);
+    return als.run(
+      createAsyncScopeStore(current.executionId, current.config, true),
+      fn,
+    );
   }
 
   /**
@@ -132,7 +167,10 @@ export class NoEvalBox {
     if (!als) return fn();
     const current = als.getStore();
     if (!current) return fn();
-    return await als.run({ ...current, trusted: true }, fn);
+    return await als.run(
+      createAsyncScopeStore(current.executionId, current.config, true),
+      fn,
+    );
   }
 
   public isSupported(): boolean {
@@ -179,33 +217,50 @@ export class NoEvalBox {
    * `run()` executes callbacks inside an isolated `AsyncLocalStorage` context.
    */
   public activate(scopeOptions?: NoEvalConfig): NoEvalHandle {
+    const scopeAllowCallers = readOwnConfigProp(scopeOptions, "allowCallers");
     const baseResolved = scopeOptions
       ? resolveNoEvalConfig({
-          enabled: scopeOptions.enabled ?? this.config.enabled,
-          auditMode: scopeOptions.auditMode ?? this.config.auditMode,
-          onViolation: scopeOptions.onViolation ?? this.config.onViolation,
+          enabled:
+            readOwnConfigProp(scopeOptions, "enabled") ?? this.config.enabled,
+          auditMode:
+            readOwnConfigProp(scopeOptions, "auditMode") ??
+            this.config.auditMode,
+          onViolation:
+            readOwnConfigProp(scopeOptions, "onViolation") ??
+            this.config.onViolation,
           excludeViolationTypes:
-            scopeOptions.excludeViolationTypes ??
+            readOwnConfigProp(scopeOptions, "excludeViolationTypes") ??
             Array.from(this.config.excludeViolationTypes),
           blockStringTimers:
-            scopeOptions.blockStringTimers ?? this.config.blockStringTimers,
+            readOwnConfigProp(scopeOptions, "blockStringTimers") ??
+            this.config.blockStringTimers,
           blockShadowRealm:
-            scopeOptions.blockShadowRealm ?? this.config.blockShadowRealm,
+            readOwnConfigProp(scopeOptions, "blockShadowRealm") ??
+            this.config.blockShadowRealm,
           blockWebAssembly:
-            scopeOptions.blockWebAssembly ?? this.config.blockWebAssembly,
+            readOwnConfigProp(scopeOptions, "blockWebAssembly") ??
+            this.config.blockWebAssembly,
           prepareStackTrace:
-            scopeOptions.prepareStackTrace ?? this.config.prepareStackTrace,
+            readOwnConfigProp(scopeOptions, "prepareStackTrace") ??
+            this.config.prepareStackTrace,
           logViolations:
-            scopeOptions.logViolations ?? this.config.logViolations,
+            readOwnConfigProp(scopeOptions, "logViolations") ??
+            this.config.logViolations,
           logEmptyProbes:
-            scopeOptions.logEmptyProbes ?? this.config.logEmptyProbes,
-          logger: scopeOptions.logger ?? this.config.logger,
-          allowCallers: scopeOptions.allowCallers,
+            readOwnConfigProp(scopeOptions, "logEmptyProbes") ??
+            this.config.logEmptyProbes,
+          logger:
+            readOwnConfigProp(scopeOptions, "logger") ?? this.config.logger,
+          allowCallers: scopeAllowCallers,
         })
       : this.config;
     const resolvedScope: ResolvedNoEvalConfig =
-      scopeOptions && scopeOptions.allowCallers === undefined
-        ? { ...baseResolved, allowCallers: this.config.allowCallers }
+      scopeOptions && scopeAllowCallers === undefined
+        ? (safeFreeze(
+            Object.assign(safeCreateNullProtoObject(), baseResolved, {
+              allowCallers: this.config.allowCallers,
+            }),
+          ) as unknown as ResolvedNoEvalConfig)
         : baseResolved;
 
     const executionId = generateExecutionId();
@@ -270,11 +325,11 @@ export class NoEvalBox {
       }
     }
 
-    const store: AsyncScopeStore = {
-      protectedActive: true,
+    const store: AsyncScopeStore = createAsyncScopeStore(
       executionId,
-      config: resolvedScope,
-    };
+      resolvedScope,
+      false,
+    );
     let deactivated = false;
 
     return {
@@ -327,7 +382,12 @@ export class NoEvalBox {
         boundaryFn?: StackBoundaryFn,
       ): boolean {
         const store = als.getStore();
-        if (!store || !store.protectedActive || store.trusted === true) {
+        if (
+          !store ||
+          !safeHasOwn(store, "protectedActive") ||
+          store.protectedActive !== true ||
+          store.trusted !== false
+        ) {
           return false;
         }
         if (store.config.auditMode) {
@@ -346,7 +406,12 @@ export class NoEvalBox {
         boundaryFn?: StackBoundaryFn,
       ): boolean {
         const store = als.getStore();
-        if (!store || !store.protectedActive || store.trusted === true) {
+        if (
+          !store ||
+          !safeHasOwn(store, "protectedActive") ||
+          store.protectedActive !== true ||
+          store.trusted !== false
+        ) {
           return false;
         }
         if (!store.config.auditMode) {
@@ -362,14 +427,22 @@ export class NoEvalBox {
       },
       isFeatureEnabled(feature: FeatureFlag): boolean {
         const store = als.getStore();
-        if (!store || !store.protectedActive) {
+        if (
+          !store ||
+          !safeHasOwn(store, "protectedActive") ||
+          store.protectedActive !== true
+        ) {
           return false;
         }
         return store.config[feature];
       },
       getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
         const store = als.getStore();
-        if (!store || !store.protectedActive) {
+        if (
+          !store ||
+          !safeHasOwn(store, "protectedActive") ||
+          store.protectedActive !== true
+        ) {
           return "allow";
         }
         return store.config.prepareStackTrace;
@@ -383,6 +456,10 @@ export class NoEvalBox {
         const store = als.getStore();
         const activeConfig = store?.config ?? box.config;
         const caller = captureImmediateCaller(meta?.boundaryFn);
+        const isEmptyProbe =
+          meta !== undefined &&
+          safeHasOwn(meta, "emptyProbe") &&
+          meta.emptyProbe === true;
         const violation: NoEvalViolation = {
           timestamp: getSafeTimestamp(),
           type,
@@ -393,7 +470,7 @@ export class NoEvalBox {
           ...(store?.executionId !== undefined
             ? { executionId: store.executionId }
             : {}),
-          ...(meta?.emptyProbe === true ? { emptyProbe: true } : {}),
+          ...(isEmptyProbe ? { emptyProbe: true } : {}),
         };
         if (box.violations.length < MAX_STORED_VIOLATIONS) {
           safeArrayPush(box.violations, violation);

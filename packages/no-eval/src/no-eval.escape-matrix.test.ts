@@ -1235,4 +1235,100 @@ describe("no-eval exhaustive escape matrix", () => {
       );
     }
   });
+
+  it("defends permanent installNoEval() against inherited Proxy traps, prototype back-references, allowCallers spoofing, and Object.prototype.emptyProbe", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+
+    const script = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      class MockShadowRealm {}
+      globalThis.ShadowRealm = MockShadowRealm;
+
+      const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      const precompiledMod = new WebAssembly.Module(minimalWasm);
+
+      installNoEval({
+        blockWebAssembly: true,
+        allowCallers: [{ pattern: "node_modules/ajv/" }],
+      });
+
+      // 1. Inherited Proxy trap attack via Object.prototype.get
+      let leakedTarget = null;
+      Object.prototype.get = function(target, prop, receiver) {
+        leakedTarget = target;
+        return Reflect.get(target, prop, receiver);
+      };
+      void Function.name;
+      void eval.name;
+      void setTimeout.name;
+      void Error.name;
+      void globalThis.ShadowRealm.name;
+      void WebAssembly.Module.name;
+      delete Object.prototype.get;
+      if (leakedTarget !== null) {
+        throw new Error("Inherited Object.prototype.get leaked raw Proxy target!");
+      }
+
+      // 2. Prototype back-reference attacks on ShadowRealm & WebAssembly.Module / Instance
+      for (const [label, fn, expectedType] of [
+        ["ShadowRealm.prototype.constructor", () => new MockShadowRealm.prototype.constructor(), "shadow_realm"],
+        ["WebAssembly.Module.prototype.constructor", () => new WebAssembly.Module.prototype.constructor(minimalWasm), "webassembly"],
+        ["WebAssembly.Instance.prototype.constructor", () => new WebAssembly.Instance.prototype.constructor(precompiledMod), "webassembly"],
+      ]) {
+        let caught;
+        try { fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== expectedType) {
+          throw new Error(label + ": expected " + expectedType + ", got " + String(caught));
+        }
+      }
+
+      // 3. allowCallers spoofing via Error.prepareStackTrace & spoofed function name
+      const prevPrepare = Error.prepareStackTrace;
+      Error.prepareStackTrace = () => "Error\\n    at node_modules/ajv/compile.js:1:1";
+      let spoofPrepareCaught;
+      try { new Function("return 1")(); } catch (e) { spoofPrepareCaught = e; }
+      Error.prepareStackTrace = prevPrepare;
+      if (!(spoofPrepareCaught instanceof NoEvalViolationError)) {
+        throw new Error("Error.prepareStackTrace spoof bypassed allowCallers!");
+      }
+
+      const evilObj = {
+        ["node_modules/ajv/compile.js"]() {
+          return new Function("return 1")();
+        },
+      };
+      let spoofFnNameCaught;
+      try { evilObj["node_modules/ajv/compile.js"](); } catch (e) { spoofFnNameCaught = e; }
+      if (!(spoofFnNameCaught instanceof NoEvalViolationError)) {
+        throw new Error("Spoofed function name bypassed allowCallers!");
+      }
+
+      // 5. Inherited Object.prototype.emptyProbe = true must NOT suppress real alerts
+      Object.prototype.emptyProbe = true;
+      let emptyProbeAttackCaught;
+      try { new Function("return 999")(); } catch (e) { emptyProbeAttackCaught = e; }
+      delete Object.prototype.emptyProbe;
+      if (!(emptyProbeAttackCaught instanceof NoEvalViolationError)) {
+        throw new Error("Expected NoEvalViolationError");
+      }
+
+      console.log("ALL_5_SECURITY_FIXES_OK");
+    `;
+
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("ALL_5_SECURITY_FIXES_OK");
+    // Verify real alert lines were emitted even when Object.prototype.emptyProbe = true
+    const alertCount = result.stderr
+      .split("\n")
+      .filter((line) => line.startsWith("[NO_EVAL_VIOLATION] ")).length;
+    // 3 prototype back-refs + 2 allowCallers spoofs + 1 emptyProbe-polluted real call = 6 alerts
+    expect(alertCount).toBe(6);
+    expect(result.stderr).not.toContain('"emptyProbe":true');
+  });
 });
