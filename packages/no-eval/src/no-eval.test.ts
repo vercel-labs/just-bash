@@ -1601,4 +1601,27 @@ describe("no-eval core scoped API", () => {
       { prepareStackTrace: "allow" },
     );
   });
+
+  it("ignores stale NoEvalBox handle deactivation after forceDeactivate()", () => {
+    const box = NoEvalBox.getInstance();
+    const handleA = box.activate();
+    expect(box.isActive()).toBe(true);
+
+    box.forceDeactivate();
+    expect(box.isActive()).toBe(false);
+
+    const handleB = box.activate();
+    expect(box.isActive()).toBe(true);
+
+    // Deactivating the stale handle from before forceDeactivate() must not
+    // tear down handleB's live session.
+    handleA.deactivate();
+    expect(box.isActive()).toBe(true);
+    expect(() => handleB.run(() => new Function("return 1")())).toThrow(
+      NoEvalViolationError,
+    );
+
+    handleB.deactivate();
+    expect(box.isActive()).toBe(false);
+  });
 });

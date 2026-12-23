@@ -623,6 +623,29 @@ const SAFE_CALLSITE_METHODS = [
 ] as const;
 
 /**
+ * Read a CallSite method from the site or its CallSite prototype chain without
+ * touching `Object.prototype` or invoking accessor getters.
+ */
+function readSafeCallSiteMethod(
+  site: object,
+  methodName: string,
+): ((...a: unknown[]) => unknown) | undefined {
+  let current: object | null = site;
+  let depth = 0;
+  while (current !== null && current !== nativeObjectProto && depth < 16) {
+    depth++;
+    const desc = nativeGetOwnPropertyDescriptor(current, methodName);
+    if (desc !== undefined) {
+      return typeof desc.value === "function"
+        ? (desc.value as (...a: unknown[]) => unknown)
+        : undefined;
+    }
+    current = nativeGetPrototypeOf(current);
+  }
+  return undefined;
+}
+
+/**
  * Wrap a V8 CallSite object in a frozen facade whose frozen null-prototype
  * prototype exposes bound safe CallSite delegators (preserving compatibility
  * with Vite/Vitest `Object.getOwnPropertyNames(Object.getPrototypeOf(site))`
@@ -637,7 +660,7 @@ function sanitizeCallSite(site: unknown): unknown {
   if (!isObjectLike(site)) {
     return site;
   }
-  const rawSite = site as Record<string, unknown>;
+  const rawSite = site as object;
   const proto = nativeObjectCreate(null) as Record<string, unknown>;
   nativeDefineProperty(
     proto,
@@ -661,18 +684,13 @@ function sanitizeCallSite(site: unknown): unknown {
   );
   for (let i = 0; i < SAFE_CALLSITE_METHODS.length; i++) {
     const methodName = SAFE_CALLSITE_METHODS[i];
-    const fn = rawSite[methodName];
-    if (typeof fn === "function") {
+    const fn = readSafeCallSiteMethod(rawSite, methodName);
+    if (fn !== undefined) {
       nativeDefineProperty(
         proto,
         methodName,
         createNullProtoDataDescriptor(
-          (): unknown =>
-            nativeReflectApply(
-              fn as (...a: unknown[]) => unknown,
-              site,
-              EMPTY_ARGS,
-            ),
+          (): unknown => nativeReflectApply(fn, site, EMPTY_ARGS),
           false,
           true,
           false,
@@ -762,44 +780,37 @@ function extractCallSiteLocation(site: unknown): string {
   if (!isObjectLike(site)) {
     return "<anonymous>";
   }
-  const rawSite = site as Record<string, unknown>;
+  const rawSite = site as object;
   let fileName: unknown;
-  if (typeof rawSite.getFileName === "function") {
-    fileName = nativeReflectApply(
-      rawSite.getFileName as () => unknown,
-      site,
-      EMPTY_ARGS,
-    );
+  const getFileName = readSafeCallSiteMethod(rawSite, "getFileName");
+  if (getFileName !== undefined) {
+    fileName = nativeReflectApply(getFileName, site, EMPTY_ARGS);
   }
-  if (
-    (typeof fileName !== "string" || fileName === "") &&
-    typeof rawSite.getScriptNameOrSourceURL === "function"
-  ) {
-    fileName = nativeReflectApply(
-      rawSite.getScriptNameOrSourceURL as () => unknown,
-      site,
-      EMPTY_ARGS,
+  if (typeof fileName !== "string" || fileName === "") {
+    const getScriptName = readSafeCallSiteMethod(
+      rawSite,
+      "getScriptNameOrSourceURL",
     );
+    if (getScriptName !== undefined) {
+      fileName = nativeReflectApply(getScriptName, site, EMPTY_ARGS);
+    }
   }
   if (typeof fileName !== "string" || fileName === "") {
     return "<anonymous>";
   }
   const normalizedFile = replaceBackslashes(fileName);
   let linePart = "";
-  if (typeof rawSite.getLineNumber === "function") {
-    const line = nativeReflectApply(
-      rawSite.getLineNumber as () => unknown,
-      site,
-      EMPTY_ARGS,
-    );
+  const getLineNumber = readSafeCallSiteMethod(rawSite, "getLineNumber");
+  if (getLineNumber !== undefined) {
+    const line = nativeReflectApply(getLineNumber, site, EMPTY_ARGS);
     if (typeof line === "number") {
       linePart = `:${line}`;
-      if (typeof rawSite.getColumnNumber === "function") {
-        const col = nativeReflectApply(
-          rawSite.getColumnNumber as () => unknown,
-          site,
-          EMPTY_ARGS,
-        );
+      const getColumnNumber = readSafeCallSiteMethod(
+        rawSite,
+        "getColumnNumber",
+      );
+      if (getColumnNumber !== undefined) {
+        const col = nativeReflectApply(getColumnNumber, site, EMPTY_ARGS);
         if (typeof col === "number") {
           linePart += `:${col}`;
         }
@@ -928,7 +939,26 @@ function captureExternalNativeStackLines(
   if (typeof raw !== "string") {
     return [];
   }
-  return parseStackLines(raw, 4);
+  if (boundaryFn) {
+    const nameDesc = nativeGetOwnPropertyDescriptor(boundaryFn, "name");
+    const boundaryName =
+      typeof nameDesc?.value === "string" && nameDesc.value.length > 0
+        ? nameDesc.value
+        : undefined;
+    if (boundaryName !== undefined) {
+      const allFrames = parseStackLines(raw, 0);
+      for (let i = 0; i < allFrames.length; i++) {
+        if (
+          nativeReflectApply(nativeStringIndexOf, allFrames[i], [
+            boundaryName,
+          ]) !== -1
+        ) {
+          return parseStackLines(raw, i + 1);
+        }
+      }
+    }
+  }
+  return parseStackLines(raw, 5);
 }
 
 /**

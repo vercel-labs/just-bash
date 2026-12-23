@@ -18,11 +18,19 @@ execFileSync(tscBin, ["-p", "tsconfig.build.json"], {
   stdio: "inherit",
 });
 
-// Copy .d.ts -> .d.cts for CJS exports
-for (const entry of ["index", "lock", "audit"]) {
-  fs.copyFileSync(
-    path.join(distDir, `${entry}.d.ts`),
-    path.join(distDir, `${entry}.d.cts`),
+// Generate CJS declarations (.d.cts) with .cjs relative specifiers so
+// TypeScript moduleResolution: "node16" / "nodenext" CJS consumers resolve
+// a pure CJS declaration graph without TS1479/TS1541.
+for (const file of fs.readdirSync(distDir)) {
+  if (!file.endsWith(".d.ts")) continue;
+  const content = fs.readFileSync(path.join(distDir, file), "utf8");
+  const cjsContent = content.replace(
+    /((?:from\s+|import\s*\(\s*)["']\.\/[^"']+)\.js(["'])/g,
+    "$1.cjs$2",
+  );
+  fs.writeFileSync(
+    path.join(distDir, file.replace(/\.d\.ts$/, ".d.cts")),
+    cjsContent,
   );
 }
 

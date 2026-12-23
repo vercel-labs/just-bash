@@ -108,4 +108,14 @@ describe("no-eval dist and package release verification", () => {
       expect(content).not.toContain("node:");
     }
   });
+
+  it("emits valid CJS .d.cts declaration graphs with .cjs relative specifiers", () => {
+    for (const entry of ["index.d.cts", "lock.d.cts", "audit.d.cts"]) {
+      const content = fs.readFileSync(path.join(distDir, entry), "utf8");
+      expect(content).not.toMatch(/from\s+["']\.\/[^"']+\.js["']/);
+    }
+    expect(fs.existsSync(path.join(distDir, "types.d.cts"))).toBe(true);
+    expect(fs.existsSync(path.join(distDir, "core.d.cts"))).toBe(true);
+    expect(fs.existsSync(path.join(distDir, "box.d.cts"))).toBe(true);
+  });
 });

@@ -133,6 +133,7 @@ export class NoEvalBox {
 
   private config: ResolvedNoEvalConfig;
   private refCount = 0;
+  private generation = 0;
   private session: AppliedPatchSession | null = null;
   private patchFailures: string[] = [];
   private violations: NoEvalViolation[] = [];
@@ -386,6 +387,7 @@ export class NoEvalBox {
       resolvedScope,
       false,
     );
+    const handleGeneration = this.generation;
     let deactivated = false;
 
     return {
@@ -400,6 +402,7 @@ export class NoEvalBox {
       deactivate: (): void => {
         if (deactivated) return;
         deactivated = true;
+        if (handleGeneration !== this.generation) return;
         this.refCount--;
         if (this.refCount <= 0) {
           this.refCount = 0;
@@ -418,6 +421,7 @@ export class NoEvalBox {
    * Never affects permanent `installNoEval()` lockdown.
    */
   public forceDeactivate(): void {
+    this.generation++;
     if (!isNoEvalLocked() && this.session) {
       this.session.restore();
       this.session = null;
