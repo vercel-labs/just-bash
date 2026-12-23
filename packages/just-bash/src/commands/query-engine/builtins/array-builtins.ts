@@ -17,7 +17,11 @@ import {
 import { formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { isSafeKey, safeSet } from "../safe-object.js";
-import { type QueryValue, registerCompoundValue } from "../value-operations.js";
+import {
+  deepEqual,
+  type QueryValue,
+  registerCompoundValue,
+} from "../value-operations.js";
 
 type EvalFn = (
   value: QueryValue,
@@ -139,10 +143,15 @@ export function evalArrayBuiltin(
         (item) => evaluate(item, args[0], ctx),
         compareJq,
       );
-      // Equal keys are now adjacent, in input order.
+      // Equal keys are now adjacent, in input order. nan sorts as equal to nan
+      // but, as in jq, is not equal to it, so it never joins a group.
+      const equality = {
+        maxDepth: ctx.limits.maxDepth,
+        visit: () => chargeQueryWork(ctx),
+      };
       const groups: QueryValue[][] = [];
       for (let i = 0; i < sorted.length; i++) {
-        if (i > 0 && compareJq(sorted[i - 1].key, sorted[i].key) === 0) {
+        if (i > 0 && deepEqual(sorted[i - 1].key, sorted[i].key, equality)) {
           groups[groups.length - 1].push(sorted[i].item);
         } else {
           groups.push([sorted[i].item]);

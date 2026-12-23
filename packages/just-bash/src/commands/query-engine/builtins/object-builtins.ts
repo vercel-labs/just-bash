@@ -18,6 +18,7 @@ import type { AstNode } from "../parser.js";
 import { asQueryRecord, isSafeKey, safeSet } from "../safe-object.js";
 import {
   compareJq,
+  deepEqual,
   getValueDepth,
   type QueryValue,
 } from "../value-operations.js";
@@ -272,15 +273,17 @@ export function evalObjectBuiltin(
 
     case "unique":
       if (Array.isArray(value)) {
-        const compare = (a: QueryValue, b: QueryValue) =>
-          compareJq(a, b, {
-            maxDepth: ctx.limits.maxDepth,
-            visit: () => chargeQueryWork(ctx),
-          });
-        // jq sorts, then keeps one of each run of equal values.
-        const sorted = [...value].sort(compare);
+        const options = {
+          maxDepth: ctx.limits.maxDepth,
+          visit: () => chargeQueryWork(ctx),
+        };
+        // jq sorts, then keeps one of each run of equal values. nan is never
+        // equal to nan, so every nan is kept.
+        const sorted = [...value].sort((a, b) => compareJq(a, b, options));
         return [
-          sorted.filter((v, i) => i === 0 || compare(sorted[i - 1], v) !== 0),
+          sorted.filter(
+            (v, i) => i === 0 || !deepEqual(sorted[i - 1], v, options),
+          ),
         ];
       }
       return [null];

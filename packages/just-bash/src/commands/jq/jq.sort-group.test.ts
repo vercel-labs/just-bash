@@ -96,3 +96,34 @@ describe("jq ordering details", () => {
     expect(await jq("max_by(.k) | .v", input)).toBe('"y"\n');
   });
 });
+
+describe("jq ordering of nan and unpaired surrogates", () => {
+  const nans = '["1","nan","0","1"]';
+
+  it("orders nan before numbers so that equal keys stay adjacent", async () => {
+    expect(await jq("map(fromjson) | unique", nans)).toBe("[null,0,1]\n");
+    expect(await jq("map(fromjson) | unique_by(.)", nans)).toBe("[null,0,1]\n");
+    expect(await jq("map(fromjson) | group_by(.)", nans)).toBe(
+      "[[null],[0],[1,1]]\n",
+    );
+    expect(await jq("map(fromjson) | min_by(.)", nans)).toBe("null\n");
+    expect(await jq("map(fromjson) | max_by(.)", nans)).toBe("1\n");
+  });
+
+  it("never treats two nans as duplicates", async () => {
+    expect(await jq("[nan, 1, nan] | unique", "null")).toBe("[null,null,1]\n");
+    expect(await jq("[nan, nan] | unique_by(.)", "null")).toBe("[null,null]\n");
+    expect(await jq("[nan, nan] | group_by(.)", "null")).toBe(
+      "[[null],[null]]\n",
+    );
+  });
+
+  it("orders strings consistently when a surrogate is unpaired", async () => {
+    expect(
+      await jq(
+        "unique | map(explode)",
+        '["\\ud83d\\ude00","\\ud83d\\uffff","\\ue000","\\ud83d\\ude00"]',
+      ),
+    ).toBe("[[55357,65535],[57344],[128512]]\n");
+  });
+});

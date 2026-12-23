@@ -213,10 +213,12 @@ export function deepEqual(
  */
 function compareCodepoints(a: string, b: string): number {
   const length = Math.min(a.length, b.length);
-  for (let i = 0; i < length; i++) {
-    if (a.charCodeAt(i) !== b.charCodeAt(i)) {
-      return (a.codePointAt(i) as number) - (b.codePointAt(i) as number);
-    }
+  // Step over whole code points, so a surrogate pair is never split.
+  for (let i = 0; i < length; ) {
+    const ca = a.codePointAt(i) as number;
+    const cb = b.codePointAt(i) as number;
+    if (ca !== cb) return ca - cb;
+    i += ca > 0xffff ? 2 : 1;
   }
   return a.length - b.length;
 }
@@ -403,7 +405,14 @@ export function compareJq(
   const tb = typeOrder(b);
   if (ta !== tb) return ta - tb;
 
-  if (typeof a === "number" && typeof b === "number") return a - b;
+  if (typeof a === "number" && typeof b === "number") {
+    // As in jq, nan sorts before every other number. `a - b` would be NaN,
+    // which leaves the sort without a consistent order.
+    if (Number.isNaN(a) || Number.isNaN(b)) {
+      return Number(Number.isNaN(b)) - Number(Number.isNaN(a));
+    }
+    return a - b;
+  }
   if (typeof a === "string" && typeof b === "string")
     return compareCodepoints(a, b);
   if (typeof a === "boolean" && typeof b === "boolean")
