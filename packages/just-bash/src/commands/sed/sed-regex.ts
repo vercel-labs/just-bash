@@ -2,6 +2,9 @@
  * Regex conversion utilities for sed command
  */
 
+import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { DEFAULT_MAX_REGEX_PATTERN_LENGTH } from "../../regex/index.js";
+
 /** POSIX character class to JavaScript regex mapping (Map prevents prototype pollution) */
 const POSIX_CLASSES = new Map<string, string>([
   ["alnum", "a-zA-Z0-9"],
@@ -20,6 +23,9 @@ const POSIX_CLASSES = new Map<string, string>([
   ["xdigit", "0-9A-Fa-f"],
 ]);
 
+// @banned-pattern-ignore: static invariant derived from the longest key in POSIX_CLASSES ("xdigit")
+const MAX_POSIX_CLASS_NAME_LENGTH = 6;
+
 /**
  * Convert Basic Regular Expression (BRE) to Extended Regular Expression (ERE).
  * In BRE: +, ?, |, (, ) are literal; \+, \?, \|, \(, \) are special
@@ -27,6 +33,13 @@ const POSIX_CLASSES = new Map<string, string>([
  * Also converts POSIX character classes to JavaScript equivalents.
  */
 export function breToEre(pattern: string): string {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
+
   // This conversion handles the main differences between BRE and ERE:
   // 1. Unescape BRE special chars (\+, \?, \|, \(, \)) to make them special in ERE
   // 2. Escape ERE special chars (+, ?, |, (, )) that are literal in BRE
@@ -35,6 +48,9 @@ export function breToEre(pattern: string): string {
   let result = "";
   let i = 0;
   let inBracket = false;
+  // Monotonic caches for next `:]]` and `:]` indices (-2 = unknown, -1 = none left)
+  let nextCloseStandalone = -2;
+  let nextClosePosix = -2;
   // Length of `result` right after the last group open or alternation, where a
   // BRE ^ is still an anchor
   let branchStart = 0;
@@ -43,14 +59,23 @@ export function breToEre(pattern: string): string {
     // Handle bracket expressions - copy contents mostly verbatim
     if (pattern[i] === "[" && !inBracket) {
       // Check for standalone POSIX character classes like [[:space:]]
-      if (pattern[i + 1] === "[" && pattern[i + 2] === ":") {
-        const closeIdx = pattern.indexOf(":]]", i + 3);
-        if (closeIdx !== -1) {
-          const className = pattern.slice(i + 3, closeIdx);
+      if (
+        nextCloseStandalone !== -1 &&
+        pattern[i + 1] === "[" &&
+        pattern[i + 2] === ":"
+      ) {
+        if (nextCloseStandalone < i + 3) {
+          nextCloseStandalone = pattern.indexOf(":]]", i + 3);
+        }
+        if (
+          nextCloseStandalone !== -1 &&
+          nextCloseStandalone - (i + 3) <= MAX_POSIX_CLASS_NAME_LENGTH
+        ) {
+          const className = pattern.slice(i + 3, nextCloseStandalone);
           const jsClass = POSIX_CLASSES.get(className);
           if (jsClass) {
             result += `[${jsClass}]`;
-            i = closeIdx + 3;
+            i = nextCloseStandalone + 3;
             continue;
           }
         }
@@ -58,17 +83,23 @@ export function breToEre(pattern: string): string {
 
       // Check for negated standalone POSIX classes [^[:space:]]
       if (
+        nextCloseStandalone !== -1 &&
         pattern[i + 1] === "^" &&
         pattern[i + 2] === "[" &&
         pattern[i + 3] === ":"
       ) {
-        const closeIdx = pattern.indexOf(":]]", i + 4);
-        if (closeIdx !== -1) {
-          const className = pattern.slice(i + 4, closeIdx);
+        if (nextCloseStandalone < i + 4) {
+          nextCloseStandalone = pattern.indexOf(":]]", i + 4);
+        }
+        if (
+          nextCloseStandalone !== -1 &&
+          nextCloseStandalone - (i + 4) <= MAX_POSIX_CLASS_NAME_LENGTH
+        ) {
+          const className = pattern.slice(i + 4, nextCloseStandalone);
           const jsClass = POSIX_CLASSES.get(className);
           if (jsClass) {
             result += `[^${jsClass}]`;
-            i = closeIdx + 3;
+            i = nextCloseStandalone + 3;
             continue;
           }
         }
@@ -103,14 +134,23 @@ export function breToEre(pattern: string): string {
       }
 
       // Handle POSIX classes inside bracket expressions like [a[:space:]b]
-      if (pattern[i] === "[" && pattern[i + 1] === ":") {
-        const closeIdx = pattern.indexOf(":]", i + 2);
-        if (closeIdx !== -1) {
-          const className = pattern.slice(i + 2, closeIdx);
+      if (
+        nextClosePosix !== -1 &&
+        pattern[i] === "[" &&
+        pattern[i + 1] === ":"
+      ) {
+        if (nextClosePosix < i + 2) {
+          nextClosePosix = pattern.indexOf(":]", i + 2);
+        }
+        if (
+          nextClosePosix !== -1 &&
+          nextClosePosix - (i + 2) <= MAX_POSIX_CLASS_NAME_LENGTH
+        ) {
+          const className = pattern.slice(i + 2, nextClosePosix);
           const jsClass = POSIX_CLASSES.get(className);
           if (jsClass) {
             result += jsClass;
-            i = closeIdx + 2;
+            i = nextClosePosix + 2;
             continue;
           }
         }
@@ -232,6 +272,12 @@ export function breToEre(pattern: string): string {
  * - {,n} → {0,n} (GNU extension: "0 to n times")
  */
 export function normalizeForJs(pattern: string): string {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
   // Convert {,n} to {0,n} - handles quantifiers like {,2} meaning "0 to 2 times"
   // Be careful not to match inside bracket expressions
   let result = "";

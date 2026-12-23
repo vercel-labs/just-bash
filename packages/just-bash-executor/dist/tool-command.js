@@ -11,6 +11,7 @@
  *   3. stdin:   echo '{"key":"value"}' | namespace command
  */
 import { decodeBytesToUtf8, } from "just-bash";
+import { safeJsonParse, safeJsonParseObject } from "./parse-tool-args.js";
 // ── Naming ──────────────────────────────────────────────────────
 /**
  * Convert camelCase to kebab-case.
@@ -28,16 +29,18 @@ const HELP_SENTINEL = Symbol("help");
 /**
  * Coerce a string value to its natural JSON type.
  * Try JSON.parse first (handles numbers, booleans, arrays, objects).
- * Fall back to string.
+ * Keep the string only if it isn't valid JSON.
  */
 function coerceValue(raw) {
     if (raw === "")
         return "";
     try {
-        return JSON.parse(raw);
+        return safeJsonParse(raw);
     }
-    catch {
-        return raw;
+    catch (error) {
+        if (error instanceof SyntaxError)
+            return raw;
+        throw error;
     }
 }
 function assertJsonObject(value, label) {
@@ -57,27 +60,16 @@ function assertJsonObject(value, label) {
  * Returns HELP_SENTINEL if --help is detected.
  */
 export function parseToolCliArgs(args, stdin) {
-    // Base: piped stdin JSON
-    let result = Object.create(null);
-    const trimmedStdin = stdin.trim();
-    if (trimmedStdin) {
-        try {
-            const parsed = JSON.parse(trimmedStdin);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                Object.assign(result, parsed);
-            }
-        }
-        catch {
-            // Not JSON stdin — ignore
-        }
-    }
-    // Layer: --json flag (overrides stdin)
+    // Check for help while consuming --json values.
     let jsonFlagValue;
     const remainingArgs = [];
     for (let i = 0; i < args.length; i++) {
         if (args[i] === "--help")
             return HELP_SENTINEL;
-        if (args[i] === "--json" && i + 1 < args.length) {
+        if (args[i] === "--json") {
+            if (i + 1 >= args.length) {
+                throw new Error("Invalid --json value: missing argument");
+            }
             jsonFlagValue = args[++i];
         }
         else if (args[i].startsWith("--json=")) {
@@ -87,9 +79,22 @@ export function parseToolCliArgs(args, stdin) {
             remainingArgs.push(args[i]);
         }
     }
+    // Only piped JSON objects supply tool arguments.
+    let result = Object.create(null);
+    const trimmedStdin = stdin.trim();
+    if (trimmedStdin.startsWith("{")) {
+        try {
+            result = safeJsonParseObject(trimmedStdin) ?? result;
+        }
+        catch (error) {
+            if (!(error instanceof SyntaxError))
+                throw error;
+        }
+    }
+    // Layer: --json flag (overrides stdin)
     if (jsonFlagValue !== undefined) {
         try {
-            const parsed = JSON.parse(jsonFlagValue);
+            const parsed = safeJsonParse(jsonFlagValue);
             result = Object.assign(Object.create(null), result, assertJsonObject(parsed, "--json"));
         }
         catch (error) {
@@ -131,7 +136,7 @@ export function parseToolCliArgs(args, stdin) {
         // Single positional arg that looks like JSON object
         if (remainingArgs.length === 1 && arg.startsWith("{")) {
             try {
-                const parsed = JSON.parse(arg);
+                const parsed = safeJsonParse(arg);
                 Object.assign(result, assertJsonObject(parsed, "positional JSON"));
             }
             catch (error) {
@@ -276,8 +281,8 @@ export function buildNamespaceCommands(tools, invokeTool) {
     const groups = new Map();
     for (const tool of tools) {
         const dotIdx = tool.path.indexOf(".");
-        if (dotIdx === -1)
-            continue; // Skip tools without a namespace
+        if (dotIdx <= 0 || dotIdx === tool.path.length - 1)
+            continue; // Skip invalid or un-namespaced tools
         const namespace = tool.path.slice(0, dotIdx);
         const rawName = tool.path.slice(dotIdx + 1);
         const kebabName = camelToKebab(rawName);

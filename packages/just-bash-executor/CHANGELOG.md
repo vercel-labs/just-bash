@@ -1,5 +1,36 @@
 # @just-bash/executor
 
+## 7.0.5
+
+### Patch Changes
+
+- [#822](https://github.com/vercel-labs/just-bash/pull/822) [`be41998`](https://github.com/vercel-labs/just-bash/commit/be419986aa0dad50d50ff8053dc67510e9c16c02) Thanks [@privatenumber](https://github.com/privatenumber)! - Reject JSON flag values and piped JSON objects that exceed the nesting depth or element limit before calling the tool.
+
+- [#812](https://github.com/vercel-labs/just-bash/pull/812) [`0841633`](https://github.com/vercel-labs/just-bash/commit/0841633914f508a2da411b4c440a6c7536ab6e36) Thanks [@cramforce](https://github.com/cramforce)! - Add deterministic structured fuzz suites, static architectural guards, and broad hardening across the runtime, filesystem, network, parser/interpreter, commands, and worker bridges:
+
+  - **Defense-in-depth & worker isolation**: Unify shared defense tables across `DefenseInDepthBox`, `WorkerDefenseInDepth`, `python3`, and `sqlite3` workers; add a fail-closed strict-mode violation latch and abort/host-root stderr scrubbing at the command dispatch boundary; harden dynamic `import()` scheme/query/path normalization, function-target `Object`/`Reflect` descriptor guards, `Object.prototype.__proto__` setter, `Error.prepareStackTrace`, `Module.*`, `process.*`, `AbortSignal.timeout`, `Buffer.allocUnsafe`/`poolSize`, `undici.globalDispatcher`, legacy static `RegExp` properties, and exotic built-in prototypes; route all worker threads through `createIsolatedWorker()` with stripped `{ TZ }` env and lazy `undici` cleanup; add automated main-thread + worker global/process surface canary tests.
+  - **Filesystem & archive sandboxing**: Centralize `writeFileReplacingSymlink` with a single-lock atomic fast path on `ReadWriteFs`/`MountableFs` across `tar`, `gzip`, `sed`, `yq`, `xan`, and `sort -o`; implement `MountableFs.readdirWithFileTypes()`; harden `OverlayFs` FIFO reads, symlink depth limits, and case/Unicode NFC-NFD whiteouts; enforce trailing-slash `EISDIR`, symlink-policy `mv`/`cp`/`rm`/`ln`/`chmod -R`, RFC 8878 `zstd` pre-decompression frame size checks, and `sanitizeFsError` fatal-error preservation.
+  - **Network & `curl`**: Restrict allow-list matching to `http:`/`https:` non-opaque origins with NFKC/control-char path checks and RFC 7230 method validation; fix IPv6 `::` + IPv4-tail parsing and special-purpose IP/hostname ranges; bound cumulative redirect/response headers and duplicate `Content-Length`; harden `curl` header parsing, multipart boundary/escaping, and single-pass `-w` formatting.
+  - **Parser, interpreter, regex, & commands**: Fix arithmetic parser/evaluator recursion, OOM, DAG expansion, and nested `((...))` handling; isolate subshell/pipeline/substitution state; enforce readonly/nameref, array, FD, and `catch`/`.catch` fatal-error propagation across `src/` (backed by codebase-wide AST hygiene tests); add construction-time DAG node budgets and `lint:banned` rules in `query-engine`/`yq`; fix `UserRegex`/`ConstantRegex` zero-length surrogate handling and `matchGlob` bracket/cache bugs; bound eager output in `rg`, `fold`, `comm`, `rev`, `unexpand`, `uniq`, and `sqlite3` formatters; harden `transform/serialize.ts`, `Sandbox`, CLI option parsing, `js-exec` polyfills/ESM resolution, `worker-bridge` SAB bounds/UTF-8 limits/shutdown, and `@just-bash/executor` argument handling.
+  - **Structured fuzzing scripts**: Add `pnpm test:fuzz:structured` (19 deterministic unit fuzz suites with `FUZZ_SEED` / `FUZZ_SCALE`) and `pnpm test:fuzz:structured:deep`, plus 3 WASM fuzz suites.
+
+- Updated dependencies [[`d4b8733`](https://github.com/vercel-labs/just-bash/commit/d4b87333903fe8a62cac62bc53867160b69402ed), [`0841633`](https://github.com/vercel-labs/just-bash/commit/0841633914f508a2da411b4c440a6c7536ab6e36)]:
+  - just-bash@3.6.5
+
+## 7.0.4
+
+### Patch Changes
+
+- Updated dependencies [[`14a53c4`](https://github.com/vercel-labs/just-bash/commit/14a53c45f868cf3df1d339c9166eb8fd959e1f93)]:
+  - just-bash@3.6.4
+
+## 7.0.3
+
+### Patch Changes
+
+- Updated dependencies [[`140aad6`](https://github.com/vercel-labs/just-bash/commit/140aad6b17ccc6b4b7815691ea4e46cb1eb5ecbc)]:
+  - just-bash@3.6.3
+
 ## 7.0.2
 
 ### Patch Changes

@@ -10,8 +10,13 @@
 
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import { ExecutionLimitError } from "../../interpreter/errors.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import {
   assertDefenseContext,
   awaitWithDefenseContext,
@@ -329,9 +334,7 @@ export const yqCommand: RuntimeCommand = {
           ctx.fs.readFile(resolvedFilePath),
         );
       } catch (e) {
-        if (e instanceof SecurityViolationError) {
-          throw e;
-        }
+        rethrowFatalExecutionError(e);
         return {
           stdout: "",
           stderr: `yq: ${files[0]}: No such file or directory\n`,
@@ -458,7 +461,7 @@ export const yqCommand: RuntimeCommand = {
       // Handle inplace mode
       if (options.inplace && filePath) {
         await withDefenseContext("in-place write", () =>
-          ctx.fs.writeFile(filePath, finalOutput),
+          writeFileReplacingSymlink(ctx.fs, filePath, finalOutput),
         );
         return { stdout: "", stderr: "", exitCode: 0 };
       }
@@ -477,7 +480,10 @@ export const yqCommand: RuntimeCommand = {
         exitCode,
       };
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
+      if (
+        e instanceof SecurityViolationError ||
+        e instanceof ExecutionAbortedError
+      ) {
         throw e;
       }
       if (e instanceof ExecutionLimitError) {

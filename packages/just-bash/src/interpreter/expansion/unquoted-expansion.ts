@@ -20,6 +20,7 @@ import type {
   WordPart,
 } from "../../ast/types.js";
 import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { createUserRegex } from "../../regex/index.js";
 import { GlobExpander } from "../../shell/glob.js";
 import { ExecutionLimitError, GlobError } from "../errors.js";
@@ -308,7 +309,7 @@ export async function handleUnquotedArrayPatternReplacement(
       );
     }
   } catch (error) {
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // Invalid regex - return values unchanged
     for (const value of values) {
       pushExpansionValue(ctx, replacedValues, value, replacedBytes);
