@@ -58,7 +58,8 @@ export const exprCommand: RuntimeCommand = {
 function matchBre(str: string, pattern: string): string {
   const ere = breToEre(pattern);
   const match = createUserRegex(`^(?:${ere})`).match(str);
-  if (match?.[1] !== undefined) return match[1];
+  // A group that did not take part is undefined or null, depending on the engine
+  if (typeof match?.[1] === "string") return match[1];
   // The empty alternative always matches, so the result lists every group.
   const groups = createUserRegex(`(?:${ere})|`).match("");
   if (groups && groups.length > 1) return "";

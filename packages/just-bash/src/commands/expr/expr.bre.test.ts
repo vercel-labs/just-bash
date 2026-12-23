@@ -55,6 +55,11 @@ describe("expr uses POSIX basic regular expressions", () => {
     expect(interval).toMatchObject({ stdout: "2\n", exitCode: 0 });
     const sed = await new Bash().exec(`echo 'a{,2}' | sed 's/a{,2}/X/'`);
     expect(sed).toMatchObject({ stdout: "X\n", exitCode: 0 });
+    const address = `printf 'aa\na{2}\n' | sed`;
+    const bre = await new Bash().exec(`${address} -n '/^a{2}$/p'`);
+    expect(bre).toMatchObject({ stdout: "a{2}\n", exitCode: 0 });
+    const ere = await new Bash().exec(`${address} -n -E '/^a{2}$/p'`);
+    expect(ere).toMatchObject({ stdout: "aa\n", exitCode: 0 });
   });
 
   it("keeps $ an anchor before \\|", async () => {
