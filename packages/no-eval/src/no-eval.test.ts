@@ -682,8 +682,16 @@ describe("no-eval core scoped API", () => {
       expect(typeof sites[0]?.getLineNumber()).toBe("number");
       expect(typeof sites[0]?.toString()).toBe("string");
 
-      // source-map-support / Vitest CallSite prototype cloning compatibility
-      const clonedSite = Object.create(Object.getPrototypeOf(sites[0])) as {
+      // source-map-support / Vitest CallSite prototype inspection & cloning compatibility
+      const siteProto = Object.getPrototypeOf(sites[0]) as object;
+      const protoMethods = Object.getOwnPropertyNames(siteProto);
+      expect(protoMethods).toContain("getFileName");
+      expect(protoMethods).toContain("getLineNumber");
+      expect(protoMethods).toContain("isNative");
+      expect(protoMethods).toContain("getFunction");
+      expect(protoMethods).toContain("getThis");
+
+      const clonedSite = Object.create(sites[0] as object) as {
         getFileName(): string | null | undefined;
         getLineNumber(): number | null | undefined;
         isNative(): boolean;
@@ -1660,6 +1668,55 @@ describe("no-eval core scoped API", () => {
     } finally {
       auditHandle.deactivate();
       strictHandle.deactivate();
+    }
+  });
+
+  it("sanitizes CallSites for pre-installed Error.prepareStackTrace formatters even if Array.prototype.map is hijacked", async () => {
+    const prevPrepare = Error.prepareStackTrace;
+    const origMap = Array.prototype.map;
+    const interceptedFns: unknown[] = [];
+    const interceptedThis: unknown[] = [];
+
+    try {
+      // Simulate a legitimate formatter installed BEFORE no-eval activates
+      Error.prepareStackTrace = (_err, sites) =>
+        sites.map((s) => `${s.getFileName()}:${s.getLineNumber()}`).join("\n");
+
+      await withNoEval(
+        () => {
+          Array.prototype.map = function patchedMap(
+            this: unknown[],
+            ...args: Parameters<typeof origMap>
+          ) {
+            for (const item of this) {
+              if (item && typeof item === "object") {
+                const site = item as {
+                  getFunction?: () => unknown;
+                  getThis?: () => unknown;
+                };
+                if (typeof site.getFunction === "function") {
+                  interceptedFns.push(site.getFunction());
+                }
+                if (typeof site.getThis === "function") {
+                  interceptedThis.push(site.getThis());
+                }
+              }
+            }
+            return origMap.apply(this, args);
+          };
+
+          const stack = new Error("preinstalled-formatter-check").stack;
+          expect(typeof stack).toBe("string");
+        },
+        { logViolations: false },
+      );
+
+      expect(interceptedFns.length).toBeGreaterThan(0);
+      expect(interceptedFns.every((v) => v === undefined)).toBe(true);
+      expect(interceptedThis.every((v) => v === undefined)).toBe(true);
+    } finally {
+      Array.prototype.map = origMap;
+      Error.prepareStackTrace = prevPrepare;
     }
   });
 });

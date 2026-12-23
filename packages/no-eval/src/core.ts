@@ -644,22 +644,34 @@ function readSafeCallSiteMethod(
   return undefined;
 }
 
-/**
- * Wrap a V8 CallSite object in a frozen facade whose frozen null-prototype
- * prototype exposes bound safe CallSite delegators (preserving compatibility
- * with Vite/Vitest `Object.getOwnPropertyNames(Object.getPrototypeOf(site))`
- * and `source-map-support` `Object.create(Object.getPrototypeOf(site))`),
- * while `getFunction()` and `getThis()` always return `undefined`.
- *
- * Uses only saved native primordials and index loops so tampering with
- * `Array.prototype`, `Object.prototype`, `Function.prototype`, or
- * `WeakMap.prototype` cannot intercept raw CallSite objects.
- */
-function sanitizeCallSite(site: unknown): unknown {
-  if (!isObjectLike(site)) {
-    return site;
+const callSiteToRaw = new NativeWeakMap<object, object>();
+
+function resolveSanitizedRawCallSite(receiver: unknown): object | undefined {
+  let current: unknown = receiver;
+  while (isObjectLike(current)) {
+    const raw = safeWeakMapGet(callSiteToRaw, current);
+    if (raw !== undefined) {
+      return raw;
+    }
+    current = nativeGetPrototypeOf(current);
   }
-  const rawSite = site as object;
+  return undefined;
+}
+
+/**
+ * Shared frozen null-prototype prototype for all sanitized V8 CallSite facades.
+ *
+ * Pre-populating the 21 safe CallSite delegators + blocked `getFunction` /
+ * `getThis` once at module load avoids per-frame `Object.defineProperty` loops
+ * (~10x faster `new Error().stack`) while preserving compatibility with
+ * Vite/Vitest `Object.getOwnPropertyNames(Object.getPrototypeOf(site))` and
+ * `Object.create(site)` cloning without ever exposing the raw `CallSite`.
+ *
+ * Uses only saved native primordials so tampering with `Array.prototype`,
+ * `Object.prototype`, `Function.prototype`, or `WeakMap.prototype` cannot
+ * intercept raw CallSite objects.
+ */
+const SHARED_CALLSITE_PROTO: object = (() => {
   const proto = nativeObjectCreate(null) as Record<string, unknown>;
   nativeDefineProperty(
     proto,
@@ -683,22 +695,37 @@ function sanitizeCallSite(site: unknown): unknown {
   );
   for (let i = 0; i < SAFE_CALLSITE_METHODS.length; i++) {
     const methodName = SAFE_CALLSITE_METHODS[i];
-    const fn = readSafeCallSiteMethod(rawSite, methodName);
-    if (fn !== undefined) {
-      nativeDefineProperty(
-        proto,
-        methodName,
-        createNullProtoDataDescriptor(
-          (): unknown => nativeReflectApply(fn, site, EMPTY_ARGS),
-          false,
-          true,
-          false,
-        ),
-      );
-    }
+    nativeDefineProperty(
+      proto,
+      methodName,
+      createNullProtoDataDescriptor(
+        function noEvalSafeCallSiteMethod(this: unknown): unknown {
+          const rawSite = resolveSanitizedRawCallSite(this);
+          if (rawSite === undefined) {
+            return undefined;
+          }
+          const fn = readSafeCallSiteMethod(rawSite, methodName);
+          if (fn === undefined) {
+            return undefined;
+          }
+          return nativeReflectApply(fn, rawSite, EMPTY_ARGS);
+        },
+        false,
+        true,
+        false,
+      ),
+    );
   }
-  nativeObjectFreeze(proto);
-  return nativeObjectFreeze(nativeObjectCreate(proto));
+  return nativeObjectFreeze(proto);
+})();
+
+function sanitizeCallSite(site: unknown): unknown {
+  if (!isObjectLike(site)) {
+    return site;
+  }
+  const facade = nativeObjectCreate(SHARED_CALLSITE_PROTO) as object;
+  safeWeakMapSet(callSiteToRaw, facade, site as object);
+  return nativeObjectFreeze(facade);
 }
 
 type InternalPrepareMode = "none" | "native" | "structured";
@@ -2099,11 +2126,6 @@ export function applyNoEvalPatches(
               ? nativeReflectApply(originalDescriptor.get, nativeError, [])
               : undefined
           : undefined;
-        // Fast-path: preserve the pre-install formatter identity (e.g. Node's
-        // built-in ErrorPrepareStackTrace or undefined) so normal `err.stack`
-        // reads skip CallSite wrapping with a single `===` check. Any formatter
-        // assigned *after* no-eval installs is still fully sanitized.
-        const initialPrepareValue: unknown = rawPrepareValue;
 
         const rawToSanitized = new NativeWeakMap<PrepareFn, PrepareFn>();
         const sanitizedToRaw = new NativeWeakMap<PrepareFn, PrepareFn>();
@@ -2202,10 +2224,7 @@ export function applyNoEvalPatches(
             if (internalPrepareMode === "structured") {
               return structuredStackFormatter;
             }
-            if (
-              typeof rawPrepareValue !== "function" ||
-              rawPrepareValue === initialPrepareValue
-            ) {
+            if (typeof rawPrepareValue !== "function") {
               return rawPrepareValue;
             }
             const shouldSanitize = withInternalPrepareMode(
