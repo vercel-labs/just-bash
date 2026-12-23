@@ -1624,4 +1624,42 @@ describe("no-eval core scoped API", () => {
     handleB.deactivate();
     expect(box.isActive()).toBe(false);
   });
+
+  it("keeps enforcing scopes guarded when an overlapping audit scope assigns a guarded global", async () => {
+    const savedCompile = WebAssembly.compile;
+    const minimalWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ]);
+
+    const box = NoEvalBox.getInstance();
+    const strictHandle = box.activate({
+      blockWebAssembly: true,
+      logViolations: false,
+    });
+    const auditHandle = box.activate({
+      auditMode: true,
+      blockWebAssembly: true,
+      logViolations: false,
+    });
+
+    try {
+      // Audit scope assigns the saved native function back onto WebAssembly.compile
+      auditHandle.run(() => {
+        (WebAssembly as unknown as Record<string, unknown>).compile =
+          savedCompile;
+        expect(WebAssembly.compile).toBe(savedCompile);
+      });
+
+      // Overlapping strict scope must STILL receive the guarded proxy and block compilation
+      strictHandle.run(() => {
+        expect(WebAssembly.compile).not.toBe(savedCompile);
+        expect(() => WebAssembly.compile(minimalWasm)).toThrow(
+          NoEvalViolationError,
+        );
+      });
+    } finally {
+      auditHandle.deactivate();
+      strictHandle.deactivate();
+    }
+  });
 });

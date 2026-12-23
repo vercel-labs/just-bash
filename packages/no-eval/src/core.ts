@@ -1770,10 +1770,16 @@ export function applyNoEvalPatches(
         prop,
         createNullProtoAccessorDescriptor(
           () => {
-            if (assignedInAudit) {
-              return fallbackValue;
-            }
             if (controller.isActive() && isGateActive()) {
+              // Only expose audit-mode assignments inside auditing (non-blocking)
+              // scopes; overlapping enforcing scopes must always receive the proxy.
+              if (
+                assignedInAudit &&
+                controller.shouldAudit("tamper_attempt") &&
+                !controller.shouldBlock("tamper_attempt")
+              ) {
+                return fallbackValue;
+              }
               return proxyValue;
             }
             return fallbackValue;
