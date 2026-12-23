@@ -92,7 +92,7 @@ function linkNodeModules(tmpAppDir: string): void {
 }
 
 describe("Next.js integration with no-eval in instrumentation.ts", () => {
-  let tmpAppDir = "";
+  const tmpDirs: string[] = [];
   let nextBin = "";
 
   beforeAll(() => {
@@ -107,17 +107,31 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
         },
       );
     }
+    nextBin = path.join(pkgDir, "node_modules", ".bin", "next");
+  });
 
+  afterAll(() => {
+    for (const dir of tmpDirs) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function buildNextApp(instrumentationSource?: string): string {
     // Place the temporary build directory inside the monorepo workspace root so
     // Turbopack's hermetic filesystem root resolves workspace `node_modules`.
-    tmpAppDir = fs.mkdtempSync(path.join(pkgDir, ".nextjs-test-"));
-    fs.cpSync(fixtureDir, tmpAppDir, { recursive: true });
-    linkNodeModules(tmpAppDir);
-
-    nextBin = path.join(pkgDir, "node_modules", ".bin", "next");
+    const appDir = fs.mkdtempSync(path.join(pkgDir, ".nextjs-test-"));
+    tmpDirs.push(appDir);
+    fs.cpSync(fixtureDir, appDir, { recursive: true });
+    if (instrumentationSource !== undefined) {
+      fs.writeFileSync(
+        path.join(appDir, "instrumentation.ts"),
+        instrumentationSource,
+      );
+    }
+    linkNodeModules(appDir);
 
     execFileSync(nextBin, ["build"], {
-      cwd: tmpAppDir,
+      cwd: appDir,
       env: {
         ...process.env,
         NODE_ENV: "production",
@@ -125,15 +139,11 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       },
       stdio: "pipe",
     });
-  }, 60_000);
 
-  afterAll(() => {
-    if (tmpAppDir) {
-      fs.rmSync(tmpAppDir, { recursive: true, force: true });
-    }
-  });
+    return appDir;
+  }
 
-  async function verifyNextServer(mode: "lock" | "install"): Promise<void> {
+  async function verifyNextServer(appDir: string): Promise<void> {
     const port = await findFreePort();
     const baseUrl = `http://127.0.0.1:${port}`;
     const logs: string[] = [];
@@ -142,12 +152,11 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       nextBin,
       ["start", "-H", "127.0.0.1", "-p", String(port)],
       {
-        cwd: tmpAppDir,
+        cwd: appDir,
         env: {
           ...process.env,
           NODE_ENV: "production",
           NEXT_TELEMETRY_DISABLED: "1",
-          NO_EVAL_MODE: mode,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -262,11 +271,24 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
     }
   }
 
-  it('boots Next.js with `import "no-eval/lock"` in instrumentation.ts, renders SSR, and blocks all attacks', async () => {
-    await verifyNextServer("lock");
+  it('boots Next.js with line-1 `import "no-eval/lock"` in instrumentation.ts, renders SSR, and blocks all attacks', async () => {
+    const appDir = buildNextApp();
+    await verifyNextServer(appDir);
   }, 60_000);
 
-  it("boots Next.js with `installNoEval()` in instrumentation.ts, renders SSR, and blocks all attacks", async () => {
-    await verifyNextServer("install");
+  it("boots Next.js with top-level `installNoEval()` in instrumentation.ts, renders SSR, and blocks all attacks", async () => {
+    const appDir = buildNextApp(
+      [
+        'import { installNoEval } from "no-eval";',
+        "",
+        "const handle = installNoEval();",
+        "(globalThis as Record<string, unknown>).__NO_EVAL_PATCH_FAILURES__ =",
+        "  handle.getPatchFailures();",
+        "",
+        "export function register(): void {}",
+        "",
+      ].join("\n"),
+    );
+    await verifyNextServer(appDir);
   }, 60_000);
 });

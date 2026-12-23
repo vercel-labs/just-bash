@@ -31,32 +31,39 @@ node --require no-eval/lock dist/server.cjs
 
 ### 2. Next.js (`instrumentation.ts`)
 
-Activate `no-eval` at server startup in Next.js App Router using [`instrumentation.ts`](https://nextjs.org/docs/app/guides/instrumentation):
+Put `import "no-eval/lock";` on **line 1** of [`instrumentation.ts`](https://nextjs.org/docs/app/guides/instrumentation) — before any other static imports — so the realm is locked before application dependencies initialize (works in both Node.js and Edge runtimes via the `"edge-light"` export condition):
 
 ```ts
 // instrumentation.ts
+import "no-eval/lock";
+
 export async function register() {
-  if (process.env.NEXT_RUNTIME === "nodejs") {
-    await import("no-eval/lock");
-  }
+  // Other instrumentation setup runs with eval/Function already locked
 }
 ```
 
-Or with programmatic options (such as audit logging or custom telemetry):
+Or with programmatic options (such as audit logging, custom telemetry, or capability-scoped `allowEval`):
 
 ```ts
 // instrumentation.ts
+import { installNoEval } from "no-eval";
+
+export const noEvalGuard = installNoEval({
+  onViolation(violation) {
+    console.error("[security]", violation.type, violation.path);
+  },
+});
+
 export async function register() {
-  if (process.env.NEXT_RUNTIME === "nodejs") {
-    const { installNoEval } = await import("no-eval");
-    installNoEval({
-      onViolation(violation) {
-        console.error("[security]", violation.type, violation.path);
-      },
-    });
-  }
+  // Other instrumentation setup
 }
 ```
+
+> **Why line 1? (Zod v4 & JIT schema compilers)**
+>
+> Libraries like **Zod v4** (`zod@4.x` / `zod@3.25.x`) probe `new Function("")` **at `z.object({...})` construction time (module top level)** and permanently cache whether JIT compilation is enabled.
+> - When `import "no-eval/lock";` runs on **line 1** of `instrumentation.ts` (or via `node --import no-eval/lock`) *before* any module imports Zod, Zod's probe catches `NoEvalViolationError` once, caches `allowsEval = false`, and runs 100% JIT-less with **zero `allowCallers` rules** needed.
+> - If a static import above `no-eval` loads Zod and constructs a `z.object(...)` *before* `no-eval` locks down (for example, if you defer `await import("no-eval/lock")` inside `register()` after top-level imports), Zod caches `fastEnabled = true` and later throws when `.parse()` tries to JIT-compile. Always load `no-eval` first!
 
 ### 3. Audit mode (observe before enforcing)
 
