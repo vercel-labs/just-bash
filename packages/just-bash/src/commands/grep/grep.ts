@@ -697,7 +697,10 @@ export const grepCommand: RuntimeCommand = {
 
               if (isDirectory) {
                 if (!recursive) {
-                  return { error: `grep: ${file}: Is a directory\n` };
+                  return {
+                    error: `grep: ${file}: Is a directory\n`,
+                    skipped: true,
+                  };
                 }
                 return null;
               }
@@ -762,7 +765,7 @@ export const grepCommand: RuntimeCommand = {
 
         if ("error" in res && res.error) {
           stderr += res.error;
-          if (!res.error.includes("Is a directory")) {
+          if (!("skipped" in res)) {
             anyError = true;
           }
           continue;

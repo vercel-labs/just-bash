@@ -4,10 +4,17 @@ import { InMemoryFs } from "../fs/in-memory-fs/in-memory-fs.js";
 import type { IFileSystem } from "../fs/interface.js";
 
 /**
- * A filesystem that refuses every operation on one path with the given error,
- * the way a host filesystem refuses a file its permissions keep closed.
+ * A filesystem that fails operations on one path with the given error: every
+ * operation, or only the named ones, the way a host filesystem lets a file be
+ * stated but not opened. Only the first argument is matched, so a copy or move
+ * onto the path still goes through.
  */
-function refusing(fs: IFileSystem, path: string, error: Error): IFileSystem {
+function refusing(
+  fs: IFileSystem,
+  path: string,
+  error: Error,
+  operations?: readonly string[],
+): IFileSystem {
   return new Proxy(fs, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
@@ -15,7 +22,10 @@ function refusing(fs: IFileSystem, path: string, error: Error): IFileSystem {
         return value;
       }
       return (...args: unknown[]) => {
-        if (args[0] === path) {
+        if (
+          args[0] === path &&
+          (operations === undefined || operations.includes(String(prop)))
+        ) {
           return Promise.reject(error);
         }
         return value.apply(target, args);
@@ -66,6 +76,66 @@ describe("a failed file operation is reported by its errno", () => {
   ])("%s", async (command, stderr) => {
     const result = await shell(denied).exec(command);
     expect(result.stderr).toBe(stderr);
+    expect(result.exitCode).not.toBe(0);
+  });
+
+  const reads = ["readFile", "readFileBuffer", "readFileBytes"];
+  const listings = ["readdir", "readdirWithFileTypes"];
+
+  it.each([
+    ["cat private/notes.txt", "cat: private/notes.txt: Permission denied\n"],
+    ["head private/notes.txt", "head: private/notes.txt: Permission denied\n"],
+    ["tail private/notes.txt", "tail: private/notes.txt: Permission denied\n"],
+    ["wc private/notes.txt", "wc: private/notes.txt: Permission denied\n"],
+    [
+      "grep secret private/notes.txt",
+      "grep: private/notes.txt: Permission denied\n",
+    ],
+  ])("%s when only the read is refused", async (command, stderr) => {
+    const fs = refusing(
+      new InMemoryFs({ "/home/user/private/notes.txt": "secret\n" }),
+      "/home/user/private/notes.txt",
+      denied,
+      reads,
+    );
+    const result = await new Bash({ fs, cwd: "/home/user" }).exec(command);
+    expect(result.stderr).toBe(stderr);
+    expect(result.exitCode).not.toBe(0);
+  });
+
+  it("ls when only the listing is refused", async () => {
+    const fs = refusing(
+      new InMemoryFs({ "/home/user/private/notes.txt": "secret\n" }),
+      "/home/user/private",
+      denied,
+      listings,
+    );
+    const result = await new Bash({ fs, cwd: "/home/user" }).exec("ls private");
+    expect(result.stderr).toBe("ls: private: Permission denied\n");
+    expect(result.exitCode).toBe(2);
+  });
+
+  it("grep exits 2 when a read fails with EISDIR", async () => {
+    const result = await shell(withCode("refused", "EISDIR")).exec(
+      "grep hello private/notes.txt open.txt",
+    );
+    expect(result.stdout).toBe("open.txt:hello\n");
+    expect(result.stderr).toBe("grep: private/notes.txt: Is a directory\n");
+    expect(result.exitCode).toBe(2);
+  });
+
+  it.each([
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "sort",
+    "uniq",
+    "cut -c1",
+    "jq .",
+  ])("%s calls an empty operand a missing file", async (command) => {
+    const result = await shell(denied).exec(`${command} ''`);
+    expect(result.stderr).toContain("No such file or directory");
     expect(result.exitCode).not.toBe(0);
   });
 

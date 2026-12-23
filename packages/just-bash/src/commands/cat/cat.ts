@@ -8,7 +8,10 @@ import type {
   RuntimeCommandContext,
 } from "../../types.js";
 import { parseArgs } from "../../utils/args.js";
-import { accountFileInput } from "../../utils/file-reader.js";
+import {
+  accountFileInput,
+  resolveFileOperand,
+} from "../../utils/file-reader.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 
 const catHelp = {
@@ -117,7 +120,7 @@ export const catCommand: RuntimeCommand = {
         const content =
           file === "-"
             ? ctx.stdin
-            : await readBytesFrom(ctx.fs, ctx.fs.resolvePath(ctx.cwd, file));
+            : await readBytesFrom(ctx.fs, resolveFileOperand(ctx, file));
         const rawContent = latin1FromBytes(content);
         const contentLength = rawContent.length;
         const inputLimit = Math.min(
