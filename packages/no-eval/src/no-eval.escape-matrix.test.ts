@@ -1634,5 +1634,103 @@ describe("no-eval exhaustive escape matrix", () => {
     );
     expect(fakeMarkerRes.status, fakeMarkerRes.stderr).toBe(0);
     expect(fakeMarkerRes.stdout.trim()).toBe("FAKE_MARKER_HARDENED_OK");
+
+    // 5. Critical patch failure (pre-frozen Function.prototype.constructor) reports isLocked() === false + logs alert
+    const criticalFailScript = `
+      import { installNoEval, isNoEvalLocked } from ${JSON.stringify(indexUrl)};
+      const origFn = Function;
+      Object.defineProperty(Function.prototype, "constructor", {
+        value: origFn,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
+
+      const handle = installNoEval();
+      if (handle.isLocked() !== false) {
+        throw new Error("Expected handle.isLocked() === false on critical patch failure");
+      }
+      if (isNoEvalLocked() !== false) {
+        throw new Error("Expected isNoEvalLocked() === false on critical patch failure");
+      }
+      if (!handle.getPatchFailures().includes("Function.prototype.constructor")) {
+        throw new Error("Expected Function.prototype.constructor in patchFailures");
+      }
+      console.log("CRITICAL_FAIL_HONEST_OK");
+    `;
+    const critRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", criticalFailScript],
+      { encoding: "utf8" },
+    );
+    expect(critRes.status, critRes.stderr).toBe(0);
+    expect(critRes.stdout.trim()).toBe("CRITICAL_FAIL_HONEST_OK");
+    expect(critRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(critRes.stderr).toContain("Function.prototype.constructor");
+
+    // 6. Refuses silent enforcement downgrade: no-eval/audit followed by installNoEval() / no-eval/lock
+    //    throws loudly in BOTH same-bundle and cross-bundle (ESM -> CJS) calls!
+    const downgradeScript = `
+      import { createRequire } from "node:module";
+      import ${JSON.stringify(auditUrl)};
+      import { installNoEval, isNoEvalLocked } from ${JSON.stringify(indexUrl)};
+
+      if (isNoEvalLocked() !== false) {
+        throw new Error("Expected isNoEvalLocked() === false in audit mode");
+      }
+
+      let sameBundleErr;
+      try {
+        installNoEval();
+      } catch (e) {
+        sameBundleErr = e;
+      }
+      if (!(sameBundleErr instanceof Error) || !sameBundleErr.message.includes("downgrade")) {
+        throw new Error("Expected same-bundle downgrade error, got: " + String(sameBundleErr));
+      }
+
+      // Calling with matching auditMode: true succeeds and returns read-only handle
+      const auditAgain = installNoEval({ auditMode: true });
+      if (auditAgain.isLocked() !== false) {
+        throw new Error("Expected auditAgain.isLocked() === false");
+      }
+
+      // Cross-bundle CJS require("no-eval/lock") after ESM import("no-eval/audit") must ALSO throw loudly!
+      const require = createRequire(import.meta.url);
+      const cjsIndex = require(${JSON.stringify(indexCjs)});
+      let crossBundleErr;
+      try {
+        cjsIndex.installNoEval();
+      } catch (e) {
+        crossBundleErr = e;
+      }
+      if (!(crossBundleErr instanceof Error) || !crossBundleErr.message.includes("downgrade")) {
+        throw new Error("Expected cross-bundle downgrade error, got: " + String(crossBundleErr));
+      }
+
+      // 7. no-eval/audit keeps Object.* descriptors configurable/writable so polyfills work observationally
+      const origAssign = Object.assign;
+      const polyfillAssign = function polyfillAssign(target, ...sources) {
+        return origAssign(target, ...sources);
+      };
+      Object.defineProperty(Object, "assign", {
+        value: polyfillAssign,
+        configurable: true,
+        writable: true,
+      });
+      if (Object.assign !== polyfillAssign) {
+        throw new Error("auditMode blocked Object.defineProperty(Object, 'assign', ...) polyfill!");
+      }
+      console.log("DOWNGRADE_AND_AUDIT_POLYFILL_OK");
+    `;
+    const downgradeRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", downgradeScript],
+      { encoding: "utf8" },
+    );
+    expect(downgradeRes.status, downgradeRes.stderr).toBe(0);
+    expect(downgradeRes.stdout.trim()).toBe("DOWNGRADE_AND_AUDIT_POLYFILL_OK");
+    expect(downgradeRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(downgradeRes.stderr).toContain('"mode":"audit"');
   });
 });

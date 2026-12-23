@@ -1703,7 +1703,7 @@ describe("no-eval core scoped API", () => {
               }
             }
             return origMap.apply(this, args);
-          };
+          } as typeof origMap;
 
           const stack = new Error("preinstalled-formatter-check").stack;
           expect(typeof stack).toBe("string");
@@ -1717,6 +1717,58 @@ describe("no-eval core scoped API", () => {
     } finally {
       Array.prototype.map = origMap;
       Error.prepareStackTrace = prevPrepare;
+    }
+  });
+
+  it("does not let NoEvalBox.getInstance({ enabled: false }) silently disable withNoEval / withNoEvalSync", async () => {
+    NoEvalBox.getInstance({ enabled: false });
+
+    await withNoEval(
+      () => {
+        expect(() => new Function("return 1")()).toThrow(NoEvalViolationError);
+      },
+      { logViolations: false },
+    );
+
+    withNoEvalSync(
+      () => {
+        expect(() => new Function("return 1")()).toThrow(NoEvalViolationError);
+      },
+      { logViolations: false },
+    );
+
+    // Explicit opt-out on withNoEval still works
+    expect(
+      withNoEvalSync(() => new Function("return 99")(), { enabled: false }),
+    ).toBe(99);
+  });
+
+  it("preserves legitimate Error.prepareStackTrace and unprotected setTimeout updates after scoped withNoEval restores", async () => {
+    const origPrepare = Error.prepareStackTrace;
+    const origSetTimeout = globalThis.setTimeout;
+    const customPrepare = (_err: Error, sites: NodeJS.CallSite[]): string =>
+      `custom:${sites.length}`;
+    const customSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number) =>
+      origSetTimeout(fn, ms)) as typeof globalThis.setTimeout;
+
+    try {
+      await withNoEval(
+        async () => {
+          // Legitimate sanitize-mode Error.prepareStackTrace assignment inside scope
+          Error.prepareStackTrace = customPrepare;
+          // Concurrent unprotected write via runTrusted (simulates concurrent unprotected task)
+          runTrusted(() => {
+            globalThis.setTimeout = customSetTimeout;
+          });
+        },
+        { logViolations: false },
+      );
+
+      expect(Error.prepareStackTrace).toBe(customPrepare);
+      expect(globalThis.setTimeout).toBe(customSetTimeout);
+    } finally {
+      Error.prepareStackTrace = origPrepare;
+      globalThis.setTimeout = origSetTimeout;
     }
   });
 });

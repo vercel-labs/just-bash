@@ -571,16 +571,20 @@ export async function withNoEval<T>(
   fn: () => Promise<T> | T,
   options?: NoEvalConfig,
 ): Promise<T> {
-  if (
-    readOwnConfigProp(options, "enabled") !== false &&
-    !isAsyncContextSupported()
-  ) {
+  const explicitEnabled = readOwnConfigProp(options, "enabled");
+  if (explicitEnabled !== false && !isAsyncContextSupported()) {
     throw new Error(
       "no-eval: withNoEval() requires AsyncLocalStorage (unavailable in this runtime); use installNoEval() instead.",
     );
   }
   const box = NoEvalBox.getInstance();
-  const handle = box.activate(options);
+  // Explicitly resolve `enabled` from `options` (default `true`) so an earlier
+  // `NoEvalBox.getInstance({ enabled: false })` call cannot silently disable
+  // `withNoEval()`.
+  const effectiveOptions: NoEvalConfig = options
+    ? { ...options, enabled: explicitEnabled ?? true }
+    : { enabled: true };
+  const handle = box.activate(effectiveOptions);
   try {
     return await handle.run(fn);
   } finally {
@@ -597,16 +601,17 @@ export async function withNoEval<T>(
  * in runtimes without `AsyncLocalStorage` (such as browsers).
  */
 export function withNoEvalSync<T>(fn: () => T, options?: NoEvalConfig): T {
-  if (
-    readOwnConfigProp(options, "enabled") !== false &&
-    !isAsyncContextSupported()
-  ) {
+  const explicitEnabled = readOwnConfigProp(options, "enabled");
+  if (explicitEnabled !== false && !isAsyncContextSupported()) {
     throw new Error(
       "no-eval: withNoEvalSync() requires AsyncLocalStorage (unavailable in this runtime); use installNoEval() instead.",
     );
   }
   const box = NoEvalBox.getInstance();
-  const handle = box.activate(options);
+  const effectiveOptions: NoEvalConfig = options
+    ? { ...options, enabled: explicitEnabled ?? true }
+    : { enabled: true };
+  const handle = box.activate(effectiveOptions);
   try {
     return handle.run(fn);
   } finally {

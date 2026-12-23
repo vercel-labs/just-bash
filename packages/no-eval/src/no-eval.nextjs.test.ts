@@ -1,6 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -8,6 +9,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(__dirname, "..");
 const fixtureDir = path.join(pkgDir, "test", "fixtures", "nextjs-app");
+
+function createSanitizedNextEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+    NODE_ENV: "production",
+    NEXT_TELEMETRY_DISABLED: "1",
+  };
+}
 
 function findFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -87,6 +98,17 @@ async function stopChildProcess(child: ChildProcess): Promise<void> {
 function linkNodeModules(tmpAppDir: string): void {
   const targetNodeModules = path.join(tmpAppDir, "node_modules");
   fs.mkdirSync(targetNodeModules, { recursive: true });
+  const pkgNodeModules = path.join(pkgDir, "node_modules");
+  for (const dep of ["next", "react", "react-dom", "typescript"]) {
+    const depSrc = path.join(pkgNodeModules, dep);
+    if (fs.existsSync(depSrc)) {
+      fs.symlinkSync(depSrc, path.join(targetNodeModules, dep), "dir");
+    }
+  }
+  const typesSrc = path.join(pkgNodeModules, "@types");
+  if (fs.existsSync(typesSrc)) {
+    fs.symlinkSync(typesSrc, path.join(targetNodeModules, "@types"), "dir");
+  }
   // Link the built `no-eval` package itself as `node_modules/no-eval`
   fs.symlinkSync(pkgDir, path.join(targetNodeModules, "no-eval"), "dir");
 }
@@ -117,9 +139,9 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
   });
 
   function buildNextApp(instrumentationSource?: string): string {
-    // Place the temporary build directory inside the monorepo workspace root so
-    // Turbopack's hermetic filesystem root resolves workspace `node_modules`.
-    const appDir = fs.mkdtempSync(path.join(pkgDir, ".nextjs-test-"));
+    const appDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "no-eval-nextjs-test-"),
+    );
     tmpDirs.push(appDir);
     fs.cpSync(fixtureDir, appDir, { recursive: true });
     if (instrumentationSource !== undefined) {
@@ -130,13 +152,9 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
     }
     linkNodeModules(appDir);
 
-    execFileSync(nextBin, ["build"], {
+    execFileSync(nextBin, ["build", "--webpack"], {
       cwd: appDir,
-      env: {
-        ...process.env,
-        NODE_ENV: "production",
-        NEXT_TELEMETRY_DISABLED: "1",
-      },
+      env: createSanitizedNextEnv(),
       stdio: "pipe",
     });
 
@@ -153,11 +171,7 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       ["start", "-H", "127.0.0.1", "-p", String(port)],
       {
         cwd: appDir,
-        env: {
-          ...process.env,
-          NODE_ENV: "production",
-          NEXT_TELEMETRY_DISABLED: "1",
-        },
+        env: createSanitizedNextEnv(),
         stdio: ["ignore", "pipe", "pipe"],
       },
     );

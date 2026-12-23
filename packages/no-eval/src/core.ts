@@ -1401,6 +1401,7 @@ interface OriginalDescriptorEntry {
   readonly target: object;
   readonly prop: PropertyKey;
   readonly descriptor: PropertyDescriptor | undefined;
+  readonly getUpdatedValue?: () => { modified: boolean; value: unknown };
 }
 
 export interface AppliedPatchSession {
@@ -1644,7 +1645,13 @@ export function applyNoEvalPatches(
   controller: PatchController,
   initialFeatures: PatchFeatureSet,
   permanent: boolean,
+  auditMode = false,
 ): AppliedPatchSession {
+  // Hard-lock descriptors (configurable: false / writable: false) only for
+  // permanent enforcing lockdown. Permanent `auditMode: true` (`no-eval/audit`)
+  // keeps descriptors configurable & writable so polyfills and instrumentation
+  // remain genuinely observational.
+  const hardLock = permanent && !auditMode;
   const originals: OriginalDescriptorEntry[] = [];
   const originalPrototypes: Array<{
     target: object;
@@ -1739,12 +1746,14 @@ export function applyNoEvalPatches(
     target: object,
     prop: PropertyKey,
     descriptor: PropertyDescriptor | undefined,
+    getUpdatedValue?: () => { modified: boolean; value: unknown },
   ): void => {
     if (!permanent) {
       safeArrayPush(originals, {
         target,
         prop,
         descriptor: cloneDescriptorNullProto(descriptor),
+        getUpdatedValue,
       });
     }
   };
@@ -1777,11 +1786,15 @@ export function applyNoEvalPatches(
         safeArrayPush(patchFailures, path);
         return false;
       }
-      recordOriginal(target, prop, originalDescriptor);
-      addProtectedProperty(target, prop);
-
       let fallbackValue = readOwnValue(target, prop);
+      let fallbackModified = false;
       let assignedInAudit = false;
+
+      recordOriginal(target, prop, originalDescriptor, () => ({
+        modified: fallbackModified,
+        value: fallbackValue,
+      }));
+      addProtectedProperty(target, prop);
 
       const guardedSet = function noEvalAccessorSet(value: unknown): void {
         const gated = isGateActive();
@@ -1828,11 +1841,13 @@ export function applyNoEvalPatches(
             { boundaryFn: guardedSet as StackBoundaryFn, mode: "audit" },
           );
           fallbackValue = value;
+          fallbackModified = true;
           assignedInAudit = true;
           return;
         }
-        if (!permanent) {
+        if (!hardLock) {
           fallbackValue = value;
+          fallbackModified = true;
         }
       };
 
@@ -1857,7 +1872,7 @@ export function applyNoEvalPatches(
           },
           guardedSet,
           originalDescriptor?.enumerable ?? false,
-          !permanent,
+          !hardLock,
         ),
       );
       return true;
@@ -2024,7 +2039,7 @@ export function applyNoEvalPatches(
             { boundaryFn: ctorSet as StackBoundaryFn, mode: "audit" },
           );
         }
-        if (!permanent) {
+        if (!hardLock) {
           nativeDefineProperty(
             prototype,
             "constructor",
@@ -2040,7 +2055,7 @@ export function applyNoEvalPatches(
           () => proxyCtor,
           ctorSet,
           originalDescriptor?.enumerable ?? false,
-          !permanent,
+          !hardLock,
         ),
       );
     } catch {
@@ -2110,10 +2125,6 @@ export function applyNoEvalPatches(
       if (originalDescriptor && !originalDescriptor.configurable) {
         safeArrayPush(patchFailures, "Error.prepareStackTrace");
       } else {
-        recordOriginal(nativeError, "prepareStackTrace", originalDescriptor);
-        addProtectedProperty(nativeError, "prepareStackTrace");
-        addProtectedTarget(nativeError);
-
         type PrepareFn = (
           err: unknown,
           structuredStackTrace: unknown,
@@ -2126,6 +2137,19 @@ export function applyNoEvalPatches(
               ? nativeReflectApply(originalDescriptor.get, nativeError, [])
               : undefined
           : undefined;
+        let prepareValueModified = false;
+
+        recordOriginal(
+          nativeError,
+          "prepareStackTrace",
+          originalDescriptor,
+          () => ({
+            modified: prepareValueModified,
+            value: rawPrepareValue,
+          }),
+        );
+        addProtectedProperty(nativeError, "prepareStackTrace");
+        addProtectedTarget(nativeError);
 
         const rawToSanitized = new NativeWeakMap<PrepareFn, PrepareFn>();
         const sanitizedToRaw = new NativeWeakMap<PrepareFn, PrepareFn>();
@@ -2214,6 +2238,7 @@ export function applyNoEvalPatches(
           } else {
             rawPrepareValue = value;
           }
+          prepareValueModified = true;
         };
 
         const prepareStackTraceGet =
@@ -2250,7 +2275,7 @@ export function applyNoEvalPatches(
             prepareStackTraceGet,
             prepareStackTraceSet,
             originalDescriptor?.enumerable ?? false,
-            !permanent,
+            !hardLock,
           ),
         );
         installedPrepareStackTraceGetter = prepareStackTraceGet;
@@ -2746,9 +2771,9 @@ export function applyNoEvalPatches(
         "revocable",
         createNullProtoDataDescriptor(
           trackedRevocable,
-          false,
+          !hardLock,
           revocableDesc.enumerable === true,
-          !permanent,
+          !hardLock,
         ),
       );
     }
@@ -3084,9 +3109,9 @@ export function applyNoEvalPatches(
         prop,
         createNullProtoDataDescriptor(
           guarded,
-          false,
+          !hardLock,
           descriptor.enumerable === true,
-          !permanent,
+          !hardLock,
         ),
       );
     } catch {
@@ -3153,7 +3178,7 @@ export function applyNoEvalPatches(
             protoDescriptor.get,
             protoSet,
             protoDescriptor.enumerable === true,
-            !permanent,
+            !hardLock,
           ),
         );
       }
@@ -3183,7 +3208,24 @@ export function applyNoEvalPatches(
     for (let i = originals.length - 1; i >= 0; i--) {
       const entry = originals[i];
       try {
-        if (entry.descriptor) {
+        const updated = entry.getUpdatedValue?.();
+        if (updated?.modified) {
+          if (updated.value === undefined && !entry.descriptor) {
+            nativeReflectDeleteProperty(entry.target, entry.prop);
+          } else {
+            nativeDefineProperty(
+              entry.target,
+              entry.prop,
+              createNullProtoDataDescriptor(
+                updated.value,
+                entry.descriptor?.writable ?? true,
+                entry.descriptor?.enumerable ??
+                  entry.prop !== "prepareStackTrace",
+                entry.descriptor?.configurable ?? true,
+              ),
+            );
+          }
+        } else if (entry.descriptor) {
           nativeDefineProperty(entry.target, entry.prop, entry.descriptor);
         } else {
           nativeReflectDeleteProperty(entry.target, entry.prop);
@@ -3212,8 +3254,165 @@ export function applyNoEvalPatches(
 const NO_EVAL_LOCKED_SYMBOL: unique symbol = Symbol.for(
   "no-eval.permanentlyLocked",
 ) as never;
+const NO_EVAL_POLICY_SYMBOL: unique symbol = Symbol.for(
+  "no-eval.permanentPolicy",
+) as never;
+
+interface InstalledPermanentPolicy {
+  readonly auditMode: boolean;
+  readonly locked: boolean;
+  readonly excludeViolationTypes: readonly NoEvalViolationType[];
+  readonly blockStringTimers: boolean;
+  readonly blockShadowRealm: boolean;
+  readonly blockWebAssembly: boolean;
+  readonly prepareStackTrace: NoEvalPrepareStackTraceMode;
+}
+
+const CRITICAL_PATCH_PATH_TYPES: ReadonlyArray<
+  readonly [string, NoEvalViolationType]
+> = nativeObjectFreeze([
+  nativeObjectFreeze(["globalThis.eval", "eval"] as const),
+  nativeObjectFreeze(["globalThis.Function", "function_constructor"] as const),
+  nativeObjectFreeze([
+    "Function.prototype.constructor",
+    "function_constructor",
+  ] as const),
+  nativeObjectFreeze([
+    "AsyncFunction.prototype.constructor",
+    "async_function_constructor",
+  ] as const),
+  nativeObjectFreeze([
+    "GeneratorFunction.prototype.constructor",
+    "generator_function_constructor",
+  ] as const),
+  nativeObjectFreeze([
+    "AsyncGeneratorFunction.prototype.constructor",
+    "async_generator_function_constructor",
+  ] as const),
+]);
+
+function findCriticalPatchFailures(
+  patchFailures: readonly string[],
+  excludeViolationTypes: ReadonlySet<NoEvalViolationType>,
+): string[] {
+  const critical = new NativeArray<string>();
+  let count = 0;
+  for (let i = 0; i < patchFailures.length; i++) {
+    const failedPath = patchFailures[i];
+    for (let j = 0; j < CRITICAL_PATCH_PATH_TYPES.length; j++) {
+      const pair = CRITICAL_PATCH_PATH_TYPES[j];
+      if (
+        pair[0] === failedPath &&
+        !safeSetHas(excludeViolationTypes, pair[1])
+      ) {
+        defineIndexProperty(critical, count++, failedPath);
+        break;
+      }
+    }
+  }
+  return critical;
+}
+
+function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
+  if (mode === "block") return 2;
+  if (mode === "sanitize") return 1;
+  return 0;
+}
+
+function describePolicyDowngrade(
+  active: InstalledPermanentPolicy,
+  requested: ResolvedNoEvalConfig,
+): string | null {
+  if (active.auditMode && !requested.auditMode) {
+    return "auditMode is active (requested enforcing lockdown)";
+  }
+  if (!active.locked && !requested.auditMode) {
+    return "realm lock failed critical patch installation";
+  }
+  for (let i = 0; i < active.excludeViolationTypes.length; i++) {
+    const excluded = active.excludeViolationTypes[i];
+    if (!safeSetHas(requested.excludeViolationTypes, excluded)) {
+      return `violation type "${excluded}" is excluded by active policy`;
+    }
+  }
+  if (requested.blockStringTimers && !active.blockStringTimers) {
+    return "blockStringTimers is disabled by active policy";
+  }
+  if (requested.blockShadowRealm && !active.blockShadowRealm) {
+    return "blockShadowRealm is disabled by active policy";
+  }
+  if (requested.blockWebAssembly && !active.blockWebAssembly) {
+    return "blockWebAssembly is disabled by active policy";
+  }
+  if (
+    prepareStackTraceRank(requested.prepareStackTrace) >
+    prepareStackTraceRank(active.prepareStackTrace)
+  ) {
+    return `prepareStackTrace is "${active.prepareStackTrace}" (requested "${requested.prepareStackTrace}")`;
+  }
+  return null;
+}
+
+function createPolicySnapshot(
+  resolved: ResolvedNoEvalConfig,
+  locked: boolean,
+): InstalledPermanentPolicy {
+  const obj = nativeObjectCreate(null) as Record<string, unknown>;
+  setOwnDataProperty(obj, "auditMode", resolved.auditMode);
+  setOwnDataProperty(obj, "locked", locked);
+  setOwnDataProperty(
+    obj,
+    "excludeViolationTypes",
+    nativeObjectFreeze(safeSetToArray(resolved.excludeViolationTypes)),
+  );
+  setOwnDataProperty(obj, "blockStringTimers", resolved.blockStringTimers);
+  setOwnDataProperty(obj, "blockShadowRealm", resolved.blockShadowRealm);
+  setOwnDataProperty(obj, "blockWebAssembly", resolved.blockWebAssembly);
+  setOwnDataProperty(obj, "prepareStackTrace", resolved.prepareStackTrace);
+  return nativeObjectFreeze(obj) as unknown as InstalledPermanentPolicy;
+}
+
+function readCrossBundlePolicy(): InstalledPermanentPolicy | null {
+  const desc = nativeGetOwnPropertyDescriptor(
+    globalThis,
+    NO_EVAL_POLICY_SYMBOL,
+  );
+  if (
+    !desc ||
+    desc.configurable !== false ||
+    desc.writable !== false ||
+    !isObjectLike(desc.value)
+  ) {
+    return null;
+  }
+  return desc.value as InstalledPermanentPolicy;
+}
+
+function assertNoPolicyDowngrade(
+  active: InstalledPermanentPolicy,
+  requested: ResolvedNoEvalConfig,
+  boundaryFn?: StackBoundaryFn,
+): void {
+  const reason = describePolicyDowngrade(active, requested);
+  if (reason === null) {
+    return;
+  }
+  const message = `no-eval: cannot silently downgrade enforcement — realm was already initialized with a weaker policy (${reason})`;
+  const caller = captureImmediateCaller(boundaryFn);
+  const violation: NoEvalViolation = {
+    timestamp: getSafeTimestamp(),
+    type: "tamper_attempt",
+    path: "installNoEval",
+    message,
+    ...(caller !== undefined ? { caller } : {}),
+    stack: captureSafeStackString(),
+  };
+  emitNoEvalViolationLog(violation, "block", requested);
+  throw new nativeError(message);
+}
 
 let permanentReadOnlyHandle: NoEvalLockHandle | null = null;
+let permanentInstalledPolicy: InstalledPermanentPolicy | null = null;
 let permanentLocked = false;
 let beforePermanentLockHook: (() => void) | null = null;
 
@@ -3313,13 +3512,34 @@ function createDeniedOptOutMethods(
 export function installNoEval(
   options?: InstallNoEvalOptions,
 ): NoEvalLockHandle {
+  const requested = resolveNoEvalConfig(options);
+
   if (permanentReadOnlyHandle !== null) {
+    if (permanentInstalledPolicy !== null) {
+      assertNoPolicyDowngrade(
+        permanentInstalledPolicy,
+        requested,
+        installNoEval as StackBoundaryFn,
+      );
+    }
     return permanentReadOnlyHandle;
   }
 
   // Another bundled copy of `no-eval` (e.g. a separate Next.js server chunk
-  // or CJS/ESM pair) already permanently locked this realm.
-  if (isRealmLockedAcrossBundles()) {
+  // or CJS/ESM pair) already initialized permanent state in this realm.
+  const crossBundlePolicy = readCrossBundlePolicy();
+  const lockedAcrossBundles = isRealmLockedAcrossBundles();
+  if (crossBundlePolicy !== null) {
+    assertNoPolicyDowngrade(
+      crossBundlePolicy,
+      requested,
+      installNoEval as StackBoundaryFn,
+    );
+  }
+  if (lockedAcrossBundles || crossBundlePolicy?.auditMode) {
+    const isEffectivelyLocked =
+      lockedAcrossBundles &&
+      (crossBundlePolicy === null || crossBundlePolicy.locked);
     const recordCrossBundleTamper = (
       methodName: string,
       boundaryFn?: StackBoundaryFn,
@@ -3342,7 +3562,7 @@ export function installNoEval(
     const denied = createDeniedOptOutMethods(recordCrossBundleTamper);
     const existingHandle: NoEvalLockHandle = nativeObjectFreeze({
       isLocked(): boolean {
-        return true;
+        return isEffectivelyLocked;
       },
       getViolations(): readonly NoEvalViolation[] {
         return [];
@@ -3356,7 +3576,8 @@ export function installNoEval(
       allowEval: denied.allowEval,
       allowEvalAsync: denied.allowEvalAsync,
     });
-    permanentLocked = true;
+    permanentLocked = isEffectivelyLocked;
+    permanentInstalledPolicy = crossBundlePolicy;
     permanentReadOnlyHandle = existingHandle;
     return existingHandle;
   }
@@ -3367,7 +3588,7 @@ export function installNoEval(
     beforePermanentLockHook();
   }
 
-  const resolved = resolveNoEvalConfig(options);
+  const resolved = requested;
   const violations: NoEvalViolation[] = [];
   let inCallback = false;
 
@@ -3511,23 +3732,61 @@ export function installNoEval(
       prepareStackTrace: resolved.prepareStackTrace,
     },
     true,
+    resolved.auditMode,
   );
 
   const patchFailuresSnapshot: readonly string[] = cloneArray(
     session.patchFailures,
   );
+  const criticalFailures = findCriticalPatchFailures(
+    patchFailuresSnapshot,
+    resolved.excludeViolationTypes,
+  );
+  const hasCriticalFailure = criticalFailures.length > 0;
+  const isEffectivelyLocked = !resolved.auditMode && !hasCriticalFailure;
 
+  if (hasCriticalFailure) {
+    let failedList = "";
+    for (let i = 0; i < criticalFailures.length; i++) {
+      if (i > 0) failedList += ", ";
+      failedList += criticalFailures[i];
+    }
+    const criticalMessage = `installNoEval failed to patch critical enforcement target(s): ${failedList}`;
+    controller.recordViolation(
+      "tamper_attempt",
+      "installNoEval",
+      criticalMessage,
+      {
+        boundaryFn: installNoEval as StackBoundaryFn,
+        mode: resolved.auditMode ? "audit" : "block",
+      },
+    );
+  }
+
+  const installedPolicy = createPolicySnapshot(resolved, isEffectivelyLocked);
+  permanentInstalledPolicy = installedPolicy;
+  permanentLocked = isEffectivelyLocked;
+
+  if (isEffectivelyLocked) {
+    try {
+      nativeDefineProperty(
+        globalThis,
+        NO_EVAL_LOCKED_SYMBOL,
+        createNullProtoDataDescriptor(true, false, false, false),
+      );
+    } catch {
+      // Non-extensible globalThis; local permanentLocked still tracks lock state
+    }
+  }
   try {
     nativeDefineProperty(
       globalThis,
-      NO_EVAL_LOCKED_SYMBOL,
-      createNullProtoDataDescriptor(true, false, false, false),
+      NO_EVAL_POLICY_SYMBOL,
+      createNullProtoDataDescriptor(installedPolicy, false, false, false),
     );
   } catch {
-    // Non-extensible globalThis; local permanentLocked still tracks lock state
+    // Non-extensible globalThis; local permanentInstalledPolicy still tracks policy
   }
-
-  permanentLocked = true;
 
   const deniedOptOut = createDeniedOptOutMethods((methodName, boundaryFn) => {
     const path = `NoEvalLockHandle.${methodName}`;
@@ -3544,7 +3803,7 @@ export function installNoEval(
   // `clearViolations()` is a no-op — even when `allowOptOut: false`.
   permanentReadOnlyHandle = nativeObjectFreeze({
     isLocked(): boolean {
-      return true;
+      return isEffectivelyLocked;
     },
     getViolations(): readonly NoEvalViolation[] {
       return cloneArray(violations);
@@ -3562,7 +3821,7 @@ export function installNoEval(
   if (!allowOptOut) {
     const lockedHandle: NoEvalLockHandle = nativeObjectFreeze({
       isLocked(): boolean {
-        return true;
+        return isEffectivelyLocked;
       },
       getViolations(): readonly NoEvalViolation[] {
         return cloneArray(violations);
@@ -3581,7 +3840,7 @@ export function installNoEval(
 
   const capabilityHandle: NoEvalLockHandle = nativeObjectFreeze({
     isLocked(): boolean {
-      return true;
+      return isEffectivelyLocked;
     },
     getViolations(): readonly NoEvalViolation[] {
       return cloneArray(violations);
