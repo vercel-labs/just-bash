@@ -339,9 +339,10 @@ function safeWeakMapSet<K extends object, V>(
  * `__proto__` / `.constructor` guards.
  */
 const proxyToTarget = new NativeWeakMap<object, object>();
+let hasAliasedProtectedProxy = false;
 
 function unwrapProxyTarget(value: unknown): unknown {
-  if (!isObjectLike(value)) {
+  if (!hasAliasedProtectedProxy || !isObjectLike(value)) {
     return value;
   }
   const mapped = safeWeakMapGet(proxyToTarget, value);
@@ -352,6 +353,7 @@ function recordProxyTarget(proxyObj: object, target: object): void {
   const root = unwrapProxyTarget(target);
   if (isObjectLike(root)) {
     safeWeakMapSet(proxyToTarget, proxyObj, root);
+    hasAliasedProtectedProxy = true;
   }
 }
 
@@ -475,10 +477,6 @@ function defineIndexProperty<T>(arr: T[], index: number, value: T): void {
 
 export function safeArrayPush<T>(arr: T[], value: T): void {
   defineIndexProperty(arr, arr.length, value);
-}
-
-function cloneArgsArray(args: readonly unknown[]): unknown[] {
-  return cloneArray(args);
 }
 
 const MAX_STORED_VIOLATIONS = 1000;
@@ -1628,6 +1626,52 @@ export function applyNoEvalPatches(
   const patchFailures: string[] = [];
   const structuralProtectedTargets = new NativeSet<object>();
   const protectedProperties = new NativeMap<object, Set<PropertyKey>>();
+  // Well-known lazily-patched globals so Proxy tracking can ignore ordinary
+  // user objects (zero WeakMap allocations) without missing aliases created
+  // before a lazy feature (e.g. WebAssembly or ShadowRealm) is activated.
+  const lazyProtectedTargets = new NativeSet<object>();
+  const addLazyProtectedTarget = (value: unknown): void => {
+    if (isObjectLike(value)) {
+      safeSetAdd(lazyProtectedTargets, value);
+    }
+  };
+  addLazyProtectedTarget(readOwnValue(globalThis, "setTimeout"));
+  addLazyProtectedTarget(readOwnValue(globalThis, "setInterval"));
+  const lazyShadowRealm = readOwnValue(globalThis, "ShadowRealm");
+  if (typeof lazyShadowRealm === "function") {
+    addLazyProtectedTarget(lazyShadowRealm);
+    addLazyProtectedTarget(
+      readOwnValue(lazyShadowRealm as object, "prototype"),
+    );
+  }
+  const lazyWasm = readOwnValue(globalThis, "WebAssembly");
+  if (isObjectLike(lazyWasm)) {
+    addLazyProtectedTarget(lazyWasm);
+    for (const wasmKey of ["Module", "Instance"] as const) {
+      const wasmCtor = readOwnValue(lazyWasm, wasmKey);
+      if (typeof wasmCtor === "function") {
+        addLazyProtectedTarget(wasmCtor);
+        addLazyProtectedTarget(readOwnValue(wasmCtor as object, "prototype"));
+      }
+    }
+  }
+
+  const recordProtectedProxyAlias = (
+    proxyObj: object,
+    target: object,
+  ): void => {
+    const root = unwrapProxyTarget(target);
+    if (!isObjectLike(root)) {
+      return;
+    }
+    if (
+      safeSetHas(structuralProtectedTargets, root) ||
+      safeMapGet(protectedProperties, root) !== undefined ||
+      safeSetHas(lazyProtectedTargets, root)
+    ) {
+      recordProxyTarget(proxyObj, root);
+    }
+  };
 
   const addProtectedTarget = (target: object): void => {
     safeSetAdd(structuralProtectedTargets, target);
@@ -2055,6 +2099,11 @@ export function applyNoEvalPatches(
               ? nativeReflectApply(originalDescriptor.get, nativeError, [])
               : undefined
           : undefined;
+        // Fast-path: preserve the pre-install formatter identity (e.g. Node's
+        // built-in ErrorPrepareStackTrace or undefined) so normal `err.stack`
+        // reads skip CallSite wrapping with a single `===` check. Any formatter
+        // assigned *after* no-eval installs is still fully sanitized.
+        const initialPrepareValue: unknown = rawPrepareValue;
 
         const rawToSanitized = new NativeWeakMap<PrepareFn, PrepareFn>();
         const sanitizedToRaw = new NativeWeakMap<PrepareFn, PrepareFn>();
@@ -2153,7 +2202,10 @@ export function applyNoEvalPatches(
             if (internalPrepareMode === "structured") {
               return structuredStackFormatter;
             }
-            if (typeof rawPrepareValue !== "function") {
+            if (
+              typeof rawPrepareValue !== "function" ||
+              rawPrepareValue === initialPrepareValue
+            ) {
               return rawPrepareValue;
             }
             const shouldSanitize = withInternalPrepareMode(
@@ -2666,7 +2718,7 @@ export function applyNoEvalPatches(
           isObjectLike(res) &&
           isObjectLike(res.proxy)
         ) {
-          recordProxyTarget(res.proxy, target);
+          recordProtectedProxyAlias(res.proxy, target);
         }
         return res;
       };
@@ -2738,7 +2790,7 @@ export function applyNoEvalPatches(
               isObjectLike(args[0]) &&
               isObjectLike(created)
             ) {
-              recordProxyTarget(created, args[0]);
+              recordProtectedProxyAlias(created, args[0]);
             }
             return created;
           },
@@ -2783,137 +2835,230 @@ export function applyNoEvalPatches(
       addProtectedProperty(owner, prop);
 
       const original = descriptor.value as (...args: unknown[]) => unknown;
+      let guarded: (...args: unknown[]) => unknown;
 
-      const guarded = function noEvalMutationGuard(
-        this: unknown,
-        ...args: unknown[]
-      ): unknown {
-        const target = args[0];
-        if (controller.isActive() && isObjectLike(target)) {
-          if (
-            prop === "setPrototypeOf" ||
-            prop === "freeze" ||
-            prop === "seal" ||
-            prop === "preventExtensions"
-          ) {
-            if (isTargetProtected(target)) {
+      // Use zero-allocation fixed-arity fast paths per method and check
+      // protected-target membership BEFORE `controller.isActive()` so ordinary
+      // user objects never allocate rest arrays or touch AsyncLocalStorage.
+      // Per ECMAScript spec, all wrapped Object.* / Reflect.* built-ins ignore
+      // `this`, so direct `original(...)` calls are both primordial-safe and
+      // allocation-free.
+      if (
+        prop === "freeze" ||
+        prop === "seal" ||
+        prop === "preventExtensions"
+      ) {
+        const unaryGuard = function noEvalMutationGuard(
+          target: unknown,
+        ): unknown {
+          if (isTargetProtected(target) && controller.isActive()) {
+            blockTamper(
+              path,
+              "on a protected target",
+              unaryGuard as StackBoundaryFn,
+            );
+          }
+          return original(target);
+        };
+        guarded = unaryGuard;
+      } else if (prop === "setPrototypeOf") {
+        const setProtoGuard = function noEvalMutationGuard(
+          target: unknown,
+          proto: unknown,
+        ): unknown {
+          if (isTargetProtected(target) && controller.isActive()) {
+            blockTamper(
+              path,
+              "on a protected target",
+              setProtoGuard as StackBoundaryFn,
+            );
+          }
+          return original(target, proto);
+        };
+        guarded = setProtoGuard;
+      } else if (prop === "deleteProperty") {
+        const deletePropGuard = function noEvalMutationGuard(
+          target: unknown,
+          propKey: unknown,
+        ): unknown {
+          const props = getProtectedProps(target);
+          if (props !== undefined && controller.isActive()) {
+            const key = toPropertyKey(propKey);
+            if (safeSetHas(props, key)) {
               blockTamper(
                 path,
-                "on a protected target",
-                guarded as StackBoundaryFn,
+                `on protected property "${nativeString(key)}"`,
+                deletePropGuard as StackBoundaryFn,
               );
             }
-          } else if (
-            prop === "defineProperty" ||
-            prop === "deleteProperty" ||
-            prop === "set"
+            return original(target, key);
+          }
+          return original(target, propKey);
+        };
+        guarded = deletePropGuard;
+      } else if (prop === "defineProperty") {
+        const definePropGuard = function noEvalMutationGuard(
+          target: unknown,
+          propKey: unknown,
+          attrDesc: unknown,
+        ): unknown {
+          const props = getProtectedProps(target);
+          if (props !== undefined && controller.isActive()) {
+            const key = toPropertyKey(propKey);
+            if (safeSetHas(props, key)) {
+              blockTamper(
+                path,
+                `on protected property "${nativeString(key)}"`,
+                definePropGuard as StackBoundaryFn,
+              );
+            }
+            // Forward the already-coerced primitive key to prevent TOCTOU
+            // via stateful `toString()` / `[Symbol.toPrimitive]()`.
+            return original(target, key, attrDesc);
+          }
+          return original(target, propKey, attrDesc);
+        };
+        guarded = definePropGuard;
+      } else if (prop === "set") {
+        const reflectSetGuard = function noEvalMutationGuard(
+          target: unknown,
+          propKey: unknown,
+          value: unknown,
+          receiver?: unknown,
+        ): unknown {
+          // biome-ignore lint/complexity/noArguments: zero-allocation arity check distinguishing 3-arg vs 4-arg Reflect.set
+          const argCount = arguments.length;
+          const props = getProtectedProps(target);
+          if (props !== undefined && controller.isActive()) {
+            const key = toPropertyKey(propKey);
+            if (safeSetHas(props, key)) {
+              blockTamper(
+                path,
+                `on protected property "${nativeString(key)}"`,
+                reflectSetGuard as StackBoundaryFn,
+              );
+            }
+            return argCount >= 4
+              ? original(target, key, value, receiver)
+              : original(target, key, value);
+          }
+          if (argCount >= 4) {
+            return original(target, propKey, value, receiver);
+          }
+          if (argCount === 3) {
+            return original(target, propKey, value);
+          }
+          if (argCount === 2) {
+            return original(target, propKey);
+          }
+          return argCount === 1 ? original(target) : original();
+        };
+        guarded = reflectSetGuard;
+      } else if (prop === "defineProperties") {
+        const definePropsGuard = function noEvalMutationGuard(
+          target: unknown,
+          descriptors: unknown,
+        ): unknown {
+          const props = getProtectedProps(target);
+          if (
+            props !== undefined &&
+            isObjectLike(descriptors) &&
+            controller.isActive()
           ) {
-            const props = getProtectedProps(target);
-            if (props) {
-              const key = toPropertyKey(args[1]);
+            const snapshot = nativeObjectCreate(null) as Record<
+              PropertyKey,
+              PropertyDescriptor
+            >;
+            const ownKeys = nativeReflectOwnKeys(descriptors);
+            for (let i = 0; i < ownKeys.length; i++) {
+              const key = ownKeys[i];
+              const descMeta = nativeGetOwnPropertyDescriptor(descriptors, key);
+              if (!descMeta?.enumerable) continue;
               if (safeSetHas(props, key)) {
                 blockTamper(
                   path,
                   `on protected property "${nativeString(key)}"`,
-                  guarded as StackBoundaryFn,
+                  definePropsGuard as StackBoundaryFn,
                 );
               }
-              // Forward the already-coerced primitive key to prevent TOCTOU
-              // via stateful `toString()` / `[Symbol.toPrimitive]()`.
-              const safeArgs = cloneArgsArray(args);
-              defineIndexProperty(safeArgs, 1, key);
-              return nativeReflectApply(original, this, safeArgs);
+              const entry = (descriptors as Record<PropertyKey, unknown>)[key];
+              if (isObjectLike(entry)) {
+                nativeDefineProperty(
+                  snapshot,
+                  key,
+                  createNullProtoDataDescriptor(
+                    entry as PropertyDescriptor,
+                    true,
+                    true,
+                    true,
+                  ),
+                );
+              }
             }
-          } else if (prop === "defineProperties") {
-            const props = getProtectedProps(target);
-            const descriptors = args[1];
-            if (props && isObjectLike(descriptors)) {
+            return original(target, snapshot);
+          }
+          return original(target, descriptors);
+        };
+        guarded = definePropsGuard;
+      } else {
+        // Object.assign — zero-allocation fast path for 1..4 arguments on
+        // ordinary objects; full source snapshotting on protected targets.
+        const assignGuard = function noEvalMutationGuard(
+          target: unknown,
+          s1?: unknown,
+          s2?: unknown,
+          s3?: unknown,
+        ): unknown {
+          // biome-ignore lint/complexity/noArguments: zero-allocation fast path avoiding rest-array allocation on hot Object.assign calls
+          const argCount = arguments.length;
+          const props = getProtectedProps(target);
+          if (props !== undefined && controller.isActive()) {
+            const safeAssignArgs = new NativeArray<unknown>(argCount);
+            defineIndexProperty(safeAssignArgs, 0, target);
+            for (let i = 1; i < argCount; i++) {
+              // biome-ignore lint/complexity/noArguments: read source argument without rest-array allocation
+              const source = arguments[i];
+              if (!isObjectLike(source)) {
+                defineIndexProperty(safeAssignArgs, i, source);
+                continue;
+              }
               const snapshot = nativeObjectCreate(null) as Record<
                 PropertyKey,
-                PropertyDescriptor
+                unknown
               >;
-              const ownKeys = nativeReflectOwnKeys(descriptors);
-              for (let i = 0; i < ownKeys.length; i++) {
-                const key = ownKeys[i];
-                const descMeta = nativeGetOwnPropertyDescriptor(
-                  descriptors,
-                  key,
-                );
-                if (!descMeta?.enumerable) continue;
+              const sourceKeys = nativeReflectOwnKeys(source);
+              for (let j = 0; j < sourceKeys.length; j++) {
+                const key = sourceKeys[j];
+                const sourceMeta = nativeGetOwnPropertyDescriptor(source, key);
+                if (!sourceMeta?.enumerable) continue;
                 if (safeSetHas(props, key)) {
                   blockTamper(
                     path,
                     `on protected property "${nativeString(key)}"`,
-                    guarded as StackBoundaryFn,
+                    assignGuard as StackBoundaryFn,
                   );
                 }
-                const entry = (descriptors as Record<PropertyKey, unknown>)[
-                  key
-                ];
-                if (isObjectLike(entry)) {
-                  nativeDefineProperty(
-                    snapshot,
-                    key,
-                    createNullProtoDataDescriptor(
-                      entry as PropertyDescriptor,
-                      true,
-                      true,
-                      true,
-                    ),
-                  );
-                }
+                const val = (source as Record<PropertyKey, unknown>)[key];
+                nativeDefineProperty(
+                  snapshot,
+                  key,
+                  createNullProtoDataDescriptor(val, true, true, true),
+                );
               }
-              return nativeReflectApply(original, this, [target, snapshot]);
+              defineIndexProperty(safeAssignArgs, i, snapshot);
             }
-          } else if (prop === "assign") {
-            const props = getProtectedProps(target);
-            if (props) {
-              // Snapshot each source's own enumerable properties into a
-              // null-prototype object during validation so a Proxy `ownKeys`
-              // trap cannot hide a protected key during our check and expose
-              // it when native `Object.assign` runs.
-              const safeAssignArgs = new NativeArray<unknown>(args.length);
-              defineIndexProperty(safeAssignArgs, 0, target);
-              for (let i = 1; i < args.length; i++) {
-                const source = args[i];
-                if (!isObjectLike(source)) {
-                  defineIndexProperty(safeAssignArgs, i, source);
-                  continue;
-                }
-                const snapshot = nativeObjectCreate(null) as Record<
-                  PropertyKey,
-                  unknown
-                >;
-                const sourceKeys = nativeReflectOwnKeys(source);
-                for (let j = 0; j < sourceKeys.length; j++) {
-                  const key = sourceKeys[j];
-                  const sourceMeta = nativeGetOwnPropertyDescriptor(
-                    source,
-                    key,
-                  );
-                  if (!sourceMeta?.enumerable) continue;
-                  if (safeSetHas(props, key)) {
-                    blockTamper(
-                      path,
-                      `on protected property "${nativeString(key)}"`,
-                      guarded as StackBoundaryFn,
-                    );
-                  }
-                  const val = (source as Record<PropertyKey, unknown>)[key];
-                  nativeDefineProperty(
-                    snapshot,
-                    key,
-                    createNullProtoDataDescriptor(val, true, true, true),
-                  );
-                }
-                defineIndexProperty(safeAssignArgs, i, snapshot);
-              }
-              return nativeReflectApply(original, this, safeAssignArgs);
-            }
+            return nativeReflectApply(original, undefined, safeAssignArgs);
           }
-        }
-        return nativeReflectApply(original, this, args);
-      };
+          if (argCount === 2) return original(target, s1);
+          if (argCount === 3) return original(target, s1, s2);
+          if (argCount === 1) return original(target);
+          if (argCount === 4) return original(target, s1, s2, s3);
+          if (argCount === 0) return original();
+          // biome-ignore lint/complexity/noArguments: forward >4 arguments without allocating on hot 1..4 arg calls
+          return nativeReflectApply(original, undefined, arguments);
+        };
+        guarded = assignGuard;
+      }
 
       nativeDefineProperty(
         owner,
