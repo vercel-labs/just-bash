@@ -100,8 +100,8 @@ export class NoEvalViolationError extends Error {
 export interface NoEvalAllowOptions {
   /**
    * Optional subset of violation types to allow in this scope.
-   * Defaults to all code-generation types (`tamper_attempt` remains blocked
-   * unless explicitly listed).
+   * Defaults to code-generation types (`tamper_attempt` and
+   * `error_prepare_stack_trace` remain protected unless explicitly listed).
    */
   types?: readonly NoEvalViolationType[];
 }
@@ -115,8 +115,8 @@ export interface NoEvalCallerAllowRule {
   pattern: RegExp | string;
   /**
    * Optional subset of violation types permitted for this caller.
-   * Defaults to all code-generation types (`tamper_attempt` remains blocked
-   * unless explicitly listed).
+   * Defaults to code-generation types (`tamper_attempt` and
+   * `error_prepare_stack_trace` remain protected unless explicitly listed).
    */
   types?: readonly NoEvalViolationType[];
   /**

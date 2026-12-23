@@ -32,6 +32,7 @@ describe("no-eval dist and package release verification", () => {
 
     expect(pkg.name).toBe("no-eval");
     expect(pkg.dependencies).toBeUndefined();
+    expect(JSON.stringify(pkg.exports)).not.toContain("edge-light");
 
     const targets: string[] = [];
     const visit = (node: unknown): void => {
@@ -55,7 +56,7 @@ describe("no-eval dist and package release verification", () => {
     }
   });
 
-  it("contains all expected ESM, CJS, Browser/Edge bundles and declaration files with zero tests or fixtures", () => {
+  it("contains all expected ESM, CJS, and Browser bundles and declaration files with zero tests or fixtures", () => {
     const expectedFiles = [
       "index.js",
       "index.cjs",
@@ -90,7 +91,7 @@ describe("no-eval dist and package release verification", () => {
     }
   });
 
-  it("keeps browser and edge-light bundles 100% free of node:* imports", () => {
+  it("keeps browser bundles 100% free of node:* imports", () => {
     const browserEntries = [
       "browser.js",
       "lock.browser.js",

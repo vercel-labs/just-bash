@@ -666,11 +666,33 @@ describe("no-eval exhaustive escape matrix", () => {
     ).href;
 
     const script = `
-      import { installNoEval, NoEvalBox, NoEvalViolationError } from ${JSON.stringify(browserUrl)};
+      import {
+        installNoEval,
+        NoEvalBox,
+        NoEvalViolationError,
+        withNoEval,
+        withNoEvalSync,
+      } from ${JSON.stringify(browserUrl)};
 
       const statusBefore = NoEvalBox.getInstance().getStatus();
       if (statusBefore.supported !== false) {
         throw new Error("Browser bundle should report AsyncLocalStorage unsupported");
+      }
+
+      // withNoEval / withNoEvalSync must fail closed when AsyncLocalStorage is unavailable
+      let syncFailErr;
+      try { withNoEvalSync(() => 1); } catch (e) { syncFailErr = e; }
+      if (!(syncFailErr instanceof Error) || !syncFailErr.message.includes("AsyncLocalStorage")) {
+        throw new Error("Browser withNoEvalSync should fail closed, got " + String(syncFailErr));
+      }
+      let asyncFailErr;
+      try { await withNoEval(async () => 1); } catch (e) { asyncFailErr = e; }
+      if (!(asyncFailErr instanceof Error) || !asyncFailErr.message.includes("AsyncLocalStorage")) {
+        throw new Error("Browser withNoEval should fail closed, got " + String(asyncFailErr));
+      }
+      // Explicitly disabled scope still passes through
+      if (withNoEvalSync(() => 99, { enabled: false }) !== 99) {
+        throw new Error("Browser withNoEvalSync({ enabled: false }) should pass through");
       }
 
       const handle = installNoEval();
@@ -1489,5 +1511,128 @@ describe("no-eval exhaustive escape matrix", () => {
     );
     expect(stderrRes.status, stderrRes.stderr).toBe(0);
     expect(stderrRes.stdout.trim()).toBe("STDERR_HOOK_BLOCKED_OK");
+  });
+
+  it("enforces auto-maintain fixes (CallSite sanitization inside allowEval, cross-bundle denied opt-out logs, auditMode observational setters, fake lock marker resistance)", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+    const indexCjs = path.join(pkgDir, "dist", "index.cjs");
+    const lockUrl = pathToFileURL(path.join(pkgDir, "dist", "lock.js")).href;
+    const auditUrl = pathToFileURL(path.join(pkgDir, "dist", "audit.js")).href;
+
+    // 1. CallSite sanitization stays active inside guard.allowEval() by default
+    const allowEvalSanitizeScript = `
+      import { installNoEval } from ${JSON.stringify(indexUrl)};
+      const guard = installNoEval();
+
+      const res = guard.allowEval(() => {
+        const computed = new Function("return 21 + 21")();
+        const prev = Error.prepareStackTrace;
+        Error.prepareStackTrace = (_err, sites) => sites;
+        const sites = new Error("inside-allow-eval").stack;
+        Error.prepareStackTrace = prev;
+        return {
+          computed,
+          fn: sites[0].getFunction(),
+          th: sites[0].getThis(),
+        };
+      });
+      if (res.computed !== 42) throw new Error("Expected 42");
+      if (res.fn !== undefined || res.th !== undefined) {
+        throw new Error("CallSite sanitization was disabled inside default allowEval()!");
+      }
+      console.log("ALLOW_EVAL_SANITIZE_OK");
+    `;
+    const sanitizeRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", allowEvalSanitizeScript],
+      { encoding: "utf8" },
+    );
+    expect(sanitizeRes.status, sanitizeRes.stderr).toBe(0);
+    expect(sanitizeRes.stdout.trim()).toBe("ALLOW_EVAL_SANITIZE_OK");
+
+    // 2. Cross-bundle secondary handle denied allowEval emits [NO_EVAL_VIOLATION]
+    const crossBundleScript = `
+      import { createRequire } from "node:module";
+      import ${JSON.stringify(lockUrl)};
+      const require = createRequire(import.meta.url);
+      const cjs = require(${JSON.stringify(indexCjs)});
+      const secondary = cjs.installNoEval();
+      let caught;
+      try { secondary.allowEval(() => 1); } catch (e) { caught = e; }
+      if (!(caught instanceof cjs.NoEvalViolationError)) {
+        throw new Error("Expected cross-bundle secondary allowEval to throw");
+      }
+      console.log("CROSS_BUNDLE_LOG_OK");
+    `;
+    const crossRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", crossBundleScript],
+      { encoding: "utf8" },
+    );
+    expect(crossRes.status, crossRes.stderr).toBe(0);
+    expect(crossRes.stdout.trim()).toBe("CROSS_BUNDLE_LOG_OK");
+    expect(crossRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(crossRes.stderr).toContain('"path":"NoEvalLockHandle.allowEval"');
+
+    // 3. auditMode (no-eval/audit) is genuinely observational on guarded global setters
+    const auditSetterScript = `
+      import ${JSON.stringify(auditUrl)};
+      const customTimer = () => "custom-timer-handle";
+      globalThis.setTimeout = customTimer;
+      if (globalThis.setTimeout !== customTimer) {
+        throw new Error("auditMode silently dropped globalThis.setTimeout assignment!");
+      }
+      console.log("AUDIT_SETTER_OK");
+    `;
+    const auditSetterRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", auditSetterScript],
+      { encoding: "utf8" },
+    );
+    expect(auditSetterRes.status, auditSetterRes.stderr).toBe(0);
+    expect(auditSetterRes.stdout.trim()).toBe("AUDIT_SETTER_OK");
+    expect(auditSetterRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(auditSetterRes.stderr).toContain('"mode":"audit"');
+    expect(auditSetterRes.stderr).toContain('"path":"globalThis.setTimeout"');
+
+    // 4. Fake cross-bundle lock marker without locking eval/Function cannot make installNoEval() fail open
+    const fakeMarkerScript = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      const origFn = Function;
+      Object.defineProperty(globalThis, Symbol.for("no-eval.permanentlyLocked"), {
+        value: true,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
+      Object.defineProperty(Function.prototype, "constructor", {
+        get() { return origFn; },
+        enumerable: false,
+        configurable: false,
+      });
+
+      const handle = installNoEval();
+      let evalCaught;
+      try { (0, eval)("1+1"); } catch (e) { evalCaught = e; }
+      let fnCaught;
+      try { new Function("return 1")(); } catch (e) { fnCaught = e; }
+      if (!(evalCaught instanceof NoEvalViolationError)) {
+        throw new Error("Fake lock marker caused globalThis.eval to fail open!");
+      }
+      if (!(fnCaught instanceof NoEvalViolationError)) {
+        throw new Error("Fake lock marker caused globalThis.Function to fail open!");
+      }
+      if (!handle.getPatchFailures().includes("Function.prototype.constructor")) {
+        throw new Error("Expected Function.prototype.constructor in patchFailures");
+      }
+      console.log("FAKE_MARKER_HARDENED_OK");
+    `;
+    const fakeMarkerRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", fakeMarkerScript],
+      { encoding: "utf8" },
+    );
+    expect(fakeMarkerRes.status, fakeMarkerRes.stderr).toBe(0);
+    expect(fakeMarkerRes.stdout.trim()).toBe("FAKE_MARKER_HARDENED_OK");
   });
 });

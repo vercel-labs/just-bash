@@ -485,8 +485,10 @@ const MAX_STORED_VIOLATIONS = 1000;
 
 /**
  * Default violation types permitted by `handle.allowEval()` / `allowCallers`
- * when `types` is omitted. Intentionally excludes `"tamper_attempt"` so
- * opted-out or allowlisted code cannot unpatch global lockdown.
+ * when `types` is omitted. Intentionally excludes `"tamper_attempt"` and
+ * `"error_prepare_stack_trace"` so opted-out or allowlisted code cannot
+ * unpatch global lockdown or disable V8 `CallSite` sanitization unless
+ * explicitly listed in `types`.
  */
 const DEFAULT_CODEGEN_VIOLATION_TYPES: ReadonlySet<NoEvalViolationType> =
   createSetFromArray<NoEvalViolationType>([
@@ -497,7 +499,6 @@ const DEFAULT_CODEGEN_VIOLATION_TYPES: ReadonlySet<NoEvalViolationType> =
     "async_generator_function_constructor",
     "timer_string_eval",
     "shadow_realm",
-    "error_prepare_stack_trace",
     "webassembly",
   ]);
 
@@ -1709,6 +1710,7 @@ export function applyNoEvalPatches(
       addProtectedProperty(target, prop);
 
       let fallbackValue = readOwnValue(target, prop);
+      let assignedInAudit = false;
 
       const guardedSet = function noEvalAccessorSet(value: unknown): void {
         const gated = isGateActive();
@@ -1718,6 +1720,7 @@ export function applyNoEvalPatches(
         // getter continues to return `proxyValue`. Any other value is blocked.
         if (
           featureGate === "blockStringTimers" &&
+          !assignedInAudit &&
           (value === proxyValue || value === fallbackValue)
         ) {
           return;
@@ -1753,6 +1756,9 @@ export function applyNoEvalPatches(
             `${path} modification attempted (audit mode)`,
             { boundaryFn: guardedSet as StackBoundaryFn, mode: "audit" },
           );
+          fallbackValue = value;
+          assignedInAudit = true;
+          return;
         }
         if (!permanent) {
           fallbackValue = value;
@@ -1764,6 +1770,9 @@ export function applyNoEvalPatches(
         prop,
         createNullProtoAccessorDescriptor(
           () => {
+            if (assignedInAudit) {
+              return fallbackValue;
+            }
             if (controller.isActive() && isGateActive()) {
               return proxyValue;
             }
@@ -3038,6 +3047,15 @@ let permanentReadOnlyHandle: NoEvalLockHandle | null = null;
 let permanentLocked = false;
 let beforePermanentLockHook: (() => void) | null = null;
 
+function isNonConfigurableAccessor(target: object, prop: PropertyKey): boolean {
+  const desc = nativeGetOwnPropertyDescriptor(target, prop);
+  return (
+    desc !== undefined &&
+    desc.configurable === false &&
+    typeof desc.get === "function"
+  );
+}
+
 function isRealmLockedAcrossBundles(): boolean {
   const markerDesc = nativeGetOwnPropertyDescriptor(
     globalThis,
@@ -3051,14 +3069,10 @@ function isRealmLockedAcrossBundles(): boolean {
   ) {
     return false;
   }
-  const ctorDesc = nativeGetOwnPropertyDescriptor(
-    nativeFunctionProto,
-    "constructor",
-  );
   return (
-    ctorDesc !== undefined &&
-    ctorDesc.configurable === false &&
-    typeof ctorDesc.get === "function"
+    isNonConfigurableAccessor(nativeFunctionProto, "constructor") &&
+    isNonConfigurableAccessor(globalThis, "eval") &&
+    isNonConfigurableAccessor(globalThis, "Function")
   );
 }
 
@@ -3139,14 +3153,22 @@ export function installNoEval(
     const recordCrossBundleTamper = (
       methodName: string,
       boundaryFn?: StackBoundaryFn,
-    ): NoEvalViolation => ({
-      timestamp: getSafeTimestamp(),
-      type: "tamper_attempt",
-      path: `NoEvalLockHandle.${methodName}`,
-      message: `NoEvalLockHandle.${methodName} is unavailable on a secondary read-only handle`,
-      caller: captureImmediateCaller(boundaryFn),
-      stack: captureSafeStackString(),
-    });
+    ): NoEvalViolation => {
+      const caller = captureImmediateCaller(boundaryFn);
+      const violation: NoEvalViolation = {
+        timestamp: getSafeTimestamp(),
+        type: "tamper_attempt",
+        path: `NoEvalLockHandle.${methodName}`,
+        message: `NoEvalLockHandle.${methodName} is unavailable on a secondary read-only handle`,
+        ...(caller !== undefined ? { caller } : {}),
+        stack: captureSafeStackString(),
+      };
+      emitNoEvalViolationLog(violation, "block", {
+        logViolations: true,
+        logEmptyProbes: false,
+      });
+      return violation;
+    };
     const denied = createDeniedOptOutMethods(recordCrossBundleTamper);
     const existingHandle: NoEvalLockHandle = nativeObjectFreeze({
       isLocked(): boolean {

@@ -562,11 +562,23 @@ registerBeforePermanentLockHook(() => {
 /**
  * Execute an async or sync function inside a scoped, reversible `no-eval`
  * protection context. Automatically restores patches when finished.
+ *
+ * Fails closed by throwing when `AsyncLocalStorage` is unavailable in the
+ * current runtime (unless `options.enabled === false`). Use `installNoEval()`
+ * in runtimes without `AsyncLocalStorage` (such as browsers).
  */
 export async function withNoEval<T>(
   fn: () => Promise<T> | T,
   options?: NoEvalConfig,
 ): Promise<T> {
+  if (
+    readOwnConfigProp(options, "enabled") !== false &&
+    !isAsyncContextSupported()
+  ) {
+    throw new Error(
+      "no-eval: withNoEval() requires AsyncLocalStorage (unavailable in this runtime); use installNoEval() instead.",
+    );
+  }
   const box = NoEvalBox.getInstance();
   const handle = box.activate(options);
   try {
@@ -579,8 +591,20 @@ export async function withNoEval<T>(
 /**
  * Execute a synchronous function inside a scoped, reversible `no-eval`
  * protection context. Automatically restores patches when finished.
+ *
+ * Fails closed by throwing when `AsyncLocalStorage` is unavailable in the
+ * current runtime (unless `options.enabled === false`). Use `installNoEval()`
+ * in runtimes without `AsyncLocalStorage` (such as browsers).
  */
 export function withNoEvalSync<T>(fn: () => T, options?: NoEvalConfig): T {
+  if (
+    readOwnConfigProp(options, "enabled") !== false &&
+    !isAsyncContextSupported()
+  ) {
+    throw new Error(
+      "no-eval: withNoEvalSync() requires AsyncLocalStorage (unavailable in this runtime); use installNoEval() instead.",
+    );
+  }
   const box = NoEvalBox.getInstance();
   const handle = box.activate(options);
   try {
