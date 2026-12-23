@@ -2,7 +2,7 @@
 
 Zero-dependency runtime defense-in-depth for JavaScript applications that blocks dynamic code generation (`eval`, `Function` constructors, `.constructor` escape chains, string-form timers, `ShadowRealm`, V8 `CallSite.getFunction()` escapes, and optional `WebAssembly`) and emits tamper-resistant, alert-ready `[NO_EVAL_VIOLATION]` JSON logs.
 
-Works across **Node.js**, **Next.js (Node.js & Edge Runtime)**, **Bun**, **Deno**, **Cloudflare Workers**, and **Browsers**.
+Works across **Node.js**, **Next.js**, **Bun**, **Deno**, and **Browsers**.
 
 > [!CAUTION]
 > ## Defense-in-Depth Only — Do Not Rely on This Alone
@@ -27,7 +27,7 @@ npm install no-eval
 
 ### 1. Next.js (`instrumentation.ts` — put on line 1!)
 
-Put `import "no-eval/lock";` on **line 1** of [`instrumentation.ts`](https://nextjs.org/docs/app/guides/instrumentation) — before any other static imports — so the realm locks before application dependencies initialize (works in both Node.js and Edge Runtime via the `"edge-light"` export condition):
+Put `import "no-eval/lock";` on **line 1** of [`instrumentation.ts`](https://nextjs.org/docs/app/guides/instrumentation) — before any other static imports — so the realm locks before application dependencies initialize:
 
 ```ts
 // instrumentation.ts
@@ -92,7 +92,7 @@ Security invariants of capability-scoped opt-out:
 - **No global `allowEval()` export**: only code passed `noEvalGuard` can opt out. Calling `installNoEval()` a second time returns a **read-only handle** whose `allowEval()` / `allowEvalAsync()` throw `NoEvalViolationError` (`"tamper_attempt"`).
 - **`no-eval/lock` sets `allowOptOut: false`**: permanent hard lock with zero `AsyncLocalStorage` allocation and opt-out disabled.
 - **Tamper-resistant inside `allowEval`**: `"tamper_attempt"` remains blocked inside `allowEval()` by default so opted-out code cannot unpatch global lockdown.
-- **Browsers / Edge**: `allowEval(fn)` uses a synchronous `try/finally` stack guard; `allowEvalAsync(fn)` throws when `AsyncLocalStorage` is unavailable so opt-out can never leak across concurrent tasks.
+- **Browsers**: `allowEval(fn)` uses a synchronous `try/finally` stack guard; `allowEvalAsync(fn)` throws when `AsyncLocalStorage` is unavailable so opt-out can never leak across concurrent tasks.
 
 ### 5. Scoped & reversible protection (`withNoEval` / `NoEvalBox`)
 
@@ -147,22 +147,6 @@ Alert logging is **enabled by default everywhere** (`installNoEval`, `no-eval/lo
 
 Libraries like Zod v4 probe `new Function("")` at startup to check whether JIT compilation is permitted. Empty-body probes (`Function()` / `new Function("")`) are **still blocked**, recorded in `getViolations()` with `emptyProbe: true`, and passed to `onViolation`, but do **not** emit `[NO_EVAL_VIOLATION]` alert logs unless `logEmptyProbes: true` is configured. Any non-empty code (`new Function("return this")`, `new Function("return 1")`, `eval("")`) **always** emits `[NO_EVAL_VIOLATION]`.
 
-## Production Rollout Lessons
-
-Insights from deploying `no-eval` across dozens of Next.js apps and hundreds of Node.js microservices:
-
-1. **Load order & Zod v4 JIT (`zod@4.x` / `zod@3.25.x`)**
-   Zod v4 evaluates `new Function("")` at `z.object({...})` construction time (module top level) and caches whether JIT is available. Putting `import "no-eval/lock";` on **line 1** of `instrumentation.ts` (or preloading via `node --import no-eval/lock`) ensures Zod sees the blocked probe once, caches `allowsEval = false`, and runs 100% JIT-less with **zero `allowCallers` rules** and **zero alert noise**. Deferring `import("no-eval/lock")` inside `register()` after static imports can let Zod cache `fastEnabled = true` and fail later on `.parse()`.
-
-2. **`Error.prepareStackTrace` (`prepareStackTrace: "sanitize"`, default)**
-   Ecosystem packages like `depd` (used by `express`, `http-errors`, `body-parser`, `cookies`, `send`), Next.js React `componentStack`, `source-map-support`, `vitest`, and `dd-trace` assign `Error.prepareStackTrace` to inspect file/line metadata. In the default `"sanitize"` mode, `no-eval` wraps every V8 `CallSite` in a frozen prototype-preserving facade whose `getFunction()` and `getThis()` always return `undefined` — keeping all those libraries working while neutralizing V8 `CallSite.getFunction()` escapes and resisting `Array.prototype`/`WeakMap.prototype`/`Object.prototype[0]` primordial tampering. Set `prepareStackTrace: "block"` if you want writes to throw, or `"allow"` to opt out.
-
-3. **Schema compilers (`Ajv`, `@sinclair/typebox`, `Fastify`, `Elysia`) & bundled apps**
-   Path-based `allowCallers` rules (`{ pattern: "node_modules/ajv/", types: ["function_constructor"] }`) work great for unbundled Node.js services, because V8 stack frames preserve `node_modules/<pkg>/` paths. In flattened single-file bundles (esbuild, Turbopack, Webpack), module paths are merged into one bundle file — use **bundle-proof capability opt-out** (`guard.allowEval(() => ajv.compile(schema), { types: ["function_constructor"] })`) or compile schemas before lockdown instead.
-
-4. **Test runners (`Vitest` / `Jest`)**
-   Avoid permanently locking shared test-worker globals with `no-eval/lock` unless running in an isolated subprocess; use scoped `withNoEval()` / `withNoEvalSync()` in unit tests so globals restore cleanly between test cases.
-
 ## API Reference
 
 ### Exports (`"no-eval"` / `"no-eval/browser"`)
@@ -204,10 +188,10 @@ Insights from deploying `no-eval` across dozens of Next.js apps and hundreds of 
 | Runtime | Permanent Lock (`installNoEval` / `no-eval/lock`) | Capability `allowEval` / `allowEvalAsync` | Scoped `withNoEval` / `NoEvalBox` |
 | --- | --- | --- | --- |
 | Node.js 20 / 22 / 24 | Full (ESM & CJS) | Full (`AsyncLocalStorage`) | Full (`AsyncLocalStorage`) |
+| Next.js | Full (`instrumentation.ts` line 1) | Full (`AsyncLocalStorage`) | Full (`AsyncLocalStorage`) |
 | Bun | Full | Full (`AsyncLocalStorage`) | Full (`AsyncLocalStorage`) |
-| Next.js Node.js Runtime | Full (`instrumentation.ts` line 1) | Full | Full |
-| Next.js Edge Runtime (`edge-light`) | Full (zero `node:*` imports) | Sync `allowEval` | Use `installNoEval()` |
-| Browsers / Cloudflare Workers | Full (zero `node:*` imports) | Sync `allowEval` | Use `installNoEval()` |
+| Deno | Full | Full (`AsyncLocalStorage`) | Full (`AsyncLocalStorage`) |
+| Browsers | Full (zero `node:*` imports) | Sync `allowEval` | Use `installNoEval()` |
 
 ## License
 

@@ -1005,6 +1005,7 @@ describe("no-eval exhaustive escape matrix", () => {
       const sites = new Error("hostile-primordials").stack;
       Error.prepareStackTrace = prevPrepare;
       const hitsAfterSanitize = hookHits;
+      const leakedAfterSanitize = leakedRawSites;
 
       let fnCaught;
       try {
@@ -1024,7 +1025,7 @@ describe("no-eval exhaustive escape matrix", () => {
       Set.prototype.has = origSetHas;
       delete Object.prototype["0"];
 
-      if (leakedRawSites !== null || hitsAfterSanitize !== "") {
+      if (leakedAfterSanitize !== null || hitsAfterSanitize !== "") {
         throw new Error("Primordial hooks were invoked during CallSite sanitization: " + hitsAfterSanitize);
       }
       if (!sites || sites.length === 0) {
