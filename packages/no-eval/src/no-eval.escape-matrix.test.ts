@@ -1732,5 +1732,89 @@ describe("no-eval exhaustive escape matrix", () => {
     expect(downgradeRes.stdout.trim()).toBe("DOWNGRADE_AND_AUDIT_POLYFILL_OK");
     expect(downgradeRes.stderr).toContain("[NO_EVAL_VIOLATION]");
     expect(downgradeRes.stderr).toContain('"mode":"audit"');
+
+    // 8. Policy downgrade detection for allowOptOut, allowCallers, and logViolations
+    for (const [label, firstOpts] of [
+      ["allowOptOut", "{}"],
+      ["allowCallers", '{ allowCallers: [{ pattern: "node_modules/ajv/" }] }'],
+      ["logViolations", "{ logViolations: false }"],
+    ] as const) {
+      const policyScript = `
+        import { installNoEval } from ${JSON.stringify(indexUrl)};
+        installNoEval(${firstOpts});
+        let err;
+        try {
+          await import(${JSON.stringify(lockUrl)});
+        } catch (e) {
+          err = e;
+        }
+        if (!(err instanceof Error) || !err.message.includes("downgrade")) {
+          throw new Error(${JSON.stringify(label)} + ": expected downgrade error, got " + String(err));
+        }
+        console.log("POLICY_DOWNGRADE_CAUGHT");
+      `;
+      const policyRes = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", policyScript],
+        { encoding: "utf8" },
+      );
+      expect(policyRes.status, `${label}: ${policyRes.stderr}`).toBe(0);
+      expect(policyRes.stdout.trim()).toBe("POLICY_DOWNGRADE_CAUGHT");
+    }
+
+    // 9. installNoEval({ auditMode: true }) while enforcing withNoEval scope is active throws loudly
+    const activeEnforcingScript = `
+      import { installNoEval, withNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      let err;
+      await withNoEval(() => {
+        try {
+          installNoEval({ auditMode: true });
+        } catch (e) {
+          err = e;
+        }
+        // Enforcing scope must STILL be intact and blocking!
+        let fnCaught;
+        try { new Function("return 1")(); } catch (e) { fnCaught = e; }
+        if (!(fnCaught instanceof NoEvalViolationError)) {
+          throw new Error("Enforcing scope was torn down!");
+        }
+      }, { logViolations: false });
+      if (!(err instanceof Error) || !err.message.includes("auditMode")) {
+        throw new Error("Expected auditMode refusal error, got " + String(err));
+      }
+      console.log("ACTIVE_ENFORCING_PROTECTED_OK");
+    `;
+    const activeEnforcingRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", activeEnforcingScript],
+      { encoding: "utf8" },
+    );
+    expect(activeEnforcingRes.status, activeEnforcingRes.stderr).toBe(0);
+    expect(activeEnforcingRes.stdout.trim()).toBe(
+      "ACTIVE_ENFORCING_PROTECTED_OK",
+    );
+
+    // 10. Custom logger throwing falls through to captured native console.error
+    const throwingLoggerScript = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      installNoEval({
+        logger() {
+          throw new Error("broken user logger");
+        },
+      });
+      console.error = () => {};
+      let caught;
+      try { new Function("return 1")(); } catch (e) { caught = e; }
+      if (!(caught instanceof NoEvalViolationError)) throw new Error("Expected block");
+      console.log("LOGGER_FALLBACK_OK");
+    `;
+    const loggerFallbackRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", throwingLoggerScript],
+      { encoding: "utf8" },
+    );
+    expect(loggerFallbackRes.status, loggerFallbackRes.stderr).toBe(0);
+    expect(loggerFallbackRes.stdout.trim()).toBe("LOGGER_FALLBACK_OK");
+    expect(loggerFallbackRes.stderr).toContain("[NO_EVAL_VIOLATION]");
   });
 });

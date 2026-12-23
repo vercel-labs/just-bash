@@ -6,14 +6,13 @@ import {
   compileWithReflectConstruct,
   invokeCallback,
 } from "./__fixtures__/allowlisted-caller.js";
+import * as noEvalModule from "./index.js";
 import {
   formatNoEvalViolationLog,
   NO_EVAL_LOG_PREFIX,
   NoEvalBox,
   type NoEvalViolation,
   NoEvalViolationError,
-  runTrusted,
-  runTrustedAsync,
   withNoEval,
   withNoEvalSync,
 } from "./index.js";
@@ -235,32 +234,44 @@ describe("no-eval core scoped API", () => {
     );
   });
 
-  it("supports runTrusted and runTrustedAsync without leaking trust to outer or sibling scopes", async () => {
-    await withNoEval(async () => {
-      expect(NoEvalBox.isInProtectedContext()).toBe(true);
-      expect(() => callEval("1")).toThrow(NoEvalViolationError);
+  it("supports capability-scoped handle.runTrusted and handle.runTrustedAsync without exporting global runTrusted", async () => {
+    expect("runTrusted" in noEvalModule).toBe(false);
+    expect("runTrustedAsync" in noEvalModule).toBe(false);
+    expect("runTrusted" in NoEvalBox).toBe(false);
+    expect("runTrustedAsync" in NoEvalBox).toBe(false);
 
-      const syncVal = runTrusted(() => {
-        expect(NoEvalBox.isInProtectedContext()).toBe(false);
-        return new Function("return 100")();
+    const handle = NoEvalBox.getInstance().activate();
+    try {
+      await handle.run(async () => {
+        expect(NoEvalBox.isInProtectedContext()).toBe(true);
+        expect(() => callEval("1")).toThrow(NoEvalViolationError);
+
+        const syncVal = handle.runTrusted(() => {
+          expect(NoEvalBox.isInProtectedContext()).toBe(false);
+          return new Function("return 100")();
+        });
+        expect(syncVal).toBe(100);
+
+        // Immediately protected again after handle.runTrusted
+        expect(NoEvalBox.isInProtectedContext()).toBe(true);
+        expect(() => new Function("return 100")()).toThrow(
+          NoEvalViolationError,
+        );
+
+        const asyncVal = await handle.runTrustedAsync(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          expect(NoEvalBox.isInProtectedContext()).toBe(false);
+          return callEval("21 * 2");
+        });
+        expect(asyncVal).toBe(42);
+
+        // Immediately protected again after handle.runTrustedAsync
+        expect(NoEvalBox.isInProtectedContext()).toBe(true);
+        expect(() => callEval("21 * 2")).toThrow(NoEvalViolationError);
       });
-      expect(syncVal).toBe(100);
-
-      // Immediately protected again after runTrusted
-      expect(NoEvalBox.isInProtectedContext()).toBe(true);
-      expect(() => new Function("return 100")()).toThrow(NoEvalViolationError);
-
-      const asyncVal = await runTrustedAsync(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        expect(NoEvalBox.isInProtectedContext()).toBe(false);
-        return callEval("21 * 2");
-      });
-      expect(asyncVal).toBe(42);
-
-      // Immediately protected again after runTrustedAsync
-      expect(NoEvalBox.isInProtectedContext()).toBe(true);
-      expect(() => callEval("21 * 2")).toThrow(NoEvalViolationError);
-    });
+    } finally {
+      handle.deactivate();
+    }
   });
 
   it("isolates concurrent protected, audit, and unprotected async tasks", async () => {
@@ -1054,8 +1065,11 @@ describe("no-eval core scoped API", () => {
     // and deletes/replaces NativeError.prepareStackTrace directly in reversible mode,
     // allowCallers detects that the trusted getter is no longer live and fails closed!
     const SavedNativeError = Error as unknown as Record<string, unknown>;
-    await withNoEval(
-      () => {
+    const savedErrHandle = NoEvalBox.getInstance().activate({
+      allowCallers: [{ pattern: "node_modules/ajv/" }],
+    });
+    try {
+      savedErrHandle.run(() => {
         const origDesc = Object.getOwnPropertyDescriptor(
           SavedNativeError,
           "prepareStackTrace",
@@ -1068,7 +1082,7 @@ describe("no-eval core scoped API", () => {
             NoEvalViolationError,
           );
         } finally {
-          runTrusted(() => {
+          savedErrHandle.runTrusted(() => {
             if (origDesc) {
               Object.defineProperty(
                 SavedNativeError,
@@ -1080,11 +1094,10 @@ describe("no-eval core scoped API", () => {
             }
           });
         }
-      },
-      {
-        allowCallers: [{ pattern: "node_modules/ajv/" }],
-      },
-    );
+      });
+    } finally {
+      savedErrHandle.deactivate();
+    }
   });
 
   it("resists Object.prototype pollution of trusted, auditMode, emptyProbe, and Proxy get traps", async () => {
@@ -1258,8 +1271,24 @@ describe("no-eval core scoped API", () => {
       let leakedRunTrustedTimerCaught: unknown;
       let leakedRunTrustedTimerRan = false;
 
-      await withNoEval(
-        async () => {
+      const redteamHandle = NoEvalBox.getInstance().activate({
+        logger: () => {
+          if (!stderrHookRan) {
+            stderrHookRan = true;
+            try {
+              new Function("return 1")();
+            } catch (e) {
+              stderrHookAttackCaught = e;
+            }
+          }
+        },
+        allowCallers: [
+          { pattern: "__fixtures__/allowlisted-caller" },
+          { pattern: /__fixtures__\/allowlisted-caller/ },
+        ],
+      });
+      try {
+        await redteamHandle.run(async () => {
           // #1: String.prototype[Symbol.replace] override cannot spoof allowCallers
           strProto[Symbol.replace] = () => "__fixtures__/allowlisted-caller.ts";
           // #2: RegExp.prototype.exec override cannot spoof allowCallers RegExp rule
@@ -1404,12 +1433,12 @@ describe("no-eval core scoped API", () => {
             NoEvalViolationError,
           );
 
-          // #12: Leaked timer from runTrusted() loses privilege once runTrusted returns
+          // #12: Leaked timer from handle.runTrusted() loses privilege once runTrusted returns
           let timerDone!: () => void;
           const timerPromise = new Promise<void>((resolve) => {
             timerDone = resolve;
           });
-          runTrusted(() => {
+          redteamHandle.runTrusted(() => {
             setTimeout(() => {
               leakedRunTrustedTimerRan = true;
               try {
@@ -1461,30 +1490,19 @@ describe("no-eval core scoped API", () => {
           expect(() => Object.setPrototypeOf(setInterval, null)).toThrow(
             NoEvalViolationError,
           );
-        },
-        {
-          logger: () => {
-            if (!stderrHookRan) {
-              stderrHookRan = true;
-              try {
-                new Function("return 1")();
-              } catch (e) {
-                stderrHookAttackCaught = e;
-              }
-            }
-          },
-          allowCallers: [
-            { pattern: "__fixtures__/allowlisted-caller" },
-            { pattern: /__fixtures__\/allowlisted-caller/ },
-          ],
-        },
-      );
+        });
+      } finally {
+        redteamHandle.deactivate();
+      }
 
       // #10: Proxy on raw NativeError.__proto__ fails closed in allowCallers
       const SavedNativeError = Error as unknown as object;
       const origErrProto = Object.getPrototypeOf(SavedNativeError);
-      await withNoEval(
-        () => {
+      const protoHandle = NoEvalBox.getInstance().activate({
+        allowCallers: [{ pattern: "__fixtures__/allowlisted-caller" }],
+      });
+      try {
+        protoHandle.run(() => {
           const evilProto = new Proxy(origErrProto, {
             get(target, prop, receiver) {
               if (prop === "prepareStackTrace") {
@@ -1495,22 +1513,21 @@ describe("no-eval core scoped API", () => {
             },
           });
           try {
-            runTrusted(() => {
+            protoHandle.runTrusted(() => {
               Object.setPrototypeOf(SavedNativeError, evilProto);
             });
             expect(() => new Function("return 1")()).toThrow(
               NoEvalViolationError,
             );
           } finally {
-            runTrusted(() => {
+            protoHandle.runTrusted(() => {
               Object.setPrototypeOf(SavedNativeError, origErrProto);
             });
           }
-        },
-        {
-          allowCallers: [{ pattern: "__fixtures__/allowlisted-caller" }],
-        },
-      );
+        });
+      } finally {
+        protoHandle.deactivate();
+      }
     } finally {
       strProto[Symbol.replace] = origSymbolReplace;
       strProto[Symbol.split] = origSymbolSplit;
@@ -1752,22 +1769,115 @@ describe("no-eval core scoped API", () => {
       origSetTimeout(fn, ms)) as typeof globalThis.setTimeout;
 
     try {
-      await withNoEval(
-        async () => {
+      const restoreHandle = NoEvalBox.getInstance().activate({
+        logViolations: false,
+      });
+      try {
+        await restoreHandle.run(async () => {
           // Legitimate sanitize-mode Error.prepareStackTrace assignment inside scope
           Error.prepareStackTrace = customPrepare;
-          // Concurrent unprotected write via runTrusted (simulates concurrent unprotected task)
-          runTrusted(() => {
+          // Concurrent unprotected write via handle.runTrusted
+          restoreHandle.runTrusted(() => {
             globalThis.setTimeout = customSetTimeout;
           });
-        },
-        { logViolations: false },
-      );
+        });
+      } finally {
+        restoreHandle.deactivate();
+      }
 
       expect(Error.prepareStackTrace).toBe(customPrepare);
       expect(globalThis.setTimeout).toBe(customSetTimeout);
     } finally {
       Error.prepareStackTrace = origPrepare;
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
+
+  it("enforces stale NoEvalBox handle invalidation, custom logger fallback, forged NoEvalViolationError rejection, ShadowRealm.prototype methods, and tamper_attempt exclusion", async () => {
+    // 1. Stale handle after forceDeactivate() throws on handle.run() and handle.runTrusted()
+    const box = NoEvalBox.getInstance();
+    const staleHandle = box.activate({ logViolations: false });
+    box.forceDeactivate();
+    expect(() => staleHandle.run(() => 1)).toThrow(
+      /deactivated or invalidated/,
+    );
+    expect(() => staleHandle.runTrusted(() => 1)).toThrow(
+      /deactivated or invalidated/,
+    );
+
+    // 2. Forged NoEvalViolationError objects fail `instanceof NoEvalViolationError`
+    const brandSym = Symbol.for("no-eval.NoEvalViolationError");
+    const forgedFalse = { [brandSym]: false };
+    const forgedBadViolation = { [brandSym]: true, violation: "fake" };
+    const forgedMissingFields = {
+      [brandSym]: true,
+      violation: { type: "eval" },
+    };
+    expect(forgedFalse instanceof NoEvalViolationError).toBe(false);
+    expect(forgedBadViolation instanceof NoEvalViolationError).toBe(false);
+    expect(forgedMissingFields instanceof NoEvalViolationError).toBe(false);
+
+    // 3. ShadowRealm.prototype.evaluate and importValue are blocked even on a pre-existing instance
+    const g = globalThis as Record<string, unknown>;
+    const origSR = g.ShadowRealm;
+    class FakeShadowRealm {
+      evaluate(code: string): string {
+        return `eval:${code}`;
+      }
+      importValue(spec: string, exportName: string): Promise<string> {
+        return Promise.resolve(`${spec}#${exportName}`);
+      }
+    }
+    g.ShadowRealm = FakeShadowRealm;
+    const preCreatedRealm = new FakeShadowRealm();
+    try {
+      await withNoEval(
+        () => {
+          expect(() => preCreatedRealm.evaluate("1+1")).toThrow(
+            NoEvalViolationError,
+          );
+          expect(() => preCreatedRealm.importValue("./mod.js", "x")).toThrow(
+            NoEvalViolationError,
+          );
+        },
+        { logViolations: false },
+      );
+    } finally {
+      if (origSR === undefined) {
+        delete g.ShadowRealm;
+      } else {
+        g.ShadowRealm = origSR;
+      }
+    }
+
+    // 4. excludeViolationTypes: ["tamper_attempt"] in audit mode observes setTimeout replacement
+    //    while overlapping enforcing scope still receives the blocking proxy!
+    const origSetTimeout = globalThis.setTimeout;
+    const fakeTimer = (() => 123) as unknown as typeof globalThis.setTimeout;
+    try {
+      await Promise.all([
+        withNoEval(
+          async () => {
+            globalThis.setTimeout = fakeTimer;
+            expect(globalThis.setTimeout).toBe(fakeTimer);
+            await new Promise((r) => origSetTimeout(r, 15));
+          },
+          {
+            auditMode: true,
+            excludeViolationTypes: ["tamper_attempt"],
+            logViolations: false,
+          },
+        ),
+        withNoEval(
+          async () => {
+            await new Promise((r) => origSetTimeout(r, 5));
+            expect(globalThis.setTimeout).not.toBe(fakeTimer);
+            expect(() => setTimeout("1+1", 0)).toThrow(NoEvalViolationError);
+          },
+          { logViolations: false },
+        ),
+      ]);
+    } finally {
       globalThis.setTimeout = origSetTimeout;
     }
   });

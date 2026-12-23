@@ -1,5 +1,5 @@
 /**
- * Node / Bun / Deno / Edge AsyncLocalStorage provider.
+ * Node / Bun / Deno AsyncLocalStorage provider.
  *
  * Captures `AsyncLocalStorage.prototype.getStore` and `.run` at module load
  * time inside a frozen null-prototype facade so post-load tampering with

@@ -4,13 +4,7 @@
  * `Error.prepareStackTrace` escapes.
  */
 
-export {
-  NoEvalBox,
-  runTrusted,
-  runTrustedAsync,
-  withNoEval,
-  withNoEvalSync,
-} from "./box.js";
+export { NoEvalBox, withNoEval, withNoEvalSync } from "./box.js";
 export {
   formatNoEvalViolationLog,
   installNoEval,

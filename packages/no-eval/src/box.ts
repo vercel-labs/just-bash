@@ -133,6 +133,7 @@ export class NoEvalBox {
 
   private config: ResolvedNoEvalConfig;
   private refCount = 0;
+  private enforcingRefCount = 0;
   private generation = 0;
   private session: AppliedPatchSession | null = null;
   private patchFailures: string[] = [];
@@ -192,46 +193,14 @@ export class NoEvalBox {
   }
 
   /**
-   * Temporarily suspend scoped blocking for trusted infrastructure code inside
-   * the current async context. Does NOT bypass permanent `installNoEval()`.
+   * Internal check used before permanent `installNoEval()` installation so
+   * `installNoEval({ auditMode: true })` cannot tear down active enforcing
+   * scoped executions.
    */
-  public static runTrusted<T>(fn: () => T): T {
-    const als = getAsyncContextStorage();
-    if (!als) return fn();
-    const current = als.getStore();
-    if (!current) return fn();
-    const trustedStore = createAsyncScopeStore(
-      current.executionId,
-      current.config,
-      true,
-      current,
+  public static hasActiveEnforcingScopes(): boolean {
+    return (
+      NoEvalBox.instance !== null && NoEvalBox.instance.enforcingRefCount > 0
     );
-    try {
-      return als.run(trustedStore, fn);
-    } finally {
-      trustedStore.active = false;
-    }
-  }
-
-  /**
-   * Async version of `NoEvalBox.runTrusted`.
-   */
-  public static async runTrustedAsync<T>(fn: () => Promise<T>): Promise<T> {
-    const als = getAsyncContextStorage();
-    if (!als) return fn();
-    const current = als.getStore();
-    if (!current) return fn();
-    const trustedStore = createAsyncScopeStore(
-      current.executionId,
-      current.config,
-      true,
-      current,
-    );
-    try {
-      return await als.run(trustedStore, fn);
-    } finally {
-      trustedStore.active = false;
-    }
   }
 
   public isSupported(): boolean {
@@ -326,14 +295,25 @@ export class NoEvalBox {
     // Disabled or unsupported environment (e.g. browser without AsyncLocalStorage)
     if (!resolvedScope.enabled || !als) {
       let deactivated = false;
+      const assertHandleActive = (): void => {
+        if (deactivated) {
+          throw new Error(
+            "no-eval: cannot run on a deactivated or invalidated NoEvalBox handle",
+          );
+        }
+      };
       return {
         run: <T>(fn: () => T): T => {
-          if (deactivated) {
-            throw new Error(
-              "NoEvalBox handle is deactivated and cannot run new work",
-            );
-          }
+          assertHandleActive();
           return fn();
+        },
+        runTrusted: <T>(fn: () => T): T => {
+          assertHandleActive();
+          return fn();
+        },
+        runTrustedAsync: async <T>(fn: () => Promise<T>): Promise<T> => {
+          assertHandleActive();
+          return await fn();
         },
         deactivate: (): void => {
           deactivated = true;
@@ -342,7 +322,11 @@ export class NoEvalBox {
       };
     }
 
+    const isEnforcingScope = !resolvedScope.auditMode;
     this.refCount++;
+    if (isEnforcingScope) {
+      this.enforcingRefCount++;
+    }
     if (!isNoEvalLocked()) {
       if (this.refCount === 1) {
         try {
@@ -361,6 +345,7 @@ export class NoEvalBox {
           this.session?.restore();
           this.session = null;
           this.refCount = 0;
+          this.enforcingRefCount = 0;
           throw error;
         }
       } else if (this.session) {
@@ -390,22 +375,66 @@ export class NoEvalBox {
     const handleGeneration = this.generation;
     let deactivated = false;
 
+    const assertHandleValid = (): void => {
+      if (deactivated || handleGeneration !== this.generation) {
+        throw new Error(
+          "no-eval: cannot run on a deactivated or invalidated NoEvalBox handle",
+        );
+      }
+    };
+
     return {
       run: <T>(fn: () => T): T => {
-        if (deactivated) {
-          throw new Error(
-            "NoEvalBox handle is deactivated and cannot run new work",
-          );
-        }
+        assertHandleValid();
         return als.run(store, fn);
+      },
+      runTrusted: <T>(fn: () => T): T => {
+        assertHandleValid();
+        const current = als.getStore();
+        if (!current) {
+          return fn();
+        }
+        const trustedStore = createAsyncScopeStore(
+          current.executionId,
+          current.config,
+          true,
+          current,
+        );
+        try {
+          return als.run(trustedStore, fn);
+        } finally {
+          trustedStore.active = false;
+        }
+      },
+      runTrustedAsync: async <T>(fn: () => Promise<T>): Promise<T> => {
+        assertHandleValid();
+        const current = als.getStore();
+        if (!current) {
+          return await fn();
+        }
+        const trustedStore = createAsyncScopeStore(
+          current.executionId,
+          current.config,
+          true,
+          current,
+        );
+        try {
+          return await als.run(trustedStore, fn);
+        } finally {
+          trustedStore.active = false;
+        }
       },
       deactivate: (): void => {
         if (deactivated) return;
         deactivated = true;
         if (handleGeneration !== this.generation) return;
         this.refCount--;
+        if (isEnforcingScope && this.enforcingRefCount > 0) {
+          this.enforcingRefCount--;
+        }
         if (this.refCount <= 0) {
           this.refCount = 0;
+          this.enforcingRefCount = 0;
           if (!isNoEvalLocked() && this.session) {
             this.session.restore();
             this.session = null;
@@ -427,6 +456,7 @@ export class NoEvalBox {
       this.session = null;
     }
     this.refCount = 0;
+    this.enforcingRefCount = 0;
   }
 
   private createController(
@@ -553,9 +583,15 @@ export class NoEvalBox {
   }
 }
 
-// Ensure permanent `installNoEval()` cleanly restores any active reversible
-// patches first so it wraps the true native descriptors.
-registerBeforePermanentLockHook(() => {
+// Ensure permanent `installNoEval()` refuses to downgrade active enforcing
+// scoped contexts into observational-only audit mode, and otherwise cleanly
+// restores reversible patches so permanent lockdown wraps true native descriptors.
+registerBeforePermanentLockHook((incoming) => {
+  if (incoming.auditMode && NoEvalBox.hasActiveEnforcingScopes()) {
+    throw new Error(
+      "no-eval: cannot install auditMode while enforcing scoped NoEvalBox / withNoEval contexts are active",
+    );
+  }
   NoEvalBox.resetInstance();
 });
 
@@ -617,18 +653,4 @@ export function withNoEvalSync<T>(fn: () => T, options?: NoEvalConfig): T {
   } finally {
     handle.deactivate();
   }
-}
-
-/**
- * Suspend scoped `no-eval` blocking for trusted synchronous infrastructure code.
- */
-export function runTrusted<T>(fn: () => T): T {
-  return NoEvalBox.runTrusted(fn);
-}
-
-/**
- * Suspend scoped `no-eval` blocking for trusted asynchronous infrastructure code.
- */
-export function runTrustedAsync<T>(fn: () => Promise<T>): Promise<T> {
-  return NoEvalBox.runTrustedAsync(fn);
 }

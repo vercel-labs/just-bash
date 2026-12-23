@@ -50,7 +50,7 @@ node --disallow-code-generation-from-strings --import no-eval/lock dist/server.j
 
 ### 3. Audit rollout (`no-eval/audit`)
 
-Observe violations in production before enforcing strict blocking. Emits `[NO_EVAL_VIOLATION]` JSON lines with `"mode":"audit"` without throwing and without silently dropping global timer/polyfill assignments:
+Observe violations in production before enforcing strict blocking. Emits `[NO_EVAL_VIOLATION]` JSON lines with `"mode":"audit"` without throwing and without silently dropping global timer/polyfill assignments (note: when `globalThis.eval` is proxied in audit mode, indirect/proxied `eval()` runs in global scope rather than capturing enclosing local variables):
 
 ```ts
 import "no-eval/audit";
@@ -93,24 +93,28 @@ Security invariants of capability-scoped opt-out:
 
 ### 5. Scoped & reversible protection (`withNoEval` / `NoEvalBox`)
 
-For unit tests and isolated harnesses where you want clean descriptor restoration after execution (requires `AsyncLocalStorage`; fails closed by throwing in runtimes without it):
+For unit tests, test harnesses, and trusted-host scoping where you want clean descriptor restoration after execution (for production apps, prefer permanent `no-eval/lock` or `installNoEval()`; requires `AsyncLocalStorage` and fails closed by throwing in runtimes without it):
 
 ```ts
-import {
-  withNoEval,
-  withNoEvalSync,
-  runTrusted,
-  runTrustedAsync,
-  NoEvalBox,
-} from "no-eval";
+import { withNoEval, withNoEvalSync, NoEvalBox } from "no-eval";
 
 await withNoEval(async () => {
   // Blocked inside this async context; concurrent unrelated tasks are unaffected
-  const compiled = runTrusted(() => compileTrustedHelper());
-  await runTrustedAsync(async () => loadTrustedPlugin());
 });
 
-const out = withNoEvalSync(() => evaluateUntrustedInput(input));
+// Capability-scoped trusted escape hatch on `NoEvalHandle` (no global `runTrusted` export):
+const handle = NoEvalBox.getInstance().activate();
+try {
+  await handle.run(async () => {
+    const compiled = handle.runTrusted(() => compileTrustedHelper());
+    await handle.runTrustedAsync(async () => loadTrustedPlugin());
+    return compiled;
+  });
+} finally {
+  handle.deactivate();
+}
+
+const out = withNoEvalSync(() => runScopedTestSubject(input));
 ```
 
 ## Alerting & Observability (`[NO_EVAL_VIOLATION]`)
@@ -162,8 +166,7 @@ Because `no-eval` runs in userland JavaScript inside the same realm as your appl
 - `isNoEvalLocked(): boolean`
 - `withNoEval<T>(fn: () => Promise<T> | T, options?: NoEvalConfig): Promise<T>`
 - `withNoEvalSync<T>(fn: () => T, options?: NoEvalConfig): T`
-- `runTrusted<T>(fn: () => T): T` / `runTrustedAsync<T>(fn: () => Promise<T>): Promise<T>`
-- `NoEvalBox` (`getInstance`, `resetInstance`, `isInProtectedContext`, `runTrusted`, `runTrustedAsync`, `activate`, `isActive`, `getStatus`, `getViolations`, `clearViolations`, `getPatchFailures`)
+- `NoEvalBox` (`getInstance`, `resetInstance`, `isInProtectedContext`, `activate`, `isActive`, `getStatus`, `getViolations`, `clearViolations`, `getPatchFailures`) — returned `NoEvalHandle` exposes capability-scoped `run`, `runTrusted`, `runTrustedAsync`, `deactivate`, `executionId`
 - `NoEvalViolationError` (with `.violation: NoEvalViolation` and cross-chunk `Symbol.hasInstance`)
 - `NO_EVAL_LOG_PREFIX` (`"[NO_EVAL_VIOLATION]"`)
 - `formatNoEvalViolationLog(violation: NoEvalViolation, mode: "block" | "audit"): string`
@@ -187,7 +190,7 @@ Because `no-eval` runs in userland JavaScript inside the same realm as your appl
 | `blockShadowRealm` | `boolean` | `true` | Block `ShadowRealm` when present |
 | `blockWebAssembly` | `boolean` | `false` | Opt-in blocking of `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` |
 | `allowOptOut` | `boolean` | `true` (`false` in `no-eval/lock`) | Allow the returned capability handle to use `allowEval` / `allowEvalAsync` |
-| `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses) |
+| `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses; prefer anchored `RegExp` patterns like `/\/node_modules\/ajv\/dist\/compile\/index\.js$/` over loose substrings) |
 | `excludeViolationTypes` | `NoEvalViolationType[]` | `[]` | Violation types to skip |
 
 ## Runtime Compatibility

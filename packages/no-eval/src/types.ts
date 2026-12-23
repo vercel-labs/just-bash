@@ -1,8 +1,8 @@
 /**
  * Public types and error classes for `no-eval`.
  *
- * Keep this module free of Node-only imports so browser and edge bundles
- * can import it directly.
+ * Keep this module free of Node-only imports so browser bundles can import it
+ * directly.
  */
 
 export type NoEvalViolationType =
@@ -74,6 +74,28 @@ const NAME_DESCRIPTOR: PropertyDescriptor = nativeObjectFreeze(
   createNullProtoDataDesc("NoEvalViolationError", true, false, true),
 );
 
+const NativeWeakSet = WeakSet;
+const nativeWeakSetAdd = WeakSet.prototype.add;
+const nativeWeakSetHas = WeakSet.prototype.has;
+const constructedNoEvalErrors = new NativeWeakSet<object>();
+
+function isValidViolationShape(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const rec = value as Record<PropertyKey, unknown>;
+  return (
+    nativeObjectHasOwn(rec, "type") &&
+    typeof rec.type === "string" &&
+    nativeObjectHasOwn(rec, "path") &&
+    typeof rec.path === "string" &&
+    nativeObjectHasOwn(rec, "message") &&
+    typeof rec.message === "string" &&
+    nativeObjectHasOwn(rec, "timestamp") &&
+    typeof rec.timestamp === "number"
+  );
+}
+
 export class NoEvalViolationError extends Error {
   public declare readonly violation: NoEvalViolation;
 
@@ -86,13 +108,24 @@ export class NoEvalViolationError extends Error {
       createNullProtoDataDesc(violation, false, true, false),
     );
     nativeDefineProperty(this, NO_EVAL_ERROR_BRAND, BRAND_DESCRIPTOR);
+    nativeReflectApply(nativeWeakSetAdd, constructedNoEvalErrors, [this]);
   }
 
   public static [Symbol.hasInstance](instance: unknown): boolean {
+    if (typeof instance !== "object" || instance === null) {
+      return false;
+    }
+    if (
+      nativeReflectApply(nativeWeakSetHas, constructedNoEvalErrors, [instance])
+    ) {
+      return true;
+    }
+    const rec = instance as Record<PropertyKey, unknown>;
     return (
-      typeof instance === "object" &&
-      instance !== null &&
-      nativeObjectHasOwn(instance, NO_EVAL_ERROR_BRAND)
+      nativeObjectHasOwn(rec, NO_EVAL_ERROR_BRAND) &&
+      rec[NO_EVAL_ERROR_BRAND] === true &&
+      nativeObjectHasOwn(rec, "violation") &&
+      isValidViolationShape(rec.violation)
     );
   }
 }
@@ -220,6 +253,16 @@ export interface NoEvalConfig extends InstallNoEvalOptions {
 export interface NoEvalHandle {
   /** Execute a sync or async callback inside this protected async scope. */
   run<T>(fn: () => T): T;
+  /**
+   * Temporarily suspend scoped blocking for trusted synchronous infrastructure
+   * code inside this handle's async context. Capability-scoped to holders of
+   * this handle; does NOT bypass permanent `installNoEval()`.
+   */
+  runTrusted<T>(fn: () => T): T;
+  /**
+   * Async variant of `handle.runTrusted()`.
+   */
+  runTrustedAsync<T>(fn: () => Promise<T>): Promise<T>;
   /** Release this activation handle and restore patches once the final handle deactivates. */
   deactivate(): void;
   /** Unique identifier for correlating violations to this execution scope. */

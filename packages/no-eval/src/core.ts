@@ -1,8 +1,7 @@
 /**
  * Core runtime hardening engine for `no-eval`.
  *
- * Zero Node-only imports: works natively in Node.js, Bun, Deno, Edge runtimes,
- * and Browsers.
+ * Zero Node-only imports: works natively in Node.js, Bun, Deno, and Browsers.
  */
 
 import {
@@ -798,13 +797,31 @@ function withInternalPrepareMode<T>(mode: InternalPrepareMode, fn: () => T): T {
   }
 }
 
+function isUntrustedCallerLocation(fileName: string): boolean {
+  if (
+    fileName === "" ||
+    fileName === "eval" ||
+    fileName === "<anonymous>" ||
+    nativeReflectApply(nativeStringIndexOf, fileName, ["\n"]) !== -1 ||
+    nativeReflectApply(nativeStringIndexOf, fileName, ["\r"]) !== -1 ||
+    nativeReflectApply(nativeStringStartsWith, fileName, ["data:"]) ||
+    nativeReflectApply(nativeStringStartsWith, fileName, ["blob:"]) ||
+    nativeReflectApply(nativeStringStartsWith, fileName, ["eval "])
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Extract an authentic location-only string (`<normalizedFile>:<line>:<col>`)
  * from a raw V8 `CallSite` without including attacker-controlled function names.
+ * Returns `undefined` for pseudo-URLs (`data:`, `blob:`, `eval`, `<anonymous>`,
+ * or newline-bearing names) so they can never match an `allowCallers` rule.
  */
-function extractCallSiteLocation(site: unknown): string {
+function extractCallSiteLocation(site: unknown): string | undefined {
   if (!isObjectLike(site)) {
-    return "<anonymous>";
+    return undefined;
   }
   const rawSite = site as object;
   let fileName: unknown;
@@ -821,8 +838,8 @@ function extractCallSiteLocation(site: unknown): string {
       fileName = nativeReflectApply(getScriptName, site, EMPTY_ARGS);
     }
   }
-  if (typeof fileName !== "string" || fileName === "") {
-    return "<anonymous>";
+  if (typeof fileName !== "string" || isUntrustedCallerLocation(fileName)) {
+    return undefined;
   }
   const normalizedFile = replaceBackslashes(fileName);
   let linePart = "";
@@ -998,7 +1015,7 @@ function captureExternalNativeStackLines(
  */
 function captureAuthenticCallerLocations(
   boundaryFn?: (...args: never[]) => unknown,
-): string[] {
+): Array<string | undefined> {
   if (hasUntrustedExternalPrepareStackTrace()) {
     return [];
   }
@@ -1015,7 +1032,7 @@ function captureAuthenticCallerLocations(
     });
     if (nativeArrayIsArray(rawStructured)) {
       const len = rawStructured.length;
-      const locations = new NativeArray<string>(len);
+      const locations = new NativeArray<string | undefined>(len);
       for (let i = 0; i < len; i++) {
         defineIndexProperty(
           locations,
@@ -1029,9 +1046,14 @@ function captureAuthenticCallerLocations(
 
   const lines = captureExternalNativeStackLines(boundaryFn);
   const len = lines.length;
-  const locations = new NativeArray<string>(len);
+  const locations = new NativeArray<string | undefined>(len);
   for (let i = 0; i < len; i++) {
-    defineIndexProperty(locations, i, extractLocationFromStackLine(lines[i]));
+    const loc = extractLocationFromStackLine(lines[i]);
+    defineIndexProperty(
+      locations,
+      i,
+      isUntrustedCallerLocation(loc) ? undefined : loc,
+    );
   }
   return locations;
 }
@@ -1067,12 +1089,19 @@ export function isAllowedByCaller(
     const rule = rules[i];
     if (!safeSetHas(rule.types, type)) continue;
     if (rule.match === "caller") {
-      if (matchesCallerPattern(immediateCaller, rule.pattern)) {
+      if (
+        immediateCaller !== undefined &&
+        matchesCallerPattern(immediateCaller, rule.pattern)
+      ) {
         return true;
       }
     } else {
       for (let j = 0; j < locations.length; j++) {
-        if (matchesCallerPattern(locations[j], rule.pattern)) {
+        const frameLoc = locations[j];
+        if (
+          frameLoc !== undefined &&
+          matchesCallerPattern(frameLoc, rule.pattern)
+        ) {
           return true;
         }
       }
@@ -1211,13 +1240,14 @@ export function emitNoEvalViolationLog(
     return;
   }
   const line = formatNoEvalViolationLog(violation, mode);
-  if (config.logger) {
+  if (typeof config.logger === "function") {
     try {
-      config.logger(line, violation);
+      nativeReflectApply(config.logger, undefined, [line, violation]);
+      return;
     } catch {
-      // Never let a user logger break enforcement
+      // Custom logger failed — fall through to captured native console.error
+      // so [NO_EVAL_VIOLATION] alerts are never silently suppressed.
     }
-    return;
   }
   if (nativeConsoleError && nativeConsole) {
     try {
@@ -1788,7 +1818,7 @@ export function applyNoEvalPatches(
       }
       let fallbackValue = readOwnValue(target, prop);
       let fallbackModified = false;
-      let assignedInAudit = false;
+      let assignedWhenUnblocked = false;
 
       recordOriginal(target, prop, originalDescriptor, () => ({
         modified: fallbackModified,
@@ -1804,7 +1834,7 @@ export function applyNoEvalPatches(
         // getter continues to return `proxyValue`. Any other value is blocked.
         if (
           featureGate === "blockStringTimers" &&
-          !assignedInAudit &&
+          !assignedWhenUnblocked &&
           (value === proxyValue || value === fallbackValue)
         ) {
           return;
@@ -1842,12 +1872,15 @@ export function applyNoEvalPatches(
           );
           fallbackValue = value;
           fallbackModified = true;
-          assignedInAudit = true;
+          assignedWhenUnblocked = true;
           return;
         }
         if (!hardLock) {
           fallbackValue = value;
           fallbackModified = true;
+          if (controller.isActive() && gated) {
+            assignedWhenUnblocked = true;
+          }
         }
       };
 
@@ -1857,11 +1890,11 @@ export function applyNoEvalPatches(
         createNullProtoAccessorDescriptor(
           () => {
             if (controller.isActive() && isGateActive()) {
-              // Only expose audit-mode assignments inside auditing (non-blocking)
-              // scopes; overlapping enforcing scopes must always receive the proxy.
+              // Expose unblocked assignments (audit mode or explicit
+              // `tamper_attempt` exclusion) ONLY inside non-blocking scopes;
+              // overlapping enforcing scopes must always receive the proxy.
               if (
-                assignedInAudit &&
-                controller.shouldAudit("tamper_attempt") &&
+                assignedWhenUnblocked &&
                 !controller.shouldBlock("tamper_attempt")
               ) {
                 return fallbackValue;
@@ -2629,6 +2662,25 @@ export function applyNoEvalPatches(
         shadowRealmProxy,
         "ShadowRealm.prototype.constructor",
       );
+      for (const methodName of ["evaluate", "importValue"] as const) {
+        const rawSrMethod = readOwnValue(srProto, methodName);
+        if (typeof rawSrMethod !== "function") continue;
+        const srPath = `ShadowRealm.prototype.${methodName}`;
+        const srMethodProxy = createBlockingFunctionProxy(
+          rawSrMethod as (...args: unknown[]) => unknown,
+          srPath,
+          "shadow_realm",
+          controller,
+          "blockShadowRealm",
+        );
+        installGuardedAccessor(
+          srProto,
+          methodName,
+          srMethodProxy,
+          srPath,
+          "blockShadowRealm",
+        );
+      }
     }
   };
 
@@ -3266,6 +3318,46 @@ interface InstalledPermanentPolicy {
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
   readonly prepareStackTrace: NoEvalPrepareStackTraceMode;
+  readonly allowOptOut: boolean;
+  readonly allowCallerFingerprints: readonly string[];
+  readonly logViolations: boolean;
+}
+
+function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
+  const patternStr =
+    typeof rule.pattern === "string"
+      ? `s:${rule.pattern}`
+      : `r:${
+          nativeRegExpSourceGet
+            ? nativeReflectApply(
+                nativeRegExpSourceGet,
+                rule.pattern,
+                EMPTY_ARGS,
+              )
+            : rule.pattern.source
+        }/${
+          nativeRegExpFlagsGet
+            ? nativeReflectApply(nativeRegExpFlagsGet, rule.pattern, EMPTY_ARGS)
+            : rule.pattern.flags
+        }`;
+  const typesArr = safeSetToArray(rule.types);
+  // Deterministic insertion-order-independent fingerprint using fixed canonical order
+  let typeMask = "";
+  for (let i = 0; i < typesArr.length; i++) {
+    if (i > 0) typeMask += ",";
+    typeMask += typesArr[i];
+  }
+  return `${rule.match}|${patternStr}|${typeMask}`;
+}
+
+function fingerprintCallerRules(
+  rules: readonly ResolvedCallerAllowRule[],
+): readonly string[] {
+  const out = new NativeArray<string>(rules.length);
+  for (let i = 0; i < rules.length; i++) {
+    defineIndexProperty(out, i, fingerprintCallerRule(rules[i]));
+  }
+  return nativeObjectFreeze(out);
 }
 
 const CRITICAL_PATCH_PATH_TYPES: ReadonlyArray<
@@ -3350,6 +3442,23 @@ function describePolicyDowngrade(
   ) {
     return `prepareStackTrace is "${active.prepareStackTrace}" (requested "${requested.prepareStackTrace}")`;
   }
+  if (active.allowOptOut && !requested.allowOptOut) {
+    return "allowOptOut is enabled by active policy (requested allowOptOut: false)";
+  }
+  if (!active.logViolations && requested.logViolations) {
+    return "logViolations is disabled by active policy (requested logViolations: true)";
+  }
+  if (active.allowCallerFingerprints.length > 0) {
+    const requestedFingerprints = createSetFromArray(
+      fingerprintCallerRules(requested.allowCallers),
+    );
+    for (let i = 0; i < active.allowCallerFingerprints.length; i++) {
+      const fp = active.allowCallerFingerprints[i];
+      if (!safeSetHas(requestedFingerprints, fp)) {
+        return "allowCallers has broader allowlist rules in active policy";
+      }
+    }
+  }
   return null;
 }
 
@@ -3369,6 +3478,13 @@ function createPolicySnapshot(
   setOwnDataProperty(obj, "blockShadowRealm", resolved.blockShadowRealm);
   setOwnDataProperty(obj, "blockWebAssembly", resolved.blockWebAssembly);
   setOwnDataProperty(obj, "prepareStackTrace", resolved.prepareStackTrace);
+  setOwnDataProperty(obj, "allowOptOut", resolved.allowOptOut);
+  setOwnDataProperty(
+    obj,
+    "allowCallerFingerprints",
+    fingerprintCallerRules(resolved.allowCallers),
+  );
+  setOwnDataProperty(obj, "logViolations", resolved.logViolations);
   return nativeObjectFreeze(obj) as unknown as InstalledPermanentPolicy;
 }
 
@@ -3414,7 +3530,9 @@ function assertNoPolicyDowngrade(
 let permanentReadOnlyHandle: NoEvalLockHandle | null = null;
 let permanentInstalledPolicy: InstalledPermanentPolicy | null = null;
 let permanentLocked = false;
-let beforePermanentLockHook: (() => void) | null = null;
+let beforePermanentLockHook:
+  | ((incoming: { readonly auditMode: boolean }) => void)
+  | null = null;
 
 function isNonConfigurableAccessor(target: object, prop: PropertyKey): boolean {
   const desc = nativeGetOwnPropertyDescriptor(target, prop);
@@ -3449,7 +3567,9 @@ function isRealmLockedAcrossBundles(): boolean {
  * Internal hook so `NoEvalBox` can cleanly release reversible patches before
  * permanent lockdown captures true originals.
  */
-export function registerBeforePermanentLockHook(hook: () => void): void {
+export function registerBeforePermanentLockHook(
+  hook: (incoming: { readonly auditMode: boolean }) => void,
+): void {
   beforePermanentLockHook = hook;
 }
 
@@ -3582,10 +3702,11 @@ export function installNoEval(
     return existingHandle;
   }
 
-  // If a reversible NoEvalBox is currently active, restore its patches first
-  // so permanent lockdown patches the true native descriptors cleanly.
+  // If a reversible NoEvalBox is currently active, refuse downgrading active
+  // enforcing scopes into auditMode, and otherwise restore reversible patches
+  // first so permanent lockdown wraps the true native descriptors cleanly.
   if (beforePermanentLockHook !== null) {
-    beforePermanentLockHook();
+    beforePermanentLockHook({ auditMode: requested.auditMode });
   }
 
   const resolved = requested;
