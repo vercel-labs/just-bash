@@ -1,4 +1,13 @@
 {
+  "0b10c146cf4b142c": {
+    "command": "sort -du test.txt",
+    "files": {
+      "test.txt": "a-b\nab\nb\n"
+    },
+    "stdout": "a-b\nb\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "108dcbed2cd5782d": {
     "command": "sort -t: -k2 -rn test.txt",
     "files": {
@@ -17,12 +26,39 @@
     "stderr": "",
     "exitCode": 0
   },
+  "186350efecf47788": {
+    "command": "sort -nu test.txt",
+    "files": {
+      "test.txt": "2\n1\n01\n"
+    },
+    "stdout": "1\n2\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "22ec96c433c79739": {
     "command": "sort -h test.txt",
     "files": {
       "test.txt": "1K\n2M\n500\n1G\n100K\n"
     },
     "stdout": "500\n1K\n100K\n2M\n1G\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "244965d4941f7f3f": {
+    "command": "sort -t, -k1,1 -k2,2 -u test.txt",
+    "files": {
+      "test.txt": "us,ny,1\nus,la,2\nus,ny,3\nuk,ld,4\n"
+    },
+    "stdout": "uk,ld,4\nus,la,2\nus,ny,1\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "315c9e1f71a6762b": {
+    "command": "sort -t, -k1,1 -k2,2n -u test.txt",
+    "files": {
+      "test.txt": "a,1\na,2\nb,1\na,01\n"
+    },
+    "stdout": "a,1\na,2\nb,1\n",
     "stderr": "",
     "exitCode": 0
   },
@@ -42,6 +78,15 @@
     "stderr": "",
     "exitCode": 0
   },
+  "5e3fdb0829b2ea89": {
+    "command": "sort -hu test.txt",
+    "files": {
+      "test.txt": "1K\n1024\n1k\n"
+    },
+    "stdout": "1024\n1K\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "6f4906186ee7277d": {
     "command": "sort -c test.txt; echo $?",
     "files": {
@@ -51,12 +96,30 @@
     "stderr": "",
     "exitCode": 0
   },
+  "7131bb729f849942": {
+    "command": "sort -k1,1h -u test.txt",
+    "files": {
+      "test.txt": "1K a\n1024 b\n1K c\n"
+    },
+    "stdout": "1024 b\n1K a\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "79606ee16219d028": {
     "command": "sort -t: -k2 test.txt",
     "files": {
       "test.txt": "a:3\nb:1\nc:2\n"
     },
     "stdout": "b:1\nc:2\na:3\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "7b47195bb99c70db": {
+    "command": "sort -k1,1n -u test.txt",
+    "files": {
+      "test.txt": "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 a\n09999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 b\n"
+    },
+    "stdout": "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 a\n",
     "stderr": "",
     "exitCode": 0
   },
@@ -120,6 +183,15 @@
       "test.txt": "banana\napple\ncherry\n"
     },
     "stdout": "cherry\nbanana\napple\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "bf6e19510353085e": {
+    "command": "sort -bu test.txt",
+    "files": {
+      "test.txt": " a\na\nb\n"
+    },
+    "stdout": " a\nb\n",
     "stderr": "",
     "exitCode": 0
   },
@@ -195,12 +267,30 @@
     "stderr": "",
     "exitCode": 0
   },
+  "f6a3c985cf7e84c6": {
+    "command": "sort -nu test.txt",
+    "files": {
+      "test.txt": "9007199254740993\n9007199254740992\n"
+    },
+    "stdout": "9007199254740992\n9007199254740993\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "f9a02dc02cc47cde": {
     "command": "sort test.txt",
     "files": {
       "test.txt": "b\n\na\n\nc\n"
     },
     "stdout": "\n\na\nb\nc\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "fdf2039425b8b1af": {
+    "command": "sort -Vu test.txt",
+    "files": {
+      "test.txt": "v9007199254740993\nv9007199254740992\n"
+    },
+    "stdout": "v9007199254740992\nv9007199254740993\n",
     "stderr": "",
     "exitCode": 0
   }
