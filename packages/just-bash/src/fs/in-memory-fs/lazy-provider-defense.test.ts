@@ -47,6 +47,7 @@ describe("lazy provider under defense-in-depth (#253)", () => {
   });
 
   it("keeps untrusted command execution blocked after materialization", async () => {
+    let probeBlocked = false;
     const probe = defineCommand(
       "probe",
       async () => {
@@ -55,6 +56,7 @@ describe("lazy provider under defense-in-depth (#253)", () => {
           return { stdout: "unblocked\n", stderr: "", exitCode: 0 };
         } catch (error) {
           if (error instanceof SecurityViolationError) {
+            probeBlocked = true;
             return { stdout: "blocked\n", stderr: "", exitCode: 0 };
           }
           throw error;
@@ -75,8 +77,12 @@ describe("lazy provider under defense-in-depth (#253)", () => {
 
     const result = await bash.exec("cat /late.md && probe");
 
-    expect(result.stderr).toBe("");
-    expect(result.stdout).toBe("LATEblocked\n");
-    expect(result.exitCode).toBe(0);
+    expect(probeBlocked).toBe(true);
+    // Strict mode fails the entire execution even if the command catches the error.
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(
+      "bash: security violation: globalThis.Function constructor is blocked during script execution\n\nThis is a defense-in-depth measure and indicates a bug in just-bash. Please report this at security@vercel.com\n",
+    );
   });
 });

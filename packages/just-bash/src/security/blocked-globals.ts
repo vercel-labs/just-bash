@@ -170,6 +170,82 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.dlopen allows loading native addons",
     },
     {
+      prop: "_debugProcess",
+      target: process,
+      violationType: "process_binding",
+      strategy: "throw",
+      reason: "process._debugProcess can enable the V8 inspector on processes",
+    },
+    {
+      prop: "_debugEnd",
+      target: process,
+      violationType: "process_binding",
+      strategy: "throw",
+      reason: "process._debugEnd controls the host V8 inspector",
+    },
+    {
+      prop: "openStdin",
+      target: process,
+      violationType: "process_binding",
+      strategy: "throw",
+      reason: "process.openStdin attaches directly to the host process stdin",
+    },
+    ...[
+      "_getActiveHandles",
+      "_getActiveRequests",
+      "_rawDebug",
+      "_fatalException",
+      "_startProfilerIdleNotifier",
+      "_stopProfilerIdleNotifier",
+      "getuid",
+      "geteuid",
+      "getgid",
+      "getegid",
+      "getgroups",
+      "setuid",
+      "seteuid",
+      "setgid",
+      "setegid",
+      "setgroups",
+      "initgroups",
+    ].map(
+      (prop): BlockedGlobal => ({
+        prop,
+        target: process,
+        violationType: "process_binding",
+        strategy: "throw",
+        reason: `process.${prop} exposes host handles, direct debug output, or OS credentials`,
+      }),
+    ),
+    ...[
+      "moduleLoadList",
+      "_preload_modules",
+      "allowedNodeEnvironmentFlags",
+    ].map(
+      (prop): BlockedGlobal => ({
+        prop,
+        target: process,
+        violationType: "process_report",
+        strategy: "throw",
+        reason: `process.${prop} discloses host runtime modules or flags`,
+      }),
+    ),
+    {
+      prop: "hasUncaughtExceptionCaptureCallback",
+      target: process,
+      violationType: "process_exception_handler",
+      strategy: "throw",
+      reason:
+        "process.hasUncaughtExceptionCaptureCallback discloses host exception handler state",
+    },
+    {
+      prop: "emitWarning",
+      target: process,
+      violationType: "process_exception_handler",
+      strategy: "throw",
+      reason: "process.emitWarning injects spoofed host runtime warnings",
+    },
+    {
       prop: "getBuiltinModule",
       target: process,
       violationType: "process_get_builtin_module",
@@ -190,6 +266,28 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.exit could terminate the interpreter",
     },
     {
+      prop: "reallyExit",
+      target: process,
+      violationType: "process_exit",
+      strategy: "throw",
+      reason: "process.reallyExit could terminate the interpreter",
+    },
+    {
+      prop: "execve",
+      target: process,
+      violationType: "process_exit",
+      strategy: "throw",
+      reason:
+        "process.execve invokes execve(2) to replace the host process with an arbitrary binary",
+    },
+    {
+      prop: "assert",
+      target: process,
+      violationType: "process_binding",
+      strategy: "throw",
+      reason: "process.assert is an internal host assertion primitive",
+    },
+    {
       prop: "abort",
       target: process,
       violationType: "process_exit",
@@ -202,6 +300,13 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       violationType: "process_kill",
       strategy: "throw",
       reason: "process.kill could signal other processes",
+    },
+    {
+      prop: "_kill",
+      target: process,
+      violationType: "process_kill",
+      strategy: "throw",
+      reason: "process._kill could signal other processes",
     },
 
     // Privilege escalation vectors
@@ -258,7 +363,7 @@ export function getBlockedGlobals(): BlockedGlobal[] {
     },
 
     // Information disclosure vectors
-    // Note: process.argv is an array (object) so gets an object proxy
+    // Note: process.argv and process.execArgv are arrays (objects) so get object proxies
     {
       prop: "argv",
       target: process,
@@ -266,7 +371,15 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       strategy: "throw",
       reason: "process.argv may contain secrets in CLI arguments",
     },
-    // Note: process.execPath is a string primitive, handled specially
+    {
+      prop: "execArgv",
+      target: process,
+      violationType: "process_argv",
+      strategy: "throw",
+      reason:
+        "process.execArgv may contain host paths or secrets in Node flags",
+    },
+    // Note: process.execPath and process.argv0 are string primitives, handled specially
     // in defense-in-depth-box.ts and worker-defense-in-depth.ts
 
     // Note: process.connected is a boolean primitive, handled specially
@@ -288,7 +401,7 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.chdir could confuse the interpreter's CWD tracking",
     },
 
-    // Diagnostic report (leaks full environment, host paths, system info)
+    // Diagnostic report and host runtime introspection
     {
       prop: "report",
       target: process,
@@ -296,6 +409,22 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       strategy: "throw",
       reason:
         "process.report could disclose full environment, host paths, and system info",
+    },
+    {
+      prop: "config",
+      target: process,
+      violationType: "process_report",
+      strategy: "throw",
+      reason:
+        "process.config could disclose host build paths and runtime configuration",
+    },
+    {
+      prop: "getActiveResourcesInfo",
+      target: process,
+      violationType: "process_report",
+      strategy: "throw",
+      reason:
+        "process.getActiveResourcesInfo could disclose active host handles and sockets",
     },
 
     // Environment file loading (Node 21.7+)
@@ -307,7 +436,7 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.loadEnvFile could load env files bypassing env proxy",
     },
 
-    // Exception handler manipulation
+    // Exception handler and runtime diagnostic manipulation
     {
       prop: "setUncaughtExceptionCaptureCallback",
       target: process,
@@ -316,12 +445,26 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason:
         "setUncaughtExceptionCaptureCallback could intercept security errors",
     },
+    {
+      prop: "setSourceMapsEnabled",
+      target: process,
+      violationType: "process_exception_handler",
+      strategy: "throw",
+      reason:
+        "process.setSourceMapsEnabled mutates global Node.js diagnostic state",
+    },
     ...[
       "on",
       "once",
       "addListener",
       "prependListener",
       "prependOnceListener",
+      "listeners",
+      "rawListeners",
+      "removeAllListeners",
+      "removeListener",
+      "off",
+      "setMaxListeners",
     ].map(
       (prop): BlockedGlobal => ({
         prop,
@@ -329,7 +472,7 @@ export function getBlockedGlobals(): BlockedGlobal[] {
         violationType: "process_exception_handler",
         strategy: "throw",
         reason:
-          "process-global listeners can outlive the sandbox and lose its security context",
+          "process-global listener APIs can hijack, inspect, or strip host events",
       }),
     ),
 
@@ -352,6 +495,85 @@ export function getBlockedGlobals(): BlockedGlobal[] {
 
     // Timing side-channel vectors
     {
+      prop: "PerformanceObserver",
+      target: globalThis,
+      violationType: "performance_timing",
+      strategy: "throw",
+      reason:
+        "PerformanceObserver provides high-resolution timing entries enabling side-channel attacks",
+    },
+    ...(typeof globalThis.URL === "function"
+      ? [
+          {
+            prop: "createObjectURL",
+            target: globalThis.URL,
+            violationType: "network_global" as const,
+            strategy: "throw" as const,
+            reason:
+              "URL.createObjectURL mints host blob: URLs and can leak host memory",
+          },
+          {
+            prop: "revokeObjectURL",
+            target: globalThis.URL,
+            violationType: "network_global" as const,
+            strategy: "throw" as const,
+            reason: "URL.revokeObjectURL could disrupt host-owned blob: URLs",
+          },
+        ]
+      : []),
+    ...(typeof globalThis.AbortSignal === "function"
+      ? [
+          {
+            prop: "timeout",
+            target: globalThis.AbortSignal,
+            violationType: "setTimeout" as const,
+            strategy: "throw" as const,
+            reason:
+              "AbortSignal.timeout schedules host timers that can bypass setTimeout blocking and outlive sandbox deactivation",
+          },
+        ]
+      : []),
+    ...(typeof globalThis.console === "object" && globalThis.console !== null
+      ? [
+          {
+            prop: "Console",
+            target: globalThis.console,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason:
+              "console.Console can construct console writers targeting arbitrary host streams",
+          },
+          {
+            prop: "profile",
+            target: globalThis.console,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason: "console.profile controls the host V8 CPU profiler",
+          },
+          {
+            prop: "profileEnd",
+            target: globalThis.console,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason: "console.profileEnd controls the host V8 CPU profiler",
+          },
+        ]
+      : []),
+    ...(typeof Intl !== "undefined" &&
+    typeof Intl.DateTimeFormat === "function" &&
+    Intl.DateTimeFormat.prototype
+      ? [
+          {
+            prop: "resolvedOptions",
+            target: Intl.DateTimeFormat.prototype,
+            violationType: "process_report" as const,
+            strategy: "throw" as const,
+            reason:
+              "Intl.DateTimeFormat.prototype.resolvedOptions discloses the host machine IANA timezone and locale",
+          },
+        ]
+      : []),
+    {
       prop: "cpuUsage",
       target: process,
       violationType: "process_timing",
@@ -359,11 +581,47 @@ export function getBlockedGlobals(): BlockedGlobal[] {
       reason: "process.cpuUsage could enable timing side-channel attacks",
     },
     {
+      prop: "threadCpuUsage",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason: "process.threadCpuUsage could enable timing side-channel attacks",
+    },
+    {
       prop: "memoryUsage",
       target: process,
       violationType: "process_timing",
       strategy: "throw",
       reason: "process.memoryUsage could enable timing side-channel attacks",
+    },
+    {
+      prop: "resourceUsage",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason:
+        "process.resourceUsage could enable timing and memory side-channel attacks",
+    },
+    {
+      prop: "uptime",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason: "process.uptime exposes high-resolution host process timing",
+    },
+    {
+      prop: "constrainedMemory",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason: "process.constrainedMemory exposes host memory limits",
+    },
+    {
+      prop: "availableMemory",
+      target: process,
+      violationType: "process_timing",
+      strategy: "throw",
+      reason: "process.availableMemory exposes host memory pressure",
     },
     {
       prop: "hrtime",
@@ -376,6 +634,67 @@ export function getBlockedGlobals(): BlockedGlobal[] {
     // We also don't block `require` because:
     // 1. It may not exist in all environments (ESM)
     // 2. import() is the modern escape vector and can't be blocked this way
+
+    // Direct network exfiltration vectors (just-bash's secure fetch runs inside runTrustedAsync)
+    {
+      prop: "fetch",
+      target: globalThis,
+      violationType: "network_global",
+      strategy: "throw",
+      reason:
+        "globalThis.fetch bypasses just-bash's network allow-list and SSRF guard",
+    },
+    {
+      prop: "WebSocket",
+      target: globalThis,
+      violationType: "network_global",
+      strategy: "throw",
+      reason:
+        "globalThis.WebSocket allows direct network connections bypassing NetworkConfig",
+    },
+    {
+      prop: "EventSource",
+      target: globalThis,
+      violationType: "network_global",
+      strategy: "throw",
+      reason:
+        "globalThis.EventSource allows direct network connections bypassing NetworkConfig",
+    },
+
+    // Cross-context / cross-thread IPC vectors
+    {
+      prop: "BroadcastChannel",
+      target: globalThis,
+      violationType: "ipc_global",
+      strategy: "throw",
+      reason:
+        "BroadcastChannel enables cross-context/cross-worker IPC escaping the sandbox",
+    },
+    {
+      prop: "MessageChannel",
+      target: globalThis,
+      violationType: "ipc_global",
+      strategy: "throw",
+      reason:
+        "MessageChannel enables port-based IPC channels that can outlive sandbox context",
+    },
+    {
+      prop: "MessagePort",
+      target: globalThis,
+      violationType: "ipc_global",
+      strategy: "throw",
+      reason:
+        "MessagePort enables port-based IPC channels that can outlive sandbox context",
+    },
+
+    // Dynamic realm / code execution vector (when available)
+    {
+      prop: "ShadowRealm",
+      target: globalThis,
+      violationType: "shadow_realm",
+      strategy: "throw",
+      reason: "ShadowRealm allows evaluating arbitrary JavaScript code",
+    },
 
     // Reference leak vectors
     {

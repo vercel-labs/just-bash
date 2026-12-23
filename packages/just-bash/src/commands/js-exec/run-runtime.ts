@@ -5,20 +5,27 @@ import {
   getHostFunctionContext,
   RunAbortedError,
   RunBridgeLimitError,
-  RunCpuTimeoutError,
   RunError,
   type RunModuleLoader,
   RunTimeoutError,
 } from "run";
 import { combineAbortSignals } from "../../abort-signals.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   sanitizeErrorMessage,
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { mapToRecord } from "../../helpers/env.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import { _clearFiniteTimeout, _setTimeoutIfFinite } from "../../timers.js";
 import type {
   CommandExecOptions,
@@ -402,8 +409,7 @@ const guestConfigurationBytesWithinLimit = (
 };
 
 const formatGuestError = (
-  error: RunError,
-  location: GuestSourceLocation | undefined,
+  error: unknown,
   options: RunJsOptions,
   sourceLineOffset: number,
 ): string => {
@@ -411,9 +417,16 @@ const formatGuestError = (
   if (/^[A-Za-z_$][\w$]* is not defined$/u.test(message)) {
     message = `'${message.slice(0, message.indexOf(" "))}'${message.slice(message.indexOf(" "))}`;
   }
-  if (error.name === "SyntaxError" && message === "Unexpected token '}'") {
+  if (
+    error instanceof Error &&
+    error.name === "SyntaxError" &&
+    message === "Unexpected token '}'"
+  ) {
     message = "expecting ')'";
   }
+  if (!(error instanceof Error) || error.stack === undefined) return message;
+
+  const location = parseGuestSourceLocation(error.stack);
   if (location === undefined) return message;
 
   let { column, file, functionName, line } = location;
@@ -460,7 +473,8 @@ const guestSetupSource = (
     try { return JSON.stringify(value); } catch (_) { return String(value); }
   }
 
-  globalThis.env = ${serializedEnv};
+  // @banned-pattern-ignore: QuickJS guest runtime string, not host Node execution
+  globalThis.env = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(serializedEnv)}));
   globalThis.process = {
     argv: ${serializedArgv},
     cwd: function() { return ${serializedCwd}; },
@@ -568,7 +582,7 @@ const guestSetupSource = (
   modules.stream = globalThis[Symbol.for('jb:stream')];
   modules.string_decoder = globalThis[Symbol.for('jb:string_decoder')];
   modules.querystring = globalThis[Symbol.for('jb:querystring')];
-  var unsupported = ${JSON.stringify(UNSUPPORTED_MODULES)};
+  var unsupported = Object.assign(Object.create(null), ${JSON.stringify(UNSUPPORTED_MODULES)});
   globalThis.require = function(name) {
     name = String(name); if (name.startsWith('node:')) name = name.slice(5);
     if (Object.prototype.hasOwnProperty.call(modules, name)) return modules[name];
@@ -594,6 +608,7 @@ const guestSetupSource = (
       apply: function(_target, _this, args) {
         var argsJson = args.length ? JSON.stringify(args[0]) : '';
         var value = unwrap(host.invokeTool(path.join('.'), argsJson || ''));
+        // @banned-pattern-ignore: QuickJS guest runtime string, not host Node execution
         return value ? JSON.parse(value) : undefined;
       }
     });
@@ -629,6 +644,7 @@ const enqueue = <T>(
           try {
             resolve(await boundOperation());
           } catch (error) {
+            // leaf-catch: forwards every error to the outer Promise via reject(error)
             reject(error);
           } finally {
             executionActive = false;
@@ -646,9 +662,18 @@ const enqueue = <T>(
       reject(new JsExecQueueCanceledError());
     };
     signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) {
+      signal.removeEventListener("abort", cancel);
+      reject(new JsExecQueueCanceledError());
+      return;
+    }
+    if (executionQueue.length >= 1024) {
+      signal?.removeEventListener("abort", cancel);
+      reject(new Error("too many concurrent js-exec executions"));
+      return;
+    }
     executionQueue.push(queued);
-    if (signal?.aborted) cancel();
-    else processNextExecution();
+    processNextExecution();
   });
 };
 
@@ -686,7 +711,9 @@ async function executeWithRunInner(
   deadline: number,
   deadlineSignal: AbortSignal,
 ): Promise<ExecResult> {
-  // Leave room for framing within run's synchronous bridge memory budget.
+  // run accounts for the SharedArrayBuffer inside the invocation budget and
+  // adds framing space to host-function arguments. Leave bounded headroom
+  // while preserving the existing 64 MiB QuickJS heap limit.
   const maxBridgePayloadBytes = Math.min(
     ctx.limits.maxWorkerMessageBytes,
     RUN_SYNC_BRIDGE_PAYLOAD_BYTES,
@@ -790,11 +817,23 @@ async function executeWithRunInner(
         value: await DefenseInDepthBox.runUntrustedAsync(operation),
       };
     } catch (error) {
+      if (
+        error instanceof SecurityViolationError ||
+        error instanceof ExecutionLimitError ||
+        error instanceof ExecutionAbortedError
+      ) {
+        throw error;
+      }
       return { ok: false, error: sanitize(getErrorMessage(error)) };
     }
   };
   const toFileData = (data: unknown): string | Uint8Array => {
-    if (typeof data === "string") return data;
+    if (typeof data === "string") {
+      if (Buffer.byteLength(data) > maxBridgePayloadBytes) {
+        throw new TypeError("File data exceeds bridge payload limit");
+      }
+      return data;
+    }
     if (!Array.isArray(data) || data.length > maxBridgePayloadBytes) {
       throw new TypeError("File data must be a bounded byte array or string");
     }
@@ -944,14 +983,43 @@ async function executeWithRunInner(
                 throw new Error(
                   "Network access not configured. Enable network in Bash options.",
                 );
+              if (typeof url !== "string") {
+                throw new TypeError("Fetch URL must be a string");
+              }
+              if (
+                init !== undefined &&
+                (init === null ||
+                  typeof init !== "object" ||
+                  Array.isArray(init))
+              ) {
+                throw new TypeError("Fetch init must be an object");
+              }
+              const safeHeaders =
+                init?.headers === undefined
+                  ? undefined
+                  : (() => {
+                      if (
+                        init.headers === null ||
+                        typeof init.headers !== "object" ||
+                        Array.isArray(init.headers)
+                      ) {
+                        throw new TypeError("Fetch headers must be an object");
+                      }
+                      const out = Object.create(null) as Record<string, string>;
+                      for (const [k, v] of Object.entries(init.headers)) {
+                        out[k] = String(v);
+                      }
+                      return out;
+                    })();
               const remaining =
                 deadline === Number.POSITIVE_INFINITY
                   ? undefined
                   : Math.max(0, deadline - Date.now());
               const response = await ctx.fetch(url, {
-                method: init?.method,
-                headers: init?.headers,
-                body: init?.body,
+                method:
+                  init?.method === undefined ? undefined : String(init.method),
+                headers: safeHeaders,
+                body: init?.body === undefined ? undefined : String(init.body),
                 ...(remaining === undefined ? {} : { timeoutMs: remaining }),
                 signal: getHostFunctionContext().abortSignal,
               });
@@ -1066,7 +1134,14 @@ ${bootstrap}
         UNSUPPORTED_MODULES[bare] !== undefined
       )
         return `just-bash:builtin:${bare}`;
-      if (!specifier.startsWith(".") && !specifier.startsWith("/"))
+      if (
+        specifier.includes("\0") ||
+        (specifier !== "." &&
+          specifier !== ".." &&
+          !specifier.startsWith("./") &&
+          !specifier.startsWith("../") &&
+          !specifier.startsWith("/"))
+      )
         return `just-bash:missing:${specifier}`;
       const importerPath =
         importer === "<entry>" || importer.startsWith("just-bash:")
@@ -1114,6 +1189,13 @@ ${bootstrap}
           return moduleSource;
         });
       } catch (error) {
+        if (
+          error instanceof SecurityViolationError ||
+          error instanceof ExecutionLimitError ||
+          error instanceof ExecutionAbortedError
+        ) {
+          throw error;
+        }
         return `throw new Error(${JSON.stringify(
           sanitizeErrorMessage(getErrorMessage(error)),
         )});`;
@@ -1191,6 +1273,13 @@ ${bootstrap}
       await runPromise;
     });
   } catch (error) {
+    if (
+      error instanceof SecurityViolationError ||
+      error instanceof ExecutionLimitError ||
+      error instanceof ExecutionAbortedError
+    ) {
+      throw error;
+    }
     const message = getErrorMessage(error);
     const errorLocation =
       error instanceof Error && error.stack !== undefined
@@ -1221,17 +1310,27 @@ ${bootstrap}
       appendDiagnostic(
         `js-exec: ${error instanceof RunTimeoutError || deadlineSignal.aborted ? `Execution timeout: exceeded ${ctx.limits.maxJsTimeoutMs}ms limit` : "Execution aborted"}\n`,
       );
-    } else if (
-      RunError.isInstance(error) &&
-      error.code === "RUN_USER_SOURCE_ERROR"
-    ) {
-      output.exitCode = 1;
-      appendDiagnostic(
-        `${formatGuestError(error, errorLocation, options, sourceLineOffset)}\n`,
-      );
     } else {
-      output.exitCode = error instanceof RunCpuTimeoutError ? 124 : 1;
-      appendDiagnostic(`js-exec: ${sanitizeHostErrorMessage(message)}\n`);
+      output.exitCode = 1;
+      const isGuestError =
+        RunError.isInstance(error) && error.code === "RUN_ERROR";
+      const guestMessage = isGuestError
+        ? formatGuestError(error, options, sourceLineOffset)
+        : sanitizeHostErrorMessage(message);
+      const isGuestPrimitive =
+        isGuestError &&
+        error instanceof Error &&
+        error.stack?.includes("(<run-worker>)") === true &&
+        parseGuestSourceLocation(error.stack) === undefined;
+      appendDiagnostic(
+        !isGuestError
+          ? `js-exec: ${guestMessage}\n`
+          : isGuestPrimitive
+            ? `${guestMessage}\n`
+            : guestMessage === message
+              ? `js-exec: ${sanitizeHostErrorMessage(message)}\n`
+              : `${guestMessage}\n`,
+      );
     }
   }
   if (bridgeLimitExceeded) reportBridgeLimit();
@@ -1291,6 +1390,7 @@ export async function executeWithRun(
       combinedAbort.signal,
     );
   } catch (error) {
+    rethrowFatalExecutionError(error);
     if (!(error instanceof JsExecQueueCanceledError)) throw error;
     const timedOut = timeoutController.signal.aborted;
     return diagnosticResult(

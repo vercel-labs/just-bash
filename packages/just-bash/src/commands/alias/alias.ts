@@ -1,3 +1,4 @@
+import { BoundedStringBuilder } from "../../bounded-builder.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -29,14 +30,20 @@ export const aliasCommand: RuntimeCommand = {
 
     // No arguments: list all aliases
     if (args.length === 0) {
-      let stdout = "";
+      const outputLimit = Math.min(
+        ctx.limits.maxOutputSize,
+        ctx.limits.maxStringLength,
+      );
+      const out = new BoundedStringBuilder(outputLimit, "alias");
       for (const [key, value] of ctx.env) {
+        ctx.executionScope?.consumeWork(1, "alias");
+        ctx.executionScope?.throwIfAborted("alias");
         if (key.startsWith(ALIAS_PREFIX)) {
           const name = key.slice(ALIAS_PREFIX.length);
-          stdout += `alias ${name}='${value}'\n`;
+          out.append(`alias ${name}='${value}'\n`);
         }
       }
-      return { stdout, stderr: "", exitCode: 0 };
+      return { stdout: out.build(), stderr: "", exitCode: 0 };
     }
 
     // Process alias definitions

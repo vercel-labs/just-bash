@@ -30,6 +30,7 @@ export default defineConfig({
     poolMatchGlobs: [
       ["forks", "**/security/attacks/**"],
       ["forks", "**/security/defense-in-depth*.test.ts"],
+      ["forks", "**/security/fuzz-*.test.ts"],
       ["forks", "**/security/sandbox/**"],
       ["forks", "**/sqlite3.worker-protocol-abuse.test.ts"],
       ["forks", "**/python3.worker-protocol-abuse.test.ts"],

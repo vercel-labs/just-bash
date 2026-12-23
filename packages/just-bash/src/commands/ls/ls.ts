@@ -1,11 +1,9 @@
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { FsStat } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { describeFsError } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
@@ -260,6 +258,7 @@ export const lsCommand: RuntimeCommand = {
             stdout = appendLsOutput(ctx, stdout, `${path}${suffix}\n`);
           }
         } catch (error) {
+          rethrowFatalExecutionError(error);
           stderr = appendLsOutput(
             ctx,
             stderr,
@@ -297,6 +296,7 @@ export const lsCommand: RuntimeCommand = {
           fileOperands.push(path);
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         stderr = appendLsOutput(
           ctx,
           stderr,
@@ -438,7 +438,8 @@ async function sortNames(
             ? (stat.size ?? 0)
             : (stat.mtime ?? new Date(0)).getTime(),
         );
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         keys.set(name, 0);
       }
     }
@@ -610,7 +611,8 @@ async function listPath(
                 name: entry,
                 line: `${mode} 1 user user ${sizeStr} ${dateStr} ${entry}${suffix}\n`,
               };
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return {
                 name: entry,
                 line: `-rw-r--r-- 1 user user     0 Jan  1 00:00 ${entry}\n`,
@@ -649,7 +651,8 @@ async function listPath(
             try {
               const entryStat = await ctx.fs.lstat(entryPath);
               return `${entry}${classifySuffix(entryStat)}`;
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return entry;
             }
           }),
@@ -678,10 +681,13 @@ async function listPath(
         // fresh allocation without reserving the same children twice.
         checkEntryCount(ctx, entriesWithTypes.length);
         dirEntries = entriesWithTypes
-          .filter((e) => e.isDirectory && listedEntries.has(e.name))
+          .filter(
+            (e) =>
+              e.isDirectory && !e.isSymbolicLink && listedEntries.has(e.name),
+          )
           .map((e) => ({ name: e.name, isDirectory: true }));
       } else {
-        // Fall back to stat calls - parallelize them
+        // Fall back to lstat calls (never follow symlinks during ls -R)
         for (let i = 0; i < filteredEntries.length; i += DEFAULT_BATCH_SIZE) {
           const batch = filteredEntries.slice(i, i + DEFAULT_BATCH_SIZE);
           const results = await Promise.all(
@@ -689,9 +695,14 @@ async function listPath(
               const entryPath =
                 fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
               try {
-                const entryStat = await ctx.fs.stat(entryPath);
-                return { name: entry, isDirectory: entryStat.isDirectory };
-              } catch {
+                const entryStat = await ctx.fs.lstat(entryPath);
+                return {
+                  name: entry,
+                  isDirectory:
+                    entryStat.isDirectory && !entryStat.isSymbolicLink,
+                };
+              } catch (error) {
+                rethrowFatalExecutionError(error);
                 return { name: entry, isDirectory: false };
               }
             }),
@@ -766,12 +777,7 @@ async function listPath(
 
     return { stdout, stderr, exitCode };
   } catch (error) {
-    if (
-      error instanceof ExecutionLimitError ||
-      error instanceof ExecutionAbortedError
-    ) {
-      throw error;
-    }
+    rethrowFatalExecutionError(error);
     return {
       stdout: "",
       stderr: `ls: ${path}: ${describeFsError(error)}\n`,

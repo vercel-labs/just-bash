@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
@@ -184,6 +185,7 @@ async function removeSingleDir(
 
     return { stdout, stderr: "", exitCode: 0 };
   } catch (error) {
+    rethrowFatalExecutionError(error);
     const message = getErrorMessage(error);
     return {
       stdout: "",

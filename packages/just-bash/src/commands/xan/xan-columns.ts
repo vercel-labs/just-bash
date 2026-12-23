@@ -7,6 +7,7 @@ import { parseColumnSpec } from "./column-selection.js";
 import {
   type CsvRow,
   createSafeRow,
+  DerivedCsvBudget,
   formatCsv,
   readCsvInput,
   safeSetRow,
@@ -41,7 +42,13 @@ export async function cmdSelect(
   if (error) return error;
 
   // Use parseColumnSpec to handle names, indices, and ranges
-  const newHeaders = parseColumnSpec(colSpec, headers);
+  const newHeaders = parseColumnSpec(
+    colSpec,
+    headers,
+    ctx.limits.maxArrayElements,
+  );
+  const budget = new DerivedCsvBudget(ctx, "xan select");
+  budget.addRows(data.length, newHeaders.length);
   const newData = data.map((row) => {
     const newRow: CsvRow = createSafeRow();
     for (const col of newHeaders) {
@@ -86,8 +93,12 @@ export async function cmdDrop(
   if (error) return error;
 
   // Use parseColumnSpec to resolve indices and ranges to column names
-  const dropCols = new Set(parseColumnSpec(colSpec, headers));
+  const dropCols = new Set(
+    parseColumnSpec(colSpec, headers, ctx.limits.maxArrayElements),
+  );
   const newHeaders = headers.filter((h) => !dropCols.has(h));
+  const budget = new DerivedCsvBudget(ctx, "xan drop");
+  budget.addRows(data.length, newHeaders.length);
   const newData = data.map((row) => {
     const newRow: CsvRow = createSafeRow();
     for (const col of newHeaders) {

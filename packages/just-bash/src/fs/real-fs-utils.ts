@@ -12,6 +12,8 @@
 
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
+import { sanitizeErrorMessage } from "./sanitize-error.js";
 
 // Re-export path utilities used by callers that import from real-fs-utils.
 export {
@@ -159,10 +161,13 @@ export function resolvePathComponentsWithinRoot(
       continue;
     }
     if (seg === "..") {
-      current = nodePath.dirname(current);
+      // On POSIX, traversing `..` out of a non-existent directory fails with
+      // ENOENT rather than lexically collapsing to the parent. Fail closed so
+      // broken symlinks such as `missing/../target` cannot resolve to `target`.
       if (missingDepth > 0) {
-        missingDepth--;
+        return null;
       }
+      current = nodePath.dirname(current);
       continue;
     }
     const next = nodePath.join(current, seg);
@@ -291,7 +296,8 @@ export function resolveCanonicalPathNoSymlinks(
       process.platform === "darwin" || process.platform === "win32";
     if (
       !isCaseInsensitivePlatform ||
-      relFromRoot.toLowerCase() !== relFromCanonical.toLowerCase()
+      relFromRoot.normalize("NFC").toLowerCase() !==
+        relFromCanonical.normalize("NFC").toLowerCase()
     ) {
       return null; // symlink was traversed
     }
@@ -410,14 +416,34 @@ export function sanitizeFsError(
   operation: string,
   passthroughPatterns: readonly string[],
 ): never {
-  const err = e as NodeJS.ErrnoException;
-  if (err.path === undefined) {
-    for (const pat of passthroughPatterns) {
-      if (err.message?.includes(pat)) {
-        throw e;
+  rethrowFatalExecutionError(e);
+  // Only pass through plain Error instances constructed by our own FS gates
+  // (never Node.js ErrnoExceptions, Error subclasses such as TypeError, or
+  // non-Error values), and sanitize any real OS paths defensively.
+  if (e instanceof Error) {
+    const err = e as NodeJS.ErrnoException;
+    if (
+      Object.getPrototypeOf(e) === Error.prototype &&
+      err.path === undefined &&
+      err.code === undefined
+    ) {
+      for (const pat of passthroughPatterns) {
+        if (err.message.includes(pat)) {
+          const sanitized = sanitizeErrorMessage(err.message);
+          if (sanitized !== err.message) {
+            throw new Error(sanitized);
+          }
+          throw e;
+        }
       }
     }
+    const code = typeof err.code === "string" && err.code ? err.code : "EIO";
+    throw new Error(`${code}: ${operation} '${virtualPath}'`);
   }
-  const code = err.code || "EIO";
+  const rawCode =
+    typeof e === "object" && e !== null && "code" in e
+      ? (e as { code?: unknown }).code
+      : undefined;
+  const code = typeof rawCode === "string" && rawCode ? rawCode : "EIO";
   throw new Error(`${code}: ${operation} '${virtualPath}'`);
 }

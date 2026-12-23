@@ -8,6 +8,7 @@
  * - [...] (character classes)
  */
 
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { ExecutionLimitError } from "../interpreter/errors.js";
 import {
@@ -25,6 +26,13 @@ import {
 } from "./glob-to-regex.js";
 
 const MAX_EXTGLOB_DEPTH = 256;
+const MAX_SEGMENT_REGEX_CACHE = 256;
+
+interface GlobPatternScanState {
+  parenMap: Map<number, number> | null;
+  noClosePosixFrom: number;
+  noSingleQuoteFrom: number;
+}
 
 export interface GlobOptions {
   globstar?: boolean;
@@ -47,6 +55,8 @@ const MAX_GLOBSTAR_SEGMENTS = 5;
 
 export class GlobExpander {
   private globignorePatterns: string[] = [];
+  private globignoreRegexes: (RegexLike | null | undefined)[] = [];
+  private segmentRegexCache = new Map<string, RegexLike>();
   private hasGlobignore = false;
   private globstar = false;
   private nullglob = false;
@@ -140,8 +150,8 @@ export class GlobExpander {
 
       // Check if path matches any GLOBIGNORE pattern
       if (this.hasGlobignore) {
-        for (const ignorePattern of this.globignorePatterns) {
-          if (this.matchGlobignorePattern(path, ignorePattern)) {
+        for (let i = 0; i < this.globignorePatterns.length; i++) {
+          if (this.matchGlobignorePattern(path, i)) {
             return false;
           }
         }
@@ -157,9 +167,18 @@ export class GlobExpander {
    * Unlike regular glob matching, * does NOT match / in GLOBIGNORE patterns.
    * This means *.txt filters "foo.txt" but NOT "dir/foo.txt".
    */
-  private matchGlobignorePattern(path: string, pattern: string): boolean {
-    const regex = globignorePatternToRegex(pattern);
-    return regex.test(path);
+  private matchGlobignorePattern(path: string, patternIndex: number): boolean {
+    let regex = this.globignoreRegexes[patternIndex];
+    if (regex === undefined) {
+      try {
+        regex = globignorePatternToRegex(this.globignorePatterns[patternIndex]);
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        regex = null;
+      }
+      this.globignoreRegexes[patternIndex] = regex;
+    }
+    return regex?.test(path) ?? false;
   }
 
   /**
@@ -814,6 +833,10 @@ export class GlobExpander {
    * Convert a glob pattern to a RegExp
    */
   private patternToRegex(pattern: string): RegexLike {
+    const cached = this.segmentRegexCache.get(pattern);
+    if (cached !== undefined) {
+      return cached;
+    }
     if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2) {
       throw new ExecutionLimitError(
         `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
@@ -821,7 +844,15 @@ export class GlobExpander {
       );
     }
     const regex = this.patternToRegexStr(pattern);
-    return createUserRegex(`^${regex}$`);
+    const compiled = createUserRegex(`^${regex}$`);
+    if (this.segmentRegexCache.size >= MAX_SEGMENT_REGEX_CACHE) {
+      const oldest = this.segmentRegexCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.segmentRegexCache.delete(oldest);
+      }
+    }
+    this.segmentRegexCache.set(pattern, compiled);
+    return compiled;
   }
 
   /**
@@ -832,7 +863,11 @@ export class GlobExpander {
       pattern,
       0,
       pattern.length,
-      { parenMap: null },
+      {
+        parenMap: null,
+        noClosePosixFrom: Number.POSITIVE_INFINITY,
+        noSingleQuoteFrom: Number.POSITIVE_INFINITY,
+      },
       depth,
     );
   }
@@ -841,7 +876,7 @@ export class GlobExpander {
     pattern: string,
     start: number,
     end: number,
-    state: { parenMap: Map<number, number> | null },
+    state: GlobPatternScanState,
     depth: number,
   ): string {
     if (depth > MAX_EXTGLOB_DEPTH) {
@@ -852,6 +887,7 @@ export class GlobExpander {
     }
     let regex = "";
     let inQuotedSection = false;
+    let rangeNoClosePosixFrom = end;
 
     for (let i = start; i < end; i++) {
       // Check for quote markers (from splitExtglobAlternatives)
@@ -892,7 +928,13 @@ export class GlobExpander {
         }
         const closeIdx = state.parenMap.get(i + 1) ?? -1;
         if (closeIdx !== -1 && closeIdx < end) {
-          const singleQuoteIdx = pattern.indexOf("'", i + 2);
+          let singleQuoteIdx = -1;
+          if (i + 2 < state.noSingleQuoteFrom) {
+            singleQuoteIdx = pattern.indexOf("'", i + 2);
+            if (singleQuoteIdx === -1) {
+              state.noSingleQuoteFrom = i + 2;
+            }
+          }
           const hasSingleQuote =
             singleQuoteIdx !== -1 && singleQuoteIdx < closeIdx;
           let altRegexes: string[];
@@ -1024,12 +1066,25 @@ export class GlobExpander {
           if (
             pattern[classEnd] === "[" &&
             classEnd + 1 < end &&
-            pattern[classEnd + 1] === ":"
+            pattern[classEnd + 1] === ":" &&
+            classEnd + 2 < rangeNoClosePosixFrom &&
+            classEnd + 2 < state.noClosePosixFrom
           ) {
             const posixEnd = pattern.indexOf(":]", classEnd + 2);
             if (posixEnd !== -1 && posixEnd + 1 < end) {
               classEnd = posixEnd + 2;
               continue;
+            }
+            if (posixEnd === -1) {
+              state.noClosePosixFrom = Math.min(
+                state.noClosePosixFrom,
+                classEnd + 2,
+              );
+            } else {
+              rangeNoClosePosixFrom = Math.min(
+                rangeNoClosePosixFrom,
+                classEnd + 2,
+              );
             }
           }
           if (pattern[classEnd] === "]") {
@@ -1038,13 +1093,25 @@ export class GlobExpander {
           classEnd++;
         }
 
+        // If there is no closing ']', treat '[' as a literal character (matches bash)
+        if (classEnd >= end) {
+          regex += "\\[";
+          continue;
+        }
+
         // Track position in class content (for determining if dash is at start/end)
         const classStartPos = j;
 
         // Parse until closing ]
         while (j < end && pattern[j] !== "]") {
           // Check for POSIX character class [[:name:]]
-          if (pattern[j] === "[" && j + 1 < end && pattern[j + 1] === ":") {
+          if (
+            pattern[j] === "[" &&
+            j + 1 < end &&
+            pattern[j + 1] === ":" &&
+            j + 2 < rangeNoClosePosixFrom &&
+            j + 2 < state.noClosePosixFrom
+          ) {
             const posixEnd = pattern.indexOf(":]", j + 2);
             if (posixEnd !== -1 && posixEnd + 1 < end) {
               const posixClass = pattern.slice(j + 2, posixEnd);
@@ -1052,6 +1119,11 @@ export class GlobExpander {
               classContent += regexClass;
               j = posixEnd + 2;
               continue;
+            }
+            if (posixEnd === -1) {
+              state.noClosePosixFrom = Math.min(state.noClosePosixFrom, j + 2);
+            } else {
+              rangeNoClosePosixFrom = Math.min(rangeNoClosePosixFrom, j + 2);
             }
           }
 
@@ -1112,7 +1184,11 @@ export class GlobExpander {
       pattern,
       0,
       pattern.length,
-      { parenMap: null },
+      {
+        parenMap: null,
+        noClosePosixFrom: Number.POSITIVE_INFINITY,
+        noSingleQuoteFrom: Number.POSITIVE_INFINITY,
+      },
       depth,
     );
   }
@@ -1121,7 +1197,7 @@ export class GlobExpander {
     pattern: string,
     start: number,
     end: number,
-    state: { parenMap: Map<number, number> | null },
+    state: GlobPatternScanState,
     depth: number,
   ): number | null {
     if (depth > MAX_EXTGLOB_DEPTH) {
@@ -1171,7 +1247,13 @@ export class GlobExpander {
         if (closeIdx !== -1 && closeIdx < end) {
           if (c === "@") {
             // @() matches exactly one occurrence - get length of alternatives
-            const singleQuoteIdx = pattern.indexOf("'", i + 2);
+            let singleQuoteIdx = -1;
+            if (i + 2 < state.noSingleQuoteFrom) {
+              singleQuoteIdx = pattern.indexOf("'", i + 2);
+              if (singleQuoteIdx === -1) {
+                state.noSingleQuoteFrom = i + 2;
+              }
+            }
             const hasSingleQuote =
               singleQuoteIdx !== -1 && singleQuoteIdx < closeIdx;
             const altLengths = hasSingleQuote

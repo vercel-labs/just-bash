@@ -14,6 +14,7 @@
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { type ByteString, unsafeBytesFromLatin1 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   type FileContent,
   fromBuffer,
@@ -53,9 +54,16 @@ import {
   validatePath,
   validateRootDirectory,
 } from "../real-fs-utils.js";
+import { registerHostRootProvider } from "../sanitize-error.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
-const OVERLAY_PASSTHROUGH_ERRORS = ["ELOOP", "EFBIG", "EPERM"] as const;
+const OVERLAY_PASSTHROUGH_ERRORS = [
+  "ELOOP",
+  "EFBIG",
+  "EPERM",
+  "EACCES",
+  "EISDIR",
+] as const;
 
 interface MemoryFileEntry {
   type: "file";
@@ -127,7 +135,10 @@ export interface OverlayFsOptions {
 /** Default mount point for OverlayFs */
 const DEFAULT_MOUNT_POINT = "/home/user/project";
 
+let nextOverlayFsInstanceId = 1;
+
 export class OverlayFs implements IFileSystem {
+  private readonly fsInstanceId = nextOverlayFsInstanceId++;
   private readonly root: string;
   private readonly canonicalRoot: string;
   private readonly mountPoint: string;
@@ -137,8 +148,29 @@ export class OverlayFs implements IFileSystem {
   private readonly allowSymlinks: boolean;
   private readonly memory: Map<string, MemoryEntry> = new Map();
   private readonly deleted: Set<string> = new Set();
+  /** Canonical real-FS paths hidden by whiteouts (normalized for case/Unicode on APFS/Windows). */
+  private readonly deletedRealPaths: Set<string> = new Set();
   private nextMemoryIdentity = 1;
   private retainedMemoryBytes = 0;
+
+  private canonicalRealKey(realPath: string): string {
+    return process.platform === "darwin" || process.platform === "win32"
+      ? realPath.normalize("NFC").toLowerCase()
+      : realPath;
+  }
+
+  private isDeletedRealPath(canonical: string): boolean {
+    if (this.deletedRealPaths.size === 0) return false;
+    const key = this.canonicalRealKey(canonical);
+    if (this.deletedRealPaths.has(key)) return true;
+    const rootKey = this.canonicalRealKey(this.canonicalRoot);
+    let cur = nodePath.dirname(key);
+    while (cur.length > rootKey.length && cur !== nodePath.dirname(cur)) {
+      if (this.deletedRealPaths.has(cur)) return true;
+      cur = nodePath.dirname(cur);
+    }
+    return false;
+  }
 
   private memoryEntryBytes(entry: MemoryEntry | undefined): number {
     if (!entry || entry.type !== "file") return 0;
@@ -177,7 +209,7 @@ export class OverlayFs implements IFileSystem {
   private identityFor(entry: MemoryEntry): string {
     if (entry.type === "symlink") return "";
     if (!entry.identity) {
-      entry.identity = `overlay:${this.nextMemoryIdentity++}`;
+      entry.identity = `overlay:${this.fsInstanceId}:${this.nextMemoryIdentity++}`;
     }
     return entry.identity;
   }
@@ -214,6 +246,8 @@ export class OverlayFs implements IFileSystem {
     // 8.3 short paths (Windows), and root symlinks (/var -> /private/var)
     // match resolveCanonicalPath().
     this.canonicalRoot = nativeRealpathSync(this.root);
+
+    registerHostRootProvider(this, () => [this.canonicalRoot, this.root]);
 
     // Create mount point directory structure in memory layer
     this.createMountPointDirs();
@@ -270,13 +304,19 @@ export class OverlayFs implements IFileSystem {
     let current = "";
     for (const part of parts) {
       current += `/${part}`;
-      if (!this.memory.has(current)) {
+      const existing = this.memory.get(current);
+      if (existing) {
+        if (existing.type === "file") {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${current}'`);
+        }
+      } else {
         this.setMemoryEntry(current, {
           type: "directory",
           mode: DEFAULT_DIR_MODE,
           mtime: new Date(),
         });
       }
+      this.deleted.delete(current);
     }
   }
 
@@ -285,6 +325,12 @@ export class OverlayFs implements IFileSystem {
    */
   writeFileSync(path: string, content: string | Uint8Array): void {
     const normalized = normalizePath(path);
+    const existing = this.memory.get(normalized);
+    if (existing?.type === "directory") {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     // Ensure parent directories exist
     const parent = this.getDirname(normalized);
     if (parent !== "/") {
@@ -300,6 +346,7 @@ export class OverlayFs implements IFileSystem {
       mode: DEFAULT_FILE_MODE,
       mtime: new Date(),
     });
+    this.deleted.delete(normalized);
   }
 
   private getDirname(path: string): string {
@@ -398,14 +445,37 @@ export class OverlayFs implements IFileSystem {
     const dir = dirname(path);
     if (dir === "/") return;
 
-    if (!this.memory.has(dir)) {
-      this.ensureParentDirs(dir);
-      this.setMemoryEntry(dir, {
-        type: "directory",
-        mode: DEFAULT_DIR_MODE,
-        mtime: new Date(),
-      });
+    const existingMem = this.memory.get(dir);
+    if (existingMem) {
+      if (existingMem.type === "file") {
+        throw new Error(`ENOTDIR: not a directory, mkdir '${dir}'`);
+      }
+      this.deleted.delete(dir);
+      return;
     }
+
+    if (!this.deleted.has(dir)) {
+      const canonical = this.resolveRealPathParent_(this.toRealPath(dir));
+      if (canonical && !this.isDeletedRealPath(canonical)) {
+        let isNonDir = false;
+        try {
+          const stat = fs.lstatSync(canonical);
+          isNonDir = stat.isFile();
+        } catch (e) {
+          isNonDir = (e as NodeJS.ErrnoException).code === "ENOTDIR";
+        }
+        if (isNonDir) {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${dir}'`);
+        }
+      }
+    }
+
+    this.ensureParentDirs(dir);
+    this.setMemoryEntry(dir, {
+      type: "directory",
+      mode: DEFAULT_DIR_MODE,
+      mtime: new Date(),
+    });
     // Remove from deleted set if it was there
     this.deleted.delete(dir);
   }
@@ -432,14 +502,15 @@ export class OverlayFs implements IFileSystem {
     // Validate only the parent directory since lstat doesn't follow the final component.
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       return false;
     }
 
     try {
       await fs.promises.lstat(canonical);
       return true;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       return false;
     }
   }
@@ -465,8 +536,8 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "open");
     const normalized = normalizePath(path);
 
-    // Detect symlink loops
-    if (seen.has(normalized)) {
+    // Detect symlink loops and enforce POSIX symlink depth limit
+    if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
       throw new Error(
         `ELOOP: too many levels of symbolic links, open '${path}'`,
       );
@@ -515,7 +586,7 @@ export class OverlayFs implements IFileSystem {
     // Fall back to real filesystem.  Use the canonical path for I/O to
     // close the TOCTOU gap between validation and use.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, open '${path}'`);
     }
 
@@ -535,6 +606,9 @@ export class OverlayFs implements IFileSystem {
           `EISDIR: illegal operation on a directory, read '${path}'`,
         );
       }
+      if (!stat.isFile()) {
+        throw new Error(`EACCES: cannot read special file '${path}'`);
+      }
       if (this.maxFileReadSize > 0 && stat.size > this.maxFileReadSize) {
         throw new Error(
           `EFBIG: file too large, read '${path}' (${stat.size} bytes, max ${this.maxFileReadSize})`,
@@ -543,11 +617,30 @@ export class OverlayFs implements IFileSystem {
       // Use O_NOFOLLOW (when symlinks disabled) to prevent TOCTOU: if the
       // file at `canonical` is swapped for a symlink between lstat and read,
       // O_NOFOLLOW makes the open fail instead of following the symlink.
-      const flags = this.allowSymlinks
-        ? fs.constants.O_RDONLY
-        : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+      // Use O_NONBLOCK so a FIFO/special file never blocks a libuv worker.
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NONBLOCK ?? 0) |
+        (this.allowSymlinks ? 0 : fs.constants.O_NOFOLLOW);
       const fh = await fs.promises.open(canonical, flags);
       try {
+        const openedStat = await fh.stat();
+        if (openedStat.isDirectory()) {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, read '${path}'`,
+          );
+        }
+        if (!openedStat.isFile()) {
+          throw new Error(`EACCES: cannot read special file '${path}'`);
+        }
+        if (
+          this.maxFileReadSize > 0 &&
+          openedStat.size > this.maxFileReadSize
+        ) {
+          throw new Error(
+            `EFBIG: file too large, read '${path}' (${openedStat.size} bytes, max ${this.maxFileReadSize})`,
+          );
+        }
         const content = await fh.readFile();
         return new Uint8Array(content);
       } finally {
@@ -566,6 +659,29 @@ export class OverlayFs implements IFileSystem {
     }
   }
 
+  private async statOrNull(path: string): Promise<FsStat | null> {
+    try {
+      return await this.stat(path);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      return null;
+    }
+  }
+
+  private async isExistingDirectory(normalized: string): Promise<boolean> {
+    if (this.deleted.has(normalized)) return false;
+    const memEntry = this.memory.get(normalized);
+    if (memEntry) return memEntry.type === "directory";
+    const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
+    if (!canonical || this.isDeletedRealPath(canonical)) return false;
+    try {
+      return (await fs.promises.lstat(canonical)).isDirectory();
+    } catch (e) {
+      rethrowFatalExecutionError(e);
+      return false;
+    }
+  }
+
   async writeFile(
     path: string,
     content: FileContent,
@@ -573,7 +689,23 @@ export class OverlayFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "write");
     this.assertWritable(`write '${path}'`);
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
+    if (await this.isExistingDirectory(normalized)) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
+    const targetStat = await this.statOrNull(normalized);
+    if (targetStat?.isDirectory) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     this.ensureParentDirs(normalized);
 
     const encoding = getEncoding(options);
@@ -595,7 +727,17 @@ export class OverlayFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "append");
     this.assertWritable(`append '${path}'`);
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
+    if (await this.isExistingDirectory(normalized)) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const encoding = getEncoding(options);
     const newBuffer = toBuffer(content, encoding);
 
@@ -614,7 +756,17 @@ export class OverlayFs implements IFileSystem {
     let existingBuffer: Uint8Array;
     try {
       existingBuffer = await this.readFileBuffer(normalized);
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
+      const msg = e instanceof Error ? e.message : String(e);
+      if (
+        msg.includes("EISDIR") ||
+        msg.includes("EACCES") ||
+        msg.includes("EFBIG") ||
+        msg.includes("ELOOP")
+      ) {
+        throw e;
+      }
       existingBuffer = new Uint8Array(0);
     }
 
@@ -640,8 +792,8 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "stat");
     const normalized = normalizePath(path);
 
-    // Detect symlink loops
-    if (seen.has(normalized)) {
+    // Detect symlink loops and enforce POSIX symlink depth limit
+    if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
       throw new Error(
         `ELOOP: too many levels of symbolic links, stat '${path}'`,
       );
@@ -685,7 +837,7 @@ export class OverlayFs implements IFileSystem {
     // Fall back to real filesystem.  Use the canonical path for I/O to
     // close the TOCTOU gap between validation and use.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, stat '${path}'`);
     }
 
@@ -769,7 +921,7 @@ export class OverlayFs implements IFileSystem {
     // the final component, so we only need the parent to be within sandbox).
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, lstat '${path}'`);
     }
 
@@ -836,10 +988,14 @@ export class OverlayFs implements IFileSystem {
       if (!options?.recursive) {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
+      const existingStat = await this.statOrNull(normalized);
+      if (!existingStat?.isDirectory) {
+        throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
+      }
       return;
     }
 
-    // Check parent exists
+    // Check parent exists and is a directory
     const parent = dirname(normalized);
     if (parent !== "/") {
       const parentExists = await this.existsInOverlay(parent);
@@ -848,6 +1004,11 @@ export class OverlayFs implements IFileSystem {
           await this.mkdir(parent, { recursive: true });
         } else {
           throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
+        }
+      } else {
+        const parentStat = await this.statOrNull(parent);
+        if (!parentStat?.isDirectory) {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${path}'`);
         }
       }
     }
@@ -870,6 +1031,11 @@ export class OverlayFs implements IFileSystem {
   ): Promise<Map<string, DirentEntry>> {
     if (this.deleted.has(normalized)) {
       throw new Error(`ENOENT: no such file or directory, scandir '${path}'`);
+    }
+
+    const memEntry = this.memory.get(normalized);
+    if (memEntry && memEntry.type !== "directory") {
+      throw new Error(`ENOTDIR: not a directory, scandir '${path}'`);
     }
 
     const entriesMap = new Map<string, DirentEntry>();
@@ -908,6 +1074,12 @@ export class OverlayFs implements IFileSystem {
     // Add entries from real filesystem with file types.
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPath_(this.toRealPath(normalized));
+    if (canonical && this.isDeletedRealPath(canonical)) {
+      if (!this.memory.has(normalized)) {
+        throw new Error(`ENOENT: no such file or directory, scandir '${path}'`);
+      }
+      return entriesMap;
+    }
     if (canonical) {
       try {
         // Defense-in-depth lstat check: if the directory at `canonical` was
@@ -930,8 +1102,10 @@ export class OverlayFs implements IFileSystem {
           withFileTypes: true,
         });
         for (const dirent of realEntries) {
+          const entryCanonical = nodePath.join(canonical, dirent.name);
           if (
             !deletedChildren.has(dirent.name) &&
+            !this.isDeletedRealPath(entryCanonical) &&
             !entriesMap.has(dirent.name)
           ) {
             entriesMap.set(dirent.name, {
@@ -943,14 +1117,19 @@ export class OverlayFs implements IFileSystem {
           }
         }
       } catch (e) {
-        // If it's ENOENT and we don't have it in memory, throw
+        rethrowFatalExecutionError(e);
+        // If it's ENOENT or ENOTDIR and we don't have a directory in memory, throw
         if ((e as NodeJS.ErrnoException).code === "ENOENT") {
           if (!this.memory.has(normalized)) {
             throw new Error(
               `ENOENT: no such file or directory, scandir '${path}'`,
             );
           }
-        } else if ((e as NodeJS.ErrnoException).code !== "ENOTDIR") {
+        } else if ((e as NodeJS.ErrnoException).code === "ENOTDIR") {
+          if (!this.memory.has(normalized)) {
+            throw new Error(`ENOTDIR: not a directory, scandir '${path}'`);
+          }
+        } else {
           this.sanitizeError(e, path, "scandir");
         }
       }
@@ -967,15 +1146,15 @@ export class OverlayFs implements IFileSystem {
   private async resolveForReaddir(
     path: string,
     followedSymlink = false,
+    seen: Set<string> = new Set(),
   ): Promise<{ normalized: string; outsideOverlay: boolean }> {
     let normalized = normalizePath(path);
-    const seen = new Set<string>();
     let didFollowSymlink = followedSymlink;
 
     // Check memory layer first
     let entry = this.memory.get(normalized);
     while (entry && entry.type === "symlink") {
-      if (seen.has(normalized)) {
+      if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
         throw new Error(
           `ELOOP: too many levels of symbolic links, scandir '${path}'`,
         );
@@ -1005,6 +1184,9 @@ export class OverlayFs implements IFileSystem {
       // Path doesn't map to real filesystem (security check failed)
       return { normalized, outsideOverlay: true };
     }
+    if (this.isDeletedRealPath(canonical)) {
+      return { normalized, outsideOverlay: didFollowSymlink };
+    }
 
     try {
       const stat = await fs.promises.lstat(canonical);
@@ -1012,14 +1194,21 @@ export class OverlayFs implements IFileSystem {
         if (!this.allowSymlinks) {
           return { normalized, outsideOverlay: true };
         }
+        if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
+          throw new Error(
+            `ELOOP: too many levels of symbolic links, scandir '${path}'`,
+          );
+        }
+        seen.add(normalized);
         const rawTarget = await fs.promises.readlink(canonical);
         const virtualTarget = this.realTargetToVirtual(normalized, rawTarget);
         const resolvedTarget = this.resolveSymlink(normalized, virtualTarget);
-        return this.resolveForReaddir(resolvedTarget, true);
+        return this.resolveForReaddir(resolvedTarget, true, seen);
       }
       // Path exists on real filesystem
       return { normalized, outsideOverlay: false };
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Path doesn't exist on real fs
       if (didFollowSymlink) {
         // Followed a symlink but target doesn't exist - broken symlink, return []
@@ -1060,12 +1249,13 @@ export class OverlayFs implements IFileSystem {
       let resolvedParent: string;
       try {
         resolvedParent = await this.realpath(parent);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         throw new Error(
           `ENOENT: no such file or directory, ${syscall} '${path}'`,
         );
       }
-      const parentStat = await this.stat(resolvedParent).catch(() => null);
+      const parentStat = await this.statOrNull(resolvedParent);
       if (!parentStat) {
         throw new Error(
           `ENOENT: no such file or directory, ${syscall} '${path}'`,
@@ -1141,16 +1331,21 @@ export class OverlayFs implements IFileSystem {
     this.assertWritable(`rm '${path}'`);
     const normalized = normalizePath(path);
 
+    if (normalized === "/") {
+      throw new Error(`EACCES: permission denied, rm '${path}'`);
+    }
+
     const exists = await this.existsInOverlay(normalized);
     if (!exists) {
       if (options?.force) return;
       throw new Error(`ENOENT: no such file or directory, rm '${path}'`);
     }
 
-    // Check if it's a directory
+    // Deletion is entry-oriented: inspect with lstat so symlinks to
+    // directories are unlinked rather than followed and recursively emptied.
     try {
-      const stat = await this.stat(normalized);
-      if (stat.isDirectory) {
+      const stat = await this.lstat(normalized);
+      if (stat.isDirectory && !stat.isSymbolicLink) {
         const children = await this.readdir(normalized);
         if (children.length > 0) {
           if (!options?.recursive) {
@@ -1164,15 +1359,16 @@ export class OverlayFs implements IFileSystem {
         }
       }
     } catch (e) {
+      rethrowFatalExecutionError(e);
       // Re-throw ENOTEMPTY and other intentional errors.
-      // Only swallow errors from stat/readdir failing (e.g., ENOENT on real-fs).
+      // Only swallow errors from lstat/readdir failing (e.g., ENOENT on real-fs).
       if (
         e instanceof Error &&
         (e.message.includes("ENOTEMPTY") || e.message.includes("EISDIR"))
       ) {
         throw e;
       }
-      // If stat fails, we'll just mark it as deleted
+      // If lstat fails, we'll just mark it as deleted
     }
 
     // Remove from memory layer
@@ -1183,6 +1379,12 @@ export class OverlayFs implements IFileSystem {
     // to prevent unbounded growth of the deleted set.
     if (this.existsOnRealFs(normalized)) {
       this.deleted.add(normalized);
+      const realCanonical = this.resolveRealPathParent_(
+        this.toRealPath(normalized),
+      );
+      if (realCanonical) {
+        this.deletedRealPaths.add(this.canonicalRealKey(realCanonical));
+      }
     }
   }
 
@@ -1213,10 +1415,48 @@ export class OverlayFs implements IFileSystem {
     if (!srcExists) {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
     }
+    if (srcNorm === destNorm) {
+      throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
+    }
 
-    const srcStat = await this.stat(srcNorm);
+    // Plain cp follows the source link in its original directory. Recursive
+    // copies (including mv) preserve the directory entry itself.
+    const srcStat =
+      this.allowSymlinks && !options?.recursive
+        ? await this.stat(srcNorm)
+        : await this.lstat(srcNorm);
 
-    if (srcStat.isFile) {
+    if (srcStat.isSymbolicLink) {
+      if (!this.allowSymlinks) {
+        throw new Error(
+          `EACCES: permission denied, cp '${src}' contains a symlink`,
+        );
+      }
+      // Validate symlink target does not escape the real-FS sandbox before copying.
+      const memEntry = this.memory.get(srcNorm);
+      if (!memEntry) {
+        const realPath = this.toRealPath(srcNorm);
+        if (!this.resolveRealPath_(realPath)) {
+          throw new Error(
+            `EACCES: permission denied, cp '${src}' contains an unsafe symlink`,
+          );
+        }
+      }
+      if (await this.isExistingDirectory(destNorm)) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, cp '${dest}'`,
+        );
+      }
+      const target = await this.readlink(srcNorm);
+      this.ensureParentDirs(destNorm);
+      this.setMemoryEntry(destNorm, {
+        type: "symlink",
+        target,
+        mode: SYMLINK_MODE,
+        mtime: new Date(),
+      });
+      this.deleted.delete(destNorm);
+    } else if (srcStat.isFile) {
       const content = await this.readFileBuffer(srcNorm);
       await this.writeFile(destNorm, content);
     } else if (srcStat.isDirectory) {
@@ -1234,11 +1474,28 @@ export class OverlayFs implements IFileSystem {
           destNorm === "/" ? `/${child}` : `${destNorm}/${child}`;
         await this.cp(srcChild, destChild, options);
       }
+    } else {
+      throw new Error(`EINVAL: unsupported file type, cp '${src}'`);
     }
   }
 
   async mv(src: string, dest: string): Promise<void> {
+    validatePath(src, "mv");
+    validatePath(dest, "mv");
     this.assertWritable(`mv '${dest}'`);
+    const srcNorm = normalizePath(src);
+    const destNorm = normalizePath(dest);
+    const srcExists = await this.existsInOverlay(srcNorm);
+    if (!srcExists) {
+      throw new Error(`ENOENT: no such file or directory, mv '${src}'`);
+    }
+    if (srcNorm === destNorm) {
+      return;
+    }
+    const srcStat = await this.lstat(srcNorm);
+    if (srcStat.isDirectory && isSameOrDescendantPath(srcNorm, destNorm)) {
+      throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
+    }
     await this.cp(src, dest, { recursive: true });
     await this.rm(src, { recursive: true });
   }
@@ -1258,7 +1515,7 @@ export class OverlayFs implements IFileSystem {
     }
 
     // Add paths from real filesystem (this is a sync operation, be careful)
-    this.scanRealFs("/", paths);
+    this.scanRealFs(this.mountPoint, paths);
 
     return Array.from(paths);
   }
@@ -1268,17 +1525,18 @@ export class OverlayFs implements IFileSystem {
 
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPath_(this.toRealPath(virtualDir));
-    if (!canonical) return;
+    if (!canonical || this.isDeletedRealPath(canonical)) return;
 
     try {
       const entries = fs.readdirSync(canonical);
       for (const entry of entries) {
         const virtualPath =
           virtualDir === "/" ? `/${entry}` : `${virtualDir}/${entry}`;
-        if (this.deleted.has(virtualPath)) continue;
+        const entryPath = nodePath.join(canonical, entry);
+        if (this.deleted.has(virtualPath) || this.isDeletedRealPath(entryPath))
+          continue;
         paths.add(virtualPath);
 
-        const entryPath = nodePath.join(canonical, entry);
         // Use lstatSync to avoid following OS symlinks that could point
         // outside the sandbox root. Symlinks are listed but not traversed.
         const stat = fs.lstatSync(entryPath);
@@ -1286,7 +1544,8 @@ export class OverlayFs implements IFileSystem {
           this.scanRealFs(virtualPath, paths);
         }
       }
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Ignore errors
     }
   }
@@ -1301,25 +1560,36 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
     }
 
+    // Follow symlinks (POSIX chmod operates on the target and fails with ENOENT on broken symlinks)
+    let targetPath = normalized;
+    const rawEntry = this.memory.get(normalized);
+    if (rawEntry?.type === "symlink") {
+      try {
+        targetPath = await this.realpath(normalized);
+      } catch {
+        throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
+      }
+    }
+
     // If in memory, update there
-    const entry = this.memory.get(normalized);
+    const entry = this.memory.get(targetPath);
     if (entry) {
       entry.mode = mode;
       return;
     }
 
     // If from real fs, we need to copy to memory layer first
-    const stat = await this.stat(normalized);
+    const stat = await this.stat(targetPath);
     if (stat.isFile) {
-      const content = await this.readFileBuffer(normalized);
-      this.setMemoryEntry(normalized, {
+      const content = await this.readFileBuffer(targetPath);
+      this.setMemoryEntry(targetPath, {
         type: "file",
         content,
         mode,
         mtime: new Date(),
       });
     } else if (stat.isDirectory) {
-      this.setMemoryEntry(normalized, {
+      this.setMemoryEntry(targetPath, {
         type: "directory",
         mode,
         mtime: new Date(),
@@ -1331,6 +1601,7 @@ export class OverlayFs implements IFileSystem {
     if (!this.allowSymlinks) {
       throw new Error(`EPERM: operation not permitted, symlink '${linkPath}'`);
     }
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     this.assertWritable(`symlink '${linkPath}'`);
     const normalized = normalizePath(linkPath);
@@ -1382,7 +1653,9 @@ export class OverlayFs implements IFileSystem {
       content,
       mode: existingStat.mode,
       mtime: new Date(),
-      identity: existingStat.identity ?? `overlay:${this.nextMemoryIdentity++}`,
+      identity:
+        existingStat.identity ??
+        `overlay:${this.fsInstanceId}:${this.nextMemoryIdentity++}`,
     });
     this.deleted.delete(newNorm);
   }
@@ -1409,7 +1682,7 @@ export class OverlayFs implements IFileSystem {
     // symlink itself, it doesn't follow it - same pattern as lstat).
     // Use the canonical path for I/O to close the TOCTOU gap.
     const canonical = this.resolveRealPathParent_(this.toRealPath(normalized));
-    if (!canonical) {
+    if (!canonical || this.isDeletedRealPath(canonical)) {
       throw new Error(`ENOENT: no such file or directory, readlink '${path}'`);
     }
 
@@ -1448,6 +1721,7 @@ export class OverlayFs implements IFileSystem {
     validatePath(path, "realpath");
     const normalized = normalizePath(path);
     const seen = new Set<string>();
+    let totalHops = 0;
 
     // Helper to resolve symlinks iteratively
     const resolveAll = async (p: string): Promise<string> => {
@@ -1473,13 +1747,12 @@ export class OverlayFs implements IFileSystem {
 
         // Check memory layer first
         let entry = this.memory.get(resolved);
-        let loopCount = 0;
         const maxLoops = MAX_SYMLINK_DEPTH;
 
-        while (entry && entry.type === "symlink" && loopCount < maxLoops) {
+        while (entry && entry.type === "symlink" && totalHops < maxLoops) {
           seen.add(resolved);
           resolved = this.resolveSymlink(resolved, entry.target);
-          loopCount++;
+          totalHops++;
 
           if (seen.has(resolved)) {
             throw new Error(
@@ -1496,7 +1769,7 @@ export class OverlayFs implements IFileSystem {
           entry = this.memory.get(resolved);
         }
 
-        if (loopCount >= maxLoops) {
+        if (totalHops >= maxLoops) {
           throw new Error(
             `ELOOP: too many levels of symbolic links, realpath '${path}'`,
           );
@@ -1514,6 +1787,11 @@ export class OverlayFs implements IFileSystem {
                 if (!this.allowSymlinks) {
                   throw new Error(
                     `ENOENT: no such file or directory, realpath '${path}'`,
+                  );
+                }
+                if (++totalHops > maxLoops) {
+                  throw new Error(
+                    `ELOOP: too many levels of symbolic links, realpath '${path}'`,
                   );
                 }
                 const rawTarget = await fs.promises.readlink(canonical);
@@ -1595,25 +1873,36 @@ export class OverlayFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, utimes '${path}'`);
     }
 
+    // Follow symlinks (POSIX utimes operates on the target and fails with ENOENT on broken symlinks)
+    let targetPath = normalized;
+    const rawEntry = this.memory.get(normalized);
+    if (rawEntry?.type === "symlink") {
+      try {
+        targetPath = await this.realpath(normalized);
+      } catch {
+        throw new Error(`ENOENT: no such file or directory, utimes '${path}'`);
+      }
+    }
+
     // If in memory, update there
-    const entry = this.memory.get(normalized);
+    const entry = this.memory.get(targetPath);
     if (entry) {
       entry.mtime = mtime;
       return;
     }
 
     // If from real fs, we need to copy to memory layer first
-    const stat = await this.stat(normalized);
+    const stat = await this.stat(targetPath);
     if (stat.isFile) {
-      const content = await this.readFileBuffer(normalized);
-      this.setMemoryEntry(normalized, {
+      const content = await this.readFileBuffer(targetPath);
+      this.setMemoryEntry(targetPath, {
         type: "file",
         content,
         mode: stat.mode,
         mtime,
       });
     } else if (stat.isDirectory) {
-      this.setMemoryEntry(normalized, {
+      this.setMemoryEntry(targetPath, {
         type: "directory",
         mode: stat.mode,
         mtime,
