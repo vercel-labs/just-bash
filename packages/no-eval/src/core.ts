@@ -442,6 +442,7 @@ function isTrustedPrepareStackTraceActive(): boolean {
   const desc = nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace");
   return (
     desc !== undefined &&
+    safeHasOwn(desc, "get") &&
     typeof desc.get === "function" &&
     safeSetHas(trustedPrepareStackTraceGetters, desc.get)
   );
@@ -554,18 +555,25 @@ function hasUntrustedExternalPrepareStackTrace(): boolean {
   if (isTrustedPrepareStackTraceActive()) {
     return false;
   }
-  const desc = nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace");
-  if (!desc) {
-    return (
-      (nativeError as unknown as Record<string, unknown>).prepareStackTrace !==
-      undefined
-    );
+  let current: object | null = nativeError;
+  let depth = 0;
+  while (current !== null && depth < 64) {
+    depth++;
+    const desc = nativeGetOwnPropertyDescriptor(current, "prepareStackTrace");
+    if (desc !== undefined) {
+      if (safeHasOwn(desc, "get") || safeHasOwn(desc, "set")) {
+        // Reject any own or inherited accessor without invoking it so a
+        // stateful getter cannot return undefined here and a formatter later.
+        return true;
+      }
+      if (safeHasOwn(desc, "value") && desc.value !== undefined) {
+        return true;
+      }
+      return false;
+    }
+    current = nativeGetPrototypeOf(current);
   }
-  return (
-    typeof desc.get === "function" ||
-    typeof desc.value === "function" ||
-    desc.value !== undefined
-  );
+  return current !== null;
 }
 
 export function captureSafeStackString(): string | undefined {

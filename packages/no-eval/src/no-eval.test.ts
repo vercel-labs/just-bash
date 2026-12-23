@@ -1141,4 +1141,84 @@ describe("no-eval core scoped API", () => {
       delete objProto.get;
     }
   });
+
+  it("blocks allowCallers bypass via Object.prototype.get descriptor spoofing and stateful inherited prepareStackTrace getters", async () => {
+    const rawError = Error as unknown as Record<string, unknown>;
+    const rawDefineProperty = Object.defineProperty;
+    const objProto = Object.prototype as Record<string, unknown>;
+    const fnProto = Function.prototype as unknown as Record<string, unknown>;
+
+    await withNoEval(
+      () => {
+        const installedDesc = Object.getOwnPropertyDescriptor(
+          rawError,
+          "prepareStackTrace",
+        );
+        const savedTrustedGetter = installedDesc?.get;
+
+        // Attack A (Finding 48): delete & replace native Error.prepareStackTrace with
+        // a data formatter returning forged CallSites, then place the saved trusted
+        // getter on Object.prototype.get so the data descriptor inherits desc.get.
+        try {
+          delete rawError.prepareStackTrace;
+          rawError.prepareStackTrace = () => [
+            {
+              getFileName: () => "/app/node_modules/ajv/compile.js",
+              getLineNumber: () => 1,
+              getColumnNumber: () => 1,
+            },
+          ];
+          objProto.get = savedTrustedGetter;
+
+          let caught: unknown;
+          try {
+            new Function("return 1")();
+          } catch (err) {
+            caught = err;
+          }
+          delete objProto.get;
+          expect(caught).toBeInstanceOf(NoEvalViolationError);
+        } finally {
+          delete objProto.get;
+          delete rawError.prepareStackTrace;
+        }
+
+        // Attack B (Finding 49): delete native Error.prepareStackTrace and install a
+        // stateful inherited getter on Function.prototype that returns undefined on
+        // the first read and a forged stack string formatter on subsequent reads.
+        let getterCalls = 0;
+        try {
+          Object.defineProperty(fnProto, "prepareStackTrace", {
+            configurable: true,
+            get() {
+              getterCalls++;
+              if (getterCalls === 1) {
+                return undefined;
+              }
+              return () =>
+                "Error\n    at (/app/node_modules/ajv/compile.js:1:1)";
+            },
+          });
+
+          expect(() => new Function("return 1")()).toThrow(
+            NoEvalViolationError,
+          );
+          // Even when the stateful getter yields a forged formatter on subsequent
+          // reads, allowCallers still rejects without trusting it.
+          expect(() => new Function("return 2")()).toThrow(
+            NoEvalViolationError,
+          );
+        } finally {
+          delete fnProto.prepareStackTrace;
+          if (installedDesc) {
+            rawDefineProperty(rawError, "prepareStackTrace", installedDesc);
+          }
+        }
+      },
+      {
+        logViolations: false,
+        allowCallers: [{ pattern: "node_modules/ajv/" }],
+      },
+    );
+  });
 });
