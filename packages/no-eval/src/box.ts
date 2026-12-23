@@ -13,6 +13,7 @@ import {
   applyNoEvalPatches,
   captureImmediateCaller,
   captureSafeStackString,
+  cloneArray,
   configsEqual,
   emitNoEvalViolationLog,
   type FeatureFlag,
@@ -27,11 +28,13 @@ import {
   resolveNoEvalConfig,
   type StackBoundaryFn,
   safeArrayPush,
+  safeCopyConfigWithAllowCallers,
   safeCreateNullProtoObject,
   safeDefineOwnProperty,
-  safeFreeze,
+  safeDefineOwnWritableProperty,
   safeHasOwn,
   safeSetHas,
+  safeSetToArray,
 } from "./core.js";
 import type {
   NoEvalConfig,
@@ -48,13 +51,56 @@ function createAsyncScopeStore(
   executionId: string,
   config: ResolvedNoEvalConfig,
   trusted: boolean,
+  parent?: AsyncScopeStore,
 ): AsyncScopeStore {
   const store = safeCreateNullProtoObject();
   safeDefineOwnProperty(store, "protectedActive", true);
   safeDefineOwnProperty(store, "executionId", executionId);
   safeDefineOwnProperty(store, "config", config);
   safeDefineOwnProperty(store, "trusted", trusted);
-  return safeFreeze(store) as unknown as AsyncScopeStore;
+  if (parent !== undefined) {
+    safeDefineOwnProperty(store, "parent", parent);
+  }
+  // Keep `active` writable so `handle.deactivate()` and `runTrusted` /
+  // `runTrustedAsync` can flip it to `false` on exit, preventing orphaned
+  // microtasks or leaked timers from retaining stale scope state.
+  safeDefineOwnWritableProperty(store, "active", true);
+  return store as unknown as AsyncScopeStore;
+}
+
+function getEffectiveProtectedStore(
+  store: AsyncScopeStore | undefined,
+): AsyncScopeStore | undefined {
+  let current = store;
+  let depth = 0;
+  while (
+    current &&
+    depth < 64 &&
+    safeHasOwn(current, "protectedActive") &&
+    current.protectedActive === true
+  ) {
+    depth++;
+    const isTrusted =
+      safeHasOwn(current, "trusted") && current.trusted === true;
+    const isActive = safeHasOwn(current, "active") && current.active === true;
+    if (isTrusted) {
+      // Live runTrusted frame suspends protection; once exited (active=false),
+      // fall back to the enclosing parent store!
+      if (isActive) {
+        return undefined;
+      }
+      current = safeHasOwn(current, "parent") ? current.parent : undefined;
+      continue;
+    }
+    return isActive ? current : undefined;
+  }
+  return undefined;
+}
+
+function isStoreEffectivelyProtected(
+  store: AsyncScopeStore | undefined,
+): store is AsyncScopeStore {
+  return getEffectiveProtectedStore(store) !== undefined;
 }
 
 function readOwnConfigProp<K extends keyof NoEvalConfig>(
@@ -135,13 +181,7 @@ export class NoEvalBox {
     }
     const als = getAsyncContextStorage();
     if (!als) return false;
-    const store = als.getStore();
-    return (
-      store !== undefined &&
-      safeHasOwn(store, "protectedActive") &&
-      store.protectedActive === true &&
-      store.trusted === false
-    );
+    return isStoreEffectivelyProtected(als.getStore());
   }
 
   /**
@@ -153,10 +193,17 @@ export class NoEvalBox {
     if (!als) return fn();
     const current = als.getStore();
     if (!current) return fn();
-    return als.run(
-      createAsyncScopeStore(current.executionId, current.config, true),
-      fn,
+    const trustedStore = createAsyncScopeStore(
+      current.executionId,
+      current.config,
+      true,
+      current,
     );
+    try {
+      return als.run(trustedStore, fn);
+    } finally {
+      trustedStore.active = false;
+    }
   }
 
   /**
@@ -167,10 +214,17 @@ export class NoEvalBox {
     if (!als) return fn();
     const current = als.getStore();
     if (!current) return fn();
-    return await als.run(
-      createAsyncScopeStore(current.executionId, current.config, true),
-      fn,
+    const trustedStore = createAsyncScopeStore(
+      current.executionId,
+      current.config,
+      true,
+      current,
     );
+    try {
+      return await als.run(trustedStore, fn);
+    } finally {
+      trustedStore.active = false;
+    }
   }
 
   public isSupported(): boolean {
@@ -201,7 +255,7 @@ export class NoEvalBox {
   }
 
   public getViolations(): readonly NoEvalViolation[] {
-    return [...this.violations];
+    return cloneArray(this.violations);
   }
 
   public clearViolations(): void {
@@ -209,7 +263,7 @@ export class NoEvalBox {
   }
 
   public getPatchFailures(): readonly string[] {
-    return [...this.patchFailures];
+    return cloneArray(this.patchFailures);
   }
 
   /**
@@ -230,7 +284,7 @@ export class NoEvalBox {
             this.config.onViolation,
           excludeViolationTypes:
             readOwnConfigProp(scopeOptions, "excludeViolationTypes") ??
-            Array.from(this.config.excludeViolationTypes),
+            safeSetToArray(this.config.excludeViolationTypes),
           blockStringTimers:
             readOwnConfigProp(scopeOptions, "blockStringTimers") ??
             this.config.blockStringTimers,
@@ -256,11 +310,7 @@ export class NoEvalBox {
       : this.config;
     const resolvedScope: ResolvedNoEvalConfig =
       scopeOptions && scopeAllowCallers === undefined
-        ? (safeFreeze(
-            Object.assign(safeCreateNullProtoObject(), baseResolved, {
-              allowCallers: this.config.allowCallers,
-            }),
-          ) as unknown as ResolvedNoEvalConfig)
+        ? safeCopyConfigWithAllowCallers(baseResolved, this.config.allowCallers)
         : baseResolved;
 
     const executionId = generateExecutionId();
@@ -344,6 +394,7 @@ export class NoEvalBox {
       deactivate: (): void => {
         if (deactivated) return;
         deactivated = true;
+        store.active = false;
         this.refCount--;
         if (this.refCount <= 0) {
           this.refCount = 0;
@@ -373,6 +424,7 @@ export class NoEvalBox {
     als: NonNullable<ReturnType<typeof getAsyncContextStorage>>,
   ): PatchController {
     const box = this;
+    let inCallback = false;
     return {
       isActive(): boolean {
         return box.refCount > 0;
@@ -382,12 +434,7 @@ export class NoEvalBox {
         boundaryFn?: StackBoundaryFn,
       ): boolean {
         const store = als.getStore();
-        if (
-          !store ||
-          !safeHasOwn(store, "protectedActive") ||
-          store.protectedActive !== true ||
-          store.trusted !== false
-        ) {
+        if (!isStoreEffectivelyProtected(store)) {
           return false;
         }
         if (store.config.auditMode) {
@@ -406,12 +453,7 @@ export class NoEvalBox {
         boundaryFn?: StackBoundaryFn,
       ): boolean {
         const store = als.getStore();
-        if (
-          !store ||
-          !safeHasOwn(store, "protectedActive") ||
-          store.protectedActive !== true ||
-          store.trusted !== false
-        ) {
+        if (!isStoreEffectivelyProtected(store)) {
           return false;
         }
         if (!store.config.auditMode) {
@@ -478,16 +520,24 @@ export class NoEvalBox {
         const mode: "block" | "audit" =
           meta?.mode ?? (activeConfig.auditMode ? "audit" : "block");
         const callback = activeConfig.onViolation;
-        NoEvalBox.runTrusted(() => {
-          emitNoEvalViolationLog(violation, mode, activeConfig);
-          if (callback) {
-            try {
-              callback(violation);
-            } catch {
-              // Ignore user callback errors so protection stays intact
+        // Emit logs and run user callbacks OUTSIDE `runTrusted()` so attacker
+        // hooks on `process.stderr.write` or re-entrant callbacks NEVER execute
+        // with `store.trusted === true`.
+        if (!inCallback) {
+          inCallback = true;
+          try {
+            emitNoEvalViolationLog(violation, mode, activeConfig);
+            if (callback) {
+              try {
+                callback(violation);
+              } catch {
+                // Ignore user callback errors so protection stays intact
+              }
             }
+          } finally {
+            inCallback = false;
           }
-        });
+        }
         return violation;
       },
     };

@@ -43,27 +43,48 @@ const NO_EVAL_ERROR_BRAND: unique symbol = Symbol.for(
 
 const nativeDefineProperty = Object.defineProperty;
 const nativeObjectCreate = Object.create;
+const nativeObjectFreeze = Object.freeze;
+const nativeReflectApply = Reflect.apply;
+const nativeHasOwnProperty = Object.prototype.hasOwnProperty;
 const nativeObjectHasOwn: (obj: object, prop: PropertyKey) => boolean =
   typeof Object.hasOwn === "function"
     ? Object.hasOwn
-    : (obj: object, prop: PropertyKey): boolean => Object.hasOwn(obj, prop);
+    : (obj: object, prop: PropertyKey): boolean =>
+        nativeReflectApply(nativeHasOwnProperty, obj, [prop]);
 
-const BRAND_DESCRIPTOR: PropertyDescriptor = (() => {
+function createNullProtoDataDesc(
+  value: unknown,
+  writable: boolean,
+  enumerable: boolean,
+  configurable: boolean,
+): PropertyDescriptor {
   const desc = nativeObjectCreate(null) as PropertyDescriptor;
-  desc.value = true;
-  desc.enumerable = false;
-  desc.writable = false;
-  desc.configurable = false;
-  return Object.freeze(desc);
-})();
+  desc.value = value;
+  desc.writable = writable;
+  desc.enumerable = enumerable;
+  desc.configurable = configurable;
+  return desc;
+}
+
+const BRAND_DESCRIPTOR: PropertyDescriptor = nativeObjectFreeze(
+  createNullProtoDataDesc(true, false, false, false),
+);
+
+const NAME_DESCRIPTOR: PropertyDescriptor = nativeObjectFreeze(
+  createNullProtoDataDesc("NoEvalViolationError", true, false, true),
+);
 
 export class NoEvalViolationError extends Error {
-  public readonly violation: NoEvalViolation;
+  public declare readonly violation: NoEvalViolation;
 
   constructor(message: string, violation: NoEvalViolation) {
     super(message);
-    this.name = "NoEvalViolationError";
-    this.violation = violation;
+    nativeDefineProperty(this, "name", NAME_DESCRIPTOR);
+    nativeDefineProperty(
+      this,
+      "violation",
+      createNullProtoDataDesc(violation, false, true, false),
+    );
     nativeDefineProperty(this, NO_EVAL_ERROR_BRAND, BRAND_DESCRIPTOR);
   }
 

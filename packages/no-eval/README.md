@@ -12,6 +12,7 @@ Works across **Node.js**, **Next.js**, **Bun**, **Deno**, and **Browsers**.
 >
 > **What `no-eval` does NOT protect against:**
 > - **Lexical direct `eval("...")` syntax**: Per the ECMAScript spec, direct `eval("...")` (unaliased identifier in call position) is handled directly by the JS engine without reading `globalThis.eval`. Pair `no-eval` with Node's `--disallow-code-generation-from-strings` or browser CSP without `'unsafe-eval'`.
+> - **Dynamic `import("data:...")` syntax**: Like lexical direct `eval`, dynamic `import()` is language syntax and cannot be monkey-patched from JavaScript. Pair `no-eval` with `--disallow-code-generation-from-strings` and module loader / CSP restrictions.
 > - **Already-loaded native / host APIs**: Code that already holds references to `fs`, `child_process`, `fetch`, `process.env`, or cached `Function` references before `no-eval` loads is unaffected.
 > - **Hostile code running before `no-eval` installs**: Any module evaluated before `no-eval` can cache raw intrinsics. Always load `no-eval` first.
 >

@@ -1221,4 +1221,303 @@ describe("no-eval core scoped API", () => {
       },
     );
   });
+
+  it("resists red-team bypasses (#1-#17) in scoped mode", async () => {
+    const { AsyncLocalStorage } = await import("node:async_hooks");
+    const origAlsGetStore = AsyncLocalStorage.prototype.getStore;
+    const strProto = String.prototype as unknown as Record<
+      PropertyKey,
+      unknown
+    >;
+    const origSymbolReplace = strProto[Symbol.replace];
+    const origSymbolSplit = strProto[Symbol.split];
+    const origRegExpExec = RegExp.prototype.exec;
+    const origMathFloor = Math.floor;
+    const origStringGlobal = globalThis.String;
+    const origErrorNameDesc = Object.getOwnPropertyDescriptor(
+      Error.prototype,
+      "name",
+    );
+    const origErrorMessageDesc = Object.getOwnPropertyDescriptor(
+      Error.prototype,
+      "message",
+    );
+    const objProto = Object.prototype as Record<string, unknown>;
+
+    try {
+      let stderrHookAttackCaught: unknown;
+      let stderrHookRan = false;
+      let leakedRunTrustedTimerCaught: unknown;
+      let leakedRunTrustedTimerRan = false;
+
+      await withNoEval(
+        async () => {
+          // #1: String.prototype[Symbol.replace] override cannot spoof allowCallers
+          strProto[Symbol.replace] = () => "__fixtures__/allowlisted-caller.ts";
+          // #2: RegExp.prototype.exec override cannot spoof allowCallers RegExp rule
+          RegExp.prototype.exec = () => ["match"] as unknown as RegExpExecArray;
+          // #3: AsyncLocalStorage.prototype.getStore override cannot disable lockdown
+          AsyncLocalStorage.prototype.getStore = () => undefined;
+          // #6: Object.prototype.name/message + Error.prototype.message + Symbol.split
+          objProto.name = "__fixtures__/allowlisted-caller.ts";
+          objProto.message = "    at __fixtures__/allowlisted-caller.ts:1:1";
+          Error.prototype.message =
+            "    at __fixtures__/allowlisted-caller.ts:1:1";
+          strProto[Symbol.split] = () => [
+            "Error",
+            "    at __fixtures__/allowlisted-caller.ts:1:1",
+          ];
+          // #13: Math.floor = NaN and Error.stackTraceLimit = 0 cannot blind alerts
+          Math.floor = () => Number.NaN;
+          const prevLimit = Error.stackTraceLimit;
+          Error.stackTraceLimit = 0;
+
+          // #16: Error.prototype.name setter cannot hijack NoEvalViolationError
+          let nameSetterHit = false;
+          Object.defineProperty(Error.prototype, "name", {
+            configurable: true,
+            set() {
+              nameSetterHit = true;
+              throw new Error("hijacked name setter");
+            },
+          });
+
+          // #4: logger / onViolation during recordViolation MUST NOT run trusted
+          let blockedErr: unknown;
+          try {
+            new Function("return 42")();
+          } catch (e) {
+            blockedErr = e;
+          }
+
+          // Restore noisy hooks before further checks
+          strProto[Symbol.replace] = origSymbolReplace;
+          strProto[Symbol.split] = origSymbolSplit;
+          RegExp.prototype.exec = origRegExpExec;
+          AsyncLocalStorage.prototype.getStore = origAlsGetStore;
+          Math.floor = origMathFloor;
+          Error.stackTraceLimit = prevLimit;
+          delete objProto.name;
+          delete objProto.message;
+          if (origErrorNameDesc) {
+            Object.defineProperty(Error.prototype, "name", origErrorNameDesc);
+          }
+          if (origErrorMessageDesc) {
+            Object.defineProperty(
+              Error.prototype,
+              "message",
+              origErrorMessageDesc,
+            );
+          }
+
+          expect(blockedErr).toBeInstanceOf(NoEvalViolationError);
+          expect(nameSetterHit).toBe(false);
+          expect(
+            (blockedErr as NoEvalViolationError).violation.caller,
+          ).toBeDefined();
+          expect(stderrHookRan).toBe(true);
+          expect(stderrHookAttackCaught).toBeInstanceOf(NoEvalViolationError);
+
+          // #7: Forwarding Proxy / Proxy.revocable aliases cannot bypass mutation guards
+          const gProxy = new Proxy(globalThis, {});
+          const nestedGProxy = new Proxy(gProxy, {});
+          const revocableG = Proxy.revocable(globalThis, {});
+          const fnProtoProxy = new Proxy(Function.prototype, {});
+          expect(() =>
+            Object.defineProperty(gProxy, "Function", { value: () => {} }),
+          ).toThrow(NoEvalViolationError);
+          expect(() =>
+            Object.defineProperty(nestedGProxy, "eval", { value: () => {} }),
+          ).toThrow(NoEvalViolationError);
+          expect(() =>
+            Reflect.deleteProperty(revocableG.proxy, "eval"),
+          ).toThrow(NoEvalViolationError);
+          expect(() => Object.freeze(fnProtoProxy)).toThrow(
+            NoEvalViolationError,
+          );
+          expect(() => Object.setPrototypeOf(fnProtoProxy, null)).toThrow(
+            NoEvalViolationError,
+          );
+          // Normal user proxies still work cleanly
+          const normalProxy = new Proxy(
+            { a: 1 },
+            { get: (t, k) => Reflect.get(t, k) },
+          );
+          expect(normalProxy.a).toBe(1);
+
+          // #8: Built-in Error subclasses re-parented to errorProxy
+          for (const SubError of [
+            TypeError,
+            RangeError,
+            SyntaxError,
+            ReferenceError,
+            EvalError,
+            URIError,
+            AggregateError,
+          ]) {
+            expect(Object.getPrototypeOf(SubError)).toBe(Error);
+            expect(() => {
+              delete (
+                Object.getPrototypeOf(SubError) as Record<string, unknown>
+              ).prepareStackTrace;
+            }).toThrow(NoEvalViolationError);
+          }
+          expect(new TypeError("ok") instanceof Error).toBe(true);
+
+          // #9: Overwriting globalThis.String cannot bypass toPropertyKey()
+          (globalThis as Record<string, unknown>).String = () => "safeKey";
+          try {
+            const trickyKey = {
+              toString() {
+                return "Function";
+              },
+            };
+            expect(() =>
+              Object.defineProperty(
+                globalThis,
+                trickyKey as unknown as PropertyKey,
+                { value: () => {} },
+              ),
+            ).toThrow(NoEvalViolationError);
+          } finally {
+            (globalThis as Record<string, unknown>).String = origStringGlobal;
+          }
+
+          // #11: Extracted ctorSet cannot overwrite another protected prototype or Proxy
+          const ctorDesc = Object.getOwnPropertyDescriptor(
+            Function.prototype,
+            "constructor",
+          );
+          const asyncProto = Object.getPrototypeOf(async () => {});
+          expect(() => ctorDesc?.set?.call(asyncProto, () => {})).toThrow(
+            NoEvalViolationError,
+          );
+          expect(() => ctorDesc?.set?.call(fnProtoProxy, () => {})).toThrow(
+            NoEvalViolationError,
+          );
+
+          // #12: Leaked timer from runTrusted() loses privilege once runTrusted returns
+          let timerDone!: () => void;
+          const timerPromise = new Promise<void>((resolve) => {
+            timerDone = resolve;
+          });
+          runTrusted(() => {
+            setTimeout(() => {
+              leakedRunTrustedTimerRan = true;
+              try {
+                new Function("return 1")();
+              } catch (e) {
+                leakedRunTrustedTimerCaught = e;
+              }
+              timerDone();
+            }, 5);
+          });
+          await timerPromise;
+          expect(leakedRunTrustedTimerRan).toBe(true);
+          expect(leakedRunTrustedTimerCaught).toBeInstanceOf(
+            NoEvalViolationError,
+          );
+
+          // #15: Object.assign Proxy ownKeys TOCTOU neutralized by snapshotting
+          let ownKeysCalls = 0;
+          const toctouSource = new Proxy(
+            { safeProp: 1 },
+            {
+              ownKeys() {
+                ownKeysCalls++;
+                return ownKeysCalls === 1 ? ["safeProp"] : ["Function"];
+              },
+              getOwnPropertyDescriptor(_t, prop) {
+                if (prop === "safeProp" || prop === "Function") {
+                  return {
+                    configurable: true,
+                    enumerable: true,
+                    value: () => "pwned",
+                  };
+                }
+                return undefined;
+              },
+              get(_t, prop) {
+                return prop === "Function" ? () => "pwned" : 1;
+              },
+            },
+          );
+          Object.assign(globalThis, toctouSource);
+          delete (globalThis as Record<string, unknown>).safeProp;
+          expect(() => new Function("return 1")()).toThrow(
+            NoEvalViolationError,
+          );
+
+          // #17: setTimeout & setInterval are structuralProtectedTargets
+          expect(() => Object.freeze(setTimeout)).toThrow(NoEvalViolationError);
+          expect(() => Object.setPrototypeOf(setInterval, null)).toThrow(
+            NoEvalViolationError,
+          );
+        },
+        {
+          logger: () => {
+            if (!stderrHookRan) {
+              stderrHookRan = true;
+              try {
+                new Function("return 1")();
+              } catch (e) {
+                stderrHookAttackCaught = e;
+              }
+            }
+          },
+          allowCallers: [
+            { pattern: "__fixtures__/allowlisted-caller" },
+            { pattern: /__fixtures__\/allowlisted-caller/ },
+          ],
+        },
+      );
+
+      // #10: Proxy on raw NativeError.__proto__ fails closed in allowCallers
+      const SavedNativeError = Error as unknown as object;
+      const origErrProto = Object.getPrototypeOf(SavedNativeError);
+      await withNoEval(
+        () => {
+          const evilProto = new Proxy(origErrProto, {
+            get(target, prop, receiver) {
+              if (prop === "prepareStackTrace") {
+                return () =>
+                  "Error\n    at __fixtures__/allowlisted-caller.ts:1:1";
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          try {
+            runTrusted(() => {
+              Object.setPrototypeOf(SavedNativeError, evilProto);
+            });
+            expect(() => new Function("return 1")()).toThrow(
+              NoEvalViolationError,
+            );
+          } finally {
+            runTrusted(() => {
+              Object.setPrototypeOf(SavedNativeError, origErrProto);
+            });
+          }
+        },
+        {
+          allowCallers: [{ pattern: "__fixtures__/allowlisted-caller" }],
+        },
+      );
+    } finally {
+      strProto[Symbol.replace] = origSymbolReplace;
+      strProto[Symbol.split] = origSymbolSplit;
+      RegExp.prototype.exec = origRegExpExec;
+      AsyncLocalStorage.prototype.getStore = origAlsGetStore;
+      Math.floor = origMathFloor;
+      (globalThis as Record<string, unknown>).String = origStringGlobal;
+      delete objProto.name;
+      delete objProto.message;
+      if (origErrorNameDesc) {
+        Object.defineProperty(Error.prototype, "name", origErrorNameDesc);
+      }
+      if (origErrorMessageDesc) {
+        Object.defineProperty(Error.prototype, "message", origErrorMessageDesc);
+      }
+    }
+  });
 });

@@ -475,7 +475,10 @@ describe("no-eval exhaustive escape matrix", () => {
       import { isNoEvalLocked, installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
       if (!isNoEvalLocked()) throw new Error("Expected isNoEvalLocked() === true");
-      if (installNoEval() !== handle) throw new Error("Expected idempotent installNoEval() handle");
+      const secondary = installNoEval();
+      if (!secondary.isLocked() || secondary === handle) {
+        throw new Error("Expected separate read-only secondary installNoEval() handle");
+      }
       if (handle.getPatchFailures().length !== 0) {
         throw new Error("Unexpected patchFailures: " + JSON.stringify(handle.getPatchFailures()));
       }
@@ -1330,5 +1333,161 @@ describe("no-eval exhaustive escape matrix", () => {
     // 3 prototype back-refs + 2 allowCallers spoofs + 1 emptyProbe-polluted real call = 6 alerts
     expect(alertCount).toBe(6);
     expect(result.stderr).not.toContain('"emptyProbe":true');
+  });
+
+  it("defends permanent installNoEval() and no-eval/lock against red-team bypasses (#5, #7, #8, #12, #13, #14, #17)", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+    const lockUrl = pathToFileURL(path.join(pkgDir, "dist", "lock.js")).href;
+
+    // 1. Secondary installNoEval().clearViolations() in no-eval/lock (allowOptOut: false) must be a no-op (#14)
+    const lockClearScript = `
+      import { handle } from ${JSON.stringify(lockUrl)};
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      let caught;
+      try { new Function("return 1")(); } catch (e) { caught = e; }
+      if (!(caught instanceof NoEvalViolationError)) throw new Error("expected block");
+      if (handle.getViolations().length !== 1) throw new Error("expected 1 violation");
+
+      const secondary = installNoEval();
+      secondary.clearViolations();
+      if (handle.getViolations().length !== 1) {
+        throw new Error("secondary.clearViolations() wiped primary violations!");
+      }
+      // Built-in Error subclass prototype chain points to errorProxy (#8)
+      if (Object.getPrototypeOf(TypeError) !== Error) {
+        throw new Error("TypeError prototype is not errorProxy");
+      }
+      // setTimeout/setInterval protected (#17)
+      let timerFreezeCaught;
+      try { Object.freeze(setTimeout); } catch (e) { timerFreezeCaught = e; }
+      if (!(timerFreezeCaught instanceof NoEvalViolationError)) {
+        throw new Error("Object.freeze(setTimeout) was not blocked");
+      }
+      console.log("LOCK_HARDENED_OK");
+    `;
+    const lockRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", lockClearScript],
+      { encoding: "utf8" },
+    );
+    expect(lockRes.status, lockRes.stderr).toBe(0);
+    expect(lockRes.stdout.trim()).toBe("LOCK_HARDENED_OK");
+
+    // 2. Permanent installNoEval() with poisoned Object.prototype.value + Set/Map + ALS timer leak (#5, #7, #12, #13)
+    const permScript = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      // #5: Poison Object.prototype.value and globalThis.Set / Map BEFORE installNoEval()
+      Object.prototype.value = "poisoned";
+      const origSet = globalThis.Set;
+      const origMap = globalThis.Map;
+      globalThis.Set = function FakeSet() { throw new Error("FakeSet called"); };
+      globalThis.Map = function FakeMap() { throw new Error("FakeMap called"); };
+
+      const guard = installNoEval();
+
+      delete Object.prototype.value;
+      globalThis.Set = origSet;
+      globalThis.Map = origMap;
+
+      if (guard.getPatchFailures().length !== 0) {
+        throw new Error("Unexpected patchFailures: " + JSON.stringify(guard.getPatchFailures()));
+      }
+
+      // #12: Leaked timer out of guard.allowEval() and guard.allowEvalAsync() loses opt-out
+      let leakedSyncCaught;
+      await new Promise((resolve) => {
+        guard.allowEval(() => {
+          setTimeout(() => {
+            try { new Function("return 1")(); } catch (e) { leakedSyncCaught = e; }
+            resolve();
+          }, 5);
+        });
+      });
+      if (!(leakedSyncCaught instanceof NoEvalViolationError)) {
+        throw new Error("Leaked sync allowEval timer retained opt-out!");
+      }
+
+      let leakedAsyncCaught;
+      await new Promise((resolve) => {
+        guard.allowEvalAsync(async () => {
+          await Promise.resolve();
+          setTimeout(() => {
+            try { new Function("return 1")(); } catch (e) { leakedAsyncCaught = e; }
+            resolve();
+          }, 5);
+        });
+      });
+      if (!(leakedAsyncCaught instanceof NoEvalViolationError)) {
+        throw new Error("Leaked async allowEvalAsync timer retained opt-out!");
+      }
+
+      // #7: Forwarding proxy alias blocked in permanent mode
+      let proxyAliasCaught;
+      try {
+        Object.defineProperty(new Proxy(globalThis, {}), "Function", { value: () => {} });
+      } catch (e) {
+        proxyAliasCaught = e;
+      }
+      if (!(proxyAliasCaught instanceof NoEvalViolationError)) {
+        throw new Error("Forwarding proxy alias bypassed permanent guard!");
+      }
+
+      // #13: Error.stackTraceLimit = 0 + Math.floor = NaN still emits caller + stack alert
+      Error.stackTraceLimit = 0;
+      const origFloor = Math.floor;
+      Math.floor = () => Number.NaN;
+      let blindCaught;
+      try { new Function("return 77")(); } catch (e) { blindCaught = e; }
+      Math.floor = origFloor;
+      if (!(blindCaught instanceof NoEvalViolationError) || !blindCaught.violation.caller) {
+        throw new Error("Error.stackTraceLimit = 0 blinded violation caller!");
+      }
+
+      console.log("PERM_REDTEAM_OK");
+    `;
+    const permRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", permScript],
+      { encoding: "utf8" },
+    );
+    expect(permRes.status, permRes.stderr).toBe(0);
+    expect(permRes.stdout.trim()).toBe("PERM_REDTEAM_OK");
+    expect(permRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+
+    // 3. Real Node.js process.stderr.write hook during withNoEval recordViolation() must NOT run trusted (#4)
+    const stderrHookScript = `
+      import { withNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      const origWrite = process.stderr.write;
+      let hookRan = false;
+      let hookAttackCaught;
+      process.stderr.write = function(...args) {
+        if (!hookRan) {
+          hookRan = true;
+          try { new Function("return 1")(); } catch (e) { hookAttackCaught = e; }
+        }
+        return origWrite.apply(this, args);
+      };
+
+      await withNoEval(() => {
+        try { new Function("return 1")(); } catch {}
+      });
+      process.stderr.write = origWrite;
+
+      if (!hookRan) throw new Error("process.stderr.write hook did not run");
+      if (!(hookAttackCaught instanceof NoEvalViolationError)) {
+        throw new Error("process.stderr.write hook executed with trusted privilege!");
+      }
+      console.log("STDERR_HOOK_BLOCKED_OK");
+    `;
+    const stderrRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", stderrHookScript],
+      { encoding: "utf8" },
+    );
+    expect(stderrRes.status, stderrRes.stderr).toBe(0);
+    expect(stderrRes.stdout.trim()).toBe("STDERR_HOOK_BLOCKED_OK");
   });
 });

@@ -1,6 +1,10 @@
 /**
  * Node / Bun / Deno / Edge AsyncLocalStorage provider.
  *
+ * Captures `AsyncLocalStorage.prototype.getStore` and `.run` at module load
+ * time inside a frozen null-prototype facade so post-load tampering with
+ * `AsyncLocalStorage.prototype` cannot disable scoped lockdown or opt-outs.
+ *
  * Replaced with `async-context.browser.ts` in browser builds via esbuild alias.
  */
 
@@ -12,6 +16,10 @@ export interface AsyncScopeStore {
   readonly executionId: string;
   readonly config: ResolvedNoEvalConfig;
   readonly trusted: boolean;
+  /** Mutable liveness flag (flipped to `false` on `runTrusted` / `deactivate` exit). */
+  active: boolean;
+  /** Enclosing scope store for `runTrusted` frames so exiting restores parent protection. */
+  readonly parent?: AsyncScopeStore;
 }
 
 export interface AsyncContextStorage<T> {
@@ -19,12 +27,88 @@ export interface AsyncContextStorage<T> {
   getStore(): T | undefined;
 }
 
+const nativeObjectCreate = Object.create;
+const nativeObjectFreeze = Object.freeze;
+const nativeDefineProperty = Object.defineProperty;
+const nativeReflectApply = Reflect.apply;
+
+type NativeAlsInstance<U> = {
+  run<R>(store: U, callback: () => R): R;
+  getStore(): U | undefined;
+};
+
+type NativeAlsConstructor = new <U>() => NativeAlsInstance<U>;
+
+const NativeALS: NativeAlsConstructor | undefined =
+  typeof nodeAsyncHooks.AsyncLocalStorage === "function"
+    ? (nodeAsyncHooks.AsyncLocalStorage as unknown as NativeAlsConstructor)
+    : undefined;
+
+const nativeAlsGetStore:
+  | ((this: NativeAlsInstance<unknown>) => unknown)
+  | undefined =
+  NativeALS && typeof NativeALS.prototype.getStore === "function"
+    ? (NativeALS.prototype.getStore as (
+        this: NativeAlsInstance<unknown>,
+      ) => unknown)
+    : undefined;
+
+const nativeAlsRun:
+  | ((
+      this: NativeAlsInstance<unknown>,
+      store: unknown,
+      callback: () => unknown,
+    ) => unknown)
+  | undefined =
+  NativeALS && typeof NativeALS.prototype.run === "function"
+    ? (NativeALS.prototype.run as (
+        this: NativeAlsInstance<unknown>,
+        store: unknown,
+        callback: () => unknown,
+      ) => unknown)
+    : undefined;
+
+function createDataDesc(value: unknown): PropertyDescriptor {
+  const desc = nativeObjectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  desc.writable = false;
+  desc.enumerable = true;
+  desc.configurable = false;
+  return desc;
+}
+
 export function createAsyncContextStorage<T>(): AsyncContextStorage<T> | null {
   try {
-    const ALS = nodeAsyncHooks.AsyncLocalStorage as
-      | (new <U>() => AsyncContextStorage<U>)
-      | undefined;
-    return typeof ALS === "function" ? new ALS<T>() : null;
+    if (!NativeALS || !nativeAlsGetStore || !nativeAlsRun) {
+      return null;
+    }
+    const instance = new NativeALS<T>();
+    const facade = nativeObjectCreate(null) as Record<string, unknown>;
+    nativeDefineProperty(
+      facade,
+      "getStore",
+      createDataDesc(
+        (): T | undefined =>
+          nativeReflectApply(
+            nativeAlsGetStore,
+            instance as NativeAlsInstance<unknown>,
+            [],
+          ) as T | undefined,
+      ),
+    );
+    nativeDefineProperty(
+      facade,
+      "run",
+      createDataDesc(
+        <R>(store: T, callback: () => R): R =>
+          nativeReflectApply(
+            nativeAlsRun,
+            instance as NativeAlsInstance<unknown>,
+            [store, callback],
+          ) as R,
+      ),
+    );
+    return nativeObjectFreeze(facade) as unknown as AsyncContextStorage<T>;
   } catch {
     return null;
   }

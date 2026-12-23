@@ -43,7 +43,10 @@ const nativeReflectDefineProperty = Reflect.defineProperty;
 const nativeReflectSetPrototypeOf = Reflect.setPrototypeOf;
 const nativeReflectOwnKeys = Reflect.ownKeys;
 const nativeProxy = Proxy;
+const nativeProxyRevocable = Proxy.revocable;
 const nativeError = Error;
+const nativeString = String;
+const nativeSymbolToPrimitive = Symbol.toPrimitive;
 const nativeCaptureStackTrace:
   | ((
       targetObject: object,
@@ -65,8 +68,12 @@ const NativeSet = Set;
 const nativeSetHas = Set.prototype.has;
 const nativeSetAdd = Set.prototype.add;
 const nativeSetDelete = Set.prototype.delete;
+const nativeSetForEach = Set.prototype.forEach;
+const nativeSetSizeGet = nativeGetOwnPropertyDescriptor(Set.prototype, "size")
+  ?.get as ((this: ReadonlySet<unknown>) => number) | undefined;
+const NativeMap = Map;
 const nativeMapGet = Map.prototype.get;
-const nativeStringSplit = String.prototype.split;
+const nativeMapSet = Map.prototype.set;
 const nativeStringTrim = String.prototype.trim;
 const nativeStringStartsWith = String.prototype.startsWith;
 const nativeStringEndsWith = String.prototype.endsWith;
@@ -74,12 +81,39 @@ const nativeStringIncludes = String.prototype.includes;
 const nativeStringIndexOf = String.prototype.indexOf;
 const nativeStringLastIndexOf = String.prototype.lastIndexOf;
 const nativeStringSlice = String.prototype.slice;
-const nativeStringReplaceAll = String.prototype.replaceAll;
-// biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp.prototype.test before user code can tamper with it
-const nativeRegExpTest = RegExp.prototype.test;
+// biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp prototype methods/getters before user code can tamper with them
+const nativeRegExpExec = RegExp.prototype.exec;
+const nativeRegExpGlobalGet = nativeGetOwnPropertyDescriptor(
+  // biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp.prototype.global getter
+  RegExp.prototype,
+  "global",
+)?.get as ((this: unknown) => boolean) | undefined;
+const nativeRegExpStickyGet = nativeGetOwnPropertyDescriptor(
+  // biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp.prototype.sticky getter
+  RegExp.prototype,
+  "sticky",
+)?.get as ((this: unknown) => boolean) | undefined;
+const nativeRegExpSourceGet = nativeGetOwnPropertyDescriptor(
+  // biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp.prototype.source getter
+  RegExp.prototype,
+  "source",
+)?.get as ((this: unknown) => string) | undefined;
+const nativeRegExpFlagsGet = nativeGetOwnPropertyDescriptor(
+  // biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp.prototype.flags getter
+  RegExp.prototype,
+  "flags",
+)?.get as ((this: unknown) => string) | undefined;
 const NativeDate = Date;
 const nativeDateNow = Date.now;
 const nativeDateToISOString = Date.prototype.toISOString;
+const nativeMathFloor = Math.floor;
+const nativeMathRandom = Math.random;
+const nativeNumberIsFinite = Number.isFinite;
+const nativeNumberToString = Number.prototype.toString;
+const nativeCryptoRandomUUID: (() => string) | undefined =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID.bind(crypto)
+    : undefined;
 const nativeJsonStringify = JSON.stringify;
 const nativeConsole = typeof console !== "undefined" ? console : undefined;
 const nativeConsoleError =
@@ -116,6 +150,37 @@ export function safeDefineOwnProperty(
     prop,
     createNullProtoDataDescriptor(value, false, true, false),
   );
+}
+
+export function safeDefineOwnWritableProperty(
+  target: object,
+  prop: PropertyKey,
+  value: unknown,
+): void {
+  nativeDefineProperty(
+    target,
+    prop,
+    createNullProtoDataDescriptor(value, true, true, false),
+  );
+}
+
+export function safeCopyConfigWithAllowCallers(
+  base: ResolvedNoEvalConfig,
+  allowCallers: readonly ResolvedCallerAllowRule[],
+): ResolvedNoEvalConfig {
+  const copy = nativeObjectCreate(null) as Record<PropertyKey, unknown>;
+  const keys = nativeReflectOwnKeys(base);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    safeDefineOwnProperty(
+      copy,
+      k,
+      k === "allowCallers"
+        ? allowCallers
+        : (base as unknown as Record<PropertyKey, unknown>)[k],
+    );
+  }
+  return nativeObjectFreeze(copy) as unknown as ResolvedNoEvalConfig;
 }
 
 function readOwnOption<T extends object, K extends keyof T>(
@@ -160,11 +225,87 @@ export function safeSetHas<T>(set: ReadonlySet<T>, value: T): boolean {
   );
 }
 
+function safeSetAdd<T>(set: Set<T>, value: T): void {
+  nativeReflectApply(nativeSetAdd as (this: Set<T>, v: T) => Set<T>, set, [
+    value,
+  ]);
+}
+
+function safeSetDelete<T>(set: Set<T>, value: T): boolean {
+  return nativeReflectApply(
+    nativeSetDelete as (this: Set<T>, v: T) => boolean,
+    set,
+    [value],
+  );
+}
+
+function safeSetSize<T>(set: ReadonlySet<T>): number {
+  if (nativeSetSizeGet) {
+    return nativeReflectApply(nativeSetSizeGet, set, EMPTY_ARGS);
+  }
+  return set.size;
+}
+
+export function safeSetToArray<T>(set: ReadonlySet<T>): T[] {
+  const result = new NativeArray<T>();
+  let idx = 0;
+  nativeReflectApply(
+    nativeSetForEach as (this: ReadonlySet<T>, cb: (value: T) => void) => void,
+    set,
+    [
+      (value: T): void => {
+        defineIndexProperty(result, idx++, value);
+      },
+    ],
+  );
+  return result;
+}
+
+function createSetFromArray<T>(items?: readonly T[]): Set<T> {
+  const set = new NativeSet<T>();
+  if (items) {
+    for (let i = 0; i < items.length; i++) {
+      safeSetAdd(set, items[i]);
+    }
+  }
+  return set;
+}
+
+function safeSetsEqual<T>(
+  left: ReadonlySet<T>,
+  right: ReadonlySet<T>,
+): boolean {
+  if (safeSetSize(left) !== safeSetSize(right)) {
+    return false;
+  }
+  let allMatch = true;
+  nativeReflectApply(
+    nativeSetForEach as (this: ReadonlySet<T>, cb: (value: T) => void) => void,
+    left,
+    [
+      (value: T): void => {
+        if (!safeSetHas(right, value)) {
+          allMatch = false;
+        }
+      },
+    ],
+  );
+  return allMatch;
+}
+
 function safeMapGet<K, V>(map: Map<K, V>, key: K): V | undefined {
   return nativeReflectApply(
     nativeMapGet as (this: Map<K, V>, k: K) => V | undefined,
     map,
     [key],
+  );
+}
+
+function safeMapSet<K, V>(map: Map<K, V>, key: K, value: V): void {
+  nativeReflectApply(
+    nativeMapSet as (this: Map<K, V>, k: K, v: V) => Map<K, V>,
+    map,
+    [key, value],
   );
 }
 
@@ -191,6 +332,29 @@ function safeWeakMapSet<K extends object, V>(
   );
 }
 
+/**
+ * Maps user-created Proxy instances (from `new Proxy(...)` and
+ * `Proxy.revocable(...)`) to their unwrapped underlying target so forwarding
+ * proxies cannot disguise protected objects in `Object.*` / `Reflect.*` /
+ * `__proto__` / `.constructor` guards.
+ */
+const proxyToTarget = new NativeWeakMap<object, object>();
+
+function unwrapProxyTarget(value: unknown): unknown {
+  if (!isObjectLike(value)) {
+    return value;
+  }
+  const mapped = safeWeakMapGet(proxyToTarget, value);
+  return mapped !== undefined ? mapped : value;
+}
+
+function recordProxyTarget(proxyObj: object, target: object): void {
+  const root = unwrapProxyTarget(target);
+  if (isObjectLike(root)) {
+    safeWeakMapSet(proxyToTarget, proxyObj, root);
+  }
+}
+
 function createNullProtoDataDescriptor(
   value: unknown,
   writable: boolean,
@@ -203,6 +367,102 @@ function createNullProtoDataDescriptor(
   desc.enumerable = enumerable;
   desc.configurable = configurable;
   return desc;
+}
+
+function createNullProtoAccessorDescriptor(
+  get: (() => unknown) | undefined,
+  set: ((value: unknown) => void) | undefined,
+  enumerable: boolean,
+  configurable: boolean,
+): PropertyDescriptor {
+  const desc = nativeObjectCreate(null) as PropertyDescriptor;
+  desc.get = get;
+  desc.set = set;
+  desc.enumerable = enumerable;
+  desc.configurable = configurable;
+  return desc;
+}
+
+function cloneDescriptorNullProto(
+  descriptor: PropertyDescriptor | undefined,
+): PropertyDescriptor | undefined {
+  if (!descriptor) {
+    return undefined;
+  }
+  if (
+    nativeObjectHasOwn(descriptor, "get") ||
+    nativeObjectHasOwn(descriptor, "set")
+  ) {
+    return createNullProtoAccessorDescriptor(
+      descriptor.get,
+      descriptor.set,
+      descriptor.enumerable === true,
+      descriptor.configurable === true,
+    );
+  }
+  return createNullProtoDataDescriptor(
+    descriptor.value,
+    descriptor.writable === true,
+    descriptor.enumerable === true,
+    descriptor.configurable === true,
+  );
+}
+
+/**
+ * Pure primordial backslash-to-slash normalizer using only captured
+ * `String.prototype.indexOf` and `String.prototype.slice` (immune to
+ * `String.prototype[Symbol.replace]` tampering).
+ */
+function replaceBackslashes(str: string): string {
+  let idx = nativeReflectApply(nativeStringIndexOf, str, ["\\"]);
+  if (idx === -1) {
+    return str;
+  }
+  let result = "";
+  let start = 0;
+  while (idx !== -1) {
+    result += nativeReflectApply(nativeStringSlice, str, [start, idx]);
+    result += "/";
+    start = idx + 1;
+    idx = nativeReflectApply(nativeStringIndexOf, str, ["\\", start]);
+  }
+  result += nativeReflectApply(nativeStringSlice, str, [start]);
+  return result;
+}
+
+/**
+ * Pure primordial newline splitter using only captured `indexOf` and `slice`
+ * (immune to `String.prototype[Symbol.split]` tampering).
+ */
+function splitLines(str: string): string[] {
+  const out = new NativeArray<string>();
+  let count = 0;
+  let start = 0;
+  let idx = nativeReflectApply(nativeStringIndexOf, str, ["\n", start]);
+  while (idx !== -1) {
+    defineIndexProperty(
+      out,
+      count++,
+      nativeReflectApply(nativeStringSlice, str, [start, idx]),
+    );
+    start = idx + 1;
+    idx = nativeReflectApply(nativeStringIndexOf, str, ["\n", start]);
+  }
+  defineIndexProperty(
+    out,
+    count,
+    nativeReflectApply(nativeStringSlice, str, [start]),
+  );
+  return out;
+}
+
+export function cloneArray<T>(items: readonly T[]): T[] {
+  const len = items.length;
+  const copy = new NativeArray<T>(len);
+  for (let i = 0; i < len; i++) {
+    defineIndexProperty(copy, i, items[i]);
+  }
+  return copy;
 }
 
 function defineIndexProperty<T>(arr: T[], index: number, value: T): void {
@@ -218,12 +478,7 @@ export function safeArrayPush<T>(arr: T[], value: T): void {
 }
 
 function cloneArgsArray(args: readonly unknown[]): unknown[] {
-  const len = args.length;
-  const copy = new NativeArray<unknown>(len);
-  for (let i = 0; i < len; i++) {
-    defineIndexProperty(copy, i, args[i]);
-  }
-  return copy;
+  return cloneArray(args);
 }
 
 const MAX_STORED_VIOLATIONS = 1000;
@@ -234,7 +489,7 @@ const MAX_STORED_VIOLATIONS = 1000;
  * opted-out or allowlisted code cannot unpatch global lockdown.
  */
 const DEFAULT_CODEGEN_VIOLATION_TYPES: ReadonlySet<NoEvalViolationType> =
-  new Set<NoEvalViolationType>([
+  createSetFromArray<NoEvalViolationType>([
     "eval",
     "function_constructor",
     "async_function_constructor",
@@ -252,7 +507,7 @@ function resolveAllowTypes(
   if (types === undefined) {
     return DEFAULT_CODEGEN_VIOLATION_TYPES;
   }
-  return new Set(types);
+  return createSetFromArray(types);
 }
 
 export interface ResolvedCallerAllowRule {
@@ -276,7 +531,7 @@ function resolveCallerAllowRules(
     const rawMatch = readOwnOption(rule, "match");
     const pattern =
       typeof rawPattern === "string"
-        ? nativeReflectApply(nativeStringReplaceAll, rawPattern, ["\\", "/"])
+        ? replaceBackslashes(rawPattern)
         : rawPattern;
     const entry = nativeObjectCreate(null) as Record<string, unknown>;
     setOwnDataProperty(entry, "pattern", pattern);
@@ -299,14 +554,20 @@ function matchesCallerPattern(
   if (typeof pattern === "string") {
     return nativeReflectApply(nativeStringIncludes, frame, [pattern]);
   }
-  if (pattern.global || pattern.sticky) {
+  const isGlobal = nativeRegExpGlobalGet
+    ? nativeReflectApply(nativeRegExpGlobalGet, pattern, EMPTY_ARGS)
+    : false;
+  const isSticky = nativeRegExpStickyGet
+    ? nativeReflectApply(nativeRegExpStickyGet, pattern, EMPTY_ARGS)
+    : false;
+  if (isGlobal || isSticky) {
     pattern.lastIndex = 0;
   }
-  return nativeReflectApply(nativeRegExpTest, pattern, [frame]);
+  return nativeReflectApply(nativeRegExpExec, pattern, [frame]) !== null;
 }
 
 function parseStackLines(rawStack: string, skipLeading = 0): string[] {
-  const lines = nativeReflectApply(nativeStringSplit, rawStack, ["\n"]);
+  const lines = splitLines(rawStack);
   const frames = new NativeArray<string>();
   let count = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -318,10 +579,7 @@ function parseStackLines(rawStack: string, skipLeading = 0): string[] {
     ) {
       continue;
     }
-    const normalized = nativeReflectApply(nativeStringReplaceAll, trimmed, [
-      "\\",
-      "/",
-    ]);
+    const normalized = replaceBackslashes(trimmed);
     defineIndexProperty(frames, count++, normalized);
   }
   // JavaScriptCore / Bun inserts a synthetic `at unknown` Proxy dispatch frame
@@ -451,9 +709,47 @@ function isTrustedPrepareStackTraceActive(): boolean {
 function withInternalPrepareMode<T>(mode: InternalPrepareMode, fn: () => T): T {
   const previous = internalPrepareMode;
   internalPrepareMode = mode;
+  // Temporarily ensure Error.stackTraceLimit is a numeric data property >= 64
+  // (V8 ignores accessor properties for Error.stackTraceLimit, so we keep it
+  // as a native data property and override it only during internal capture).
+  let savedLimitDesc: PropertyDescriptor | undefined;
+  let restoredLimit = false;
+  if (mode !== "none") {
+    const desc = nativeGetOwnPropertyDescriptor(nativeError, "stackTraceLimit");
+    const needsOverride =
+      !desc ||
+      !nativeObjectHasOwn(desc, "value") ||
+      typeof desc.value !== "number" ||
+      !nativeNumberIsFinite(desc.value) ||
+      desc.value < 64;
+    if (needsOverride && (!desc || desc.configurable)) {
+      savedLimitDesc = cloneDescriptorNullProto(desc);
+      try {
+        nativeDefineProperty(
+          nativeError,
+          "stackTraceLimit",
+          createNullProtoDataDescriptor(64, true, true, true),
+        );
+        restoredLimit = true;
+      } catch {
+        // Non-extensible Error; proceed best-effort
+      }
+    }
+  }
   try {
     return fn();
   } finally {
+    if (restoredLimit) {
+      try {
+        if (savedLimitDesc) {
+          nativeDefineProperty(nativeError, "stackTraceLimit", savedLimitDesc);
+        } else {
+          nativeReflectDeleteProperty(nativeError, "stackTraceLimit");
+        }
+      } catch {
+        // Best-effort restoration
+      }
+    }
     internalPrepareMode = previous;
   }
 }
@@ -488,10 +784,7 @@ function extractCallSiteLocation(site: unknown): string {
   if (typeof fileName !== "string" || fileName === "") {
     return "<anonymous>";
   }
-  const normalizedFile = nativeReflectApply(nativeStringReplaceAll, fileName, [
-    "\\",
-    "/",
-  ]);
+  const normalizedFile = replaceBackslashes(fileName);
   let linePart = "";
   if (typeof rawSite.getLineNumber === "function") {
     const line = nativeReflectApply(
@@ -552,33 +845,67 @@ function extractLocationFromStackLine(line: string): string {
 }
 
 function hasUntrustedExternalPrepareStackTrace(): boolean {
-  if (isTrustedPrepareStackTraceActive()) {
-    return false;
-  }
   let current: object | null = nativeError;
   let depth = 0;
   while (current !== null && depth < 64) {
     depth++;
+    // Fail closed if Error's prototype chain contains any non-intrinsic object
+    // (such as a Proxy on Error.__proto__ that can return undefined during
+    // inspection and a forged formatter during Error.captureStackTrace!).
+    if (
+      current !== nativeError &&
+      current !== nativeFunctionProto &&
+      current !== nativeObjectProto
+    ) {
+      return true;
+    }
+    if (current === nativeError && isTrustedPrepareStackTraceActive()) {
+      current = nativeGetPrototypeOf(current);
+      continue;
+    }
     const desc = nativeGetOwnPropertyDescriptor(current, "prepareStackTrace");
     if (desc !== undefined) {
       if (safeHasOwn(desc, "get") || safeHasOwn(desc, "set")) {
-        // Reject any own or inherited accessor without invoking it so a
-        // stateful getter cannot return undefined here and a formatter later.
         return true;
       }
       if (safeHasOwn(desc, "value") && desc.value !== undefined) {
         return true;
       }
-      return false;
     }
     current = nativeGetPrototypeOf(current);
   }
   return current !== null;
 }
 
+function createCleanStackHolder(): { stack?: unknown } {
+  const holder = nativeObjectCreate(null) as { stack?: unknown };
+  nativeDefineProperty(
+    holder,
+    "name",
+    createNullProtoDataDescriptor("Error", true, true, true),
+  );
+  nativeDefineProperty(
+    holder,
+    "message",
+    createNullProtoDataDescriptor("", true, true, true),
+  );
+  return holder;
+}
+
 export function captureSafeStackString(): string | undefined {
   return withInternalPrepareMode("native", () => {
-    const raw = new nativeError().stack;
+    const err = new nativeError();
+    nativeDefineProperty(
+      err,
+      "name",
+      createNullProtoDataDescriptor("Error", true, false, true),
+    );
+    nativeDefineProperty(
+      err,
+      "message",
+      createNullProtoDataDescriptor("", true, false, true),
+    );
+    const raw = err.stack;
     return typeof raw === "string" ? raw : undefined;
   });
 }
@@ -588,7 +915,7 @@ function captureExternalNativeStackLines(
 ): string[] {
   if (nativeCaptureStackTrace && boundaryFn) {
     const raw = withInternalPrepareMode("native", () => {
-      const holder: { stack?: unknown } = {};
+      const holder = createCleanStackHolder();
       nativeCaptureStackTrace(holder, boundaryFn);
       return holder.stack;
     });
@@ -626,7 +953,7 @@ function captureAuthenticCallerLocations(
     boundaryFn
   ) {
     const rawStructured = withInternalPrepareMode("structured", () => {
-      const holder: { stack?: unknown } = {};
+      const holder = createCleanStackHolder();
       nativeCaptureStackTrace(holder, boundaryFn);
       return holder.stack;
     });
@@ -703,23 +1030,39 @@ export function getSafeTimestamp(): number {
     typeof nativePerformanceTimeOrigin === "number" &&
     typeof nativePerformanceNow === "function"
   ) {
-    return Math.floor(nativePerformanceTimeOrigin + nativePerformanceNow());
+    const candidate = nativeMathFloor(
+      nativePerformanceTimeOrigin + nativePerformanceNow(),
+    );
+    if (nativeNumberIsFinite(candidate)) {
+      return candidate;
+    }
   }
-  return nativeDateNow();
+  const fallback = nativeDateNow();
+  return nativeNumberIsFinite(fallback) ? fallback : 0;
 }
 
+const UUID_TEMPLATE = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx";
+
 export function generateExecutionId(): string {
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.randomUUID === "function"
-  ) {
-    return crypto.randomUUID();
+  if (nativeCryptoRandomUUID) {
+    try {
+      return nativeCryptoRandomUUID();
+    } catch {
+      // Fall through to primordial Math.random UUID v4 generator
+    }
   }
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+  let out = "";
+  for (let i = 0; i < UUID_TEMPLATE.length; i++) {
+    const c = UUID_TEMPLATE[i];
+    if (c === "x" || c === "y") {
+      const r = (nativeMathRandom() * 16) | 0;
+      const v = c === "x" ? r : (r & 0x3) | 0x8;
+      out += nativeReflectApply(nativeNumberToString, v, [16]);
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 export function captureImmediateCaller(
@@ -773,9 +1116,12 @@ export function formatNoEvalViolationLog(
     setOwnDataProperty(payload, "caller", violation.caller);
   }
   setOwnDataProperty(payload, "message", violation.message);
+  const safeMs = nativeNumberIsFinite(violation.timestamp)
+    ? violation.timestamp
+    : nativeDateNow();
   const isoTimestamp = nativeReflectApply(
     nativeDateToISOString,
-    new NativeDate(violation.timestamp),
+    new NativeDate(safeMs),
     EMPTY_ARGS,
   );
   setOwnDataProperty(payload, "timestamp", isoTimestamp);
@@ -856,7 +1202,7 @@ export function resolveNoEvalConfig(
   setOwnDataProperty(
     cfg,
     "excludeViolationTypes",
-    new Set(readOwnOption(options, "excludeViolationTypes") ?? []),
+    createSetFromArray(readOwnOption(options, "excludeViolationTypes")),
   );
   setOwnDataProperty(
     cfg,
@@ -915,17 +1261,23 @@ function callerRulesEqual(
     if (typeof a.pattern === "string") {
       if (a.pattern !== b.pattern) return false;
     } else if (typeof b.pattern !== "string") {
-      if (
-        a.pattern.source !== b.pattern.source ||
-        a.pattern.flags !== b.pattern.flags
-      ) {
+      const aSource = nativeRegExpSourceGet
+        ? nativeReflectApply(nativeRegExpSourceGet, a.pattern, EMPTY_ARGS)
+        : a.pattern.source;
+      const bSource = nativeRegExpSourceGet
+        ? nativeReflectApply(nativeRegExpSourceGet, b.pattern, EMPTY_ARGS)
+        : b.pattern.source;
+      const aFlags = nativeRegExpFlagsGet
+        ? nativeReflectApply(nativeRegExpFlagsGet, a.pattern, EMPTY_ARGS)
+        : a.pattern.flags;
+      const bFlags = nativeRegExpFlagsGet
+        ? nativeReflectApply(nativeRegExpFlagsGet, b.pattern, EMPTY_ARGS)
+        : b.pattern.flags;
+      if (aSource !== bSource || aFlags !== bFlags) {
         return false;
       }
     }
-    if (a.types.size !== b.types.size) return false;
-    for (const t of a.types) {
-      if (!b.types.has(t)) return false;
-    }
+    if (!safeSetsEqual(a.types, b.types)) return false;
   }
   return true;
 }
@@ -949,13 +1301,8 @@ export function configsEqual(
   ) {
     return false;
   }
-  if (left.excludeViolationTypes.size !== right.excludeViolationTypes.size) {
+  if (!safeSetsEqual(left.excludeViolationTypes, right.excludeViolationTypes)) {
     return false;
-  }
-  for (const item of left.excludeViolationTypes) {
-    if (!right.excludeViolationTypes.has(item)) {
-      return false;
-    }
   }
   return callerRulesEqual(left.allowCallers, right.allowCallers);
 }
@@ -1025,7 +1372,9 @@ function toPropertyKey(value: unknown): PropertyKey {
     return value;
   }
   if (isObjectLike(value)) {
-    const toPrim = (value as Record<PropertyKey, unknown>)[Symbol.toPrimitive];
+    const toPrim = (value as Record<PropertyKey, unknown>)[
+      nativeSymbolToPrimitive
+    ];
     if (typeof toPrim === "function") {
       const prim = nativeReflectApply(
         toPrim as (hint: string) => unknown,
@@ -1035,10 +1384,10 @@ function toPropertyKey(value: unknown): PropertyKey {
       if (typeof prim === "symbol") {
         return prim;
       }
-      return String(prim);
+      return nativeString(prim);
     }
   }
-  return String(value);
+  return nativeString(value);
 }
 
 function getFunctionFamilyPrototypes(): {
@@ -1241,17 +1590,47 @@ export function applyNoEvalPatches(
   permanent: boolean,
 ): AppliedPatchSession {
   const originals: OriginalDescriptorEntry[] = [];
+  const originalPrototypes: Array<{
+    target: object;
+    prototype: object | null;
+  }> = [];
   const patchFailures: string[] = [];
-  const structuralProtectedTargets = new Set<object>();
-  const protectedProperties = new Map<object, Set<PropertyKey>>();
+  const structuralProtectedTargets = new NativeSet<object>();
+  const protectedProperties = new NativeMap<object, Set<PropertyKey>>();
+
+  const addProtectedTarget = (target: object): void => {
+    safeSetAdd(structuralProtectedTargets, target);
+  };
 
   const addProtectedProperty = (target: object, prop: PropertyKey): void => {
-    let props = protectedProperties.get(target);
+    let props = safeMapGet(protectedProperties, target);
     if (!props) {
-      props = new Set<PropertyKey>();
-      protectedProperties.set(target, props);
+      props = new NativeSet<PropertyKey>();
+      safeMapSet(protectedProperties, target, props);
     }
-    props.add(prop);
+    safeSetAdd(props, prop);
+  };
+
+  const isTargetProtected = (value: unknown): boolean => {
+    if (!isObjectLike(value)) return false;
+    if (safeSetHas(structuralProtectedTargets, value)) return true;
+    const unwrapped = unwrapProxyTarget(value);
+    return (
+      unwrapped !== value &&
+      isObjectLike(unwrapped) &&
+      safeSetHas(structuralProtectedTargets, unwrapped)
+    );
+  };
+
+  const getProtectedProps = (value: unknown): Set<PropertyKey> | undefined => {
+    if (!isObjectLike(value)) return undefined;
+    const direct = safeMapGet(protectedProperties, value);
+    if (direct) return direct;
+    const unwrapped = unwrapProxyTarget(value);
+    if (unwrapped !== value && isObjectLike(unwrapped)) {
+      return safeMapGet(protectedProperties, unwrapped);
+    }
+    return undefined;
   };
 
   const recordOriginal = (
@@ -1260,7 +1639,20 @@ export function applyNoEvalPatches(
     descriptor: PropertyDescriptor | undefined,
   ): void => {
     if (!permanent) {
-      originals.push({ target, prop, descriptor });
+      safeArrayPush(originals, {
+        target,
+        prop,
+        descriptor: cloneDescriptorNullProto(descriptor),
+      });
+    }
+  };
+
+  const recordOriginalPrototype = (
+    target: object,
+    prototype: object | null,
+  ): void => {
+    if (!permanent) {
+      safeArrayPush(originalPrototypes, { target, prototype });
     }
   };
 
@@ -1280,7 +1672,7 @@ export function applyNoEvalPatches(
     try {
       const originalDescriptor = nativeGetOwnPropertyDescriptor(target, prop);
       if (originalDescriptor && !originalDescriptor.configurable) {
-        patchFailures.push(path);
+        safeArrayPush(patchFailures, path);
         return false;
       }
       recordOriginal(target, prop, originalDescriptor);
@@ -1290,6 +1682,16 @@ export function applyNoEvalPatches(
 
       const guardedSet = function noEvalAccessorSet(value: unknown): void {
         const gated = isGateActive();
+        // Assigning the exact proxy or original native timer back to
+        // `globalThis.setTimeout` / `setInterval` (e.g. Vitest's
+        // `withSafeTimers` RPC flush) is a safe no-op while active because our
+        // getter continues to return `proxyValue`. Any other value is blocked.
+        if (
+          featureGate === "blockStringTimers" &&
+          (value === proxyValue || value === fallbackValue)
+        ) {
+          return;
+        }
         if (
           controller.isActive() &&
           gated &&
@@ -1327,20 +1729,24 @@ export function applyNoEvalPatches(
         }
       };
 
-      nativeDefineProperty(target, prop, {
-        get() {
-          if (controller.isActive() && isGateActive()) {
-            return proxyValue;
-          }
-          return fallbackValue;
-        },
-        set: guardedSet,
-        enumerable: originalDescriptor?.enumerable ?? false,
-        configurable: !permanent,
-      });
+      nativeDefineProperty(
+        target,
+        prop,
+        createNullProtoAccessorDescriptor(
+          () => {
+            if (controller.isActive() && isGateActive()) {
+              return proxyValue;
+            }
+            return fallbackValue;
+          },
+          guardedSet,
+          originalDescriptor?.enumerable ?? false,
+          !permanent,
+        ),
+      );
       return true;
     } catch {
-      patchFailures.push(path);
+      safeArrayPush(patchFailures, path);
       return false;
     }
   };
@@ -1420,8 +1826,8 @@ export function applyNoEvalPatches(
   // 3. Patch globalThis.eval and globalThis.Function
   if (evalProxy !== undefined) {
     installGuardedAccessor(globalThis, "eval", evalProxy, "globalThis.eval");
-    structuralProtectedTargets.add(rawEval as object);
-    structuralProtectedTargets.add(evalProxy as object);
+    addProtectedTarget(rawEval as object);
+    addProtectedTarget(evalProxy as object);
   }
   if (functionProxy !== undefined) {
     installGuardedAccessor(
@@ -1430,8 +1836,8 @@ export function applyNoEvalPatches(
       functionProxy,
       "globalThis.Function",
     );
-    structuralProtectedTargets.add(rawFunction as object);
-    structuralProtectedTargets.add(functionProxy as object);
+    addProtectedTarget(rawFunction as object);
+    addProtectedTarget(functionProxy as object);
     addProtectedProperty(rawFunction as object, "prototype");
     addProtectedProperty(functionProxy as object, "prototype");
   }
@@ -1448,26 +1854,34 @@ export function applyNoEvalPatches(
         "constructor",
       );
       if (originalDescriptor && !originalDescriptor.configurable) {
-        patchFailures.push(path);
+        safeArrayPush(patchFailures, path);
         return;
       }
       recordOriginal(prototype, "constructor", originalDescriptor);
       addProtectedProperty(prototype, "constructor");
-      structuralProtectedTargets.add(prototype);
+      addProtectedTarget(prototype);
 
       const ctorSet = function noEvalCtorSet(
         this: unknown,
         value: unknown,
       ): void {
+        const unwrapped = unwrapProxyTarget(this);
+        const targetProtectedProps = getProtectedProps(unwrapped);
+        const isProtectedReceiver =
+          unwrapped === prototype ||
+          isTargetProtected(unwrapped) ||
+          (targetProtectedProps !== undefined &&
+            safeSetHas(targetProtectedProps, "constructor"));
+
         // Preserve legitimate subclass / instance `this.constructor = ...`
-        // assignments when `this` is NOT the prototype itself.
-        if (this !== prototype && isObjectLike(this)) {
-          nativeDefineProperty(this, "constructor", {
-            value,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
+        // assignments ONLY when receiver (after unwrapping proxies) is not a
+        // protected prototype or target.
+        if (!isProtectedReceiver && isObjectLike(this)) {
+          nativeDefineProperty(
+            this,
+            "constructor",
+            createNullProtoDataDescriptor(value, true, true, true),
+          );
           return;
         }
         if (
@@ -1495,25 +1909,26 @@ export function applyNoEvalPatches(
           );
         }
         if (!permanent) {
-          nativeDefineProperty(prototype, "constructor", {
-            value,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-          });
+          nativeDefineProperty(
+            prototype,
+            "constructor",
+            createNullProtoDataDescriptor(value, true, false, true),
+          );
         }
       };
 
-      nativeDefineProperty(prototype, "constructor", {
-        get() {
-          return proxyCtor;
-        },
-        set: ctorSet,
-        enumerable: originalDescriptor?.enumerable ?? false,
-        configurable: !permanent,
-      });
+      nativeDefineProperty(
+        prototype,
+        "constructor",
+        createNullProtoAccessorDescriptor(
+          () => proxyCtor,
+          ctorSet,
+          originalDescriptor?.enumerable ?? false,
+          !permanent,
+        ),
+      );
     } catch {
-      patchFailures.push(path);
+      safeArrayPush(patchFailures, path);
     }
   };
 
@@ -1530,8 +1945,8 @@ export function applyNoEvalPatches(
       asyncFunctionProxy,
       "AsyncFunction.prototype.constructor",
     );
-    structuralProtectedTargets.add(rawAsyncFunction as object);
-    structuralProtectedTargets.add(asyncFunctionProxy as object);
+    addProtectedTarget(rawAsyncFunction as object);
+    addProtectedTarget(asyncFunctionProxy as object);
     addProtectedProperty(rawAsyncFunction as object, "prototype");
     addProtectedProperty(asyncFunctionProxy as object, "prototype");
   }
@@ -1541,8 +1956,8 @@ export function applyNoEvalPatches(
       generatorFunctionProxy,
       "GeneratorFunction.prototype.constructor",
     );
-    structuralProtectedTargets.add(rawGeneratorFunction as object);
-    structuralProtectedTargets.add(generatorFunctionProxy as object);
+    addProtectedTarget(rawGeneratorFunction as object);
+    addProtectedTarget(generatorFunctionProxy as object);
     addProtectedProperty(rawGeneratorFunction as object, "prototype");
     addProtectedProperty(generatorFunctionProxy as object, "prototype");
   }
@@ -1552,8 +1967,8 @@ export function applyNoEvalPatches(
       asyncGeneratorFunctionProxy,
       "AsyncGeneratorFunction.prototype.constructor",
     );
-    structuralProtectedTargets.add(rawAsyncGeneratorFunction as object);
-    structuralProtectedTargets.add(asyncGeneratorFunctionProxy as object);
+    addProtectedTarget(rawAsyncGeneratorFunction as object);
+    addProtectedTarget(asyncGeneratorFunctionProxy as object);
     addProtectedProperty(rawAsyncGeneratorFunction as object, "prototype");
     addProtectedProperty(asyncGeneratorFunctionProxy as object, "prototype");
   }
@@ -1571,11 +1986,11 @@ export function applyNoEvalPatches(
         "prepareStackTrace",
       );
       if (originalDescriptor && !originalDescriptor.configurable) {
-        patchFailures.push("Error.prepareStackTrace");
+        safeArrayPush(patchFailures, "Error.prepareStackTrace");
       } else {
         recordOriginal(nativeError, "prepareStackTrace", originalDescriptor);
         addProtectedProperty(nativeError, "prepareStackTrace");
-        structuralProtectedTargets.add(nativeError);
+        addProtectedTarget(nativeError);
 
         type PrepareFn = (
           err: unknown,
@@ -1695,7 +2110,10 @@ export function applyNoEvalPatches(
               () =>
                 controller.isActive() &&
                 controller.getPrepareStackTraceMode() === "sanitize" &&
-                controller.shouldBlock("error_prepare_stack_trace"),
+                controller.shouldBlock(
+                  "error_prepare_stack_trace",
+                  prepareStackTraceGet as StackBoundaryFn,
+                ),
             );
             if (shouldSanitize) {
               return getOrCreateSanitizedPrepare(rawPrepareValue as PrepareFn);
@@ -1703,17 +2121,25 @@ export function applyNoEvalPatches(
             return rawPrepareValue;
           };
 
-        nativeDefineProperty(nativeError, "prepareStackTrace", {
-          get: prepareStackTraceGet,
-          set: prepareStackTraceSet,
-          enumerable: originalDescriptor?.enumerable ?? false,
-          configurable: !permanent,
-        });
+        nativeDefineProperty(
+          nativeError,
+          "prepareStackTrace",
+          createNullProtoAccessorDescriptor(
+            prepareStackTraceGet,
+            prepareStackTraceSet,
+            originalDescriptor?.enumerable ?? false,
+            !permanent,
+          ),
+        );
         installedPrepareStackTraceGetter = prepareStackTraceGet;
-        nativeReflectApply(nativeSetAdd, trustedPrepareStackTraceGetters, [
-          prepareStackTraceGet,
-        ]);
+        safeSetAdd(trustedPrepareStackTraceGetters, prepareStackTraceGet);
       }
+
+      // Protect Error.stackTraceLimit from being redefined as a non-configurable
+      // or non-writable property (keeping it a native numeric data property so
+      // V8's C++ stack capture recognizes it; `withInternalPrepareMode`
+      // temporarily overrides small/zero values during internal stack capture).
+      addProtectedProperty(nativeError, "stackTraceLimit");
 
       // Wrap globalThis.Error with a Proxy so `delete Error.prepareStackTrace`,
       // `Object.defineProperty(Error, "prepareStackTrace", ...)`, and
@@ -1891,17 +2317,41 @@ export function applyNoEvalPatches(
           () => controller.getPrepareStackTraceMode() !== "allow",
         );
         addProtectedProperty(errorProxy, "prepareStackTrace");
+        addProtectedProperty(errorProxy, "stackTraceLimit");
         addProtectedProperty(nativeError, "prototype");
         addProtectedProperty(errorProxy, "prototype");
-        structuralProtectedTargets.add(errorProxy);
+        addProtectedTarget(errorProxy);
         patchPrototypeConstructor(
           nativeError.prototype,
           errorProxy,
           "Error.prototype.constructor",
         );
+
+        // Re-parent built-in Error subclasses to errorProxy so
+        // `Object.getPrototypeOf(TypeError)` (etc.) returns errorProxy instead
+        // of leaking raw unproxied nativeError.
+        for (const subName of [
+          "TypeError",
+          "RangeError",
+          "SyntaxError",
+          "ReferenceError",
+          "EvalError",
+          "URIError",
+          "AggregateError",
+          "SuppressedError",
+        ] as const) {
+          const subCtor = readOwnValue(globalThis, subName);
+          if (typeof subCtor !== "function") continue;
+          const currentProto = nativeGetPrototypeOf(subCtor);
+          if (currentProto === nativeError) {
+            recordOriginalPrototype(subCtor as object, currentProto);
+            nativeReflectSetPrototypeOf(subCtor as object, errorProxy);
+          }
+          addProtectedTarget(subCtor as object);
+        }
       }
     } catch {
-      patchFailures.push("Error.prepareStackTrace");
+      safeArrayPush(patchFailures, "Error.prepareStackTrace");
     }
   };
 
@@ -1973,6 +2423,8 @@ export function applyNoEvalPatches(
         path,
         "blockStringTimers",
       );
+      addProtectedTarget(rawTimer as object);
+      addProtectedTarget(timerProxy as object);
     }
   };
 
@@ -2002,8 +2454,8 @@ export function applyNoEvalPatches(
       "globalThis.ShadowRealm",
       "blockShadowRealm",
     );
-    structuralProtectedTargets.add(rawShadowRealm as object);
-    structuralProtectedTargets.add(shadowRealmProxy as object);
+    addProtectedTarget(rawShadowRealm as object);
+    addProtectedTarget(shadowRealmProxy as object);
     addProtectedProperty(rawShadowRealm as object, "prototype");
     addProtectedProperty(shadowRealmProxy as object, "prototype");
 
@@ -2029,7 +2481,7 @@ export function applyNoEvalPatches(
     if (!isObjectLike(rawWasm)) return;
     webAssemblyPatched = true;
 
-    structuralProtectedTargets.add(rawWasm);
+    addProtectedTarget(rawWasm);
     installGuardedAccessor(
       globalThis,
       "WebAssembly",
@@ -2064,8 +2516,8 @@ export function applyNoEvalPatches(
         "blockWebAssembly",
       );
       if (methodName === "Module" || methodName === "Instance") {
-        structuralProtectedTargets.add(rawMethod as object);
-        structuralProtectedTargets.add(methodProxy as object);
+        addProtectedTarget(rawMethod as object);
+        addProtectedTarget(methodProxy as object);
         addProtectedProperty(rawMethod as object, "prototype");
         addProtectedProperty(methodProxy as object, "prototype");
         const ctorProto = readOwnValue(rawMethod as object, "prototype");
@@ -2085,16 +2537,93 @@ export function applyNoEvalPatches(
   }
 
   // 9. Tamper-resistance guards on Object, Reflect, Proxy, and Object.prototype.__proto__
-  structuralProtectedTargets.add(globalThis);
-  structuralProtectedTargets.add(nativeObject);
-  structuralProtectedTargets.add(nativeObjectProto);
-  structuralProtectedTargets.add(nativeReflect);
-  structuralProtectedTargets.add(nativeProxy);
+  addProtectedTarget(globalThis);
+  addProtectedTarget(nativeObject);
+  addProtectedTarget(nativeObjectProto);
+  addProtectedTarget(nativeReflect);
+  addProtectedTarget(nativeProxy);
 
   addProtectedProperty(globalThis, "Object");
   addProtectedProperty(globalThis, "Reflect");
   addProtectedProperty(globalThis, "Proxy");
   addProtectedProperty(nativeProxy, "revocable");
+
+  // Track user-created Proxy and Proxy.revocable instances in `proxyToTarget`
+  // so forwarding proxies cannot disguise protected targets in Object/Reflect/
+  // __proto__/.constructor guards. Normal `new Proxy(...)` and
+  // `Proxy.revocable(...)` remain 100% functional for application code.
+  try {
+    const revocableDesc = nativeGetOwnPropertyDescriptor(
+      nativeProxy,
+      "revocable",
+    );
+    if (
+      revocableDesc &&
+      "value" in revocableDesc &&
+      typeof revocableDesc.value === "function" &&
+      revocableDesc.configurable
+    ) {
+      recordOriginal(nativeProxy, "revocable", revocableDesc);
+      const trackedRevocable = function revocable<T extends object>(
+        target: T,
+        handler: ProxyHandler<T>,
+      ): { proxy: T; revoke: () => void } {
+        const res = nativeProxyRevocable(target, handler);
+        if (
+          isObjectLike(target) &&
+          isObjectLike(res) &&
+          isObjectLike(res.proxy)
+        ) {
+          recordProxyTarget(res.proxy, target);
+        }
+        return res;
+      };
+      nativeDefineProperty(
+        nativeProxy,
+        "revocable",
+        createNullProtoDataDescriptor(
+          trackedRevocable,
+          false,
+          revocableDesc.enumerable === true,
+          !permanent,
+        ),
+      );
+    }
+
+    const proxyGlobalDesc = nativeGetOwnPropertyDescriptor(globalThis, "Proxy");
+    if (proxyGlobalDesc?.configurable) {
+      const proxyCtorWrapper = new nativeProxy(
+        nativeProxy as unknown as (...args: unknown[]) => unknown,
+        createNullProtoProxyHandler({
+          construct(
+            targetCtor: (...args: unknown[]) => unknown,
+            args: unknown[],
+            newTarget: (...ctorArgs: unknown[]) => unknown,
+          ): object {
+            const created = nativeReflectConstruct(targetCtor, args, newTarget);
+            if (
+              args.length > 0 &&
+              isObjectLike(args[0]) &&
+              isObjectLike(created)
+            ) {
+              recordProxyTarget(created, args[0]);
+            }
+            return created;
+          },
+        }),
+      );
+      installGuardedAccessor(
+        globalThis,
+        "Proxy",
+        proxyCtorWrapper,
+        "globalThis.Proxy",
+      );
+      addProtectedTarget(proxyCtorWrapper as object);
+      addProtectedProperty(proxyCtorWrapper as object, "revocable");
+    }
+  } catch {
+    safeArrayPush(patchFailures, "globalThis.Proxy");
+  }
 
   const blockTamper = (
     path: string,
@@ -2137,7 +2666,7 @@ export function applyNoEvalPatches(
         return;
       }
       if (!descriptor.configurable) {
-        patchFailures.push(path);
+        safeArrayPush(patchFailures, path);
         return;
       }
       recordOriginal(owner, prop, descriptor);
@@ -2157,7 +2686,7 @@ export function applyNoEvalPatches(
             prop === "seal" ||
             prop === "preventExtensions"
           ) {
-            if (safeSetHas(structuralProtectedTargets, target)) {
+            if (isTargetProtected(target)) {
               blockTamper(
                 path,
                 "on a protected target",
@@ -2169,13 +2698,13 @@ export function applyNoEvalPatches(
             prop === "deleteProperty" ||
             prop === "set"
           ) {
-            const props = safeMapGet(protectedProperties, target);
+            const props = getProtectedProps(target);
             if (props) {
               const key = toPropertyKey(args[1]);
               if (safeSetHas(props, key)) {
                 blockTamper(
                   path,
-                  `on protected property "${String(key)}"`,
+                  `on protected property "${nativeString(key)}"`,
                   guarded as StackBoundaryFn,
                 );
               }
@@ -2186,7 +2715,7 @@ export function applyNoEvalPatches(
               return nativeReflectApply(original, this, safeArgs);
             }
           } else if (prop === "defineProperties") {
-            const props = safeMapGet(protectedProperties, target);
+            const props = getProtectedProps(target);
             const descriptors = args[1];
             if (props && isObjectLike(descriptors)) {
               const snapshot = nativeObjectCreate(null) as Record<
@@ -2204,7 +2733,7 @@ export function applyNoEvalPatches(
                 if (safeSetHas(props, key)) {
                   blockTamper(
                     path,
-                    `on protected property "${String(key)}"`,
+                    `on protected property "${nativeString(key)}"`,
                     guarded as StackBoundaryFn,
                   );
                 }
@@ -2212,22 +2741,39 @@ export function applyNoEvalPatches(
                   key
                 ];
                 if (isObjectLike(entry)) {
-                  nativeDefineProperty(snapshot, key, {
-                    value: entry as PropertyDescriptor,
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                  });
+                  nativeDefineProperty(
+                    snapshot,
+                    key,
+                    createNullProtoDataDescriptor(
+                      entry as PropertyDescriptor,
+                      true,
+                      true,
+                      true,
+                    ),
+                  );
                 }
               }
               return nativeReflectApply(original, this, [target, snapshot]);
             }
           } else if (prop === "assign") {
-            const props = safeMapGet(protectedProperties, target);
+            const props = getProtectedProps(target);
             if (props) {
+              // Snapshot each source's own enumerable properties into a
+              // null-prototype object during validation so a Proxy `ownKeys`
+              // trap cannot hide a protected key during our check and expose
+              // it when native `Object.assign` runs.
+              const safeAssignArgs = new NativeArray<unknown>(args.length);
+              defineIndexProperty(safeAssignArgs, 0, target);
               for (let i = 1; i < args.length; i++) {
                 const source = args[i];
-                if (!isObjectLike(source)) continue;
+                if (!isObjectLike(source)) {
+                  defineIndexProperty(safeAssignArgs, i, source);
+                  continue;
+                }
+                const snapshot = nativeObjectCreate(null) as Record<
+                  PropertyKey,
+                  unknown
+                >;
                 const sourceKeys = nativeReflectOwnKeys(source);
                 for (let j = 0; j < sourceKeys.length; j++) {
                   const key = sourceKeys[j];
@@ -2235,29 +2781,42 @@ export function applyNoEvalPatches(
                     source,
                     key,
                   );
-                  if (sourceMeta?.enumerable && safeSetHas(props, key)) {
+                  if (!sourceMeta?.enumerable) continue;
+                  if (safeSetHas(props, key)) {
                     blockTamper(
                       path,
-                      `on protected property "${String(key)}"`,
+                      `on protected property "${nativeString(key)}"`,
                       guarded as StackBoundaryFn,
                     );
                   }
+                  const val = (source as Record<PropertyKey, unknown>)[key];
+                  nativeDefineProperty(
+                    snapshot,
+                    key,
+                    createNullProtoDataDescriptor(val, true, true, true),
+                  );
                 }
+                defineIndexProperty(safeAssignArgs, i, snapshot);
               }
+              return nativeReflectApply(original, this, safeAssignArgs);
             }
           }
         }
         return nativeReflectApply(original, this, args);
       };
 
-      nativeDefineProperty(owner, prop, {
-        ...descriptor,
-        value: guarded,
-        writable: false,
-        configurable: !permanent,
-      });
+      nativeDefineProperty(
+        owner,
+        prop,
+        createNullProtoDataDescriptor(
+          guarded,
+          false,
+          descriptor.enumerable === true,
+          !permanent,
+        ),
+      );
     } catch {
-      patchFailures.push(path);
+      safeArrayPush(patchFailures, path);
     }
   };
 
@@ -2293,7 +2852,7 @@ export function applyNoEvalPatches(
     );
     if (protoDescriptor && typeof protoDescriptor.set === "function") {
       if (!protoDescriptor.configurable) {
-        patchFailures.push("Object.prototype.__proto__");
+        safeArrayPush(patchFailures, "Object.prototype.__proto__");
       } else {
         const originalProtoSet = protoDescriptor.set;
         recordOriginal(nativeObjectProto, "__proto__", protoDescriptor);
@@ -2303,11 +2862,7 @@ export function applyNoEvalPatches(
           this: unknown,
           value: unknown,
         ): unknown {
-          if (
-            controller.isActive() &&
-            isObjectLike(this) &&
-            safeSetHas(structuralProtectedTargets, this)
-          ) {
+          if (controller.isActive() && isTargetProtected(this)) {
             blockTamper(
               "Object.prototype.__proto__",
               "modification on a protected target",
@@ -2317,25 +2872,40 @@ export function applyNoEvalPatches(
           return nativeReflectApply(originalProtoSet, this, [value]);
         };
 
-        nativeDefineProperty(nativeObjectProto, "__proto__", {
-          ...protoDescriptor,
-          set: protoSet,
-          configurable: !permanent,
-        });
+        nativeDefineProperty(
+          nativeObjectProto,
+          "__proto__",
+          createNullProtoAccessorDescriptor(
+            protoDescriptor.get,
+            protoSet,
+            protoDescriptor.enumerable === true,
+            !permanent,
+          ),
+        );
       }
     }
   } catch {
-    patchFailures.push("Object.prototype.__proto__");
+    safeArrayPush(patchFailures, "Object.prototype.__proto__");
   }
 
   const restore = (): void => {
     if (permanent) return;
     if (installedPrepareStackTraceGetter) {
-      nativeReflectApply(nativeSetDelete, trustedPrepareStackTraceGetters, [
+      safeSetDelete(
+        trustedPrepareStackTraceGetters,
         installedPrepareStackTraceGetter,
-      ]);
+      );
       installedPrepareStackTraceGetter = undefined;
     }
+    for (let i = originalPrototypes.length - 1; i >= 0; i--) {
+      const entry = originalPrototypes[i];
+      try {
+        nativeReflectSetPrototypeOf(entry.target, entry.prototype);
+      } catch {
+        // Best-effort restoration
+      }
+    }
+    originalPrototypes.length = 0;
     for (let i = originals.length - 1; i >= 0; i--) {
       const entry = originals[i];
       try {
@@ -2483,7 +3053,7 @@ export function installNoEval(
       stack: captureSafeStackString(),
     });
     const denied = createDeniedOptOutMethods(recordCrossBundleTamper);
-    const existingHandle: NoEvalLockHandle = Object.freeze({
+    const existingHandle: NoEvalLockHandle = nativeObjectFreeze({
       isLocked(): boolean {
         return true;
       },
@@ -2514,11 +3084,27 @@ export function installNoEval(
   const violations: NoEvalViolation[] = [];
   let inCallback = false;
 
+  interface OptOutToken {
+    active: boolean;
+    readonly types: ReadonlySet<NoEvalViolationType>;
+  }
+
+  const createOptOutToken = (
+    types: ReadonlySet<NoEvalViolationType>,
+  ): OptOutToken => {
+    const token = nativeObjectCreate(null) as Record<string, unknown>;
+    setOwnDataProperty(token, "active", true);
+    nativeDefineProperty(
+      token,
+      "types",
+      createNullProtoDataDescriptor(types, false, true, false),
+    );
+    return token as unknown as OptOutToken;
+  };
+
   const allowOptOut = resolved.allowOptOut;
-  const optOutAls: AsyncContextStorage<
-    ReadonlySet<NoEvalViolationType>
-  > | null = allowOptOut
-    ? createAsyncContextStorage<ReadonlySet<NoEvalViolationType>>()
+  const optOutAls: AsyncContextStorage<OptOutToken> | null = allowOptOut
+    ? createAsyncContextStorage<OptOutToken>()
     : null;
   const syncAllowStack: Array<ReadonlySet<NoEvalViolationType>> = [];
 
@@ -2527,8 +3113,13 @@ export function installNoEval(
       return false;
     }
     if (optOutAls !== null) {
-      const active = optOutAls.getStore();
-      return active !== undefined && safeSetHas(active, type);
+      const token = optOutAls.getStore();
+      return (
+        token !== undefined &&
+        safeHasOwn(token, "active") &&
+        token.active === true &&
+        safeSetHas(token.types, type)
+      );
     }
     if (syncAllowStack.length > 0) {
       return safeSetHas(syncAllowStack[syncAllowStack.length - 1], type);
@@ -2635,15 +3226,16 @@ export function installNoEval(
     true,
   );
 
-  const patchFailuresSnapshot: readonly string[] = [...session.patchFailures];
+  const patchFailuresSnapshot: readonly string[] = cloneArray(
+    session.patchFailures,
+  );
 
   try {
-    nativeDefineProperty(globalThis, NO_EVAL_LOCKED_SYMBOL, {
-      value: true,
-      writable: false,
-      enumerable: false,
-      configurable: false,
-    });
+    nativeDefineProperty(
+      globalThis,
+      NO_EVAL_LOCKED_SYMBOL,
+      createNullProtoDataDescriptor(true, false, false, false),
+    );
   } catch {
     // Non-extensible globalThis; local permanentLocked still tracks lock state
   }
@@ -2661,65 +3253,69 @@ export function installNoEval(
     });
   });
 
-  if (!allowOptOut) {
-    const lockedHandle: NoEvalLockHandle = Object.freeze({
-      isLocked(): boolean {
-        return true;
-      },
-      getViolations(): readonly NoEvalViolation[] {
-        return [...violations];
-      },
-      clearViolations(): void {
-        violations.length = 0;
-      },
-      getPatchFailures(): readonly string[] {
-        return [...patchFailuresSnapshot];
-      },
-      allowEval: deniedOptOut.allowEval,
-      allowEvalAsync: deniedOptOut.allowEvalAsync,
-    });
-    permanentReadOnlyHandle = lockedHandle;
-    return lockedHandle;
-  }
-
-  // Subsequent calls to installNoEval() get a read-only handle without opt-out
-  // capability so untrusted dependencies cannot mint their own opt-out handle.
-  permanentReadOnlyHandle = Object.freeze({
+  // Always hand subsequent callers a separate frozen read-only handle whose
+  // `clearViolations()` is a no-op — even when `allowOptOut: false`.
+  permanentReadOnlyHandle = nativeObjectFreeze({
     isLocked(): boolean {
       return true;
     },
     getViolations(): readonly NoEvalViolation[] {
-      return [...violations];
+      return cloneArray(violations);
     },
     clearViolations(): void {
       // Secondary read-only handles cannot clear the primary owner's violations
     },
     getPatchFailures(): readonly string[] {
-      return [...patchFailuresSnapshot];
+      return cloneArray(patchFailuresSnapshot);
     },
     allowEval: deniedOptOut.allowEval,
     allowEvalAsync: deniedOptOut.allowEvalAsync,
   });
 
-  const capabilityHandle: NoEvalLockHandle = Object.freeze({
+  if (!allowOptOut) {
+    const lockedHandle: NoEvalLockHandle = nativeObjectFreeze({
+      isLocked(): boolean {
+        return true;
+      },
+      getViolations(): readonly NoEvalViolation[] {
+        return cloneArray(violations);
+      },
+      clearViolations(): void {
+        violations.length = 0;
+      },
+      getPatchFailures(): readonly string[] {
+        return cloneArray(patchFailuresSnapshot);
+      },
+      allowEval: deniedOptOut.allowEval,
+      allowEvalAsync: deniedOptOut.allowEvalAsync,
+    });
+    return lockedHandle;
+  }
+
+  const capabilityHandle: NoEvalLockHandle = nativeObjectFreeze({
     isLocked(): boolean {
       return true;
     },
     getViolations(): readonly NoEvalViolation[] {
-      return [...violations];
+      return cloneArray(violations);
     },
     clearViolations(): void {
       violations.length = 0;
     },
     getPatchFailures(): readonly string[] {
-      return [...patchFailuresSnapshot];
+      return cloneArray(patchFailuresSnapshot);
     },
     allowEval<T>(fn: () => T, allowOptions?: NoEvalAllowOptions): T {
       const allowedTypes = resolveAllowTypes(
         readOwnOption(allowOptions, "types"),
       );
       if (optOutAls !== null) {
-        return optOutAls.run(allowedTypes, fn);
+        const token = createOptOutToken(allowedTypes);
+        try {
+          return optOutAls.run(token, fn);
+        } finally {
+          token.active = false;
+        }
       }
       defineIndexProperty(syncAllowStack, syncAllowStack.length, allowedTypes);
       try {
@@ -2742,7 +3338,12 @@ export function installNoEval(
       const allowedTypes = resolveAllowTypes(
         readOwnOption(allowOptions, "types"),
       );
-      return await optOutAls.run(allowedTypes, fn);
+      const token = createOptOutToken(allowedTypes);
+      try {
+        return await optOutAls.run(token, fn);
+      } finally {
+        token.active = false;
+      }
     },
   });
 
