@@ -1973,7 +1973,13 @@ export function applyNoEvalPatches(
     addProtectedProperty(asyncGeneratorFunctionProxy as object, "prototype");
   }
 
-  // 5. Error.prepareStackTrace protection
+  // 5. Error.prepareStackTrace & Error.stackTraceLimit protection
+  // Always protect nativeError and Error.stackTraceLimit even when
+  // `prepareStackTrace: "allow"` is configured so callers cannot lock
+  // `Error.stackTraceLimit = 0` or mutate Error's prototype chain.
+  addProtectedTarget(nativeError);
+  addProtectedProperty(nativeError, "stackTraceLimit");
+
   let errorPrepareStackTracePatched = false;
   let installedPrepareStackTraceGetter: (() => unknown) | undefined;
   const ensureErrorPrepareStackTracePatched = (): void => {
@@ -2328,8 +2334,19 @@ export function applyNoEvalPatches(
         );
 
         // Re-parent built-in Error subclasses to errorProxy so
-        // `Object.getPrototypeOf(TypeError)` (etc.) returns errorProxy instead
-        // of leaking raw unproxied nativeError.
+        // `Object.getPrototypeOf(TypeError)` / `WebAssembly.CompileError` /
+        // `DOMException` (etc.) return errorProxy instead of leaking raw
+        // unproxied nativeError.
+        const reparentErrorSubclass = (subCtor: unknown): void => {
+          if (typeof subCtor !== "function") return;
+          const currentProto = nativeGetPrototypeOf(subCtor);
+          if (currentProto === nativeError) {
+            recordOriginalPrototype(subCtor as object, currentProto);
+            nativeReflectSetPrototypeOf(subCtor as object, errorProxy);
+          }
+          addProtectedTarget(subCtor as object);
+        };
+
         for (const subName of [
           "TypeError",
           "RangeError",
@@ -2339,15 +2356,20 @@ export function applyNoEvalPatches(
           "URIError",
           "AggregateError",
           "SuppressedError",
+          "DOMException",
         ] as const) {
-          const subCtor = readOwnValue(globalThis, subName);
-          if (typeof subCtor !== "function") continue;
-          const currentProto = nativeGetPrototypeOf(subCtor);
-          if (currentProto === nativeError) {
-            recordOriginalPrototype(subCtor as object, currentProto);
-            nativeReflectSetPrototypeOf(subCtor as object, errorProxy);
+          reparentErrorSubclass(readOwnValue(globalThis, subName));
+        }
+
+        const rawWasmForErrors = readOwnValue(globalThis, "WebAssembly");
+        if (isObjectLike(rawWasmForErrors)) {
+          for (const wasmErrName of [
+            "CompileError",
+            "LinkError",
+            "RuntimeError",
+          ] as const) {
+            reparentErrorSubclass(readOwnValue(rawWasmForErrors, wasmErrName));
           }
-          addProtectedTarget(subCtor as object);
         }
       }
     } catch {
@@ -2548,6 +2570,31 @@ export function applyNoEvalPatches(
   addProtectedProperty(globalThis, "Proxy");
   addProtectedProperty(nativeProxy, "revocable");
 
+  const blockTamper = (
+    path: string,
+    detail: string,
+    boundaryFn?: StackBoundaryFn,
+  ): void => {
+    if (controller.shouldBlock("tamper_attempt", boundaryFn)) {
+      const message = `${path} ${detail} is blocked by no-eval`;
+      const violation = controller.recordViolation(
+        "tamper_attempt",
+        path,
+        message,
+        { boundaryFn, mode: "block" },
+      );
+      throw new NoEvalViolationError(message, violation);
+    }
+    if (controller.shouldAudit("tamper_attempt", boundaryFn)) {
+      controller.recordViolation(
+        "tamper_attempt",
+        path,
+        `${path} ${detail} attempted (audit mode)`,
+        { boundaryFn, mode: "audit" },
+      );
+    }
+  };
+
   // Track user-created Proxy and Proxy.revocable instances in `proxyToTarget`
   // so forwarding proxies cannot disguise protected targets in Object/Reflect/
   // __proto__/.constructor guards. Normal `new Proxy(...)` and
@@ -2592,6 +2639,46 @@ export function applyNoEvalPatches(
 
     const proxyGlobalDesc = nativeGetOwnPropertyDescriptor(globalThis, "Proxy");
     if (proxyGlobalDesc?.configurable) {
+      const proxyDeleteTrap = function noEvalProxyDelete(
+        target: (...args: unknown[]) => unknown,
+        prop: PropertyKey,
+      ): boolean {
+        if (controller.isActive() && prop === "revocable") {
+          blockTamper(
+            "Proxy.revocable",
+            "deletion",
+            proxyDeleteTrap as StackBoundaryFn,
+          );
+        }
+        return nativeReflectDeleteProperty(target, prop);
+      };
+      const proxyDefineTrap = function noEvalProxyDefine(
+        target: (...args: unknown[]) => unknown,
+        prop: PropertyKey,
+        descriptor: PropertyDescriptor,
+      ): boolean {
+        if (controller.isActive() && prop === "revocable") {
+          blockTamper(
+            "Proxy.revocable",
+            "redefinition",
+            proxyDefineTrap as StackBoundaryFn,
+          );
+        }
+        return nativeReflectDefineProperty(target, prop, descriptor);
+      };
+      const proxySetProtoTrap = function noEvalProxySetProto(
+        target: (...args: unknown[]) => unknown,
+        proto: object | null,
+      ): boolean {
+        if (controller.isActive()) {
+          blockTamper(
+            "Proxy",
+            "setPrototypeOf",
+            proxySetProtoTrap as StackBoundaryFn,
+          );
+        }
+        return nativeReflectSetPrototypeOf(target, proto);
+      };
       const proxyCtorWrapper = new nativeProxy(
         nativeProxy as unknown as (...args: unknown[]) => unknown,
         createNullProtoProxyHandler({
@@ -2610,6 +2697,9 @@ export function applyNoEvalPatches(
             }
             return created;
           },
+          deleteProperty: proxyDeleteTrap,
+          defineProperty: proxyDefineTrap,
+          setPrototypeOf: proxySetProtoTrap,
         }),
       );
       installGuardedAccessor(
@@ -2624,31 +2714,6 @@ export function applyNoEvalPatches(
   } catch {
     safeArrayPush(patchFailures, "globalThis.Proxy");
   }
-
-  const blockTamper = (
-    path: string,
-    detail: string,
-    boundaryFn?: StackBoundaryFn,
-  ): void => {
-    if (controller.shouldBlock("tamper_attempt", boundaryFn)) {
-      const message = `${path} ${detail} is blocked by no-eval`;
-      const violation = controller.recordViolation(
-        "tamper_attempt",
-        path,
-        message,
-        { boundaryFn, mode: "block" },
-      );
-      throw new NoEvalViolationError(message, violation);
-    }
-    if (controller.shouldAudit("tamper_attempt", boundaryFn)) {
-      controller.recordViolation(
-        "tamper_attempt",
-        path,
-        `${path} ${detail} attempted (audit mode)`,
-        { boundaryFn, mode: "audit" },
-      );
-    }
-  };
 
   const wrapMutationMethod = (
     owner: object,

@@ -32,6 +32,7 @@ import {
   safeCreateNullProtoObject,
   safeDefineOwnProperty,
   safeDefineOwnWritableProperty,
+  safeFreeze,
   safeHasOwn,
   safeSetHas,
   safeSetToArray,
@@ -61,11 +62,16 @@ function createAsyncScopeStore(
   if (parent !== undefined) {
     safeDefineOwnProperty(store, "parent", parent);
   }
-  // Keep `active` writable so `handle.deactivate()` and `runTrusted` /
-  // `runTrustedAsync` can flip it to `false` on exit, preventing orphaned
-  // microtasks or leaked timers from retaining stale scope state.
-  safeDefineOwnWritableProperty(store, "active", true);
-  return store as unknown as AsyncScopeStore;
+  if (trusted) {
+    // Reserve mutable `active` liveness revocation strictly for privileged
+    // `runTrusted` / `runTrustedAsync` frames so leaked timers cannot retain
+    // trusted privilege after exit, while protected frames never expire
+    // restrictions while an enclosing `withNoEval` scope remains active.
+    safeDefineOwnWritableProperty(store, "active", true);
+    return store as unknown as AsyncScopeStore;
+  }
+  safeDefineOwnProperty(store, "active", true);
+  return safeFreeze(store) as unknown as AsyncScopeStore;
 }
 
 function getEffectiveProtectedStore(
@@ -82,17 +88,17 @@ function getEffectiveProtectedStore(
     depth++;
     const isTrusted =
       safeHasOwn(current, "trusted") && current.trusted === true;
-    const isActive = safeHasOwn(current, "active") && current.active === true;
     if (isTrusted) {
+      const isActive = safeHasOwn(current, "active") && current.active === true;
       // Live runTrusted frame suspends protection; once exited (active=false),
-      // fall back to the enclosing parent store!
+      // recover the enclosing protected parent store.
       if (isActive) {
         return undefined;
       }
       current = safeHasOwn(current, "parent") ? current.parent : undefined;
       continue;
     }
-    return isActive ? current : undefined;
+    return current;
   }
   return undefined;
 }
@@ -394,7 +400,6 @@ export class NoEvalBox {
       deactivate: (): void => {
         if (deactivated) return;
         deactivated = true;
-        store.active = false;
         this.refCount--;
         if (this.refCount <= 0) {
           this.refCount = 0;

@@ -1520,4 +1520,85 @@ describe("no-eval core scoped API", () => {
       }
     }
   });
+
+  it("covers Finding 51 (nested withNoEval timer), R2-1 (WebAssembly.*Error & DOMException), R2-2 (stackTraceLimit under prepareStackTrace: allow), and R2-3 (delete Proxy.revocable)", async () => {
+    // 1. Finding 51: Timer scheduled inside an inner withNoEval MUST stay
+    // blocked after the inner scope exits while the outer withNoEval is active.
+    let innerTimerRan = false;
+    let innerTimerCaught: unknown;
+    await withNoEval(async () => {
+      let timerDone!: () => void;
+      const timerPromise = new Promise<void>((resolve) => {
+        timerDone = resolve;
+      });
+      await withNoEval(() => {
+        setTimeout(() => {
+          innerTimerRan = true;
+          try {
+            new Function("return 1")();
+          } catch (e) {
+            innerTimerCaught = e;
+          }
+          timerDone();
+        }, 10);
+      });
+      await timerPromise;
+    });
+    expect(innerTimerRan).toBe(true);
+    expect(innerTimerCaught).toBeInstanceOf(NoEvalViolationError);
+
+    // 2. R2-1 & R2-3: WebAssembly.*Error / DOMException re-parented + delete Proxy.revocable blocked
+    await withNoEval(() => {
+      for (const WasmError of [
+        WebAssembly.CompileError,
+        WebAssembly.LinkError,
+        WebAssembly.RuntimeError,
+      ]) {
+        expect(Object.getPrototypeOf(WasmError)).toBe(Error);
+        expect(() => {
+          delete (Object.getPrototypeOf(WasmError) as Record<string, unknown>)
+            .prepareStackTrace;
+        }).toThrow(NoEvalViolationError);
+        expect(() => Object.setPrototypeOf(WasmError, {})).toThrow(
+          NoEvalViolationError,
+        );
+      }
+      if (
+        typeof DOMException === "function" &&
+        Object.getPrototypeOf(DOMException) === Error
+      ) {
+        expect(() => Object.setPrototypeOf(DOMException, {})).toThrow(
+          NoEvalViolationError,
+        );
+      }
+
+      // R2-3: delete Proxy.revocable / defineProperty / setPrototypeOf on Proxy blocked
+      expect(() => {
+        delete (Proxy as unknown as Record<string, unknown>).revocable;
+      }).toThrow(NoEvalViolationError);
+      expect(() =>
+        Object.defineProperty(Proxy, "revocable", { value: () => {} }),
+      ).toThrow(NoEvalViolationError);
+      expect(() => Object.setPrototypeOf(Proxy, {})).toThrow(
+        NoEvalViolationError,
+      );
+    });
+
+    // 3. R2-2: nativeError and Error.stackTraceLimit protected even with prepareStackTrace: "allow"
+    await withNoEval(
+      () => {
+        expect(() =>
+          Object.defineProperty(Error, "stackTraceLimit", {
+            value: 0,
+            writable: false,
+            configurable: false,
+          }),
+        ).toThrow(NoEvalViolationError);
+        expect(() => Object.setPrototypeOf(Error, {})).toThrow(
+          NoEvalViolationError,
+        );
+      },
+      { prepareStackTrace: "allow" },
+    );
+  });
 });
