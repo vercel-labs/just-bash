@@ -61,7 +61,10 @@ const nativeReflect = Reflect;
 const NativeWeakMap = WeakMap;
 const nativeWeakMapGet = WeakMap.prototype.get;
 const nativeWeakMapSet = WeakMap.prototype.set;
+const NativeSet = Set;
 const nativeSetHas = Set.prototype.has;
+const nativeSetAdd = Set.prototype.add;
+const nativeSetDelete = Set.prototype.delete;
 const nativeMapGet = Map.prototype.get;
 const nativeStringSplit = String.prototype.split;
 const nativeStringTrim = String.prototype.trim;
@@ -426,7 +429,7 @@ function sanitizeCallSite(site: unknown): unknown {
 type InternalPrepareMode = "none" | "native" | "structured";
 
 let internalPrepareMode: InternalPrepareMode = "none";
-let activePrepareStackTraceGetterCount = 0;
+const trustedPrepareStackTraceGetters = new NativeSet<() => unknown>();
 
 const structuredStackFormatter = function noEvalStructuredFormatter(
   _err: unknown,
@@ -434,6 +437,15 @@ const structuredStackFormatter = function noEvalStructuredFormatter(
 ): unknown {
   return structuredStackTrace;
 };
+
+function isTrustedPrepareStackTraceActive(): boolean {
+  const desc = nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace");
+  return (
+    desc !== undefined &&
+    typeof desc.get === "function" &&
+    safeSetHas(trustedPrepareStackTraceGetters, desc.get)
+  );
+}
 
 function withInternalPrepareMode<T>(mode: InternalPrepareMode, fn: () => T): T {
   const previous = internalPrepareMode;
@@ -539,17 +551,21 @@ function extractLocationFromStackLine(line: string): string {
 }
 
 function hasUntrustedExternalPrepareStackTrace(): boolean {
-  if (activePrepareStackTraceGetterCount > 0) {
+  if (isTrustedPrepareStackTraceActive()) {
     return false;
   }
   const desc = nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace");
   if (!desc) {
-    return false;
+    return (
+      (nativeError as unknown as Record<string, unknown>).prepareStackTrace !==
+      undefined
+    );
   }
-  if (typeof desc.get === "function") {
-    return true;
-  }
-  return typeof desc.value === "function";
+  return (
+    typeof desc.get === "function" ||
+    typeof desc.value === "function" ||
+    desc.value !== undefined
+  );
 }
 
 export function captureSafeStackString(): string | undefined {
@@ -597,7 +613,7 @@ function captureAuthenticCallerLocations(
   }
 
   if (
-    activePrepareStackTraceGetterCount > 0 &&
+    isTrustedPrepareStackTraceActive() &&
     nativeCaptureStackTrace &&
     boundaryFn
   ) {
@@ -1536,6 +1552,7 @@ export function applyNoEvalPatches(
 
   // 5. Error.prepareStackTrace protection
   let errorPrepareStackTracePatched = false;
+  let installedPrepareStackTraceGetter: (() => unknown) | undefined;
   const ensureErrorPrepareStackTracePatched = (): void => {
     if (errorPrepareStackTracePatched) return;
     errorPrepareStackTracePatched = true;
@@ -1654,8 +1671,8 @@ export function applyNoEvalPatches(
           }
         };
 
-        nativeDefineProperty(nativeError, "prepareStackTrace", {
-          get() {
+        const prepareStackTraceGet =
+          function noEvalPrepareStackTraceGet(): unknown {
             if (internalPrepareMode === "native") {
               return undefined;
             }
@@ -1676,12 +1693,18 @@ export function applyNoEvalPatches(
               return getOrCreateSanitizedPrepare(rawPrepareValue as PrepareFn);
             }
             return rawPrepareValue;
-          },
+          };
+
+        nativeDefineProperty(nativeError, "prepareStackTrace", {
+          get: prepareStackTraceGet,
           set: prepareStackTraceSet,
           enumerable: originalDescriptor?.enumerable ?? false,
           configurable: !permanent,
         });
-        activePrepareStackTraceGetterCount++;
+        installedPrepareStackTraceGetter = prepareStackTraceGet;
+        nativeReflectApply(nativeSetAdd, trustedPrepareStackTraceGetters, [
+          prepareStackTraceGet,
+        ]);
       }
 
       // Wrap globalThis.Error with a Proxy so `delete Error.prepareStackTrace`,
@@ -1860,7 +1883,14 @@ export function applyNoEvalPatches(
           () => controller.getPrepareStackTraceMode() !== "allow",
         );
         addProtectedProperty(errorProxy, "prepareStackTrace");
+        addProtectedProperty(nativeError, "prototype");
+        addProtectedProperty(errorProxy, "prototype");
         structuralProtectedTargets.add(errorProxy);
+        patchPrototypeConstructor(
+          nativeError.prototype,
+          errorProxy,
+          "Error.prototype.constructor",
+        );
       }
     } catch {
       patchFailures.push("Error.prepareStackTrace");
@@ -2292,11 +2322,11 @@ export function applyNoEvalPatches(
 
   const restore = (): void => {
     if (permanent) return;
-    if (
-      errorPrepareStackTracePatched &&
-      activePrepareStackTraceGetterCount > 0
-    ) {
-      activePrepareStackTraceGetterCount--;
+    if (installedPrepareStackTraceGetter) {
+      nativeReflectApply(nativeSetDelete, trustedPrepareStackTraceGetters, [
+        installedPrepareStackTraceGetter,
+      ]);
+      installedPrepareStackTraceGetter = undefined;
     }
     for (let i = originals.length - 1; i >= 0; i--) {
       const entry = originals[i];

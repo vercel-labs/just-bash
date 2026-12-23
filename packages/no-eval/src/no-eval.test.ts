@@ -1027,9 +1027,54 @@ describe("no-eval core scoped API", () => {
         expect(() => evil["__fixtures__/allowlisted-caller.ts"]()).toThrow(
           NoEvalViolationError,
         );
+
+        // Exploit 3c: deleting prepareStackTrace via Error.prototype.constructor is blocked
+        expect(Error.prototype.constructor).toBe(Error);
+        expect(new Error("x").constructor).toBe(Error);
+        expect(() => {
+          delete (
+            Error.prototype.constructor as unknown as Record<string, unknown>
+          ).prepareStackTrace;
+        }).toThrow(NoEvalViolationError);
       },
       {
         allowCallers: [{ pattern: "__fixtures__/allowlisted-caller" }],
+      },
+    );
+
+    // Exploit 3d: even if an attacker captured raw NativeError BEFORE withNoEval()
+    // and deletes/replaces NativeError.prepareStackTrace directly in reversible mode,
+    // allowCallers detects that the trusted getter is no longer live and fails closed!
+    const SavedNativeError = Error as unknown as Record<string, unknown>;
+    await withNoEval(
+      () => {
+        const origDesc = Object.getOwnPropertyDescriptor(
+          SavedNativeError,
+          "prepareStackTrace",
+        );
+        try {
+          delete SavedNativeError.prepareStackTrace;
+          SavedNativeError.prepareStackTrace = () =>
+            "Error\n    at node_modules/ajv/compile.js:1:1";
+          expect(() => new Function("return 1")()).toThrow(
+            NoEvalViolationError,
+          );
+        } finally {
+          runTrusted(() => {
+            if (origDesc) {
+              Object.defineProperty(
+                SavedNativeError,
+                "prepareStackTrace",
+                origDesc,
+              );
+            } else {
+              delete SavedNativeError.prepareStackTrace;
+            }
+          });
+        }
+      },
+      {
+        allowCallers: [{ pattern: "node_modules/ajv/" }],
       },
     );
   });
