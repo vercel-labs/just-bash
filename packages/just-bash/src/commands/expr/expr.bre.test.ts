@@ -45,4 +45,34 @@ describe("expr uses POSIX basic regular expressions", () => {
     const result = await new Bash().exec(`expr 'hello' : 'hel*'`);
     expect(result).toMatchObject({ stdout: "4\n", exitCode: 0 });
   });
+
+  it("treats bare braces as literals and \\{ \\} as an interval", async () => {
+    const literal = await new Bash().exec(`expr 'a{1,2}' : 'a{1,2}'`);
+    expect(literal).toMatchObject({ stdout: "6\n", exitCode: 0 });
+    const noOperator = await new Bash().exec(`expr 'aa' : 'a{2}'`);
+    expect(noOperator).toMatchObject({ stdout: "0\n", exitCode: 1 });
+    const interval = await new Bash().exec(String.raw`expr 'aa' : 'a\{2\}'`);
+    expect(interval).toMatchObject({ stdout: "2\n", exitCode: 0 });
+    const sed = await new Bash().exec(`echo 'a{,2}' | sed 's/a{,2}/X/'`);
+    expect(sed).toMatchObject({ stdout: "X\n", exitCode: 0 });
+  });
+
+  it("keeps $ an anchor before \\|", async () => {
+    const alt = await new Bash().exec(String.raw`expr 'cat' : 'cat$\|dog'`);
+    expect(alt).toMatchObject({ stdout: "3\n", exitCode: 0 });
+    const longer = await new Bash().exec(String.raw`expr 'cats' : 'cat$\|dog'`);
+    expect(longer).toMatchObject({ stdout: "0\n", exitCode: 1 });
+  });
+
+  it("returns an empty string when a group does not take part", async () => {
+    for (const command of [
+      String.raw`expr x : '\(y\)'`,
+      String.raw`expr abc : 'a\(z\)\?bc'`,
+      String.raw`expr ab : '\(x\)\|ab'`,
+      String.raw`expr match x '\(y\)'`,
+    ]) {
+      const result = await new Bash().exec(command);
+      expect(result).toMatchObject({ stdout: "\n", exitCode: 1 });
+    }
+  });
 });
