@@ -1,5 +1,5 @@
 /**
- * Browser entrypoint for `no-eval` (zero Node.js imports).
+ * Browser / Edge entrypoint for `no-eval` (zero Node.js imports).
  *
  * Use `installNoEval()` (or `import "no-eval/lock"`) for permanent realm
  * lockdown in browsers and edge runtimes. `NoEvalBox` / `withNoEval` are also
@@ -15,9 +15,10 @@ export {
   withNoEvalSync,
 } from "./box.js";
 export {
-  createConsoleViolationCallback,
+  formatNoEvalViolationLog,
   installNoEval,
   isNoEvalLocked,
+  NO_EVAL_LOG_PREFIX,
 } from "./core.js";
 export {
   type InstallNoEvalOptions,

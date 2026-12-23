@@ -17,13 +17,24 @@ export type NoEvalViolationType =
   | "webassembly"
   | "tamper_attempt";
 
+export type NoEvalPrepareStackTraceMode = "sanitize" | "block" | "allow";
+
 export interface NoEvalViolation {
   readonly timestamp: number;
   readonly type: NoEvalViolationType;
   readonly path: string;
   readonly message: string;
+  /** Immediate external (non-`no-eval`) stack frame that triggered this violation, when available. */
+  readonly caller?: string;
   readonly stack?: string;
   readonly executionId?: string;
+  /**
+   * `true` when this violation was an empty-body Function capability probe
+   * (`Function()` or `new Function("")`, such as Zod v4's `allowsEval` check).
+   * Empty probes are still blocked, recorded, and passed to `onViolation`, but
+   * do not emit alert logs by default unless `logEmptyProbes: true` is set.
+   */
+  readonly emptyProbe?: boolean;
 }
 
 const NO_EVAL_ERROR_BRAND: unique symbol = Symbol.for(
@@ -86,8 +97,6 @@ export interface NoEvalCallerAllowRule {
   match?: "caller" | "stack";
 }
 
-export type NoEvalPrepareStackTraceMode = "sanitize" | "block";
-
 export interface InstallNoEvalOptions {
   /** Log/record violations without throwing (default: `false`). */
   auditMode?: boolean;
@@ -101,22 +110,38 @@ export interface InstallNoEvalOptions {
   blockShadowRealm?: boolean;
   /** Block `WebAssembly` compilation/instantiation APIs (default: `false`). */
   blockWebAssembly?: boolean;
-  /** Guard `Error.prepareStackTrace` against V8 CallSite escapes (default: `true`). */
-  blockErrorPrepareStackTrace?: boolean;
   /**
-   * How `Error.prepareStackTrace` is hardened when `blockErrorPrepareStackTrace`
-   * is enabled (default: `"sanitize"`):
+   * How `Error.prepareStackTrace` is hardened (default: `"sanitize"`):
    * - `"sanitize"`: allows libraries like `depd`, `source-map-support`, and
    *   `callsites` to assign `Error.prepareStackTrace`, while wrapping every V8
    *   `CallSite` so `getFunction()` and `getThis()` always return `undefined`.
    * - `"block"`: throws `NoEvalViolationError` (`"error_prepare_stack_trace"`)
    *   on any write/deletion of `Error.prepareStackTrace`.
+   * - `"allow"`: leaves `Error.prepareStackTrace` untouched.
    */
-  prepareStackTraceMode?: NoEvalPrepareStackTraceMode;
+  prepareStackTrace?: NoEvalPrepareStackTraceMode;
+  /**
+   * Emit a structured `[NO_EVAL_VIOLATION] {...}` JSON log line via captured
+   * native `console.error` (or custom `logger`) whenever a violation occurs
+   * (default: `true`).
+   */
+  logViolations?: boolean;
+  /**
+   * Emit alert logs for empty-body Function capability probes (`Function()` or
+   * `new Function("")`, such as Zod v4's `allowsEval` check). Even when
+   * `false` (default), empty probes are still blocked, recorded in
+   * `getViolations()`, and passed to `onViolation`.
+   */
+  logEmptyProbes?: boolean;
+  /**
+   * Optional custom log sink replacing captured native `console.error` when
+   * `logViolations` is `true`.
+   */
+  logger?: (line: string, violation: NoEvalViolation) => void;
   /**
    * Whether the capability handle returned by `installNoEval()` may temporarily
    * opt out scoped executions via `handle.allowEval()` / `handle.allowEvalAsync()`
-   * (default: `true`; `no-eval/lock` sets this to `false`).
+   * (default: `true`; `no-eval/lock` and `no-eval/audit` set this to `false`).
    */
   allowOptOut?: boolean;
   /**

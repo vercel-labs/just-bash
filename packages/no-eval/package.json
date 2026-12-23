@@ -1,6 +1,6 @@
 {
   "name": "no-eval",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "description": "Runtime defense-in-depth blocking eval, Function constructors, .constructor chains, string-form timers, and ShadowRealm in any JavaScript app.",
   "repository": {
     "type": "git",
@@ -86,21 +86,20 @@
     }
   },
   "files": [
-    "dist/",
+    "dist",
     "README.md"
   ],
   "publishConfig": {
     "access": "public"
   },
   "keywords": [
-    "security",
     "no-eval",
     "eval",
+    "security",
     "defense-in-depth",
-    "hardening",
-    "runtime-security",
-    "sandbox",
-    "csp"
+    "runtime-hardening",
+    "nextjs",
+    "nodejs"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -108,10 +107,11 @@
     "test": "vitest",
     "test:run": "vitest run",
     "test:unit": "vitest run",
+    "test:dist": "vitest run src/no-eval.dist.test.ts",
     "lint:fix": "pnpm --workspace-root lint:fix"
   },
   "license": "Apache-2.0",
-  "author": "Malte and Claude",
+  "author": "Vercel",
   "devDependencies": {
     "@types/node": "^25.9.5",
     "@types/react": "^19.2.18",
@@ -121,6 +121,7 @@
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "zod": "^4.6.6"
   }
 }

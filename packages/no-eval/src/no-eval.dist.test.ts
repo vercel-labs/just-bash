@@ -1,0 +1,111 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgDir = path.resolve(__dirname, "..");
+const distDir = path.join(pkgDir, "dist");
+
+function collectFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectFiles(full));
+    } else {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+describe("no-eval dist and package release verification", () => {
+  it("declares zero runtime dependencies and every package.json export target exists in dist/", () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"),
+    ) as {
+      name: string;
+      dependencies?: Record<string, string>;
+      exports: Record<string, unknown>;
+    };
+
+    expect(pkg.name).toBe("no-eval");
+    expect(pkg.dependencies).toBeUndefined();
+
+    const targets: string[] = [];
+    const visit = (node: unknown): void => {
+      if (typeof node === "string") {
+        targets.push(node);
+      } else if (node && typeof node === "object") {
+        for (const value of Object.values(node)) {
+          visit(value);
+        }
+      }
+    };
+    visit(pkg.exports);
+
+    expect(targets.length).toBeGreaterThan(0);
+    for (const relTarget of targets) {
+      const fullPath = path.join(pkgDir, relTarget);
+      expect(
+        fs.existsSync(fullPath),
+        `Missing package.json export target: ${relTarget}`,
+      ).toBe(true);
+    }
+  });
+
+  it("contains all expected ESM, CJS, Browser/Edge bundles and declaration files with zero tests or fixtures", () => {
+    const expectedFiles = [
+      "index.js",
+      "index.cjs",
+      "index.d.ts",
+      "index.d.cts",
+      "lock.js",
+      "lock.cjs",
+      "lock.d.ts",
+      "lock.d.cts",
+      "lock.browser.js",
+      "audit.js",
+      "audit.cjs",
+      "audit.d.ts",
+      "audit.d.cts",
+      "audit.browser.js",
+      "browser.js",
+      "browser.d.ts",
+    ];
+    for (const rel of expectedFiles) {
+      expect(
+        fs.existsSync(path.join(distDir, rel)),
+        `Expected dist/${rel} to exist`,
+      ).toBe(true);
+    }
+
+    const allDistFiles = collectFiles(distDir).map((f) =>
+      path.relative(distDir, f),
+    );
+    for (const file of allDistFiles) {
+      expect(file).not.toMatch(/\.test\./);
+      expect(file).not.toContain("__fixtures__");
+    }
+  });
+
+  it("keeps browser and edge-light bundles 100% free of node:* imports", () => {
+    const browserEntries = [
+      "browser.js",
+      "lock.browser.js",
+      "audit.browser.js",
+    ];
+    for (const file of browserEntries) {
+      const content = fs.readFileSync(path.join(distDir, file), "utf8");
+      expect(content).not.toContain("node:");
+    }
+
+    const chunksDir = path.join(distDir, "chunks");
+    for (const file of fs.readdirSync(chunksDir)) {
+      if (!file.startsWith("browser-")) continue;
+      const content = fs.readFileSync(path.join(chunksDir, file), "utf8");
+      expect(content).not.toContain("node:");
+    }
+  });
+});

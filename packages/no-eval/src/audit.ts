@@ -1,6 +1,6 @@
 /**
- * Side-effect entrypoint: immediately enables realm-wide audit mode, logging
- * dynamic code generation attempts to `console.warn` without throwing.
+ * Side-effect entrypoint: immediately enables realm-wide audit mode, emitting
+ * structured `[NO_EVAL_VIOLATION]` JSON alerts without throwing.
  *
  * Usage:
  *   import "no-eval/audit";
@@ -8,11 +8,12 @@
  *   require("no-eval/audit");
  */
 
-import { createConsoleViolationCallback, installNoEval } from "./core.js";
+import { installNoEval } from "./core.js";
 import type { NoEvalLockHandle } from "./types.js";
 
 export const handle: NoEvalLockHandle = installNoEval({
   auditMode: true,
-  onViolation: createConsoleViolationCallback(),
+  allowOptOut: false,
+  logViolations: true,
 });
 export default handle;

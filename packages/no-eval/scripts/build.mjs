@@ -59,7 +59,7 @@ fs.writeFileSync(
   [
     '"use strict";',
     'const { installNoEval } = require("./index.cjs");',
-    "const handle = installNoEval({ allowOptOut: false });",
+    "const handle = installNoEval({ allowOptOut: false, logViolations: true });",
     "module.exports = { handle, default: handle };",
     "",
   ].join("\n"),
@@ -69,10 +69,11 @@ fs.writeFileSync(
   path.join(distDir, "audit.cjs"),
   [
     '"use strict";',
-    'const { installNoEval, createConsoleViolationCallback } = require("./index.cjs");',
+    'const { installNoEval } = require("./index.cjs");',
     "const handle = installNoEval({",
     "  auditMode: true,",
-    "  onViolation: createConsoleViolationCallback(),",
+    "  allowOptOut: false,",
+    "  logViolations: true,",
     "});",
     "module.exports = { handle, default: handle };",
     "",

@@ -1,8 +1,21 @@
 # no-eval
 
-Zero-dependency runtime defense-in-depth for JavaScript apps that blocks dynamic code generation via `eval`, `Function` constructors, `.constructor` escape chains, string-form timers, `ShadowRealm`, `Error.prepareStackTrace`, and optional `WebAssembly`.
+Zero-dependency runtime defense-in-depth for JavaScript applications that blocks dynamic code generation (`eval`, `Function` constructors, `.constructor` escape chains, string-form timers, `ShadowRealm`, V8 `CallSite.getFunction()` escapes, and optional `WebAssembly`) and emits tamper-resistant, alert-ready `[NO_EVAL_VIOLATION]` JSON logs.
 
-Works in **Node.js**, **Bun**, **Deno**, **Edge runtimes**, and **Browsers** with zero false positives for everyday frameworks (Next.js, React, Vue, Express, Fastify, Hono, Zod, Vitest, etc.).
+Works across **Node.js**, **Next.js (Node.js & Edge Runtime)**, **Bun**, **Deno**, **Cloudflare Workers**, and **Browsers**.
+
+> [!CAUTION]
+> ## Defense-in-Depth Only — Do Not Rely on This Alone
+>
+> **Nobody should ever rely on `no-eval` as a security boundary or sandbox.**
+> `no-eval` is strictly a **defense-in-depth** layer designed to shrink blast radius, disrupt common prototype-pollution / SSTI / gadget-chain exploits, and generate high-signal runtime security alerts.
+>
+> **What `no-eval` does NOT protect against:**
+> - **Lexical direct `eval("...")` syntax**: Per the ECMAScript spec, direct `eval("...")` (unaliased identifier in call position) is handled directly by the JS engine without reading `globalThis.eval`. Pair `no-eval` with Node's `--disallow-code-generation-from-strings` or browser CSP without `'unsafe-eval'`.
+> - **Already-loaded native / host APIs**: Code that already holds references to `fs`, `child_process`, `fetch`, `process.env`, or cached `Function` references before `no-eval` loads is unaffected.
+> - **Hostile code running before `no-eval` installs**: Any module evaluated before `no-eval` can cache raw intrinsics. Always load `no-eval` first.
+>
+> **Always pair `no-eval` with primary security controls:** input validation, least-privilege IAM/OS/container isolation, strict Content Security Policy (browsers), and `--disallow-code-generation-from-strings` (Node.js).
 
 ## Installation
 
@@ -12,26 +25,9 @@ npm install no-eval
 
 ## Quick Start
 
-### 1. Zero-config permanent lockdown
+### 1. Next.js (`instrumentation.ts` — put on line 1!)
 
-Import `no-eval/lock` as the **first** import in your application entrypoint, or preload it via Node's `--import` / `--require` flag:
-
-```ts
-// ESM — must be the first import in your app entrypoint
-import "no-eval/lock";
-```
-
-```sh
-# Node.js ESM preload (locks the realm before application code loads)
-node --import no-eval/lock dist/server.js
-
-# Node.js CommonJS preload
-node --require no-eval/lock dist/server.cjs
-```
-
-### 2. Next.js (`instrumentation.ts`)
-
-Put `import "no-eval/lock";` on **line 1** of [`instrumentation.ts`](https://nextjs.org/docs/app/guides/instrumentation) — before any other static imports — so the realm is locked before application dependencies initialize (works in both Node.js and Edge runtimes via the `"edge-light"` export condition):
+Put `import "no-eval/lock";` on **line 1** of [`instrumentation.ts`](https://nextjs.org/docs/app/guides/instrumentation) — before any other static imports — so the realm locks before application dependencies initialize (works in both Node.js and Edge Runtime via the `"edge-light"` export condition):
 
 ```ts
 // instrumentation.ts
@@ -42,32 +38,22 @@ export async function register() {
 }
 ```
 
-Or with programmatic options (such as audit logging, custom telemetry, or capability-scoped `allowEval`):
+### 2. Node.js CLI preload (zero code changes)
 
-```ts
-// instrumentation.ts
-import { installNoEval } from "no-eval";
+```sh
+# ESM preload (locks the realm before application code loads)
+node --import no-eval/lock dist/server.js
 
-export const noEvalGuard = installNoEval({
-  onViolation(violation) {
-    console.error("[security]", violation.type, violation.path);
-  },
-});
+# CommonJS preload
+node --require no-eval/lock dist/server.cjs
 
-export async function register() {
-  // Other instrumentation setup
-}
+# Strongest Node.js combo (also blocks lexical direct eval at the V8 engine level):
+node --disallow-code-generation-from-strings --import no-eval/lock dist/server.js
 ```
 
-> **Why line 1? (Zod v4 & JIT schema compilers)**
->
-> Libraries like **Zod v4** (`zod@4.x` / `zod@3.25.x`) probe `new Function("")` **at `z.object({...})` construction time (module top level)** and permanently cache whether JIT compilation is enabled.
-> - When `import "no-eval/lock";` runs on **line 1** of `instrumentation.ts` (or via `node --import no-eval/lock`) *before* any module imports Zod, Zod's probe catches `NoEvalViolationError` once, caches `allowsEval = false`, and runs 100% JIT-less with **zero `allowCallers` rules** needed.
-> - If a static import above `no-eval` loads Zod and constructs a `z.object(...)` *before* `no-eval` locks down (for example, if you defer `await import("no-eval/lock")` inside `register()` after top-level imports), Zod caches `fastEnabled = true` and later throws when `.parse()` tries to JIT-compile. Always load `no-eval` first!
+### 3. Audit rollout (`no-eval/audit`)
 
-### 3. Audit mode (observe before enforcing)
-
-Log violations to `console.warn` without throwing so you can verify your dependency tree before turning on strict blocking:
+Observe violations in production before enforcing strict blocking. Emits `[NO_EVAL_VIOLATION]` JSON lines with `"mode":"audit"` without throwing:
 
 ```ts
 import "no-eval/audit";
@@ -79,71 +65,38 @@ node --import no-eval/audit dist/server.js
 
 ### 4. Safe-by-default lockdown with capability-scoped opt-out (`installNoEval`)
 
-`installNoEval()` locks down the entire realm globally by default and returns an exclusive capability handle to its caller. Use `guard.allowEval()` / `guard.allowEvalAsync()` to opt out a narrow sync or async scope without relaxing protection for concurrent requests:
+When your app has a narrow, unavoidable legitimate caller (for example, compiling an Ajv schema at startup or inside one bundled module), call `installNoEval()` at startup and hold onto the exclusive capability handle:
 
 ```ts
-import { installNoEval, createConsoleViolationCallback } from "no-eval";
+// instrumentation.ts (or top of server entrypoint)
+import { installNoEval } from "no-eval";
 
-const guard = installNoEval({
-  auditMode: false, // default: false (set true to log without throwing)
-  onViolation: createConsoleViolationCallback("[no-eval]"),
-  excludeViolationTypes: [], // e.g. ["error_prepare_stack_trace"]
-  blockStringTimers: true, // default: true — allows function callbacks, blocks string eval
-  blockShadowRealm: true, // default: true
-  blockWebAssembly: false, // default: false — opt-in
-  blockErrorPrepareStackTrace: true, // default: true
-  prepareStackTraceMode: "sanitize", // default: "sanitize" (strips getFunction/getThis; or "block")
-  allowOptOut: true, // default: true (`no-eval/lock` sets this to `false`)
+export const noEvalGuard = installNoEval({
+  onViolation(violation) {
+    // Optional telemetry hook (structured [NO_EVAL_VIOLATION] logging is already ON by default)
+  },
 });
 
-guard.isLocked(); // true
-guard.getPatchFailures(); // []
-guard.getViolations(); // readonly NoEvalViolation[]
-
-// Temporarily allow code generation for one narrow sync call (isolated via AsyncLocalStorage):
-const validator = guard.allowEval(() => compileSchema(schema), {
-  types: ["function_constructor"], // optional — eval() stays blocked
+// Narrow sync opt-out — only code holding `noEvalGuard` can opt out:
+const validate = noEvalGuard.allowEval(() => ajv.compile(schema), {
+  types: ["function_constructor"], // eval() and tamper_attempt stay blocked
 });
 
-// Async opt-out — concurrent requests running in parallel remain 100% blocked:
-const result = await guard.allowEvalAsync(async () => {
-  return await loadAndCompileTrustedTemplate();
+// Narrow async opt-out — isolated via AsyncLocalStorage; concurrent requests stay 100% blocked:
+const result = await noEvalGuard.allowEvalAsync(async () => {
+  return await compileTrustedTemplateAsync();
 });
 ```
 
 Security invariants of capability-scoped opt-out:
-- **No global `allowEval()` export**: only code that receives `guard` can opt out. Calling `installNoEval()` a second time returns a **read-only handle** whose `allowEval()` / `allowEvalAsync()` throw `NoEvalViolationError` (`"tamper_attempt"`), preventing untrusted dependencies from minting an opt-out handle.
-- **`no-eval/lock` sets `allowOptOut: false`**: permanent hard lock with zero `AsyncLocalStorage` allocation and opt-out permanently disabled.
-- **Tamper-resistant inside `allowEval`**: by default, `"tamper_attempt"` remains blocked even inside `guard.allowEval(...)` so opted-out code cannot redefine or unpatch global lockdown.
-- **Browsers**: `guard.allowEval(fn)` works synchronously via a `try/finally` stack guard; `guard.allowEvalAsync(fn)` throws when `AsyncLocalStorage` is unavailable so opt-out can never leak across concurrent browser tasks.
+- **No global `allowEval()` export**: only code passed `noEvalGuard` can opt out. Calling `installNoEval()` a second time returns a **read-only handle** whose `allowEval()` / `allowEvalAsync()` throw `NoEvalViolationError` (`"tamper_attempt"`).
+- **`no-eval/lock` sets `allowOptOut: false`**: permanent hard lock with zero `AsyncLocalStorage` allocation and opt-out disabled.
+- **Tamper-resistant inside `allowEval`**: `"tamper_attempt"` remains blocked inside `allowEval()` by default so opted-out code cannot unpatch global lockdown.
+- **Browsers / Edge**: `allowEval(fn)` uses a synchronous `try/finally` stack guard; `allowEvalAsync(fn)` throws when `AsyncLocalStorage` is unavailable so opt-out can never leak across concurrent tasks.
 
-### 5. Minimal stack-trace allow-listing (`allowCallers`)
+### 5. Scoped & reversible protection (`withNoEval` / `NoEvalBox`)
 
-For unavoidable third-party dependencies that compile functions internally (such as `ajv` or `protobufjs`), pass `allowCallers` to `installNoEval()` or `withNoEval()`:
-
-```ts
-import { installNoEval } from "no-eval";
-
-installNoEval({
-  allowCallers: [
-    {
-      pattern: "node_modules/ajv/", // string (substring, `/` normalized) or RegExp
-      types: ["function_constructor"], // defaults to code-gen types (never tamper_attempt)
-      match: "caller", // default (safest): checks ONLY the immediate caller frame
-    },
-  ],
-});
-```
-
-- **Zero overhead on normal code**: stack traces are only inspected when a blocked API is actually called and at least one rule covers that violation type.
-- **Callback-trampoline safe by default**: `match: "caller"` (default) matches **only** the immediate non-`no-eval` caller frame, so an attacker cannot bypass lockdown by passing a malicious callback to an allowlisted library. Set `match: "stack"` only when you intentionally need to match any ancestor frame.
-- **`tamper_attempt` stays blocked** unless explicitly listed in `rule.types`.
-
-### 6. Scoped & reversible protection (`withNoEval` / `NoEvalBox`)
-
-When you only want to harden a specific request, plugin, or untrusted operation (for example, template evaluation or user-supplied data processing), use `withNoEval()` / `withNoEvalSync()` or `NoEvalBox`.
-
-Backed by `AsyncLocalStorage`, concurrent unrelated tasks in the same process remain unaffected, and all global descriptors are restored cleanly when the final active scope finishes:
+For request-scoped hardening or test harnesses where you want clean descriptor restoration after execution:
 
 ```ts
 import {
@@ -152,92 +105,109 @@ import {
   runTrusted,
   runTrustedAsync,
   NoEvalBox,
-  NoEvalViolationError,
 } from "no-eval";
 
 await withNoEval(async () => {
-  // Blocked inside this async context (including awaits and microtasks):
-  // (0, eval)("1+1")
-  // new Function("return 1")()
-  // ({}).constructor.constructor("return 1")()
-  // setTimeout("alert(1)", 0)
-
-  // Temporarily allow trusted host infrastructure code inside the scope:
-  const compiled = runTrusted(() => compileTrustedTemplate());
-
-  // Or async trusted operations:
-  const result = await runTrustedAsync(async () => loadTrustedPlugin());
+  // Blocked inside this async context; concurrent unrelated tasks are unaffected
+  const compiled = runTrusted(() => compileTrustedHelper());
+  await runTrustedAsync(async () => loadTrustedPlugin());
 });
 
-// Synchronous helper:
-const output = withNoEvalSync(() => processUntrustedInput(input));
-
-// Manual lifecycle control with reference-counted handles:
-const box = NoEvalBox.getInstance();
-const handle = box.activate();
-try {
-  await handle.run(async () => {
-    // Protected execution
-  });
-} finally {
-  handle.deactivate();
-}
+const out = withNoEvalSync(() => evaluateUntrustedInput(input));
 ```
 
-### 7. Browser & Edge usage
+## Alerting & Observability (`[NO_EVAL_VIOLATION]`)
 
-The browser entrypoints (`no-eval/browser`, `no-eval/lock`, `no-eval/audit`) contain **zero `node:*` imports** and work natively in browsers, Cloudflare Workers, and Vercel Edge Runtime:
+Alert logging is **enabled by default everywhere** (`installNoEval`, `no-eval/lock`, `no-eval/audit`, `withNoEval`, `NoEvalBox`). Every violation emits a single grep-friendly, JSON-parseable line via **captured native `console.error`** — even if an attacker later monkey-patches `console.error`, `JSON.stringify`, `Object.prototype.toJSON`, or `Date.prototype.toJSON`:
 
-```ts
-// Permanent lockdown in browsers / Edge (zero Node.js dependencies)
-import "no-eval/lock";
-
-// Or programmatic:
-import { installNoEval } from "no-eval/browser";
-installNoEval();
+```text
+[NO_EVAL_VIOLATION] {"event":"no_eval_violation","mode":"block","type":"function_constructor","path":"globalThis.Function","caller":"at handler (/app/route.js:42:15)","message":"globalThis.Function constructor is blocked by no-eval","timestamp":"2026-12-23T00:55:00.123Z","stack":"Error\n    at ..."}
 ```
 
-In environments without `AsyncLocalStorage`, `NoEvalBox.getInstance().getStatus()` reports `{ supported: false }` and recommends `installNoEval()`.
+| Field | Description |
+| --- | --- |
+| `event` | Always `"no_eval_violation"` |
+| `mode` | `"block"` (strict enforcement) or `"audit"` (`auditMode: true`) |
+| `type` | One of `NoEvalViolationType` (`eval`, `function_constructor`, `timer_string_eval`, `tamper_attempt`, etc.) |
+| `path` | Intercepted runtime target (e.g. `globalThis.Function`, `globalThis.eval`, `globalThis.setTimeout`) |
+| `caller` | Immediate external (non-`no-eval`) stack frame that triggered the violation |
+| `message` | Human-readable violation summary |
+| `timestamp` | ISO-8601 UTC timestamp |
+| `executionId` | Scoped execution UUID (when triggered inside `NoEvalBox` / `withNoEval`) |
+| `emptyProbe` | `true` only for empty-body Function probes (`Function()`, `new Function("")`) when `logEmptyProbes: true` |
+| `stack` | Captured stack trace string |
 
-## What `no-eval` Blocks
+### Example Alert Queries
 
-| Vector | Violation type | Default |
-| --- | --- | --- |
-| Indirect `eval` (`(0, eval)`, `globalThis.eval`, `Reflect.apply(eval, ...)`, `eval.call`) | `"eval"` | Blocked |
-| `Function(...)`, `new Function(...)`, `Reflect.construct(Function, ...)`, `class E extends Function` | `"function_constructor"` | Blocked |
-| `Function.prototype.constructor` & all `.constructor.constructor` chains (`{}`, `""`, `1`, `[]`, `Object.keys`, `JSON.parse`, descriptors, `__lookupGetter__`) | `"function_constructor"` | Blocked |
-| `AsyncFunction.prototype.constructor` & `Object.getPrototypeOf(AsyncFunction)` | `"async_function_constructor"` | Blocked |
-| `GeneratorFunction.prototype.constructor` & `Object.getPrototypeOf(GeneratorFunction)` | `"generator_function_constructor"` | Blocked |
-| `AsyncGeneratorFunction.prototype.constructor` & `Object.getPrototypeOf(AsyncGeneratorFunction)` | `"async_generator_function_constructor"` | Blocked |
-| Non-function first argument to `setTimeout` / `setInterval` (strings, `new String()`, `{ toString() {} }`) | `"timer_string_eval"` | Blocked (`blockStringTimers: true`) |
-| `ShadowRealm` construction/invocation (when present in runtime) | `"shadow_realm"` | Blocked (`blockShadowRealm: true`) |
-| `Error.prepareStackTrace` V8 `CallSite.getFunction()` / `getThis()` escapes (`depd`/`source-map-support`/`callsites` stay compatible in default `"sanitize"` mode; set `prepareStackTraceMode: "block"` to throw on writes) | `"error_prepare_stack_trace"` / `"tamper_attempt"` | Sanitized (`prepareStackTraceMode: "sanitize"`) |
-| `WebAssembly.compile` / `compileStreaming` / `instantiate` / `instantiateStreaming` / `Module` | `"webassembly"` | Opt-in (`blockWebAssembly: true`) |
-| Tampering with protected globals/descriptors (`Object.defineProperty`, `Reflect.defineProperty`, `Reflect.deleteProperty`, `Object.setPrototypeOf`, `Object.freeze`/`seal`/`preventExtensions`, `Object.assign`, `Object.prototype.__proto__`) | `"tamper_attempt"` | Blocked |
+- **Datadog Logs**: `"[NO_EVAL_VIOLATION]" @event:no_eval_violation` (or substring monitor on `[NO_EVAL_VIOLATION]`)
+- **Vercel Log Drains / Runtime Logs**: search for `[NO_EVAL_VIOLATION]` on `stderr` / `error` level logs
+- **Sentry / custom sink**: pass `logger(line, violation)` or `onViolation(violation)` to forward directly to your telemetry pipeline
 
-### Zero false positives for normal apps
+### Empty Capability Probes (`logEmptyProbes`)
 
-`no-eval` leaves normal application and framework APIs untouched:
+Libraries like Zod v4 probe `new Function("")` at startup to check whether JIT compilation is permitted. Empty-body probes (`Function()` / `new Function("")`) are **still blocked**, recorded in `getViolations()` with `emptyProbe: true`, and passed to `onViolation`, but do **not** emit `[NO_EVAL_VIOLATION]` alert logs unless `logEmptyProbes: true` is configured. Any non-empty code (`new Function("return this")`, `new Function("return 1")`, `eval("")`) **always** emits `[NO_EVAL_VIOLATION]`.
 
-- `setTimeout(() => ..., ms)` and `setInterval(() => ..., ms)` work normally (including `.unref()`, `.ref()`, and `util.promisify(setTimeout)`).
-- `new Proxy(obj, handler)` and `Proxy.revocable(obj, handler)` work normally.
-- `Object.defineProperty`, `Object.freeze`, `Object.setPrototypeOf`, and `Reflect.*` work normally on your own objects and non-protected properties on `globalThis`.
-- `fn instanceof Function`, `fn.constructor === Function`, `fn.constructor.name`, `Function.prototype.call`/`apply`/`bind`, `new Error().stack`, `Error.captureStackTrace`, `class Sub extends Error {}`, `async/await`, and generators all work normally.
+## Production Rollout Lessons
 
-## Security Model & Limitations
+Insights from deploying `no-eval` across dozens of Next.js apps and hundreds of Node.js microservices:
 
-`no-eval` is a **defense-in-depth** runtime hardening layer—not a standalone sandbox for executing arbitrary hostile JavaScript. Understand these JavaScript specification boundaries:
+1. **Load order & Zod v4 JIT (`zod@4.x` / `zod@3.25.x`)**
+   Zod v4 evaluates `new Function("")` at `z.object({...})` construction time (module top level) and caches whether JIT is available. Putting `import "no-eval/lock";` on **line 1** of `instrumentation.ts` (or preloading via `node --import no-eval/lock`) ensures Zod sees the blocked probe once, caches `allowsEval = false`, and runs 100% JIT-less with **zero `allowCallers` rules** and **zero alert noise**. Deferring `import("no-eval/lock")` inside `register()` after static imports can let Zod cache `fastEnabled = true` and fail later on `.parse()`.
 
-1. **Direct `eval("...")` syntax cannot be intercepted in userland JS.**
-   Per the ECMAScript specification, a *direct eval* call (`eval("code")` where `eval` is an unaliased lexical identifier in call position) is handled directly by the JS engine's bytecode/parser without looking up `globalThis.eval`.
-   - `no-eval` **does** block all *indirect* `eval` forms (`(0, eval)("...")`, `globalThis.eval("...")`, `window.eval("...")`, `Reflect.apply(eval, ...)`, `eval.call(...)`), `Function`, `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`, `.constructor` gadget chains, string timers, `ShadowRealm`, and `Error.prepareStackTrace`.
-   - To also block **direct `eval(...)` syntax** at the engine level, pair `no-eval` with:
-     - **Node.js**: `--disallow-code-generation-from-strings` (`node --disallow-code-generation-from-strings --import no-eval/lock app.js`)
-     - **Browsers**: a `Content-Security-Policy` header without `'unsafe-eval'` (e.g. `Content-Security-Policy: script-src 'self'`)
-2. **Load `no-eval/lock` before untrusted code.**
-   Any code that executes *before* `installNoEval()` can cache raw references to `Function` or `Object.defineProperty` in a private closure. Always load `no-eval/lock` first (via `--import no-eval/lock`, `--require no-eval/lock`, or `instrumentation.ts`).
-3. **Dynamic `import()` and host I/O are out of scope.**
-   `no-eval` focuses strictly on dynamic code generation from strings/constructors so it can be dropped into any application safely. If you need full OS/filesystem/module/network isolation for executing untrusted code, use an isolated runtime (such as OS containers, V8 isolates, QuickJS, or [`just-bash`](https://github.com/vercel-labs/just-bash)).
+2. **`Error.prepareStackTrace` (`prepareStackTrace: "sanitize"`, default)**
+   Ecosystem packages like `depd` (used by `express`, `http-errors`, `body-parser`, `cookies`, `send`), Next.js React `componentStack`, `source-map-support`, `vitest`, and `dd-trace` assign `Error.prepareStackTrace` to inspect file/line metadata. In the default `"sanitize"` mode, `no-eval` wraps every V8 `CallSite` in a frozen prototype-preserving facade whose `getFunction()` and `getThis()` always return `undefined` — keeping all those libraries working while neutralizing V8 `CallSite.getFunction()` escapes and resisting `Array.prototype`/`WeakMap.prototype`/`Object.prototype[0]` primordial tampering. Set `prepareStackTrace: "block"` if you want writes to throw, or `"allow"` to opt out.
+
+3. **Schema compilers (`Ajv`, `@sinclair/typebox`, `Fastify`, `Elysia`) & bundled apps**
+   Path-based `allowCallers` rules (`{ pattern: "node_modules/ajv/", types: ["function_constructor"] }`) work great for unbundled Node.js services, because V8 stack frames preserve `node_modules/<pkg>/` paths. In flattened single-file bundles (esbuild, Turbopack, Webpack), module paths are merged into one bundle file — use **bundle-proof capability opt-out** (`guard.allowEval(() => ajv.compile(schema), { types: ["function_constructor"] })`) or compile schemas before lockdown instead.
+
+4. **Test runners (`Vitest` / `Jest`)**
+   Avoid permanently locking shared test-worker globals with `no-eval/lock` unless running in an isolated subprocess; use scoped `withNoEval()` / `withNoEvalSync()` in unit tests so globals restore cleanly between test cases.
+
+## API Reference
+
+### Exports (`"no-eval"` / `"no-eval/browser"`)
+
+- `installNoEval(options?: InstallNoEvalOptions): NoEvalLockHandle`
+- `isNoEvalLocked(): boolean`
+- `withNoEval<T>(fn: () => Promise<T> | T, options?: NoEvalConfig): Promise<T>`
+- `withNoEvalSync<T>(fn: () => T, options?: NoEvalConfig): T`
+- `runTrusted<T>(fn: () => T): T` / `runTrustedAsync<T>(fn: () => Promise<T>): Promise<T>`
+- `NoEvalBox` (`getInstance`, `resetInstance`, `isInProtectedContext`, `runTrusted`, `runTrustedAsync`, `activate`, `isActive`, `getStatus`, `getViolations`, `clearViolations`, `getPatchFailures`)
+- `NoEvalViolationError` (with `.violation: NoEvalViolation` and cross-chunk `Symbol.hasInstance`)
+- `NO_EVAL_LOG_PREFIX` (`"[NO_EVAL_VIOLATION]"`)
+- `formatNoEvalViolationLog(violation: NoEvalViolation, mode: "block" | "audit"): string`
+
+### Side-Effect Entrypoints
+
+- `no-eval/lock` — calls `installNoEval({ allowOptOut: false, logViolations: true })`
+- `no-eval/audit` — calls `installNoEval({ auditMode: true, allowOptOut: false, logViolations: true })`
+
+### `InstallNoEvalOptions` / `NoEvalConfig`
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `auditMode` | `boolean` | `false` | Record & log violations without throwing |
+| `logViolations` | `boolean` | `true` | Emit `[NO_EVAL_VIOLATION] {...}` JSON alerts via native `console.error` (or `logger`) |
+| `logEmptyProbes` | `boolean` | `false` | Also log empty-body `Function()` / `new Function("")` capability probes |
+| `logger` | `(line, violation) => void` | native `console.error` | Custom alert log sink |
+| `onViolation` | `(violation) => void` | `undefined` | Custom callback invoked for every violation (including empty probes) |
+| `prepareStackTrace` | `"sanitize" \| "block" \| "allow"` | `"sanitize"` | How `Error.prepareStackTrace` is hardened |
+| `blockStringTimers` | `boolean` | `true` | Block non-function first argument to `setTimeout` / `setInterval` |
+| `blockShadowRealm` | `boolean` | `true` | Block `ShadowRealm` when present |
+| `blockWebAssembly` | `boolean` | `false` | Opt-in blocking of `WebAssembly.compile*` / `instantiate*` / `Module` |
+| `allowOptOut` | `boolean` | `true` (`false` in `no-eval/lock`) | Allow the returned capability handle to use `allowEval` / `allowEvalAsync` |
+| `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses) |
+| `excludeViolationTypes` | `NoEvalViolationType[]` | `[]` | Violation types to skip |
+
+## Runtime Compatibility
+
+| Runtime | Permanent Lock (`installNoEval` / `no-eval/lock`) | Capability `allowEval` / `allowEvalAsync` | Scoped `withNoEval` / `NoEvalBox` |
+| --- | --- | --- | --- |
+| Node.js 20 / 22 / 24 | Full (ESM & CJS) | Full (`AsyncLocalStorage`) | Full (`AsyncLocalStorage`) |
+| Bun | Full | Full (`AsyncLocalStorage`) | Full (`AsyncLocalStorage`) |
+| Next.js Node.js Runtime | Full (`instrumentation.ts` line 1) | Full | Full |
+| Next.js Edge Runtime (`edge-light`) | Full (zero `node:*` imports) | Sync `allowEval` | Use `installNoEval()` |
+| Browsers / Cloudflare Workers | Full (zero `node:*` imports) | Sync `allowEval` | Use `installNoEval()` |
 
 ## License
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   attemptTamperFunction,
   callIndirectEval,
@@ -7,7 +7,8 @@ import {
   invokeCallback,
 } from "./__fixtures__/allowlisted-caller.js";
 import {
-  createConsoleViolationCallback,
+  formatNoEvalViolationLog,
+  NO_EVAL_LOG_PREFIX,
   NoEvalBox,
   type NoEvalViolation,
   NoEvalViolationError,
@@ -121,24 +122,105 @@ describe("no-eval core scoped API", () => {
     }
   });
 
-  it("createConsoleViolationCallback logs structured warnings", async () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await withNoEval(
-        () => {
-          callEval("1 + 1");
+  it("emits structured [NO_EVAL_VIOLATION] JSON logs by default, supports custom logger & logViolations: false, and handles empty probes", async () => {
+    const customLines: string[] = [];
+    const customViolations: NoEvalViolation[] = [];
+
+    // 1. Custom logger receives grep-friendly `[NO_EVAL_VIOLATION] {...}` JSON with caller & mode
+    await withNoEval(
+      () => {
+        expect(() => new Function("return 1")()).toThrow(NoEvalViolationError);
+      },
+      {
+        logger: (line, v) => {
+          customLines.push(line);
+          customViolations.push(v);
         },
-        {
-          auditMode: true,
-          onViolation: createConsoleViolationCallback("[test-no-eval]"),
-        },
-      );
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("[test-no-eval]");
-      expect(String(warnSpy.mock.calls[0]?.[0])).toContain("eval");
-    } finally {
-      warnSpy.mockRestore();
-    }
+      },
+    );
+
+    expect(customLines).toHaveLength(1);
+    const line = customLines[0] ?? "";
+    expect(line.startsWith(`${NO_EVAL_LOG_PREFIX} `)).toBe(true);
+    const parsed = JSON.parse(line.slice(NO_EVAL_LOG_PREFIX.length + 1)) as {
+      event: string;
+      mode: string;
+      type: string;
+      path: string;
+      caller?: string;
+      message: string;
+      timestamp: string;
+      stack?: string;
+      emptyProbe?: boolean;
+    };
+    expect(parsed.event).toBe("no_eval_violation");
+    expect(parsed.mode).toBe("block");
+    expect(parsed.type).toBe("function_constructor");
+    expect(parsed.path).toBe("globalThis.Function");
+    expect(parsed.caller).toContain("no-eval.test.ts");
+    expect(parsed.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(parsed.emptyProbe).toBeUndefined();
+    expect(typeof parsed.stack).toBe("string");
+    expect(formatNoEvalViolationLog(customViolations[0], "block")).toBe(line);
+
+    // 2. Empty capability probes (`Function()`, `new Function("")`) still throw and record
+    //    `emptyProbe: true` in onViolation, but do NOT emit alert logs by default.
+    const probeLogs: string[] = [];
+    const probeViolations: NoEvalViolation[] = [];
+    await withNoEval(
+      () => {
+        expect(() => Function()).toThrow(NoEvalViolationError);
+        expect(() => new Function("")).toThrow(NoEvalViolationError);
+        expect(() => new Function("   ")).toThrow(NoEvalViolationError);
+        // Non-empty Function & eval("") ALWAYS log alerts!
+        expect(() => new Function("return this")()).toThrow(
+          NoEvalViolationError,
+        );
+        expect(() => callEval("")).toThrow(NoEvalViolationError);
+      },
+      {
+        onViolation: (v) => probeViolations.push(v),
+        logger: (l) => probeLogs.push(l),
+      },
+    );
+
+    expect(probeViolations).toHaveLength(5);
+    expect(probeViolations[0]?.emptyProbe).toBe(true);
+    expect(probeViolations[1]?.emptyProbe).toBe(true);
+    expect(probeViolations[2]?.emptyProbe).toBe(true);
+    expect(probeViolations[3]?.emptyProbe).toBeUndefined();
+    expect(probeViolations[4]?.emptyProbe).toBeUndefined();
+    // Only the 2 non-probe violations emitted alert logs!
+    expect(probeLogs).toHaveLength(2);
+    expect(probeLogs[0]).toContain('"type":"function_constructor"');
+    expect(probeLogs[1]).toContain('"type":"eval"');
+
+    // 3. `logEmptyProbes: true` logs empty probes too
+    const withEmptyLogs: string[] = [];
+    await withNoEval(
+      () => {
+        expect(() => new Function("")).toThrow(NoEvalViolationError);
+      },
+      {
+        logEmptyProbes: true,
+        logger: (l) => withEmptyLogs.push(l),
+      },
+    );
+    expect(withEmptyLogs).toHaveLength(1);
+    expect(withEmptyLogs[0]).toContain('"emptyProbe":true');
+
+    // 4. `logViolations: false` silences logs completely
+    const silencedLogs: string[] = [];
+    await withNoEval(
+      () => {
+        expect(() => callEval("1+1")).toThrow(NoEvalViolationError);
+      },
+      {
+        logViolations: false,
+        logger: (l) => silencedLogs.push(l),
+      },
+    );
+    expect(silencedLogs).toEqual([]);
   });
 
   it("respects excludeViolationTypes", async () => {
@@ -664,7 +746,7 @@ describe("no-eval core scoped API", () => {
       }
     });
 
-    // Explicit `prepareStackTraceMode: "block"` still blocks writes outright
+    // Explicit `prepareStackTrace: "block"` still blocks writes outright
     await withNoEval(
       () => {
         for (const blockFn of [
@@ -693,7 +775,25 @@ describe("no-eval core scoped API", () => {
           );
         }
       },
-      { prepareStackTraceMode: "block" },
+      { prepareStackTrace: "block" },
+    );
+
+    // Explicit `prepareStackTrace: "allow"` leaves Error.prepareStackTrace untouched
+    await withNoEval(
+      () => {
+        const prev = Error.prepareStackTrace;
+        try {
+          Error.prepareStackTrace = (_e, s) => s;
+          const sites = new Error("allow-mode").stack as unknown as Array<{
+            getLineNumber(): number | null | undefined;
+          }>;
+          expect(Array.isArray(sites)).toBe(true);
+          expect(typeof sites[0]?.getLineNumber()).toBe("number");
+        } finally {
+          Error.prepareStackTrace = prev;
+        }
+      },
+      { prepareStackTrace: "allow" },
     );
   });
 

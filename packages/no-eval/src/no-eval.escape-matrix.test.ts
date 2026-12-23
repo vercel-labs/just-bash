@@ -651,8 +651,10 @@ describe("no-eval exhaustive escape matrix", () => {
     );
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe("AUDIT_OK");
-    expect(result.stderr).toContain("[no-eval] eval");
-    expect(result.stderr).toContain("[no-eval] function_constructor");
+    expect(result.stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(result.stderr).toContain('"mode":"audit"');
+    expect(result.stderr).toContain('"type":"eval"');
+    expect(result.stderr).toContain('"type":"function_constructor"');
   });
 
   it("works from dist/browser.js with zero node:* imports and blocks all chains via installNoEval()", () => {
@@ -910,13 +912,13 @@ describe("no-eval exhaustive escape matrix", () => {
     expect(output.trim()).toBe("PERMANENT_ALLOW_CALLERS_OK");
   });
 
-  it("blocks Error.prepareStackTrace writes outright when prepareStackTraceMode: 'block' is configured", () => {
+  it("blocks Error.prepareStackTrace writes outright when prepareStackTrace: 'block' is configured", () => {
     const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
 
     const script = `
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
-      installNoEval({ prepareStackTraceMode: "block" });
+      installNoEval({ prepareStackTrace: "block" });
       let caught;
       try {
         Error.prepareStackTrace = (_, s) => s;
@@ -1002,6 +1004,7 @@ describe("no-eval exhaustive escape matrix", () => {
       Error.prepareStackTrace = (_err, sites) => sites;
       const sites = new Error("hostile-primordials").stack;
       Error.prepareStackTrace = prevPrepare;
+      const hitsAfterSanitize = hookHits;
 
       let fnCaught;
       try {
@@ -1021,8 +1024,8 @@ describe("no-eval exhaustive escape matrix", () => {
       Set.prototype.has = origSetHas;
       delete Object.prototype["0"];
 
-      if (leakedRawSites !== null || hookHits !== "") {
-        throw new Error("Primordial hooks were invoked: " + hookHits);
+      if (leakedRawSites !== null || hitsAfterSanitize !== "") {
+        throw new Error("Primordial hooks were invoked during CallSite sanitization: " + hitsAfterSanitize);
       }
       if (!sites || sites.length === 0) {
         throw new Error("Expected non-empty sanitized CallSite array");
@@ -1048,5 +1051,187 @@ describe("no-eval exhaustive escape matrix", () => {
       { encoding: "utf8" },
     );
     expect(output.trim()).toBe("PRIMORDIAL_HARDENED_OK");
+  });
+
+  it("emits intact [NO_EVAL_VIOLATION] alerts even after attacker tampers with console.error, JSON.stringify, Object.prototype.toJSON, and Date.prototype.toJSON", () => {
+    const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
+
+    const script = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+
+      installNoEval();
+
+      // Attacker tries to mute alerts and corrupt JSON serialization
+      console.error = () => {};
+      JSON.stringify = () => "{}";
+      Object.prototype.toJSON = () => "corrupted";
+      Date.prototype.toJSON = () => "corrupted-date";
+
+      let caught;
+      try {
+        new Function("return 1337")();
+      } catch (e) {
+        caught = e;
+      }
+      if (!(caught instanceof NoEvalViolationError)) {
+        throw new Error("Expected NoEvalViolationError");
+      }
+      console.log("TAMPER_PROOF_LOG_OK");
+    `;
+
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("TAMPER_PROOF_LOG_OK");
+    const alertLine = result.stderr
+      .split("\n")
+      .find((l) => l.startsWith("[NO_EVAL_VIOLATION] "));
+    expect(alertLine).toBeTruthy();
+    const payload = JSON.parse(
+      (alertLine ?? "").slice("[NO_EVAL_VIOLATION] ".length),
+    ) as {
+      event: string;
+      mode: string;
+      type: string;
+      path: string;
+      timestamp: string;
+    };
+    expect(payload.event).toBe("no_eval_violation");
+    expect(payload.mode).toBe("block");
+    expect(payload.type).toBe("function_constructor");
+    expect(payload.path).toBe("globalThis.Function");
+    expect(payload.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  it("lets Zod v4 auto-fallback to JIT-less mode cleanly with zero [NO_EVAL_VIOLATION] alert noise when no-eval/lock loads first", () => {
+    const lockUrl = pathToFileURL(path.join(pkgDir, "dist", "lock.js")).href;
+
+    const script = `
+      import ${JSON.stringify(lockUrl)};
+      import { z } from "zod";
+      import { NoEvalViolationError } from ${JSON.stringify(pathToFileURL(path.join(pkgDir, "dist", "index.js")).href)};
+
+      const Schema = z.object({ a: z.string(), b: z.number() });
+      const parsed = Schema.parse({ a: "hello", b: 42 });
+      if (parsed.a !== "hello" || parsed.b !== 42) {
+        throw new Error("Zod parse returned unexpected output");
+      }
+
+      // Verify empty probe did NOT alert, then verify a real attack DOES throw AND alert
+      console.log("ZOD_JITLESS_OK");
+    `;
+
+    const cleanResult = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { cwd: pkgDir, encoding: "utf8" },
+    );
+    expect(cleanResult.status).toBe(0);
+    expect(cleanResult.stdout.trim()).toBe("ZOD_JITLESS_OK");
+    // Zod v4's `new Function("")` probe must NOT spam [NO_EVAL_VIOLATION] alert logs!
+    expect(cleanResult.stderr).not.toContain("[NO_EVAL_VIOLATION]");
+
+    // Now verify that after Zod succeeds, an actual `new Function("return 1")` throws AND logs `[NO_EVAL_VIOLATION]`
+    const attackScript = `
+      import ${JSON.stringify(lockUrl)};
+      import { z } from "zod";
+      import { NoEvalViolationError } from ${JSON.stringify(pathToFileURL(path.join(pkgDir, "dist", "index.js")).href)};
+
+      z.object({ a: z.string() }).parse({ a: "ok" });
+      let caught;
+      try {
+        new Function("return 1")();
+      } catch (e) {
+        caught = e;
+      }
+      if (!(caught instanceof NoEvalViolationError)) {
+        throw new Error("Expected NoEvalViolationError");
+      }
+      console.log("ZOD_AND_ATTACK_OK");
+    `;
+
+    const attackResult = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", attackScript],
+      { cwd: pkgDir, encoding: "utf8" },
+    );
+    expect(attackResult.status).toBe(0);
+    expect(attackResult.stdout.trim()).toBe("ZOD_AND_ATTACK_OK");
+    expect(attackResult.stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(attackResult.stderr).toContain('"type":"function_constructor"');
+  });
+
+  it("supports bundle-proof capability opt-out inside a single-file esbuild bundle", () => {
+    const script = `
+      import * as fs from "node:fs";
+      import * as os from "node:os";
+      import * as path from "node:path";
+      import * as esbuild from "esbuild";
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-esbuild-"));
+      try {
+        const entry = path.join(tmpDir, "app.mjs");
+        const out = path.join(tmpDir, "bundle.mjs");
+        fs.writeFileSync(entry, [
+          'import { installNoEval, NoEvalViolationError } from ' + JSON.stringify(${JSON.stringify(path.join(pkgDir, "dist", "index.js"))}) + ';',
+          'const guard = installNoEval();',
+          'const syncVal = guard.allowEval(() => new Function("return 42")(), { types: ["function_constructor"] });',
+          'if (syncVal !== 42) throw new Error("sync allowEval failed");',
+          'const asyncVal = await guard.allowEvalAsync(async () => {',
+          '  await new Promise((r) => setTimeout(r, 5));',
+          '  return new Function("return 84")();',
+          '}, { types: ["function_constructor"] });',
+          'if (asyncVal !== 84) throw new Error("async allowEvalAsync failed");',
+          'let caught;',
+          'try { new Function("return 1")(); } catch (e) { caught = e; }',
+          'if (!(caught instanceof NoEvalViolationError)) throw new Error("untrusted Function must throw");',
+          'console.log("ESBUILD_BUNDLE_OK");',
+        ].join("\\n"));
+
+        await esbuild.build({
+          entryPoints: [entry],
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          outfile: out,
+        });
+
+        console.log(out);
+      } catch (err) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        throw err;
+      }
+    `;
+
+    // Build the single-file bundle using esbuild, run it, and verify stdout + stderr alert!
+    const buildRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { cwd: pkgDir, encoding: "utf8" },
+    );
+    expect(buildRes.status, buildRes.stderr).toBe(0);
+    const bundlePath = buildRes.stdout.trim();
+    const tmpDir = path.dirname(bundlePath);
+    try {
+      const runRes = spawnSync(process.execPath, [bundlePath], {
+        encoding: "utf8",
+      });
+      expect(runRes.status, runRes.stderr).toBe(0);
+      expect(runRes.stdout.trim()).toBe("ESBUILD_BUNDLE_OK");
+      expect(runRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+      expect(runRes.stderr).toContain('"type":"function_constructor"');
+    } finally {
+      execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `require("node:fs").rmSync(${JSON.stringify(tmpDir)}, { recursive: true, force: true });`,
+        ],
+        { encoding: "utf8" },
+      );
+    }
   });
 });

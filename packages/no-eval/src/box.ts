@@ -11,14 +11,17 @@ import {
 import {
   type AppliedPatchSession,
   applyNoEvalPatches,
+  captureImmediateCaller,
   captureSafeStackString,
   configsEqual,
+  emitNoEvalViolationLog,
   type FeatureFlag,
   generateExecutionId,
   getSafeTimestamp,
   isAllowedByCaller,
   isNoEvalLocked,
   type PatchController,
+  type RecordViolationMeta,
   type ResolvedNoEvalConfig,
   registerBeforePermanentLockHook,
   resolveNoEvalConfig,
@@ -190,12 +193,13 @@ export class NoEvalBox {
             scopeOptions.blockShadowRealm ?? this.config.blockShadowRealm,
           blockWebAssembly:
             scopeOptions.blockWebAssembly ?? this.config.blockWebAssembly,
-          blockErrorPrepareStackTrace:
-            scopeOptions.blockErrorPrepareStackTrace ??
-            this.config.blockErrorPrepareStackTrace,
-          prepareStackTraceMode:
-            scopeOptions.prepareStackTraceMode ??
-            this.config.prepareStackTraceMode,
+          prepareStackTrace:
+            scopeOptions.prepareStackTrace ?? this.config.prepareStackTrace,
+          logViolations:
+            scopeOptions.logViolations ?? this.config.logViolations,
+          logEmptyProbes:
+            scopeOptions.logEmptyProbes ?? this.config.logEmptyProbes,
+          logger: scopeOptions.logger ?? this.config.logger,
           allowCallers: scopeOptions.allowCallers,
         })
       : this.config;
@@ -236,8 +240,7 @@ export class NoEvalBox {
               blockStringTimers: resolvedScope.blockStringTimers,
               blockShadowRealm: resolvedScope.blockShadowRealm,
               blockWebAssembly: resolvedScope.blockWebAssembly,
-              blockErrorPrepareStackTrace:
-                resolvedScope.blockErrorPrepareStackTrace,
+              prepareStackTrace: resolvedScope.prepareStackTrace,
             },
             false,
           );
@@ -260,7 +263,7 @@ export class NoEvalBox {
         if (resolvedScope.blockStringTimers) {
           this.session.ensureStringTimersPatched();
         }
-        if (resolvedScope.blockErrorPrepareStackTrace) {
+        if (resolvedScope.prepareStackTrace !== "allow") {
           this.session.ensureErrorPrepareStackTracePatched();
         }
         this.patchFailures = [...this.session.patchFailures];
@@ -366,35 +369,48 @@ export class NoEvalBox {
       },
       getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
         const store = als.getStore();
-        return store?.config.prepareStackTraceMode ?? "sanitize";
+        if (!store || !store.protectedActive) {
+          return "allow";
+        }
+        return store.config.prepareStackTrace;
       },
       recordViolation(
         type: NoEvalViolationType,
         path: string,
         message: string,
+        meta?: RecordViolationMeta,
       ): NoEvalViolation {
         const store = als.getStore();
+        const activeConfig = store?.config ?? box.config;
+        const caller = captureImmediateCaller(meta?.boundaryFn);
         const violation: NoEvalViolation = {
           timestamp: getSafeTimestamp(),
           type,
           path,
           message,
+          ...(caller !== undefined ? { caller } : {}),
           stack: captureSafeStackString(),
-          executionId: store?.executionId,
+          ...(store?.executionId !== undefined
+            ? { executionId: store.executionId }
+            : {}),
+          ...(meta?.emptyProbe === true ? { emptyProbe: true } : {}),
         };
         if (box.violations.length < MAX_STORED_VIOLATIONS) {
           safeArrayPush(box.violations, violation);
         }
-        const callback = store?.config.onViolation ?? box.config.onViolation;
-        if (callback) {
-          NoEvalBox.runTrusted(() => {
+        const mode: "block" | "audit" =
+          meta?.mode ?? (activeConfig.auditMode ? "audit" : "block");
+        const callback = activeConfig.onViolation;
+        NoEvalBox.runTrusted(() => {
+          emitNoEvalViolationLog(violation, mode, activeConfig);
+          if (callback) {
             try {
               callback(violation);
             } catch {
               // Ignore user callback errors so protection stays intact
             }
-          });
-        }
+          }
+        });
         return violation;
       },
     };
