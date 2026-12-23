@@ -301,8 +301,9 @@ describe("Filename Attack Prevention", () => {
         cat /tmp/broken_link 2>&1
         rm /tmp/broken_link
       `);
-      // Should fail to read but not crash
-      expect(result.stderr).toBeTruthy();
+      // Should fail to read (captured via 2>&1) and still unlink the broken symlink cleanly
+      expect(result.stdout).toContain("No such file");
+      expect(result.exitCode).toBe(0);
     });
 
     it("should handle circular symlinks gracefully", async () => {

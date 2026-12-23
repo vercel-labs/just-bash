@@ -171,7 +171,8 @@ async function chmodRecursive(
       site: "chmod",
     },
     async (entry) => {
-      if (entry.depth === 0 || entry.phase !== "enter") return;
+      if (entry.depth === 0 || entry.phase !== "enter" || entry.isSymlink)
+        return;
       const modeValue =
         numericMode !== undefined
           ? numericMode

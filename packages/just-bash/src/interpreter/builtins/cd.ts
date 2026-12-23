@@ -2,7 +2,9 @@
  * cd - Change directory builtin
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { ExecResult } from "../../types.js";
+import { isReadonly } from "../helpers/readonly.js";
 import { failure, success } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -37,6 +39,7 @@ export async function handleCd(
 
   // Get the target directory
   const remainingArgs = args.slice(i);
+  let fromOldPwd = false;
   if (remainingArgs.length === 0) {
     target = ctx.state.env.get("HOME") || "/";
   } else if (remainingArgs[0] === "~") {
@@ -48,6 +51,7 @@ export async function handleCd(
     }
     target = oldPwd;
     printPath = true; // cd - prints the new directory
+    fromOldPwd = true;
   } else {
     target = remainingArgs[0];
   }
@@ -55,7 +59,7 @@ export async function handleCd(
   // CDPATH support: if target doesn't start with / or ., search CDPATH directories
   // CDPATH is only used for relative paths that don't start with .
   if (
-    target !== "" &&
+    (target !== "" || fromOldPwd) &&
     !target.startsWith("/") &&
     !target.startsWith("./") &&
     !target.startsWith("../") &&
@@ -64,20 +68,33 @@ export async function handleCd(
   ) {
     const cdpath = ctx.state.env.get("CDPATH");
     if (cdpath) {
-      const cdpathDirs = cdpath.split(":").filter((d) => d);
+      const cdpathDirs = cdpath.split(":");
       for (const dir of cdpathDirs) {
-        const candidate = dir.startsWith("/")
-          ? `${dir}/${target}`
-          : `${ctx.state.cwd}/${dir}/${target}`;
+        const candidate =
+          dir === ""
+            ? target === ""
+              ? ctx.state.cwd
+              : `${ctx.state.cwd}/${target}`
+            : dir.startsWith("/")
+              ? `${dir}/${target}`
+              : `${ctx.state.cwd}/${dir}/${target}`;
         try {
           const stat = await ctx.fs.stat(candidate);
           if (stat.isDirectory) {
-            // Found in CDPATH - use this path and print it
-            target = candidate;
-            printPath = true;
+            if (dir === "") {
+              // Empty CDPATH entry represents current directory and does not print
+              if (target === "") {
+                printPath = false;
+              }
+            } else {
+              // Found in CDPATH - use this path and print it
+              target = candidate;
+              printPath = true;
+            }
             break;
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // Directory doesn't exist in this CDPATH entry, continue
         }
       }
@@ -102,7 +119,8 @@ export async function handleCd(
         if (!stat.isDirectory) {
           return failure(`bash: cd: ${target}: Not a directory\n`);
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return failure(`bash: cd: ${target}: No such file or directory\n`);
       }
     }
@@ -114,15 +132,20 @@ export async function handleCd(
   if (physical) {
     try {
       newDir = await ctx.fs.realpath(newDir);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // If realpath fails, use the logical path (matches bash behavior)
     }
   }
 
   ctx.state.previousDir = ctx.state.cwd;
   ctx.state.cwd = newDir;
-  ctx.state.env.set("PWD", ctx.state.cwd);
-  ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  if (!isReadonly(ctx, "PWD")) {
+    ctx.state.env.set("PWD", ctx.state.cwd);
+  }
+  if (!isReadonly(ctx, "OLDPWD")) {
+    ctx.state.env.set("OLDPWD", ctx.state.previousDir);
+  }
 
   // cd - prints the new directory
   // An empty OLDPWD keeps cwd unchanged and cd - prints an empty line.

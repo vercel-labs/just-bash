@@ -102,7 +102,9 @@ export async function createExecutor(
     const args = parseToolArgs(argsJson);
     const result = await tool.execute(args, { abortSignal });
     abortSignal.throwIfAborted();
-    return result !== undefined ? JSON.stringify(result) : "";
+    const serialized =
+      result !== undefined ? JSON.stringify(result) : undefined;
+    return serialized ?? "";
   };
 
   // No SDK setup → inline-only path. Done.
@@ -178,7 +180,9 @@ export async function createExecutor(
     const result = await invokeSDKTool(path, args, abortSignal);
     abortSignal.throwIfAborted();
 
-    return result !== undefined ? JSON.stringify(result) : "";
+    const serialized =
+      result !== undefined ? JSON.stringify(result) : undefined;
+    return serialized ?? "";
   };
 
   const invokeTool = async (

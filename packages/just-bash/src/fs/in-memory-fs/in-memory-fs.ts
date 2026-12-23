@@ -64,6 +64,7 @@ export interface InMemoryFsOptions {
 
 // Text encoder for legacy string content conversion
 const textEncoder = new TextEncoder();
+let nextInMemoryFsInstanceId = 1;
 
 /**
  * Type guard to check if a value is a FileInit object
@@ -75,11 +76,12 @@ function isFileInit(
     typeof value === "object" &&
     value !== null &&
     !(value instanceof Uint8Array) &&
-    "content" in value
+    Object.hasOwn(value, "content")
   );
 }
 
 export class InMemoryFs implements IFileSystem {
+  private readonly fsInstanceId = nextInMemoryFsInstanceId++;
   private data: Map<string, FsEntry> = new Map();
   private entryIdentities = new WeakMap<FsEntry, string>();
   private nextEntryIdentity = 1;
@@ -197,7 +199,7 @@ export class InMemoryFs implements IFileSystem {
   private identityFor(entry: FsEntry): string {
     let identity = this.entryIdentities.get(entry);
     if (!identity) {
-      identity = `memfs:${this.nextEntryIdentity++}`;
+      identity = `memfs:${this.fsInstanceId}:${this.nextEntryIdentity++}`;
       this.entryIdentities.set(entry, identity);
     }
     return identity;
@@ -238,14 +240,20 @@ export class InMemoryFs implements IFileSystem {
     const dir = dirname(path);
     if (dir === "/") return;
 
-    if (!this.data.has(dir)) {
-      this.ensureParentDirs(dir);
-      this.data.set(dir, {
-        type: "directory",
-        mode: DEFAULT_DIR_MODE,
-        mtime: new Date(),
-      });
+    const existing = this.data.get(dir);
+    if (existing) {
+      if (existing.type === "file") {
+        throw new Error(`ENOTDIR: not a directory, mkdir '${dir}'`);
+      }
+      return;
     }
+
+    this.ensureParentDirs(dir);
+    this.data.set(dir, {
+      type: "directory",
+      mode: DEFAULT_DIR_MODE,
+      mtime: new Date(),
+    });
   }
 
   // Sync method for writing files
@@ -256,7 +264,32 @@ export class InMemoryFs implements IFileSystem {
     metadata?: { mode?: number; mtime?: Date },
   ): void {
     validatePath(path, "write");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
+    const existing = this.data.get(normalized);
+    if (existing?.type === "directory") {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
+    if (existing?.type === "symlink") {
+      let targetIsDir = false;
+      try {
+        const resolved = this.resolvePathWithSymlinks(normalized);
+        targetIsDir = this.data.get(resolved)?.type === "directory";
+      } catch {
+        targetIsDir = false;
+      }
+      if (targetIsDir) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, write '${path}'`,
+        );
+      }
+    }
     this.ensureParentDirs(normalized);
 
     // Store content - convert to Uint8Array for internal storage
@@ -317,6 +350,16 @@ export class InMemoryFs implements IFileSystem {
       mode: entry.mode,
       mtime: entry.mtime,
     };
+    // If the lazy entry was deleted or replaced while the async provider was
+    // running, do not resurrect or clobber the newer filesystem state.
+    if (this.data.get(path) !== entry) {
+      if (buffer.byteLength > this.maxTotalBytes) {
+        throw new Error(
+          `ENOSPC: in-memory filesystem byte limit exceeded (${this.maxTotalBytes} bytes)`,
+        );
+      }
+      return materialized;
+    }
     this.assertCanAllocate(path, buffer.byteLength);
     this.setEntry(path, materialized);
     return materialized;
@@ -382,6 +425,11 @@ export class InMemoryFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "append");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const normalized = normalizePath(path);
     const existing = this.data.get(normalized);
 
@@ -389,6 +437,20 @@ export class InMemoryFs implements IFileSystem {
       throw new Error(
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
+    }
+    if (existing && existing.type === "symlink") {
+      try {
+        const resolved = this.resolvePathWithSymlinks(normalized);
+        if (this.data.get(resolved)?.type === "directory") {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, write '${path}'`,
+          );
+        }
+      } catch (e) {
+        if ((e as Error).message?.startsWith("EISDIR:")) {
+          throw e;
+        }
+      }
     }
 
     const encoding = getEncoding(options);
@@ -698,6 +760,22 @@ export class InMemoryFs implements IFileSystem {
       if (entry?.type === "file") {
         throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
       }
+      if (entry?.type === "symlink") {
+        if (!options?.recursive) {
+          throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
+        }
+        let targetIsDir = false;
+        try {
+          const resolved = this.resolvePathWithSymlinks(normalized);
+          targetIsDir = this.data.get(resolved)?.type === "directory";
+        } catch {
+          targetIsDir = false;
+        }
+        if (!targetIsDir) {
+          throw new Error(`EEXIST: file already exists, mkdir '${path}'`);
+        }
+        return;
+      }
       // Directory already exists
       if (!options?.recursive) {
         throw new Error(`EEXIST: directory already exists, mkdir '${path}'`);
@@ -706,11 +784,27 @@ export class InMemoryFs implements IFileSystem {
     }
 
     const parent = dirname(normalized);
-    if (parent !== "/" && !this.data.has(parent)) {
-      if (options?.recursive) {
-        this.mkdirSync(parent, { recursive: true });
-      } else {
-        throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
+    if (parent !== "/") {
+      const parentEntry = this.data.get(parent);
+      if (!parentEntry) {
+        if (options?.recursive) {
+          this.mkdirSync(parent, { recursive: true });
+        } else {
+          throw new Error(`ENOENT: no such file or directory, mkdir '${path}'`);
+        }
+      } else if (parentEntry.type !== "directory") {
+        let parentIsDir = false;
+        if (parentEntry.type === "symlink") {
+          try {
+            const resolvedParent = this.resolvePathWithSymlinks(parent);
+            parentIsDir = this.data.get(resolvedParent)?.type === "directory";
+          } catch {
+            parentIsDir = false;
+          }
+        }
+        if (!parentIsDir) {
+          throw new Error(`ENOTDIR: not a directory, mkdir '${path}'`);
+        }
       }
     }
 
@@ -738,7 +832,7 @@ export class InMemoryFs implements IFileSystem {
     // Follow symlinks to get to the actual directory
     const seen = new Set<string>();
     while (entry && entry.type === "symlink") {
-      if (seen.has(normalized)) {
+      if (seen.has(normalized) || seen.size >= MAX_SYMLINK_DEPTH) {
         throw new Error(
           `ELOOP: too many levels of symbolic links, scandir '${path}'`,
         );
@@ -784,6 +878,9 @@ export class InMemoryFs implements IFileSystem {
   async rm(path: string, options?: RmOptions): Promise<void> {
     validatePath(path, "rm");
     const normalized = normalizePath(path);
+    if (normalized === "/") {
+      throw new Error(`EACCES: permission denied, rm '${path}'`);
+    }
     const entry = this.data.get(normalized);
 
     if (!entry) {
@@ -817,8 +914,16 @@ export class InMemoryFs implements IFileSystem {
     if (!srcEntry) {
       throw new Error(`ENOENT: no such file or directory, cp '${src}'`);
     }
+    if (srcNorm === destNorm) {
+      throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
+    }
 
     if (srcEntry.type === "file") {
+      if (this.data.get(destNorm)?.type === "directory") {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, cp '${dest}'`,
+        );
+      }
       this.ensureParentDirs(destNorm);
       // Deep copy: create a new Uint8Array to avoid sharing the buffer reference
       if ("content" in srcEntry) {
@@ -837,9 +942,15 @@ export class InMemoryFs implements IFileSystem {
         this.setEntry(destNorm, { ...srcEntry });
       }
     } else if (srcEntry.type === "symlink") {
-      // Copy the symlink itself (not its target)
+      if (this.data.get(destNorm)?.type === "directory") {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, cp '${dest}'`,
+        );
+      }
+      // Copy the symlink itself (not its target). Use setEntry so overwriting
+      // an existing file properly releases its retained quota bytes.
       this.ensureParentDirs(destNorm);
-      this.data.set(destNorm, { ...srcEntry });
+      this.setEntry(destNorm, { ...srcEntry });
     } else if (srcEntry.type === "directory") {
       if (!options?.recursive) {
         throw new Error(`EISDIR: is a directory, cp '${src}'`);
@@ -885,6 +996,9 @@ export class InMemoryFs implements IFileSystem {
       return;
     }
 
+    if (this.data.get(destNorm)?.type === "directory") {
+      throw new Error(`EISDIR: illegal operation on a directory, mv '${dest}'`);
+    }
     this.ensureParentDirs(destNorm);
     // Reuse the same body while the old path still retains it. The accounting
     // helper therefore sees an existing reference and a rename never needs
@@ -905,8 +1019,8 @@ export class InMemoryFs implements IFileSystem {
   // Change file/directory permissions
   async chmod(path: string, mode: number): Promise<void> {
     validatePath(path, "chmod");
-    const normalized = normalizePath(path);
-    const entry = this.data.get(normalized);
+    const resolved = this.resolvePathWithSymlinks(path);
+    const entry = this.data.get(resolved);
 
     if (!entry) {
       throw new Error(`ENOENT: no such file or directory, chmod '${path}'`);
@@ -917,6 +1031,7 @@ export class InMemoryFs implements IFileSystem {
 
   // Create a symbolic link
   async symlink(target: string, linkPath: string): Promise<void> {
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     const normalized = normalizePath(linkPath);
 
@@ -925,7 +1040,7 @@ export class InMemoryFs implements IFileSystem {
     }
 
     this.ensureParentDirs(normalized);
-    this.data.set(normalized, {
+    this.setEntry(normalized, {
       type: "symlink",
       target,
       mode: SYMLINK_MODE,

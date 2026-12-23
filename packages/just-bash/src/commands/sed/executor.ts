@@ -1,5 +1,6 @@
 // Executor for sed commands
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex } from "../../regex/index.js";
 import { createStringBuilder } from "../../utils/string-builder.js";
@@ -95,7 +96,8 @@ function matchesAddress(
       const pattern = normalizeForJs(breToEre(rawPattern));
       const regex = createUserRegex(pattern);
       return regex.test(line);
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return false;
     }
   }
@@ -338,9 +340,21 @@ function globalReplace(
   input: string,
   regex: import("../../regex/index.js").UserRegex,
   _replacement: string,
-  replaceFn: (match: string, groups: string[]) => string,
+  replaceFn: (match: string, groups: string[], maxBytes: number) => string,
+  maxLen: number,
 ): string {
   const result = createStringBuilder();
+  let totalLen = 0;
+  const appendChecked = (chunk: string): void => {
+    if (maxLen > 0 && chunk.length > maxLen - totalLen) {
+      throw new ExecutionLimitError(
+        `sed: pattern space size limit exceeded (${maxLen} bytes)`,
+        "string_length",
+      );
+    }
+    totalLen += chunk.length;
+    result.append(chunk);
+  };
   let pos = 0;
   let skipZeroLengthAtNextPos = false;
 
@@ -353,14 +367,14 @@ function globalReplace(
     // No match found at or after current position
     if (!match) {
       // Output remaining characters
-      result.append(input.slice(pos));
+      appendChecked(input.slice(pos));
       break;
     }
 
     // Match found, but not at current position
     if (match.index !== pos) {
       // Output characters up to the match
-      result.append(input.slice(pos, match.index));
+      appendChecked(input.slice(pos, match.index));
       pos = match.index;
       skipZeroLengthAtNextPos = false;
       // Process the match we already found instead of searching again at the
@@ -375,7 +389,7 @@ function globalReplace(
     if (skipZeroLengthAtNextPos && matchedText.length === 0) {
       // Skip this zero-length match, output the character, advance
       if (pos < input.length) {
-        result.append(input[pos]);
+        appendChecked(input[pos]);
         pos++;
       } else {
         break;
@@ -384,14 +398,15 @@ function globalReplace(
       continue;
     }
 
-    // Apply replacement
-    result.append(replaceFn(matchedText, groups));
+    // Apply replacement within remaining length budget
+    const remaining = maxLen > 0 ? Math.max(0, maxLen - totalLen) : -1;
+    appendChecked(replaceFn(matchedText, groups, remaining));
     skipZeroLengthAtNextPos = false;
 
     if (matchedText.length === 0) {
       // Zero-length match: advance by 1 char, output that char
       if (pos < input.length) {
-        result.append(input[pos]);
+        appendChecked(input[pos]);
         pos++;
       } else {
         break; // At end of string
@@ -411,8 +426,21 @@ function processReplacement(
   replacement: string,
   match: string,
   groups: string[],
+  maxLen = -1,
+  limitLabelLen?: number,
 ): string {
-  let result = "";
+  const result = createStringBuilder();
+  let totalLen = 0;
+  const appendPart = (part: string): void => {
+    if (maxLen >= 0 && part.length > maxLen - totalLen) {
+      throw new ExecutionLimitError(
+        `sed: pattern space size limit exceeded (${limitLabelLen ?? maxLen} bytes)`,
+        "string_length",
+      );
+    }
+    totalLen += part.length;
+    result.append(part);
+  };
   let i = 0;
 
   while (i < replacement.length) {
@@ -420,22 +448,22 @@ function processReplacement(
       if (i + 1 < replacement.length) {
         const next = replacement[i + 1];
         if (next === "&") {
-          result += "&";
+          appendPart("&");
           i += 2;
           continue;
         }
         if (next === "n") {
-          result += "\n";
+          appendPart("\n");
           i += 2;
           continue;
         }
         if (next === "t") {
-          result += "\t";
+          appendPart("\t");
           i += 2;
           continue;
         }
         if (next === "r") {
-          result += "\r";
+          appendPart("\r");
           i += 2;
           continue;
         }
@@ -443,33 +471,33 @@ function processReplacement(
         // \0 is the entire match (same as &)
         const digit = parseInt(next, 10);
         if (digit === 0) {
-          result += match;
+          appendPart(match);
           i += 2;
           continue;
         }
         if (digit >= 1 && digit <= 9) {
-          result += groups[digit - 1] || "";
+          appendPart(groups[digit - 1] || "");
           i += 2;
           continue;
         }
         // Other escaped characters
-        result += next;
+        appendPart(next);
         i += 2;
         continue;
       }
     }
 
     if (replacement[i] === "&") {
-      result += match;
+      appendPart(match);
       i++;
       continue;
     }
 
-    result += replacement[i];
+    appendPart(replacement[i]);
     i++;
   }
 
-  return result;
+  return result.finish();
 }
 
 function checkSpaceSize(
@@ -483,6 +511,23 @@ function checkSpaceSize(
       "string_length",
     );
   }
+}
+
+function recordBufferedOutput(
+  state: SedState,
+  text: string,
+  limits?: SedExecutionLimits,
+): void {
+  const maxLen = limits?.maxStringLength ?? 0;
+  if (maxLen <= 0) return;
+  const next = (state.bufferedOutputChars ?? 0) + text.length + 1;
+  if (next > maxLen) {
+    throw new ExecutionLimitError(
+      `sed: output size limit exceeded (${maxLen} bytes)`,
+      "string_length",
+    );
+  }
+  state.bufferedOutputChars = next;
 }
 
 function executeCommand(
@@ -550,6 +595,9 @@ function executeCommand(
           // Mark substitution as successful BEFORE replacement (for t/T commands)
           state.substitutionMade = true;
 
+          const maxLen = limits?.maxStringLength ?? 0;
+          const replaceLimit = maxLen > 0 ? maxLen : -1;
+
           // Handle Nth occurrence
           if (
             subCmd.nthOccurrence &&
@@ -568,7 +616,13 @@ function executeCommand(
                 count++;
                 if (count === nth) {
                   const groups = args.slice(0, -2) as string[];
-                  return processReplacement(subCmd.replacement, match, groups);
+                  return processReplacement(
+                    subCmd.replacement,
+                    match,
+                    groups,
+                    replaceLimit,
+                    maxLen,
+                  );
                 }
                 return match;
               },
@@ -581,8 +635,15 @@ function executeCommand(
               state.patternSpace,
               regex,
               subCmd.replacement,
-              (match, groups) =>
-                processReplacement(subCmd.replacement, match, groups),
+              (match, groups, remaining) =>
+                processReplacement(
+                  subCmd.replacement,
+                  match,
+                  groups,
+                  remaining,
+                  maxLen,
+                ),
+              maxLen,
             );
           } else {
             state.patternSpace = regex.replace(
@@ -590,17 +651,27 @@ function executeCommand(
               (match, ...args) => {
                 // Extract captured groups (all args before the last two which are offset and string)
                 const groups = args.slice(0, -2) as string[];
-                return processReplacement(subCmd.replacement, match, groups);
+                return processReplacement(
+                  subCmd.replacement,
+                  match,
+                  groups,
+                  replaceLimit,
+                  maxLen,
+                );
               },
             );
           }
 
+          checkSpaceSize(state.patternSpace, maxLen, "pattern space");
+
           if (subCmd.printOnMatch) {
             // p flag - immediately print pattern space after substitution
+            recordBufferedOutput(state, state.patternSpace, limits);
             state.lineNumberOutput.push(state.patternSpace);
           }
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Invalid regex, skip
       }
       break;
@@ -608,17 +679,19 @@ function executeCommand(
 
     case "print":
       // p - immediately print pattern space
+      recordBufferedOutput(state, state.patternSpace, limits);
       state.lineNumberOutput.push(state.patternSpace);
       break;
 
     case "printFirstLine": {
       // P - print up to first newline
       const newlineIdx = state.patternSpace.indexOf("\n");
-      if (newlineIdx !== -1) {
-        state.lineNumberOutput.push(state.patternSpace.slice(0, newlineIdx));
-      } else {
-        state.lineNumberOutput.push(state.patternSpace);
-      }
+      const line =
+        newlineIdx !== -1
+          ? state.patternSpace.slice(0, newlineIdx)
+          : state.patternSpace;
+      recordBufferedOutput(state, line, limits);
+      state.lineNumberOutput.push(line);
       break;
     }
 
@@ -646,12 +719,14 @@ function executeCommand(
       break;
 
     case "append":
+      recordBufferedOutput(state, cmd.text, limits);
       state.appendBuffer.push(cmd.text);
       break;
 
     case "insert":
       // Insert happens before the current line
       // We'll handle this in the main loop by prepending
+      recordBufferedOutput(state, cmd.text, limits);
       state.appendBuffer.unshift(`__INSERT__${cmd.text}`);
       break;
 
@@ -864,13 +939,8 @@ function executeTransliterate(
   cmd: TransliterateCommand,
 ): string {
   let result = "";
-  for (const char of input) {
-    const idx = cmd.source.indexOf(char);
-    if (idx !== -1) {
-      result += cmd.dest[idx];
-    } else {
-      result += char;
-    }
+  for (const ch of input) {
+    result += cmd.map.get(ch) ?? ch;
   }
   return result;
 }
@@ -980,6 +1050,11 @@ export function executeCommands(
           const nextLine =
             ctx.lines[ctx.currentLineIndex + state.linesConsumedInCycle];
           state.patternSpace += `\n${nextLine}`;
+          checkSpaceSize(
+            state.patternSpace,
+            limits?.maxStringLength ?? 0,
+            "pattern space",
+          );
           state.lineNumber =
             ctx.currentLineIndex + state.linesConsumedInCycle + 1;
         } else {
