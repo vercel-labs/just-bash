@@ -561,7 +561,7 @@ export async function prepareCaseModification(
       charPattern = createUserRegex(`^(?:${patternRegexStr})$`);
     } catch (error) {
       rethrowFatalExecutionError(error);
-      return value;
+      return (value) => value;
     }
     const transform =
       operation.direction === "upper"

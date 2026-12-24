@@ -550,7 +550,8 @@ export function hasQuotedMultiValueAt(
           if (
             innerPart.type === "ParameterExpansion" &&
             innerPart.parameter === "@" &&
-            !innerPart.operation // plain $@ without operations
+            (!innerPart.operation ||
+              innerPart.operation.type === "CaseModification")
           ) {
             return true;
           }

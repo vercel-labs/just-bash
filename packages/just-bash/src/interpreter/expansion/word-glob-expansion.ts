@@ -560,10 +560,9 @@ const arrayListParameter = /^([a-zA-Z_][a-zA-Z0-9_]*)\[([@*])\]$/;
 function isQuotedListParameter(part: WordPart): part is ParameterExpansionPart {
   return (
     part.type === "ParameterExpansion" &&
-    (!part.operation ||
-      part.operation.type === "CaseModification" ||
-      part.operation.type === "Substring") &&
-    (part.parameter === "@" ||
+    (part.operation?.type === "ArrayKeys" ||
+      part.operation?.type === "VarNamePrefix" ||
+      part.parameter === "@" ||
       part.parameter === "*" ||
       arrayListParameter.test(part.parameter))
   );
@@ -575,20 +574,16 @@ async function expandQuotedListParameter(
   deps: WordGlobExpansionDeps,
   maxBytes: number,
 ): Promise<string[]> {
-  const array = arrayListParameter.exec(part.parameter);
-  if (part.operation?.type === "Substring") {
-    const quoted: WordPart[] = [{ type: "DoubleQuoted", parts: [part] }];
-    const sliced = array
-      ? await handleArraySlicing(ctx, quoted, deps.evaluateArithmetic)
-      : await handlePositionalSlicing(
-          ctx,
-          quoted,
-          deps.evaluateArithmetic,
-          deps.expandPart,
-        );
-    return sliced?.values ?? [];
+  if (part.operation && part.operation.type !== "CaseModification") {
+    // Reuse standalone quoted expansion to preserve the adjacent operation's words.
+    const quoted: WordNode = {
+      type: "Word",
+      parts: [{ type: "DoubleQuoted", parts: [part] }],
+    };
+    return (await expandWordWithGlobImpl(ctx, quoted, deps)).values;
   }
 
+  const array = arrayListParameter.exec(part.parameter);
   let values: string[];
   if (array) {
     const name = resolveNameref(ctx, array[1]) ?? array[1];
@@ -673,6 +668,12 @@ function expandBraceTildePrefix(
 }
 
 function hasQuotedCaseModification(part: WordPart): boolean {
+  if (part.type === "BraceExpansion") {
+    return part.items.some(
+      (item) =>
+        item.type === "Word" && item.word.parts.some(hasQuotedCaseModification),
+    );
+  }
   return (
     part.type === "DoubleQuoted" &&
     part.parts.some(

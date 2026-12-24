@@ -49,6 +49,40 @@ describe("quoted case modification of argument lists", () => {
       'a=(ab cd); b=(ef gh); set -- "${a[@]:0:2}${b[@]^}"',
       "3\n<ab>\n<cdEf>\n<Gh>\n",
     ],
+    ['a=(x y); b=(z); set -- "${a[@]/x/X}${b[@]^}"', "2\n<X>\n<yZ>\n"],
+    [
+      'a=(ax bx); b=(c d); set -- "${a[@]/x/z}${b[@]^}"',
+      "3\n<az>\n<bzC>\n<D>\n",
+    ],
+    [
+      'a=("x a" xb); b=(c d); set -- "${a[@]#x}${b[@]^}"',
+      "3\n< a>\n<bC>\n<D>\n",
+    ],
+    [
+      'a=(ab cd); set -- xa xb; set -- "${a[@]^}${@/x/y}"',
+      "3\n<Ab>\n<Cdya>\n<yb>\n",
+    ],
+    [
+      'a=(ab cd); set -- xa xb; set -- "${@#x}${a[@]^}"',
+      "3\n<a>\n<bAb>\n<Cd>\n",
+    ],
+    [
+      'a=(ab cd); b=(ef gh); set -- "${!a[@]}${b[@]^}"',
+      "3\n<0>\n<1Ef>\n<Gh>\n",
+    ],
+    ['a=(x y); b=(z); set -- "${a[@]/x/}${b[@]^}"', "2\n<>\n<yZ>\n"],
+    [
+      'a=(ab cd); b=(ef gh); set -- "${a[@]@Q}${b[@]^}"',
+      "3\n<'ab'>\n<'cd'Ef>\n<Gh>\n",
+    ],
+    ['IFS=:; a=(x y); b=(z); set -- "${a[*]/x/X}""${b[@]^}"', "1\n<X:yZ>\n"],
+    ['IFS=:; a=(x y); b=(z); set -- "${a[*]}${b[@]^}"', "1\n<x:yZ>\n"],
+    ['a=(ab cd); set -- {x"${a[@]^}",y}', "3\n<xAb>\n<Cd>\n<y>\n"],
+    ['a=(ab cd); set -- {x,{y"${a[@]^}",z}}', "4\n<x>\n<yAb>\n<Cd>\n<z>\n"],
+    [
+      'a=(ab cd); set -- {x"${a[@]^}",y}"tail"',
+      "3\n<xAb>\n<Cdtail>\n<ytail>\n",
+    ],
     ['a=(ab cd); set -- {x,y}"${a[@]^}"', "4\n<xAb>\n<Cd>\n<yAb>\n<Cd>\n"],
     [
       `: > starX; a=(x); set -- {'star*',other}"\${a[@]^}"`,
@@ -75,6 +109,12 @@ describe("quoted case modification of argument lists", () => {
       `${script}; echo "$#"; while [ "$#" -gt 0 ]; do printf '<%s>\\n' "$1"; shift; done`,
     );
     expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  it("rejects multiple case-modified redirect targets", async () => {
+    const result = await new Bash().exec('set -- ab cd; : > "${@^}"');
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("ambiguous redirect");
   });
 
   it("keeps the aggregate string limit when splitting case-modified words", async () => {
