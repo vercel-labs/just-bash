@@ -255,6 +255,21 @@ function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
   return 0;
 }
 
+function isTypeEnabledInConfig(
+  config: ResolvedNoEvalConfig,
+  type: NoEvalViolationType,
+): boolean {
+  if (type === "webassembly") return config.blockWebAssembly;
+  if (type === "shadow_realm") return config.blockShadowRealm;
+  if (type === "timer_string_eval") {
+    return config.blockStringTimers;
+  }
+  if (type === "error_prepare_stack_trace") {
+    return config.prepareStackTrace === "block";
+  }
+  return true;
+}
+
 function readOwnConfigProp<K extends keyof NoEvalConfig>(
   options: NoEvalConfig | undefined,
   key: K,
@@ -622,6 +637,7 @@ export class NoEvalBox {
       boundaryFn?: StackBoundaryFn,
     ): boolean =>
       !s.config.auditMode &&
+      isTypeEnabledInConfig(s.config, type) &&
       !safeSetHas(s.config.excludeViolationTypes, type) &&
       !isAllowedByCaller(type, s.config.allowCallers, boundaryFn);
 
@@ -631,6 +647,7 @@ export class NoEvalBox {
       boundaryFn?: StackBoundaryFn,
     ): boolean =>
       s.config.auditMode &&
+      isTypeEnabledInConfig(s.config, type) &&
       !safeSetHas(s.config.excludeViolationTypes, type) &&
       !isAllowedByCaller(type, s.config.allowCallers, boundaryFn);
 
@@ -696,6 +713,32 @@ export class NoEvalBox {
           return false;
         });
         return strictest;
+      },
+      shouldSanitizePrepareStackTrace(boundaryFn?: StackBoundaryFn): boolean {
+        let sanitize = false;
+        walkProtectedStores(als.getStore(), (s) => {
+          if (
+            s.config.prepareStackTrace === "sanitize" &&
+            !s.config.auditMode &&
+            !safeSetHas(
+              s.config.excludeViolationTypes,
+              "error_prepare_stack_trace",
+            ) &&
+            !isAllowedByCaller(
+              "error_prepare_stack_trace",
+              s.config.allowCallers,
+              boundaryFn,
+            )
+          ) {
+            sanitize = true;
+            return true;
+          }
+          return false;
+        });
+        return sanitize;
+      },
+      isOptOutActive(): boolean {
+        return hasActiveTrustedFrame(als.getStore());
       },
       runWithoutOptOut<T>(fn: () => T): T {
         const current = als.getStore();

@@ -1531,6 +1531,8 @@ export interface PatchController {
   shouldAudit(type: NoEvalViolationType, boundaryFn?: StackBoundaryFn): boolean;
   isFeatureEnabled(feature: FeatureFlag): boolean;
   getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode;
+  shouldSanitizePrepareStackTrace?(boundaryFn?: StackBoundaryFn): boolean;
+  isOptOutActive?(): boolean;
   runWithoutOptOut?<T>(fn: () => T): T;
   hasConcurrentEnforcingScope?(): boolean;
   recordViolation(
@@ -2299,7 +2301,31 @@ export function applyNoEvalPatches(
         addProtectedTarget(nativeError);
 
         const rawToSanitized = new NativeWeakMap<PrepareFn, PrepareFn>();
+        const rawToOptOutSuspended = new NativeWeakMap<PrepareFn, PrepareFn>();
         const sanitizedToRaw = new NativeWeakMap<PrepareFn, PrepareFn>();
+
+        const getOrCreateOptOutSuspendedPrepare = (
+          fn: PrepareFn,
+        ): PrepareFn => {
+          const existing = safeWeakMapGet(rawToOptOutSuspended, fn);
+          if (existing) {
+            return existing;
+          }
+          const wrapped: PrepareFn = function noEvalSuspendedPrepareStackTrace(
+            this: unknown,
+            err: unknown,
+            structuredStackTrace: unknown,
+          ): unknown {
+            const invoke = (): unknown =>
+              nativeReflectApply(fn, this, [err, structuredStackTrace]);
+            return controller.runWithoutOptOut
+              ? controller.runWithoutOptOut(invoke)
+              : invoke();
+          };
+          safeWeakMapSet(rawToOptOutSuspended, fn, wrapped);
+          safeWeakMapSet(sanitizedToRaw, wrapped, fn);
+          return wrapped;
+        };
 
         const getOrCreateSanitizedPrepare = (fn: PrepareFn): PrepareFn => {
           const existing = safeWeakMapGet(rawToSanitized, fn);
@@ -2403,13 +2429,23 @@ export function applyNoEvalPatches(
             if (typeof rawPrepareValue !== "function") {
               return rawPrepareValue;
             }
-            const checkShouldSanitize = (): boolean =>
-              controller.isActive() &&
-              controller.getPrepareStackTraceMode() === "sanitize" &&
-              controller.shouldBlock(
-                "error_prepare_stack_trace",
-                prepareStackTraceGet as StackBoundaryFn,
+            const checkShouldSanitize = (): boolean => {
+              if (!controller.isActive()) {
+                return false;
+              }
+              if (controller.shouldSanitizePrepareStackTrace) {
+                return controller.shouldSanitizePrepareStackTrace(
+                  prepareStackTraceGet as StackBoundaryFn,
+                );
+              }
+              return (
+                controller.getPrepareStackTraceMode() === "sanitize" &&
+                controller.shouldBlock(
+                  "error_prepare_stack_trace",
+                  prepareStackTraceGet as StackBoundaryFn,
+                )
               );
+            };
             const shouldSanitize = withInternalPrepareMode("native", () =>
               controller.runWithoutOptOut
                 ? controller.runWithoutOptOut(checkShouldSanitize)
@@ -2417,6 +2453,15 @@ export function applyNoEvalPatches(
             );
             if (shouldSanitize) {
               return getOrCreateSanitizedPrepare(rawPrepareValue as PrepareFn);
+            }
+            if (
+              controller.isActive() &&
+              controller.isOptOutActive?.() &&
+              controller.runWithoutOptOut
+            ) {
+              return getOrCreateOptOutSuspendedPrepare(
+                rawPrepareValue as PrepareFn,
+              );
             }
             return rawPrepareValue;
           };
@@ -2472,14 +2517,6 @@ export function applyNoEvalPatches(
               );
               throw new NoEvalViolationError(message, violation);
             }
-            if (controller.shouldAudit(violationType, boundaryFn)) {
-              controller.recordViolation(
-                violationType,
-                "Error.prepareStackTrace",
-                `Error.prepareStackTrace ${pastTense} (audit mode)`,
-                { boundaryFn, mode: "audit" },
-              );
-            }
           }
           if (controller.hasConcurrentEnforcingScope?.()) {
             const message = `Error.prepareStackTrace ${action} is blocked by no-eval`;
@@ -2490,6 +2527,18 @@ export function applyNoEvalPatches(
               { boundaryFn, mode: "block" },
             );
             throw new NoEvalViolationError(message, violation);
+          }
+          if (mode !== "allow") {
+            const violationType: NoEvalViolationType =
+              mode === "block" ? "error_prepare_stack_trace" : "tamper_attempt";
+            if (controller.shouldAudit(violationType, boundaryFn)) {
+              controller.recordViolation(
+                violationType,
+                "Error.prepareStackTrace",
+                `Error.prepareStackTrace ${pastTense} (audit mode)`,
+                { boundaryFn, mode: "audit" },
+              );
+            }
           }
         };
 
@@ -2531,7 +2580,8 @@ export function applyNoEvalPatches(
               controller.shouldBlock(
                 "tamper_attempt",
                 errorSetProtoTrap as StackBoundaryFn,
-              )
+              ) ||
+              controller.hasConcurrentEnforcingScope?.()
             ) {
               const message = "Error setPrototypeOf is blocked by no-eval";
               const violation = controller.recordViolation(
@@ -2560,19 +2610,6 @@ export function applyNoEvalPatches(
                   mode: "audit",
                 },
               );
-            }
-            if (controller.hasConcurrentEnforcingScope?.()) {
-              const message = "Error setPrototypeOf is blocked by no-eval";
-              const violation = controller.recordViolation(
-                "tamper_attempt",
-                "Error",
-                message,
-                {
-                  boundaryFn: errorSetProtoTrap as StackBoundaryFn,
-                  mode: "block",
-                },
-              );
-              throw new NoEvalViolationError(message, violation);
             }
           }
           return nativeReflectSetPrototypeOf(target, proto);
@@ -2874,7 +2911,10 @@ export function applyNoEvalPatches(
     detail: string,
     boundaryFn?: StackBoundaryFn,
   ): void => {
-    if (controller.shouldBlock("tamper_attempt", boundaryFn)) {
+    if (
+      controller.shouldBlock("tamper_attempt", boundaryFn) ||
+      controller.hasConcurrentEnforcingScope?.()
+    ) {
       const message = `${path} ${detail} is blocked by no-eval`;
       const violation = controller.recordViolation(
         "tamper_attempt",
@@ -2891,16 +2931,6 @@ export function applyNoEvalPatches(
         `${path} ${detail} attempted (audit mode)`,
         { boundaryFn, mode: "audit" },
       );
-    }
-    if (controller.hasConcurrentEnforcingScope?.()) {
-      const message = `${path} ${detail} is blocked by no-eval`;
-      const violation = controller.recordViolation(
-        "tamper_attempt",
-        path,
-        message,
-        { boundaryFn, mode: "block" },
-      );
-      throw new NoEvalViolationError(message, violation);
     }
   };
 
@@ -3993,6 +4023,20 @@ export function installNoEval(
     },
     getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
       return resolved.prepareStackTrace;
+    },
+    isOptOutActive(): boolean {
+      if (!allowOptOut) {
+        return false;
+      }
+      if (optOutAls !== null) {
+        const currentToken = optOutAls.getStore();
+        return (
+          currentToken !== undefined &&
+          safeHasOwn(currentToken, "active") &&
+          currentToken.active === true
+        );
+      }
+      return syncAllowStack.length > 0;
     },
     runWithoutOptOut<T>(fn: () => T): T {
       if (!allowOptOut) {
