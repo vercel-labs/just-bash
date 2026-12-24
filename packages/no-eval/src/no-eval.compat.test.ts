@@ -155,7 +155,10 @@ describe("no-eval compatibility and config validation", () => {
   it("evicts emptyProbe entries before real violations, freezes recorded violations, and ignores inherited Object.prototype.value in CallSite", () => {
     const script = `
       import { installNoEval } from ${JSON.stringify(distIndexUrl)};
-      const handle = installNoEval({ logViolations: false });
+      const handle = installNoEval({
+        prepareStackTrace: "sanitize",
+        logViolations: false,
+      });
       for (let i = 0; i < 1005; i++) {
         try { new Function(""); } catch {}
       }

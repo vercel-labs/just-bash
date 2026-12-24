@@ -83,7 +83,7 @@ describe("no-eval exhaustive escape matrix", () => {
 
       // Native V8 configurable: false forbids redefining or deleting locked descriptors
       for (const [label, fn] of [
-        ["Object.defineProperty(Error, prepareStackTrace)", () => Object.defineProperty(Error, "prepareStackTrace", { value: () => 1 })],
+        ["Object.defineProperty(Error, stackTraceLimit accessor)", () => Object.defineProperty(Error, "stackTraceLimit", { get() { return 0; } })],
         ["Object.defineProperty(globalThis, Function)", () => Object.defineProperty(globalThis, "Function", { value: () => 1 })],
         ["Object.defineProperty(Function.prototype, constructor)", () => Object.defineProperty(Function.prototype, "constructor", { value: () => 1 })],
       ]) {
@@ -99,13 +99,13 @@ describe("no-eval exhaustive escape matrix", () => {
         failures.push("Reflect.deleteProperty(globalThis, eval) should return false");
       }
 
-      // Default prepareStackTraceMode ("sanitize") works for depd while stripping getFunction()/getThis()
+      // Default prepareStackTrace is "allow" — Error.prepareStackTrace stays native with 0 overhead
       const prevPrepare = Error.prepareStackTrace;
       Error.prepareStackTrace = (_, sites) => sites;
       const sites = new Error("depd-probe").stack;
       Error.prepareStackTrace = prevPrepare;
-      if (!Array.isArray(sites) || sites[0].getFunction() !== undefined || sites[0].getThis() !== undefined) {
-        failures.push("Error.prepareStackTrace sanitize mode failed in lock.js");
+      if (!Array.isArray(sites) || typeof sites[0].getLineNumber() !== "number") {
+        failures.push("Error.prepareStackTrace broke in lock.js");
       }
 
       // delete globalThis.eval must NOT delete non-configurable descriptor
@@ -170,11 +170,11 @@ describe("no-eval exhaustive escape matrix", () => {
         }
       }
       let defineErr;
-      try { Object.defineProperty(Error, "prepareStackTrace", { value: () => 1 }); } catch (e) { defineErr = e; }
+      try { Object.defineProperty(Error, "stackTraceLimit", { get() { return 0; } }); } catch (e) { defineErr = e; }
       if (!(defineErr instanceof TypeError)) {
-        throw new Error("Expected TypeError redefining Error.prepareStackTrace, got " + String(defineErr));
+        throw new Error("Expected TypeError redefining Error.stackTraceLimit as accessor, got " + String(defineErr));
       }
-      // Sloppy-mode CJS depd-style Error.prepareStackTrace must strip getFunction() & getThis()
+      // Error.prepareStackTrace stays native in default "allow" mode
       function sloppyProbe() {
         const prev = Error.prepareStackTrace;
         Error.prepareStackTrace = (_, sites) => sites;
@@ -183,8 +183,8 @@ describe("no-eval exhaustive escape matrix", () => {
         return sites;
       }
       const cjsSites = sloppyProbe();
-      if (!Array.isArray(cjsSites) || cjsSites[0].getFunction() !== undefined || cjsSites[0].getThis() !== undefined || cjsSites[0].getFunctionName() !== "sloppyProbe") {
-        throw new Error("CJS prepareStackTrace sanitize failed");
+      if (!Array.isArray(cjsSites) || cjsSites[0].getFunctionName() !== "sloppyProbe") {
+        throw new Error("CJS prepareStackTrace failed");
       }
       console.log("CJS_LOCK_OK");
     `;
@@ -254,9 +254,9 @@ describe("no-eval exhaustive escape matrix", () => {
         }
       }
       let defineErr;
-      try { Object.defineProperty(Error, "prepareStackTrace", { value: () => 1 }); } catch (e) { defineErr = e; }
+      try { Object.defineProperty(Error, "stackTraceLimit", { get() { return 0; } }); } catch (e) { defineErr = e; }
       if (!(defineErr instanceof TypeError)) {
-        throw new Error("Browser defineProperty(Error, prepareStackTrace) should throw TypeError");
+        throw new Error("Browser defineProperty(Error, stackTraceLimit accessor) should throw TypeError");
       }
 
       // Synchronous allowEval works via sync stack guard in browser bundle
@@ -513,7 +513,7 @@ describe("no-eval exhaustive escape matrix", () => {
     const script = `
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
-      installNoEval();
+      installNoEval({ prepareStackTrace: "sanitize" });
 
       const origMap = Array.prototype.map;
       const origPush = Array.prototype.push;
@@ -919,12 +919,12 @@ describe("no-eval exhaustive escape matrix", () => {
       if (handle.getViolations().length !== 1) {
         throw new Error("secondary.clearViolations() wiped primary violations!");
       }
-      // Native configurable: false protects Error.prepareStackTrace, eval, Function, setTimeout
+      // Native configurable: false protects Error.stackTraceLimit, eval, Function, setTimeout
       for (const [obj, prop] of [
         [globalThis, "eval"],
         [globalThis, "Function"],
         [Function.prototype, "constructor"],
-        [Error, "prepareStackTrace"],
+        [Error, "stackTraceLimit"],
         [globalThis, "setTimeout"],
       ]) {
         const desc = Object.getOwnPropertyDescriptor(obj, prop);
@@ -1024,29 +1024,18 @@ describe("no-eval exhaustive escape matrix", () => {
     expect(permRes.stdout.trim()).toBe("PERM_REDTEAM_OK");
     expect(permRes.stderr).toContain("[NO_EVAL_VIOLATION]");
 
-    // 3. Real Node.js process.stderr.write hook during installNoEval recordViolation() remains blocked
+    // 3. Post-install process.stderr.write hijack CANNOT mute [NO_EVAL_VIOLATION] alerts on Node (#4)
     const stderrHookScript = `
-      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
-
-      const origWrite = process.stderr.write;
-      let hookRan = false;
-      let hookAttackCaught;
-      process.stderr.write = function(...args) {
-        if (!hookRan) {
-          hookRan = true;
-          try { new Function("return 1")(); } catch (e) { hookAttackCaught = e; }
-        }
-        return origWrite.apply(this, args);
-      };
+      import { installNoEval } from ${JSON.stringify(indexUrl)};
 
       installNoEval();
+      let hookRan = false;
+      process.stderr.write = function() {
+        hookRan = true;
+        return true;
+      };
       try { new Function("return 1")(); } catch {}
-      process.stderr.write = origWrite;
-
-      if (!hookRan) throw new Error("process.stderr.write hook did not run");
-      if (!(hookAttackCaught instanceof NoEvalViolationError)) {
-        throw new Error("process.stderr.write hook bypassed lockdown!");
-      }
+      if (hookRan) throw new Error("Captured stderr.write should bypass post-install process.stderr.write hijack!");
       console.log("STDERR_HOOK_BLOCKED_OK");
     `;
     const stderrRes = spawnSync(
@@ -1056,6 +1045,7 @@ describe("no-eval exhaustive escape matrix", () => {
     );
     expect(stderrRes.status, stderrRes.stderr).toBe(0);
     expect(stderrRes.stdout.trim()).toBe("STDERR_HOOK_BLOCKED_OK");
+    expect(stderrRes.stderr).toContain("[NO_EVAL_VIOLATION]");
   });
 
   it("enforces auto-maintain fixes (CallSite sanitization inside allowEval, cross-bundle denied opt-out logs, auditMode observational setters, fake lock marker resistance)", () => {
@@ -1067,7 +1057,7 @@ describe("no-eval exhaustive escape matrix", () => {
     // 1. CallSite sanitization stays active inside guard.allowEval() by default
     const allowEvalSanitizeScript = `
       import { installNoEval } from ${JSON.stringify(indexUrl)};
-      const guard = installNoEval();
+      const guard = installNoEval({ prepareStackTrace: "sanitize" });
 
       const res = guard.allowEval(() => {
         const computed = new Function("return 21 + 21")();

@@ -11,6 +11,8 @@ export const nativeDefineProperty: typeof Object.defineProperty =
   Object.defineProperty;
 export const nativeGetOwnPropertyDescriptor: typeof Object.getOwnPropertyDescriptor =
   Object.getOwnPropertyDescriptor;
+export const nativeGetOwnPropertySymbols: typeof Object.getOwnPropertySymbols =
+  Object.getOwnPropertySymbols;
 export const nativeGetPrototypeOf: typeof Object.getPrototypeOf =
   Object.getPrototypeOf;
 export const nativeObjectProto: typeof Object.prototype = Object.prototype;
@@ -67,6 +69,12 @@ export const nativeWeakMapGet: typeof WeakMap.prototype.get =
   WeakMap.prototype.get;
 export const nativeWeakMapSet: typeof WeakMap.prototype.set =
   WeakMap.prototype.set;
+
+export const NativeWeakSet: WeakSetConstructor = WeakSet;
+export const nativeWeakSetAdd: typeof WeakSet.prototype.add =
+  WeakSet.prototype.add;
+export const nativeWeakSetHas: typeof WeakSet.prototype.has =
+  WeakSet.prototype.has;
 
 // biome-ignore lint/style/noRestrictedGlobals: standalone zero-dependency package captures RegExp intrinsics
 export type NativeRegExpLike = RegExp;
@@ -295,6 +303,28 @@ export function safeWeakMapSet<K extends object, V>(
     nativeWeakMapSet as (this: WeakMap<K, V>, k: K, v: V) => WeakMap<K, V>,
     map,
     [key, value],
+  );
+}
+
+export function safeWeakSetAdd<T extends object>(
+  set: WeakSet<T>,
+  value: T,
+): void {
+  nativeReflectApply(
+    nativeWeakSetAdd as (this: WeakSet<T>, v: T) => WeakSet<T>,
+    set,
+    [value],
+  );
+}
+
+export function safeWeakSetHas<T extends object>(
+  set: WeakSet<T>,
+  value: T,
+): boolean {
+  return nativeReflectApply(
+    nativeWeakSetHas as (this: WeakSet<T>, v: T) => boolean,
+    set,
+    [value],
   );
 }
 

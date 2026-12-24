@@ -71,30 +71,26 @@ export async function GET(): Promise<Response> {
     runNativeLockProbe("define_property_function", () =>
       Object.defineProperty(globalThis, "Function", { value: () => {} }),
     ),
-    runNativeLockProbe("define_property_prepare_stack_trace", () =>
-      Object.defineProperty(Error, "prepareStackTrace", {
-        value: (_err: unknown, stack: unknown) => stack,
+    runNativeLockProbe("define_property_stack_trace_limit", () =>
+      Object.defineProperty(Error, "stackTraceLimit", {
+        get: () => 0,
       }),
     ),
   ];
 
-  // Verify default `prepareStackTraceMode: "sanitize"` allows depd/source-map-support
-  // while stripping CallSite.getFunction() and CallSite.getThis() to undefined.
+  // Verify default `prepareStackTrace: "allow"` keeps Error.prepareStackTrace native
+  // (zero overhead on new Error().stack) while stack formatters work cleanly.
   const prevPrepare = Error.prepareStackTrace;
-  let prepareStackTraceSanitized = false;
+  let prepareStackTraceWorking = false;
   try {
     Error.prepareStackTrace = (_err, stack) => stack;
     const sites = new Error("nextjs-depd-probe").stack as unknown as Array<{
-      getFunction(): unknown;
-      getThis(): unknown;
       getLineNumber(): number | null | undefined;
       toString(): string;
     }>;
-    prepareStackTraceSanitized =
+    prepareStackTraceWorking =
       Array.isArray(sites) &&
       sites.length > 0 &&
-      sites[0]?.getFunction() === undefined &&
-      sites[0]?.getThis() === undefined &&
       typeof sites[0]?.getLineNumber() === "number" &&
       typeof sites[0]?.toString() === "string";
   } finally {
@@ -104,7 +100,7 @@ export async function GET(): Promise<Response> {
   const allBlocked = results.every((r) => r.blocked);
   return NextResponse.json({
     allBlocked,
-    prepareStackTraceSanitized,
+    prepareStackTraceWorking,
     results,
   });
 }

@@ -73,7 +73,7 @@ export function readSafeCallSiteMethod(
   methodName: string,
 ): ((...args: unknown[]) => unknown) | undefined {
   let cursor: object | null = rawSite;
-  while (cursor !== null) {
+  while (cursor !== null && cursor !== nativeObjectProto) {
     const desc = nativeGetOwnPropertyDescriptor(cursor, methodName);
     if (desc !== undefined) {
       if (safeHasOwn(desc, "value") && typeof desc.value === "function") {
@@ -140,12 +140,58 @@ export type InternalPrepareMode = "none" | "native" | "structured";
 let internalPrepareMode: InternalPrepareMode = "none";
 const trustedPrepareStackTraceGetters = new NativeSet<() => unknown>();
 
-const structuredStackFormatter = function noEvalStructuredFormatter(
+export const structuredStackFormatter: (
+  err: unknown,
+  structuredStackTrace: unknown,
+) => unknown = function noEvalStructuredFormatter(
   _err: unknown,
   structuredStackTrace: unknown,
 ): unknown {
   return structuredStackTrace;
 };
+
+function cloneDescriptorNullProto(
+  desc: PropertyDescriptor | undefined,
+): PropertyDescriptor | undefined {
+  if (!desc) return undefined;
+  const cloned = nativeObjectCreate(null) as PropertyDescriptor;
+  if (nativeObjectHasOwn(desc, "value")) cloned.value = desc.value;
+  if (nativeObjectHasOwn(desc, "writable")) cloned.writable = desc.writable;
+  if (nativeObjectHasOwn(desc, "get")) cloned.get = desc.get;
+  if (nativeObjectHasOwn(desc, "set")) cloned.set = desc.set;
+  cloned.enumerable = Boolean(desc.enumerable);
+  cloned.configurable = Boolean(desc.configurable);
+  return cloned;
+}
+
+/**
+ * Lock `Error.stackTraceLimit` as `{ writable: true, configurable: false }`
+ * in enforcing mode so ordinary `Error.stackTraceLimit = N` writes keep
+ * working while `Object.defineProperty(Error, "stackTraceLimit", { writable: false, configurable: false })`
+ * cannot permanently blind stack capture.
+ */
+export function lockErrorStackTraceLimit(): void {
+  const desc = nativeGetOwnPropertyDescriptor(nativeError, "stackTraceLimit");
+  if (desc && !desc.configurable) {
+    return;
+  }
+  const current =
+    desc &&
+    nativeObjectHasOwn(desc, "value") &&
+    typeof desc.value === "number" &&
+    nativeNumberIsFinite(desc.value)
+      ? desc.value
+      : 10;
+  try {
+    nativeDefineProperty(
+      nativeError,
+      "stackTraceLimit",
+      createNullProtoDataDescriptor(current, true, true, false),
+    );
+  } catch {
+    // Non-extensible Error; proceed best-effort
+  }
+}
 
 export function isTrustedPrepareStackTraceActive(): boolean {
   const desc = nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace");
@@ -197,7 +243,15 @@ export function withInternalPrepareMode<T>(
   // Temporarily ensure Error.stackTraceLimit is a numeric data property >= 64
   // (V8 ignores accessors for stackTraceLimit, so we keep it as a data prop).
   let savedLimitDesc: PropertyDescriptor | undefined;
-  let restoredLimit = false;
+  let savedLimitValue: unknown;
+  let limitRestoreKind: "none" | "assign" | "define" = "none";
+
+  // When our trusted Error.prepareStackTrace getter is not installed (e.g.
+  // default `prepareStackTrace: "allow"` mode), temporarily swap
+  // `Error.prepareStackTrace` only for the synchronous internal capture.
+  let savedPrepareDesc: PropertyDescriptor | undefined;
+  let swappedPrepare = false;
+
   if (mode !== "none") {
     const desc = nativeGetOwnPropertyDescriptor(nativeError, "stackTraceLimit");
     const needsOverride =
@@ -206,34 +260,82 @@ export function withInternalPrepareMode<T>(
       typeof desc.value !== "number" ||
       !nativeNumberIsFinite(desc.value) ||
       desc.value < 64;
-    if (needsOverride && (!desc || desc.configurable)) {
-      if (desc) {
-        const cloned = nativeObjectCreate(null) as PropertyDescriptor;
-        if (nativeObjectHasOwn(desc, "value")) cloned.value = desc.value;
-        if (nativeObjectHasOwn(desc, "writable"))
-          cloned.writable = desc.writable;
-        if (nativeObjectHasOwn(desc, "get")) cloned.get = desc.get;
-        if (nativeObjectHasOwn(desc, "set")) cloned.set = desc.set;
-        cloned.enumerable = Boolean(desc.enumerable);
-        cloned.configurable = Boolean(desc.configurable);
-        savedLimitDesc = cloned;
+    if (needsOverride) {
+      if (desc && !desc.configurable && desc.writable) {
+        savedLimitValue = desc.value;
+        try {
+          (nativeError as { stackTraceLimit: number }).stackTraceLimit = 64;
+          limitRestoreKind = "assign";
+        } catch {
+          // Best-effort
+        }
+      } else if (!desc || desc.configurable) {
+        savedLimitDesc = cloneDescriptorNullProto(desc);
+        try {
+          nativeDefineProperty(
+            nativeError,
+            "stackTraceLimit",
+            createNullProtoDataDescriptor(64, true, true, true),
+          );
+          limitRestoreKind = "define";
+        } catch {
+          // Non-extensible Error; proceed best-effort
+        }
       }
-      try {
-        nativeDefineProperty(
-          nativeError,
-          "stackTraceLimit",
-          createNullProtoDataDescriptor(64, true, true, true),
-        );
-        restoredLimit = true;
-      } catch {
-        // Non-extensible Error; proceed best-effort
+    }
+
+    if (!isTrustedPrepareStackTraceActive()) {
+      const prepDesc = nativeGetOwnPropertyDescriptor(
+        nativeError,
+        "prepareStackTrace",
+      );
+      if (!prepDesc || prepDesc.configurable) {
+        savedPrepareDesc = cloneDescriptorNullProto(prepDesc);
+        try {
+          nativeDefineProperty(
+            nativeError,
+            "prepareStackTrace",
+            createNullProtoDataDescriptor(
+              mode === "structured" ? structuredStackFormatter : undefined,
+              true,
+              false,
+              true,
+            ),
+          );
+          swappedPrepare = true;
+        } catch {
+          // Non-extensible Error; proceed best-effort
+        }
       }
     }
   }
   try {
     return fn();
   } finally {
-    if (restoredLimit) {
+    if (swappedPrepare) {
+      try {
+        if (savedPrepareDesc) {
+          nativeDefineProperty(
+            nativeError,
+            "prepareStackTrace",
+            savedPrepareDesc,
+          );
+        } else {
+          delete (nativeError as { prepareStackTrace?: unknown })
+            .prepareStackTrace;
+        }
+      } catch {
+        // Best-effort restoration
+      }
+    }
+    if (limitRestoreKind === "assign") {
+      try {
+        (nativeError as { stackTraceLimit: unknown }).stackTraceLimit =
+          savedLimitValue;
+      } catch {
+        // Best-effort restoration
+      }
+    } else if (limitRestoreKind === "define") {
       try {
         if (savedLimitDesc) {
           nativeDefineProperty(nativeError, "stackTraceLimit", savedLimitDesc);
@@ -334,8 +436,19 @@ export function installErrorPrepareStackTraceGuard(
   };
 
   const prepareStackTraceSet = function noEvalPrepareStackTraceSet(
+    this: unknown,
     value: unknown,
   ): void {
+    if (this !== nativeError) {
+      if (isObjectLike(this)) {
+        nativeDefineProperty(
+          this,
+          "prepareStackTrace",
+          createNullProtoDataDescriptor(value, true, true, true),
+        );
+      }
+      return;
+    }
     if (opts.mode === "block") {
       if (opts.shouldBlock(prepareStackTraceSet as StackBoundaryFn)) {
         const message =

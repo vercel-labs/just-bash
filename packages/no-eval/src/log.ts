@@ -3,6 +3,7 @@
  * rejection isolation, and bounded frozen violation storage.
  */
 
+import { writeFallbackAlertLine } from "./async-context.js";
 import {
   cloneArray,
   defineIndexProperty,
@@ -103,6 +104,9 @@ export function formatNoEvalViolationLog(
 }
 
 export function emitFallbackConsoleError(line: string): void {
+  if (writeFallbackAlertLine(line)) {
+    return;
+  }
   if (nativeConsoleError && nativeConsole) {
     try {
       nativeReflectApply(nativeConsoleError, nativeConsole, [line]);

@@ -1,5 +1,5 @@
 /**
- * Browser shim for AsyncLocalStorage context tracking (zero Node imports).
+ * Browser shim for AsyncLocalStorage and stderr fallback (zero Node imports).
  */
 
 export interface AsyncContextStorage<T> {
@@ -9,4 +9,8 @@ export interface AsyncContextStorage<T> {
 
 export function createAsyncContextStorage<T>(): AsyncContextStorage<T> | null {
   return null;
+}
+
+export function writeFallbackAlertLine(_line: string): boolean {
+  return false;
 }

@@ -217,7 +217,7 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       expect(attackRes.status).toBe(200);
       const attackJson = (await attackRes.json()) as {
         allBlocked: boolean;
-        prepareStackTraceSanitized: boolean;
+        prepareStackTraceWorking: boolean;
         results: Array<{
           name: string;
           blocked: boolean;
@@ -229,7 +229,7 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
       expect(attackJson.allBlocked, JSON.stringify(attackJson, null, 2)).toBe(
         true,
       );
-      expect(attackJson.prepareStackTraceSanitized).toBe(true);
+      expect(attackJson.prepareStackTraceWorking).toBe(true);
       expect(attackJson.results).toEqual([
         {
           name: "indirect_eval",
@@ -274,7 +274,7 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
           errorName: "TypeError",
         },
         {
-          name: "define_property_prepare_stack_trace",
+          name: "define_property_stack_trace_limit",
           blocked: true,
           violationType: null,
           errorName: "TypeError",

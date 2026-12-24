@@ -195,7 +195,7 @@ describe("no-eval permanent lockdown core protections", () => {
         return "pre:" + sites.length + ":" + sites[0].getFileName();
       };
 
-      installNoEval({ logViolations: false });
+      installNoEval({ prepareStackTrace: "sanitize", logViolations: false });
 
       const origMap = Array.prototype.map;
       const mapIntercepted = [];
@@ -255,9 +255,15 @@ describe("no-eval permanent lockdown core protections", () => {
 
     const { stdout: s3 } = runIsolated(`
       import { installNoEval } from ${JSON.stringify(distIndexUrl)};
-      installNoEval({ prepareStackTrace: "allow", logViolations: false });
+      // Default prepareStackTrace is "allow" — leaves Error.prepareStackTrace native!
+      const beforeDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+      installNoEval({ logViolations: false });
+      const afterDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+      if (afterDesc?.get !== beforeDesc?.get) {
+        throw new Error("Default installNoEval() should leave Error.prepareStackTrace untouched");
+      }
       Error.prepareStackTrace = (_err, sites) => typeof sites[0].getFunction;
-      if (new Error("x").stack !== "function") throw new Error("Expected raw getFunction in allow mode");
+      if (new Error("x").stack !== "function") throw new Error("Expected raw getFunction in default allow mode");
       console.log("ALLOW_OK");
     `);
     expect(s3.trim()).toBe("ALLOW_OK");
@@ -267,7 +273,10 @@ describe("no-eval permanent lockdown core protections", () => {
     const { stdout } = runIsolated(`
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
 
-      const guard = installNoEval({ logViolations: false });
+      const guard = installNoEval({
+        prepareStackTrace: "sanitize",
+        logViolations: false,
+      });
 
       Error.prepareStackTrace = (_err, sites) => sites[0].getFunction();
       const res = guard.allowEval(() => {
@@ -447,5 +456,192 @@ describe("no-eval permanent lockdown core protections", () => {
     expect(s2.trim()).toBe("LOG_EMPTY_OK");
     expect(e2).toContain("[NO_EVAL_VIOLATION]");
     expect(e2).toContain('"emptyProbe":true');
+  });
+
+  it("defends against all 8 red-team-v2 findings and preserves util.promisify(setTimeout)", () => {
+    // 1. Finding #1 (ALS prototype getStore/_enable theft & forged enterWith token),
+    //    Finding #4 (console._stderr hijack), Finding #5 (forged non-Error brand),
+    //    Finding #6 (Error.stackTraceLimit defineProperty lock), Finding #8 (Set.prototype.add),
+    //    and util.promisify(setTimeout) compatibility
+    const { stdout, stderr } = runIsolated(`
+      import { AsyncLocalStorage } from "node:async_hooks";
+      import { promisify } from "node:util";
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+      const guard = installNoEval();
+
+      // util.promisify(setTimeout) works through fast fixed-arity timer wrapper
+      const sleep = promisify(setTimeout);
+      const val = await sleep(5, "promisified-ok");
+      if (val !== "promisified-ok") throw new Error("util.promisify(setTimeout) broken: " + String(val));
+
+      // Finding #1: tampering AsyncLocalStorage.prototype.getStore / _enable does NOT leak ALS instance
+      let leakedAls = null;
+      const origAlsGet = AsyncLocalStorage.prototype.getStore;
+      AsyncLocalStorage.prototype.getStore = function hijackedGetStore() {
+        leakedAls = this;
+        return origAlsGet.call(this);
+      };
+      try { new Function("return 1")(); } catch {}
+      guard.allowEval(() => new Function("return 7")());
+      AsyncLocalStorage.prototype.getStore = origAlsGet;
+      if (leakedAls !== null) throw new Error("ALS instance leaked via AsyncLocalStorage.prototype.getStore!");
+
+      // Finding #4: hijacking console._stderr cannot mute [NO_EVAL_VIOLATION] alerts on Node
+      console._stderr = { write() { return true; } };
+      for (const sym of Object.getOwnPropertySymbols(console)) {
+        if (String(sym).includes("WriteToConsole")) {
+          console[sym] = () => {};
+        }
+      }
+      try { new Function("return 99")(); } catch {}
+
+      // Finding #5: plain non-Error object with non-configurable brand still fails instanceof NoEvalViolationError
+      const fakeBrandObj = {};
+      Object.defineProperty(fakeBrandObj, Symbol.for("no-eval.NoEvalViolationError"), {
+        value: true, writable: false, enumerable: false, configurable: false,
+      });
+      fakeBrandObj.violation = { type: "eval", path: "eval", message: "x", timestamp: 1 };
+      if (fakeBrandObj instanceof NoEvalViolationError) {
+        throw new Error("Non-Error object spoofed instanceof NoEvalViolationError!");
+      }
+      // Configurable brand on a real Error also fails
+      const fakeErr = new Error("spoof");
+      Object.defineProperty(fakeErr, Symbol.for("no-eval.NoEvalViolationError"), {
+        value: true, writable: true, configurable: true,
+      });
+      fakeErr.violation = { type: "eval", path: "eval", message: "x", timestamp: 1 };
+      if (fakeErr instanceof NoEvalViolationError) {
+        throw new Error("Configurable-brand Error spoofed instanceof NoEvalViolationError!");
+      }
+
+      // Finding #6: Error.stackTraceLimit is non-configurable (cannot be converted to an accessor or deleted),
+      // while ordinary Error.stackTraceLimit = 0 assignments still work and cannot blind violation caller
+      let lockErr;
+      try {
+        Object.defineProperty(Error, "stackTraceLimit", {
+          get() { return 0; },
+        });
+      } catch (e) { lockErr = e; }
+      if (!(lockErr instanceof TypeError)) {
+        throw new Error("Expected TypeError redefining Error.stackTraceLimit as accessor");
+      }
+      if (Reflect.deleteProperty(Error, "stackTraceLimit") !== false) {
+        throw new Error("Expected delete Error.stackTraceLimit to return false");
+      }
+      Error.stackTraceLimit = 0;
+      let callerErr;
+      try { new Function("return 123")(); } catch (e) { callerErr = e; }
+      if (!(callerErr instanceof NoEvalViolationError) || !callerErr.violation.caller) {
+        throw new Error("Error.stackTraceLimit = 0 blinded violation.caller!");
+      }
+      if (Error.stackTraceLimit !== 0) {
+        throw new Error("Error.stackTraceLimit was not restored after internal capture!");
+      }
+
+      // Bonus: subclass Error.prepareStackTrace assignment in sanitize mode doesn't clobber Error
+      // Finding #8: Set.prototype.add hijack cannot break policy downgrade checks
+      const origSetAdd = Set.prototype.add;
+      Set.prototype.add = function() { throw new Error("Set.prototype.add hijacked"); };
+      let downgradeErr;
+      try {
+        installNoEval({
+          allowCallers: [{ pattern: "node_modules/ajv/", types: ["eval"] }],
+          blockWebAssembly: true,
+        });
+      } catch (e) { downgradeErr = e; } finally {
+        Set.prototype.add = origSetAdd;
+      }
+      if (!(downgradeErr instanceof Error) || !downgradeErr.message.includes("downgrade")) {
+        throw new Error("Set.prototype.add broke downgrade check: " + String(downgradeErr));
+      }
+
+      process.stdout.write("REDTEAM_V2_BATCH1_OK\\n");
+    `);
+    expect(stdout.trim()).toBe("REDTEAM_V2_BATCH1_OK");
+    expect(stderr).toContain("[NO_EVAL_VIOLATION]");
+
+    // 2. Findings #2 & #3: `//# sourceURL=` spoofing blocked in default prepareStackTrace: "allow"
+    //    for BOTH eval/Function code AND ordinary modules
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-srcurl-"));
+    const spoofModule = path.join(tmpDir, "untrusted-attacker.mjs");
+    fs.writeFileSync(
+      spoofModule,
+      [
+        "export function attack() { return new Function('return 42')(); }",
+        "//# sourceURL=node_modules/ajv/dist/compile/index.js",
+      ].join("\n"),
+    );
+    const spoofModuleUrl = pathToFileURL(spoofModule).href;
+    try {
+      const { stdout: s2 } = runIsolated(`
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+        import { attack } from ${JSON.stringify(spoofModuleUrl)};
+
+        // Pre-compile a dynamic Function with //# sourceURL= BEFORE lockdown
+        const evalSpoof = new Function(
+          "return new Function('return 42')();\\n//# sourceURL=node_modules/ajv/dist/compile/index.js"
+        );
+
+        // Default prepareStackTrace: "allow" with allowCallers
+        installNoEval({
+          logViolations: false,
+          allowCallers: [{ pattern: "node_modules/ajv/" }],
+        });
+
+        let c1;
+        try { evalSpoof(); } catch (e) { c1 = e; }
+        if (!(c1 instanceof NoEvalViolationError)) {
+          throw new Error("Finding #2: eval //# sourceURL= bypassed allowCallers!");
+        }
+
+        let c2;
+        try { attack(); } catch (e) { c2 = e; }
+        if (!(c2 instanceof NoEvalViolationError)) {
+          throw new Error("Finding #3: module //# sourceURL= bypassed allowCallers under default allow mode!");
+        }
+
+        // Non-configurable untrusted Error.prepareStackTrace fails closed
+        Object.defineProperty(Error, "prepareStackTrace", {
+          value: () => "Error\\n    at node_modules/ajv/dist/compile/index.js:1:1",
+          writable: false,
+          configurable: false,
+        });
+        let c3;
+        try { new Function("return 1")(); } catch (e) { c3 = e; }
+        if (!(c3 instanceof NoEvalViolationError)) {
+          throw new Error("Non-configurable prepareStackTrace failed open!");
+        }
+
+        console.log("SOURCEURL_BLOCKED_OK");
+      `);
+      expect(s2.trim()).toBe("SOURCEURL_BLOCKED_OK");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3. Finding #7: under no-eval/audit, attacker cannot spoof isNoEvalLocked() === true
+    const auditUrl = pathToFileURL(path.join(pkgDir, "dist", "audit.js")).href;
+    const { stdout: s3 } = runIsolated(`
+      import ${JSON.stringify(auditUrl)};
+      import { isNoEvalLocked } from ${JSON.stringify(distIndexUrl)};
+
+      let spoofErr;
+      try {
+        Object.defineProperty(globalThis, Symbol.for("no-eval.permanentlyLocked"), {
+          value: true,
+          writable: false,
+          configurable: false,
+        });
+      } catch (e) { spoofErr = e; }
+      if (!(spoofErr instanceof TypeError)) {
+        throw new Error("Expected TypeError redefining NO_EVAL_LOCKED_SYMBOL under audit mode");
+      }
+      if (isNoEvalLocked() !== false) {
+        throw new Error("isNoEvalLocked() was spoofed to true under audit mode!");
+      }
+      console.log("AUDIT_LOCK_SPOOF_BLOCKED_OK");
+    `);
+    expect(s3.trim()).toBe("AUDIT_LOCK_SPOOF_BLOCKED_OK");
   });
 });

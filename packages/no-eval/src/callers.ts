@@ -22,6 +22,7 @@ import {
   nativeCaptureStackTrace,
   nativeDefineProperty,
   nativeError,
+  nativeGetOwnPropertyDescriptor,
   nativeObjectCreate,
   nativeObjectFreeze,
   nativeReflectApply,
@@ -37,6 +38,7 @@ import {
   readOwnOption,
   replaceBackslashes,
   type StackBoundaryFn,
+  safeSetAdd,
   safeSetHas,
   splitLines,
 } from "./primordials.js";
@@ -173,7 +175,7 @@ export function resolveCallerAllowRules(
             `no-eval: allowCallers[${i}].types[${j}] is not a valid violation type`,
           );
         }
-        set.add(t);
+        safeSetAdd(set, t);
       }
       resolvedTypes = set;
     }
@@ -335,19 +337,24 @@ function extractCallSiteLocation(site: unknown): string | undefined {
   if (!isObjectLike(site)) {
     return undefined;
   }
+  const isEvalFn = readSafeCallSiteMethod(site, "isEval");
+  if (
+    isEvalFn !== undefined &&
+    nativeReflectApply(isEvalFn, site, EMPTY_ARGS) === true
+  ) {
+    return undefined;
+  }
+  const getEvalOriginFn = readSafeCallSiteMethod(site, "getEvalOrigin");
+  if (getEvalOriginFn !== undefined) {
+    const evalOrigin = nativeReflectApply(getEvalOriginFn, site, EMPTY_ARGS);
+    if (typeof evalOrigin === "string" && evalOrigin !== "") {
+      return undefined;
+    }
+  }
   let fileName: unknown;
   const getFileName = readSafeCallSiteMethod(site, "getFileName");
   if (getFileName !== undefined) {
     fileName = nativeReflectApply(getFileName, site, EMPTY_ARGS);
-  }
-  if (typeof fileName !== "string" || fileName === "") {
-    const getScriptName = readSafeCallSiteMethod(
-      site,
-      "getScriptNameOrSourceURL",
-    );
-    if (getScriptName !== undefined) {
-      fileName = nativeReflectApply(getScriptName, site, EMPTY_ARGS);
-    }
   }
   if (typeof fileName !== "string" || isUntrustedCallerLocation(fileName)) {
     return undefined;
@@ -394,32 +401,43 @@ function extractLocationFromStackLine(line: string): string {
 function captureAuthenticCallerLocations(
   boundaryFn?: StackBoundaryFn,
 ): Array<string | undefined> {
-  if (hasUntrustedExternalPrepareStackTrace()) {
-    return [];
-  }
-  if (
-    isTrustedPrepareStackTraceActive() &&
-    nativeCaptureStackTrace !== undefined &&
-    boundaryFn !== undefined
-  ) {
+  // On V8 (where Error.captureStackTrace exists), always use structured V8
+  // CallSites — never falling back to string stack parsing where `//# sourceURL=`
+  // or user formatters could spoof paths.
+  if (nativeCaptureStackTrace !== undefined && boundaryFn !== undefined) {
+    if (!isTrustedPrepareStackTraceActive()) {
+      const prepDesc = nativeGetOwnPropertyDescriptor(
+        nativeError,
+        "prepareStackTrace",
+      );
+      if (prepDesc !== undefined && prepDesc.configurable === false) {
+        return [];
+      }
+    }
     const capture = nativeCaptureStackTrace;
     const rawStructured = withInternalPrepareMode("structured", () => {
       const holder = createCleanStackHolder();
       capture(holder, boundaryFn);
       return holder.stack;
     });
-    if (nativeArrayIsArray(rawStructured)) {
-      const len = rawStructured.length;
-      const locations = new NativeArray<string | undefined>(len);
-      for (let i = 0; i < len; i++) {
-        defineIndexProperty(
-          locations,
-          i,
-          extractCallSiteLocation(rawStructured[i]),
-        );
-      }
-      return locations;
+    if (!nativeArrayIsArray(rawStructured)) {
+      return [];
     }
+    const len = rawStructured.length;
+    const locations = new NativeArray<string | undefined>(len);
+    for (let i = 0; i < len; i++) {
+      defineIndexProperty(
+        locations,
+        i,
+        extractCallSiteLocation(rawStructured[i]),
+      );
+    }
+    return locations;
+  }
+
+  // Non-V8 engines (e.g. JSC/Bun or SpiderMonkey without Error.captureStackTrace)
+  if (hasUntrustedExternalPrepareStackTrace()) {
+    return [];
   }
   const lines = captureExternalNativeStackLines(boundaryFn);
   const locations = new NativeArray<string | undefined>(lines.length);

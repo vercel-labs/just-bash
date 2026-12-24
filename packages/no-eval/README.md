@@ -137,7 +137,7 @@ Every violation writes a single grep-friendly, JSON-parseable line to **captured
 | `AsyncGeneratorFunction` (`(async function*(){}).constructor`) | Yes | `"async_generator_function_constructor"` |
 | `setTimeout("code", ms)` / `setInterval("code", ms)` | Yes (`blockStringTimers`) | `"timer_string_eval"` |
 | `ShadowRealm` & `ShadowRealm.prototype.{evaluate,importValue}` | Yes (`blockShadowRealm`) | `"shadow_realm"` |
-| V8 `Error.prepareStackTrace` `CallSite.getFunction()` / `getThis()` | Yes (`prepareStackTrace: "sanitize"`) | `"error_prepare_stack_trace"` |
+| V8 `Error.prepareStackTrace` `CallSite.getFunction()` / `getThis()` | Opt-in (`prepareStackTrace: "sanitize"` or `"block"`) | `"error_prepare_stack_trace"` |
 | `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` | Opt-in (`blockWebAssembly: true`) | `"webassembly"` |
 | Overwriting or deleting locked globals/accessors (`configurable: false`) | Yes | `"tamper_attempt"` (or native `TypeError`) |
 
@@ -172,12 +172,12 @@ Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty
 | `logEmptyProbes` | `boolean` | `false` | Also log empty-body `Function()` / `new Function("")` capability probes |
 | `logger` | `(line, violation) => void \| Promise<void>` | `undefined` | Custom log sink (falls back to captured native `console.error` if it throws or rejects) |
 | `onViolation` | `(violation) => void \| Promise<void>` | `undefined` | Telemetry hook invoked on every violation (sync/async errors isolated) |
-| `prepareStackTrace` | `"sanitize" \| "block" \| "allow"` | `"sanitize"` | How to handle V8 `Error.prepareStackTrace` |
+| `prepareStackTrace` | `"allow" \| "sanitize" \| "block"` | `"allow"` | How to handle V8 `Error.prepareStackTrace` (`"allow"` keeps `new Error().stack` at 1.00x native speed; opt into `"sanitize"` or `"block"` for strict CallSite hardening) |
 | `blockStringTimers` | `boolean` | `true` | Block non-function `setTimeout` / `setInterval` callbacks |
 | `blockShadowRealm` | `boolean` | `true` | Block `ShadowRealm` and `ShadowRealm.prototype.{evaluate,importValue}` |
 | `blockWebAssembly` | `boolean` | `false` | Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` |
 | `excludeViolationTypes` | `NoEvalViolationType[]` | `[]` | Violation types to skip |
-| `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses; prefer anchored `RegExp` patterns like `/\/node_modules\/ajv\/dist\/compile\/index\.js$/`) |
+| `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses; prefer anchored `RegExp` patterns like `/\/node_modules\/ajv\/dist\/compile\/index\.js(?::\d+:\d+)?$/`) |
 
 ---
 

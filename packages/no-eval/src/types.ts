@@ -95,10 +95,10 @@ export interface InstallNoEvalOptions {
   /** Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` (default: `false`). */
   blockWebAssembly?: boolean;
   /**
-   * How to handle V8 `Error.prepareStackTrace` (default: `"sanitize"`):
-   * - `"sanitize"`: allows stack formatters while forcing `CallSite.getFunction()` / `getThis()` to `undefined`.
+   * How to handle V8 `Error.prepareStackTrace` (default: `"allow"`):
+   * - `"allow"`: leaves `Error.prepareStackTrace` untouched for zero overhead on `new Error().stack`.
+   * - `"sanitize"`: allows stack formatters while forcing `CallSite.getFunction()` / `getThis()` to `undefined` (recommended if running legacy sloppy-mode CJS code).
    * - `"block"`: throws `NoEvalViolationError` on any write to `Error.prepareStackTrace`.
-   * - `"allow"`: leaves `Error.prepareStackTrace` untouched.
    */
   prepareStackTrace?: NoEvalPrepareStackTraceMode;
   /**
@@ -152,10 +152,19 @@ const NO_EVAL_ERROR_BRAND: unique symbol = Symbol.for(
 ) as never;
 
 const nativeDefineProperty = Object.defineProperty;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const nativeObjectCreate = Object.create;
 const nativeGetPrototypeOf = Object.getPrototypeOf;
 const nativeReflectApply = Reflect.apply;
 const nativeHasOwnProp = Object.prototype.hasOwnProperty;
+const nativeObjToString = Object.prototype.toString;
+const NativeError = Error;
+const nativeErrorIsError: ((value: unknown) => boolean) | undefined =
+  typeof (Error as ErrorConstructor & { isError?: (value: unknown) => boolean })
+    .isError === "function"
+    ? (Error as ErrorConstructor & { isError: (value: unknown) => boolean })
+        .isError
+    : undefined;
 const nativeObjectHasOwn: (obj: object, prop: PropertyKey) => boolean =
   typeof Object.hasOwn === "function"
     ? Object.hasOwn
@@ -164,6 +173,16 @@ const NativeWeakSet = WeakSet;
 const nativeWeakSetAdd = WeakSet.prototype.add;
 const nativeWeakSetHas = WeakSet.prototype.has;
 const constructedNoEvalErrors = new NativeWeakSet<object>();
+
+function isGenuineError(value: object): boolean {
+  if (nativeErrorIsError !== undefined) {
+    return nativeErrorIsError(value);
+  }
+  return (
+    value instanceof NativeError ||
+    nativeReflectApply(nativeObjToString, value, []) === "[object Error]"
+  );
+}
 
 function createNullProtoDataDesc(
   value: unknown,
@@ -258,12 +277,24 @@ function hasNoEvalViolationErrorInstance(
   ) {
     return true;
   }
+  if (!isGenuineError(instance)) {
+    return false;
+  }
+  const brandDesc = nativeGetOwnPropertyDescriptor(
+    instance,
+    NO_EVAL_ERROR_BRAND,
+  );
+  if (
+    brandDesc === undefined ||
+    brandDesc.value !== true ||
+    brandDesc.writable !== false ||
+    brandDesc.configurable !== false
+  ) {
+    return false;
+  }
   const rec = instance as Record<PropertyKey, unknown>;
   return (
-    nativeObjectHasOwn(rec, NO_EVAL_ERROR_BRAND) &&
-    rec[NO_EVAL_ERROR_BRAND] === true &&
-    nativeObjectHasOwn(rec, "violation") &&
-    isValidViolationShape(rec.violation)
+    nativeObjectHasOwn(rec, "violation") && isValidViolationShape(rec.violation)
   );
 }
 

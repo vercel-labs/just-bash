@@ -28,7 +28,10 @@ import {
   type ResolvedCallerAllowRule,
   resolveCallerAllowRules,
 } from "./callers.js";
-import { installErrorPrepareStackTraceGuard } from "./callsite.js";
+import {
+  installErrorPrepareStackTraceGuard,
+  lockErrorStackTraceLimit,
+} from "./callsite.js";
 import {
   createViolationStore,
   emitNoEvalViolationLog,
@@ -45,10 +48,12 @@ import {
   EMPTY_ARGS,
   isObjectLike,
   NativeArray,
+  NativeWeakSet,
   nativeDefineProperty,
   nativeError,
   nativeFunctionProto,
   nativeGetOwnPropertyDescriptor,
+  nativeGetOwnPropertySymbols,
   nativeGetPrototypeOf,
   nativeObjectCreate,
   nativeObjectFreeze,
@@ -62,6 +67,8 @@ import {
   type StackBoundaryFn,
   safeSetHas,
   safeSetToArray,
+  safeWeakSetAdd,
+  safeWeakSetHas,
   setOwnDataProperty,
 } from "./primordials.js";
 import {
@@ -199,7 +206,7 @@ function resolveInstallOptions(
     "blockWebAssembly",
     readOwnOption(options, "blockWebAssembly") ?? false,
   );
-  setOwnDataProperty(resolved, "prepareStackTrace", rawPrepare ?? "sanitize");
+  setOwnDataProperty(resolved, "prepareStackTrace", rawPrepare ?? "allow");
   setOwnDataProperty(
     resolved,
     "allowOptOut",
@@ -378,6 +385,10 @@ function isRealmLockedAcrossBundles(): boolean {
   ) {
     return false;
   }
+  const policy = readCrossBundlePolicy();
+  if (policy === null || policy.locked !== true || policy.auditMode) {
+    return false;
+  }
   return (
     isNonConfigurableAccessor(nativeFunctionProto, "constructor") &&
     isNonConfigurableAccessor(globalThis, "eval") &&
@@ -497,6 +508,9 @@ let permanentLocked = false;
 
 /** Returns `true` if permanent enforcing `installNoEval()` lockdown is active. */
 export function isNoEvalLocked(): boolean {
+  if (permanentInstalledPolicy !== null) {
+    return permanentLocked;
+  }
   return permanentLocked || isRealmLockedAcrossBundles();
 }
 
@@ -586,6 +600,7 @@ export function installNoEval(
   const optOutAls: AsyncContextStorage<OptOutToken> | null =
     resolved.allowOptOut ? createAsyncContextStorage<OptOutToken>() : null;
   const syncOptOutStack = new NativeArray<OptOutToken>();
+  const validOptOutTokens = new NativeWeakSet<OptOutToken>();
 
   const isOptedOut = (type: NoEvalViolationType): boolean => {
     if (!resolved.allowOptOut) {
@@ -593,13 +608,23 @@ export function installNoEval(
     }
     if (optOutAls !== null) {
       const token = optOutAls.getStore();
-      if (token?.active && safeSetHas(token.types, type)) {
+      if (
+        token !== undefined &&
+        isObjectLike(token) &&
+        safeWeakSetHas(validOptOutTokens, token) &&
+        token.active &&
+        safeSetHas(token.types, type)
+      ) {
         return true;
       }
     }
     for (let i = syncOptOutStack.length - 1; i >= 0; i--) {
       const token = syncOptOutStack[i];
-      if (token.active && safeSetHas(token.types, type)) {
+      if (
+        safeWeakSetHas(validOptOutTokens, token) &&
+        token.active &&
+        safeSetHas(token.types, type)
+      ) {
         return true;
       }
     }
@@ -859,7 +884,10 @@ export function installNoEval(
     );
   }
 
-  // 3. Error.prepareStackTrace
+  // 3. Error.stackTraceLimit & Error.prepareStackTrace
+  if (hardLock) {
+    lockErrorStackTraceLimit();
+  }
   const preparePatched = installErrorPrepareStackTraceGuard({
     mode: resolved.prepareStackTrace,
     hardLock,
@@ -879,48 +907,116 @@ export function installNoEval(
     recordFailure("Error.prepareStackTrace");
   }
 
-  // 4. String-form setTimeout / setInterval
+  // 4. String-form setTimeout / setInterval (fast fixed-arity wrapper — zero Proxy apply tax!)
   if (resolved.blockStringTimers) {
     for (const timerName of ["setTimeout", "setInterval"] as const) {
-      const rawTimer = readOwnValue(globalThis, timerName);
-      if (typeof rawTimer !== "function") continue;
+      const rawTimerVal = readOwnValue(globalThis, timerName);
+      if (typeof rawTimerVal !== "function") continue;
+      const rawTimer = rawTimerVal as (...args: unknown[]) => unknown;
       const path = `globalThis.${timerName}`;
-      const timerApplyTrap = function noEvalTimerApplyTrap(
-        target: (...args: unknown[]) => unknown,
-        thisArg: unknown,
-        args: unknown[],
+      const timerWrapper = function noEvalTimerGuard(
+        callback: unknown,
+        delay?: unknown,
+        a2?: unknown,
+        a3?: unknown,
       ): unknown {
-        if (args.length > 0 && typeof args[0] !== "function") {
+        // biome-ignore lint/complexity/noArguments: zero-allocation fast path for hot setTimeout/setInterval calls
+        const len = arguments.length;
+        if (typeof callback === "function") {
+          if (len === 2) return rawTimer(callback, delay);
+          if (len === 1) return rawTimer(callback);
+          if (len === 3) return rawTimer(callback, delay, a2);
+          if (len === 4) return rawTimer(callback, delay, a2, a3);
+          const fwd = new NativeArray<unknown>(len);
+          for (let i = 0; i < len; i++) {
+            // biome-ignore lint/complexity/noArguments: forward 5+ timer arguments without rest-array allocation on common 1..4 arg calls
+            defineIndexProperty(fwd, i, arguments[i]);
+          }
+          return nativeReflectApply(rawTimer, undefined, fwd);
+        }
+        if (len > 0) {
           if (
-            shouldBlock("timer_string_eval", timerApplyTrap as StackBoundaryFn)
+            shouldBlock("timer_string_eval", timerWrapper as StackBoundaryFn)
           ) {
             const message = `${path} with a non-function callback is blocked by no-eval`;
             const violation = recordViolation(
               "timer_string_eval",
               path,
               message,
-              { boundaryFn: timerApplyTrap as StackBoundaryFn, mode: "block" },
+              { boundaryFn: timerWrapper as StackBoundaryFn, mode: "block" },
             );
             throw new NoEvalViolationError(message, violation);
           }
           if (
-            shouldAudit("timer_string_eval", timerApplyTrap as StackBoundaryFn)
+            shouldAudit("timer_string_eval", timerWrapper as StackBoundaryFn)
           ) {
             recordViolation(
               "timer_string_eval",
               path,
               `${path} called with a non-function callback (audit mode)`,
-              { boundaryFn: timerApplyTrap as StackBoundaryFn, mode: "audit" },
+              { boundaryFn: timerWrapper as StackBoundaryFn, mode: "audit" },
             );
           }
         }
-        return nativeReflectApply(target, thisArg, args);
+        const fwd = new NativeArray<unknown>(len);
+        for (let i = 0; i < len; i++) {
+          // biome-ignore lint/complexity/noArguments: forward non-function timer arguments to native timer
+          defineIndexProperty(fwd, i, arguments[i]);
+        }
+        return nativeReflectApply(rawTimer, undefined, fwd);
       };
-      const timerProxy = new nativeProxy(
-        rawTimer as (...args: unknown[]) => unknown,
-        createNullProtoProxyHandler({ apply: timerApplyTrap }),
-      );
-      installGuardedAccessor(globalThis, timerName, timerProxy, path);
+      try {
+        nativeDefineProperty(
+          timerWrapper,
+          "name",
+          createNullProtoDataDescriptor(timerName, false, false, true),
+        );
+        nativeDefineProperty(
+          timerWrapper,
+          "length",
+          createNullProtoDataDescriptor(
+            readOwnValue(rawTimer as object, "length") ?? 1,
+            false,
+            false,
+            true,
+          ),
+        );
+        const symbols = nativeGetOwnPropertySymbols(rawTimer as object);
+        for (let i = 0; i < symbols.length; i++) {
+          const sym = symbols[i];
+          const symDesc = nativeGetOwnPropertyDescriptor(
+            rawTimer as object,
+            sym,
+          );
+          if (!symDesc) continue;
+          if (nativeObjectHasOwn(symDesc, "value")) {
+            nativeDefineProperty(
+              timerWrapper,
+              sym,
+              createNullProtoDataDescriptor(
+                symDesc.value,
+                Boolean(symDesc.writable),
+                Boolean(symDesc.enumerable),
+                Boolean(symDesc.configurable),
+              ),
+            );
+          } else {
+            nativeDefineProperty(
+              timerWrapper,
+              sym,
+              createNullProtoAccessorDescriptor(
+                symDesc.get as (() => unknown) | undefined,
+                symDesc.set as ((v: unknown) => void) | undefined,
+                Boolean(symDesc.enumerable),
+                Boolean(symDesc.configurable),
+              ),
+            );
+          }
+        }
+      } catch {
+        // Best-effort metadata preservation
+      }
+      installGuardedAccessor(globalThis, timerName, timerWrapper, path);
     }
   }
 
@@ -1025,16 +1121,14 @@ export function installNoEval(
   permanentInstalledPolicy = installedPolicy;
   permanentLocked = isEffectivelyLocked;
 
-  if (isEffectivelyLocked) {
-    try {
-      nativeDefineProperty(
-        globalThis,
-        NO_EVAL_LOCKED_SYMBOL,
-        createNullProtoDataDescriptor(true, false, false, false),
-      );
-    } catch {
-      // Non-extensible globalThis; local permanentLocked still tracks lock state
-    }
+  try {
+    nativeDefineProperty(
+      globalThis,
+      NO_EVAL_LOCKED_SYMBOL,
+      createNullProtoDataDescriptor(isEffectivelyLocked, false, false, false),
+    );
+  } catch {
+    // Non-extensible globalThis; local permanentLocked still tracks lock state
   }
   try {
     nativeDefineProperty(
@@ -1112,6 +1206,7 @@ export function installNoEval(
       "types",
       createNullProtoDataDescriptor(types, false, true, false),
     );
+    safeWeakSetAdd(validOptOutTokens, token);
     return token;
   };
 
