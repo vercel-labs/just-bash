@@ -188,4 +188,40 @@ describe("no-eval compatibility and config validation", () => {
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout.trim()).toBe("VIOLATION_STORE_AND_CALLSITE_OK");
   });
+
+  it("rejects non-boolean security options and captures intrinsic CallSite methods even when Error.stackTraceLimit is 0 at import", () => {
+    const script = `
+      Error.stackTraceLimit = 0;
+      const { installNoEval } = await import(${JSON.stringify(distIndexUrl)});
+      if (Error.stackTraceLimit !== 0) {
+        throw new Error("Expected Error.stackTraceLimit to be restored to 0 after import");
+      }
+      for (const bad of [
+        { auditMode: "false" },
+        { allowOptOut: "true" },
+        { logViolations: 0 },
+        { blockStringTimers: "yes" },
+      ]) {
+        let threw = false;
+        try { installNoEval(bad); } catch (e) { threw = /must be a boolean/.test(String(e)); }
+        if (!threw) throw new Error("Expected boolean validation error for " + JSON.stringify(bad));
+      }
+      // Verify allowCallers still works when imported with Error.stackTraceLimit === 0
+      installNoEval({
+        allowOptOut: false,
+        logViolations: false,
+        allowCallers: [{ pattern: "[eval1]", types: ["function_constructor"] }],
+      });
+      const val = new Function("return 42")();
+      if (val !== 42) throw new Error("Expected allowCallers to work after zero-limit import");
+      console.log("BOOL_AND_ZERO_LIMIT_IMPORT_OK");
+    `;
+    const res = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe("BOOL_AND_ZERO_LIMIT_IMPORT_OK");
+  });
 });

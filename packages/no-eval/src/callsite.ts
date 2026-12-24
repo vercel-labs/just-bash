@@ -228,7 +228,39 @@ export const capturedCallSiteMethods: CapturedCallSiteMethods | null = (() => {
     return null;
   }
   let rawSites: unknown;
+  const origLimitDesc = nativeGetOwnPropertyDescriptor(
+    nativeError,
+    "stackTraceLimit",
+  );
+  const needsLimitBoost =
+    !origLimitDesc ||
+    !nativeObjectHasOwn(origLimitDesc, "value") ||
+    typeof origLimitDesc.value !== "number" ||
+    !nativeNumberIsFinite(origLimitDesc.value) ||
+    origLimitDesc.value < 1;
+  let limitRestoreKind: "none" | "assign" | "define" = "none";
+  let savedLimitDesc: PropertyDescriptor | undefined;
+  let savedLimitValue: unknown;
   try {
+    if (needsLimitBoost) {
+      if (
+        origLimitDesc &&
+        !origLimitDesc.configurable &&
+        origLimitDesc.writable
+      ) {
+        savedLimitValue = origLimitDesc.value;
+        (nativeError as { stackTraceLimit: number }).stackTraceLimit = 4;
+        limitRestoreKind = "assign";
+      } else if (!origLimitDesc || origLimitDesc.configurable) {
+        savedLimitDesc = cloneDescriptorNullProto(origLimitDesc);
+        nativeDefineProperty(
+          nativeError,
+          "stackTraceLimit",
+          createNullProtoDataDescriptor(4, true, true, true),
+        );
+        limitRestoreKind = "define";
+      }
+    }
     nativeDefineProperty(
       nativeError,
       "prepareStackTrace",
@@ -251,6 +283,20 @@ export const capturedCallSiteMethods: CapturedCallSiteMethods | null = (() => {
       } else {
         delete (nativeError as { prepareStackTrace?: unknown })
           .prepareStackTrace;
+      }
+    } catch {
+      // Best-effort restoration
+    }
+    try {
+      if (limitRestoreKind === "assign") {
+        (nativeError as { stackTraceLimit: unknown }).stackTraceLimit =
+          savedLimitValue;
+      } else if (limitRestoreKind === "define") {
+        if (savedLimitDesc) {
+          nativeDefineProperty(nativeError, "stackTraceLimit", savedLimitDesc);
+        } else {
+          delete (nativeError as { stackTraceLimit?: unknown }).stackTraceLimit;
+        }
       }
     } catch {
       // Best-effort restoration

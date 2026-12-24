@@ -180,11 +180,32 @@ function resolveInstallOptions(
     readOwnOption(options, "allowCallers"),
   );
 
+  const readBooleanOption = (
+    key:
+      | "auditMode"
+      | "blockStringTimers"
+      | "blockShadowRealm"
+      | "blockWebAssembly"
+      | "allowOptOut"
+      | "logViolations"
+      | "logEmptyProbes",
+    defaultValue: boolean,
+  ): boolean => {
+    const val = readOwnOption(options, key);
+    if (val === undefined) {
+      return defaultValue;
+    }
+    if (typeof val !== "boolean") {
+      throw new nativeError(`no-eval: ${key} must be a boolean`);
+    }
+    return val;
+  };
+
   const resolved = nativeObjectCreate(null) as Record<string, unknown>;
   setOwnDataProperty(
     resolved,
     "auditMode",
-    readOwnOption(options, "auditMode") ?? false,
+    readBooleanOption("auditMode", false),
   );
   setOwnDataProperty(
     resolved,
@@ -195,34 +216,34 @@ function resolveInstallOptions(
   setOwnDataProperty(
     resolved,
     "blockStringTimers",
-    readOwnOption(options, "blockStringTimers") ?? true,
+    readBooleanOption("blockStringTimers", true),
   );
   setOwnDataProperty(
     resolved,
     "blockShadowRealm",
-    readOwnOption(options, "blockShadowRealm") ?? true,
+    readBooleanOption("blockShadowRealm", true),
   );
   setOwnDataProperty(
     resolved,
     "blockWebAssembly",
-    readOwnOption(options, "blockWebAssembly") ?? false,
+    readBooleanOption("blockWebAssembly", false),
   );
   setOwnDataProperty(resolved, "prepareStackTrace", rawPrepare ?? "allow");
   setOwnDataProperty(
     resolved,
     "allowOptOut",
-    readOwnOption(options, "allowOptOut") ?? true,
+    readBooleanOption("allowOptOut", true),
   );
   setOwnDataProperty(resolved, "allowCallers", allowCallers);
   setOwnDataProperty(
     resolved,
     "logViolations",
-    readOwnOption(options, "logViolations") ?? true,
+    readBooleanOption("logViolations", true),
   );
   setOwnDataProperty(
     resolved,
     "logEmptyProbes",
-    readOwnOption(options, "logEmptyProbes") ?? false,
+    readBooleanOption("logEmptyProbes", false),
   );
   setOwnDataProperty(resolved, "logger", readOwnOption(options, "logger"));
   return nativeObjectFreeze(resolved) as unknown as ResolvedInstallOptions;
@@ -785,7 +806,8 @@ export function installNoEval(
     let assignedValue = readOwnValue(target, prop);
     let assignedWhenUnblocked = false;
     const guardedGet = function noEvalAccessorGet(): unknown {
-      return assignedWhenUnblocked && !shouldBlock("tamper_attempt")
+      return assignedWhenUnblocked &&
+        !shouldBlock("tamper_attempt", guardedGet as StackBoundaryFn)
         ? assignedValue
         : proxyValue;
     };

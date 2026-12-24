@@ -260,9 +260,10 @@ function createCleanStackHolder(): { stack?: unknown } {
   return holder;
 }
 
-function parseStackLines(rawStack: string): string[] {
+function parseStackLines(rawStack: string, skipInternalFrames = 0): string[] {
   const lines = splitLines(rawStack);
   const out = new NativeArray<string>();
+  let skipped = 0;
   let count = 0;
   for (let i = 0; i < lines.length; i++) {
     const trimmed = nativeReflectApply(nativeStringTrim, lines[i], EMPTY_ARGS);
@@ -273,6 +274,10 @@ function parseStackLines(rawStack: string): string[] {
       nativeReflectApply(nativeStringStartsWith, trimmed, ["Error:"]) &&
       nativeReflectApply(nativeStringIndexOf, trimmed, ["at "]) !== 0
     ) {
+      continue;
+    }
+    if (skipped < skipInternalFrames) {
+      skipped += 1;
       continue;
     }
     defineIndexProperty(out, count++, replaceBackslashes(trimmed));
@@ -306,13 +311,16 @@ export function captureSafeStackString(): string | undefined {
 
 function captureExternalNativeStackLines(
   boundaryFn?: StackBoundaryFn,
+  nonV8InternalSkip = 4,
 ): string[] {
+  let usedCaptureStackTrace = false;
   const raw = withInternalPrepareMode("native", (prepareSecured) => {
     try {
       if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
         return "";
       }
       if (nativeCaptureStackTrace && boundaryFn) {
+        usedCaptureStackTrace = true;
         const holder = createCleanStackHolder();
         nativeCaptureStackTrace(holder, boundaryFn);
         return typeof holder.stack === "string" ? holder.stack : "";
@@ -322,7 +330,37 @@ function captureExternalNativeStackLines(
       return "";
     }
   });
-  return raw ? parseStackLines(raw) : [];
+  if (!raw) {
+    return [];
+  }
+  if (usedCaptureStackTrace) {
+    return parseStackLines(raw, 0);
+  }
+  // Non-V8 fallback (JSC/Bun/SpiderMonkey without Error.captureStackTrace):
+  // prefer skipping past the boundary function's name when present, otherwise
+  // fall back to fixed internal frame count.
+  const allFrames = parseStackLines(raw, 0);
+  const boundaryName =
+    boundaryFn && typeof boundaryFn.name === "string" && boundaryFn.name !== ""
+      ? boundaryFn.name
+      : undefined;
+  if (boundaryName !== undefined) {
+    for (let i = 0; i < allFrames.length; i++) {
+      if (
+        nativeReflectApply(nativeStringIndexOf, allFrames[i], [
+          boundaryName,
+        ]) !== -1
+      ) {
+        const sliced = new NativeArray<string>();
+        let outIdx = 0;
+        for (let j = i + 1; j < allFrames.length; j++) {
+          defineIndexProperty(sliced, outIdx++, allFrames[j]);
+        }
+        return sliced;
+      }
+    }
+  }
+  return parseStackLines(raw, nonV8InternalSkip);
 }
 
 export function captureImmediateCaller(
