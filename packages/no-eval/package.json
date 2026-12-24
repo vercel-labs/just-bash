@@ -94,7 +94,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest",
     "test:run": "vitest run",
-    "test:unit": "vitest run src/no-eval.test.ts src/no-eval.escape-matrix.test.ts src/no-eval.hardening.test.ts src/no-eval.nested-scope.test.ts src/no-eval.dist.test.ts",
+    "test:unit": "vitest run src/no-eval.test.ts src/no-eval.escape-matrix.test.ts src/no-eval.hardening.test.ts src/no-eval.nested-scope.test.ts src/no-eval.audit-isolation.test.ts src/no-eval.dist.test.ts",
     "test:integration": "vitest run src/no-eval.nextjs.test.ts",
     "test:dist": "vitest run src/no-eval.dist.test.ts",
     "lint:fix": "pnpm --workspace-root lint:fix"

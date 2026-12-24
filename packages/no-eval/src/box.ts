@@ -87,17 +87,13 @@ function createAsyncScopeStore(
   return safeFreeze(store) as unknown as AsyncScopeStore;
 }
 
-function walkProtectedStores(
+function walkStoreChain(
   store: AsyncScopeStore | undefined,
-  visitor: (protectedStore: AsyncScopeStore) => boolean,
+  visitor: (entry: AsyncScopeStore) => boolean,
 ): void {
   let current = store;
   let depth = 0;
   let visited: Set<AsyncScopeStore> | undefined;
-  let trustedSuspended = false;
-  let firstSkippedId: string | undefined;
-  let extraSkippedIds: Set<string> | undefined;
-
   while (
     current &&
     safeHasOwn(current, "protectedActive") &&
@@ -106,26 +102,40 @@ function walkProtectedStores(
     if (depth >= 64) {
       visited ??= safeCreateSet<AsyncScopeStore>();
       if (safeSetHas(visited, current)) {
-        break;
+        return;
       }
       safeSetAdd(visited, current);
     }
     depth += 1;
+    if (visitor(current)) {
+      return;
+    }
+    current = safeHasOwn(current, "parent") ? current.parent : undefined;
+  }
+}
 
+function walkProtectedStores(
+  store: AsyncScopeStore | undefined,
+  visitor: (protectedStore: AsyncScopeStore) => boolean,
+): void {
+  let trustedSuspended = false;
+  let firstSkippedId: string | undefined;
+  let extraSkippedIds: Set<string> | undefined;
+
+  walkStoreChain(store, (current) => {
     if (
       safeHasOwn(current, "suspendTrusted") &&
       current.suspendTrusted === true
     ) {
       trustedSuspended = true;
-      current = safeHasOwn(current, "parent") ? current.parent : undefined;
-      continue;
+      return false;
     }
-
-    const isTrusted =
-      safeHasOwn(current, "trusted") && current.trusted === true;
-    if (isTrusted) {
-      const isActive = safeHasOwn(current, "active") && current.active === true;
-      if (isActive && !trustedSuspended) {
+    if (safeHasOwn(current, "trusted") && current.trusted === true) {
+      if (
+        safeHasOwn(current, "active") &&
+        current.active === true &&
+        !trustedSuspended
+      ) {
         const targetId =
           safeHasOwn(current, "trustedExecutionId") &&
           typeof current.trustedExecutionId === "string"
@@ -138,43 +148,24 @@ function walkProtectedStores(
           safeSetAdd(extraSkippedIds, targetId);
         }
       }
-      current = safeHasOwn(current, "parent") ? current.parent : undefined;
-      continue;
+      return false;
     }
-
     const isSkipped =
       current.executionId === firstSkippedId ||
       (extraSkippedIds !== undefined &&
         safeSetHas(extraSkippedIds, current.executionId));
-    if (!isSkipped && visitor(current)) {
-      return;
-    }
-    current = safeHasOwn(current, "parent") ? current.parent : undefined;
-  }
+    return !isSkipped && visitor(current);
+  });
 }
 
 function hasActiveTrustedFrame(store: AsyncScopeStore | undefined): boolean {
-  let current = store;
-  let depth = 0;
-  let visited: Set<AsyncScopeStore> | undefined;
-  while (
-    current &&
-    safeHasOwn(current, "protectedActive") &&
-    current.protectedActive === true
-  ) {
-    if (depth >= 64) {
-      visited ??= safeCreateSet<AsyncScopeStore>();
-      if (safeSetHas(visited, current)) {
-        return false;
-      }
-      safeSetAdd(visited, current);
-    }
-    depth += 1;
+  let found = false;
+  walkStoreChain(store, (current) => {
     if (
       safeHasOwn(current, "suspendTrusted") &&
       current.suspendTrusted === true
     ) {
-      return false;
+      return true;
     }
     if (
       safeHasOwn(current, "trusted") &&
@@ -182,38 +173,23 @@ function hasActiveTrustedFrame(store: AsyncScopeStore | undefined): boolean {
       safeHasOwn(current, "active") &&
       current.active === true
     ) {
+      found = true;
       return true;
     }
-    current = safeHasOwn(current, "parent") ? current.parent : undefined;
-  }
-  return false;
+    return false;
+  });
+  return found;
 }
 
 function countActiveEnforcingIdsInChain(
   store: AsyncScopeStore | undefined,
   activeEnforcingIds: ReadonlySet<string>,
 ): number {
-  let current = store;
-  let depth = 0;
-  let visited: Set<AsyncScopeStore> | undefined;
   let firstMatchedId: string | undefined;
   let extraMatchedIds: Set<string> | undefined;
   let count = 0;
 
-  while (
-    current &&
-    safeHasOwn(current, "protectedActive") &&
-    current.protectedActive === true
-  ) {
-    if (depth >= 64) {
-      visited ??= safeCreateSet<AsyncScopeStore>();
-      if (safeSetHas(visited, current)) {
-        break;
-      }
-      safeSetAdd(visited, current);
-    }
-    depth += 1;
-
+  walkStoreChain(store, (current) => {
     const isControlFrame =
       (safeHasOwn(current, "trusted") && current.trusted === true) ||
       (safeHasOwn(current, "suspendTrusted") &&
@@ -233,8 +209,8 @@ function countActiveEnforcingIdsInChain(
         }
       }
     }
-    current = safeHasOwn(current, "parent") ? current.parent : undefined;
-  }
+    return false;
+  });
   return count;
 }
 
@@ -514,6 +490,11 @@ export class NoEvalBox {
         }
       } else if (this.session) {
         try {
+          if (isEnforcingScope && this.session.isTampered()) {
+            throw new Error(
+              "no-eval: shared runtime guards were modified while a scope was active; refusing to activate an enforcing scope",
+            );
+          }
           // Lazily attach optional feature patches if a nested/concurrent scope
           // requests a feature that wasn't enabled on the first activation.
           if (resolvedScope.blockWebAssembly) {

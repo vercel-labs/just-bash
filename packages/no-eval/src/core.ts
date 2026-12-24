@@ -1552,6 +1552,7 @@ interface OriginalDescriptorEntry {
 
 export interface AppliedPatchSession {
   readonly patchFailures: readonly string[];
+  isTampered(): boolean;
   ensureWebAssemblyPatched(): void;
   ensureShadowRealmPatched(): void;
   ensureStringTimersPatched(): void;
@@ -1798,6 +1799,7 @@ export function applyNoEvalPatches(
   // keeps descriptors configurable & writable so polyfills and instrumentation
   // remain genuinely observational.
   const hardLock = permanent && !auditMode;
+  let sessionTampered = false;
   const originals: OriginalDescriptorEntry[] = [];
   const originalPrototypes: Array<{
     target: object;
@@ -2279,20 +2281,21 @@ export function applyNoEvalPatches(
   let installedPrepareStackTraceSetter: ((value: unknown) => void) | undefined;
   const ensureErrorPrepareStackTracePatched = (): void => {
     if (errorPrepareStackTracePatched) {
-      const descriptor = nativeGetOwnPropertyDescriptor(
-        nativeError,
-        "prepareStackTrace",
-      );
-      if (
-        !installedPrepareStackTraceGetter ||
-        !safeHasOwn(descriptor, "get") ||
-        !safeHasOwn(descriptor, "set") ||
-        descriptor?.get !== installedPrepareStackTraceGetter ||
-        descriptor?.set !== installedPrepareStackTraceSetter
-      ) {
-        throw new nativeError(
-          "no-eval: Error.prepareStackTrace guard was modified; refusing to activate another protected scope",
+      if (installedPrepareStackTraceGetter !== undefined) {
+        const descriptor = nativeGetOwnPropertyDescriptor(
+          nativeError,
+          "prepareStackTrace",
         );
+        if (
+          !safeHasOwn(descriptor, "get") ||
+          !safeHasOwn(descriptor, "set") ||
+          descriptor?.get !== installedPrepareStackTraceGetter ||
+          descriptor?.set !== installedPrepareStackTraceSetter
+        ) {
+          throw new nativeError(
+            "no-eval: Error.prepareStackTrace guard was modified; refusing to activate another protected scope",
+          );
+        }
       }
       return;
     }
@@ -2537,24 +2540,25 @@ export function applyNoEvalPatches(
           boundaryFn: StackBoundaryFn,
         ): void => {
           const mode = controller.getPrepareStackTraceMode();
-          if (mode !== "allow") {
-            const violationType: NoEvalViolationType =
-              mode === "block" ? "error_prepare_stack_trace" : "tamper_attempt";
-            if (
-              controller.shouldBlock(violationType, boundaryFn) ||
-              controller.shouldSanitizePrepareStackTrace?.(boundaryFn)
-            ) {
-              const message = `Error.prepareStackTrace ${action} is blocked by no-eval`;
-              const violation = controller.recordViolation(
-                violationType,
-                "Error.prepareStackTrace",
-                message,
-                { boundaryFn, mode: "block" },
-              );
-              throw new NoEvalViolationError(message, violation);
-            }
+          if (
+            mode === "block" &&
+            controller.shouldBlock("error_prepare_stack_trace", boundaryFn)
+          ) {
+            const message = `Error.prepareStackTrace ${action} is blocked by no-eval`;
+            const violation = controller.recordViolation(
+              "error_prepare_stack_trace",
+              "Error.prepareStackTrace",
+              message,
+              { boundaryFn, mode: "block" },
+            );
+            throw new NoEvalViolationError(message, violation);
           }
-          if (controller.hasConcurrentEnforcingScope?.()) {
+          if (
+            (mode !== "allow" &&
+              controller.shouldBlock("tamper_attempt", boundaryFn)) ||
+            controller.shouldSanitizePrepareStackTrace?.(boundaryFn) ||
+            controller.hasConcurrentEnforcingScope?.()
+          ) {
             const message = `Error.prepareStackTrace ${action} is blocked by no-eval`;
             const violation = controller.recordViolation(
               "tamper_attempt",
@@ -2576,6 +2580,7 @@ export function applyNoEvalPatches(
               );
             }
           }
+          sessionTampered = true;
         };
 
         const errorDeleteTrap = function noEvalErrorDelete(
@@ -2647,6 +2652,7 @@ export function applyNoEvalPatches(
                 },
               );
             }
+            sessionTampered = true;
           }
           return nativeReflectSetPrototypeOf(target, proto);
         };
@@ -2968,6 +2974,7 @@ export function applyNoEvalPatches(
         { boundaryFn, mode: "audit" },
       );
     }
+    sessionTampered = true;
   };
 
   // Track user-created Proxy and Proxy.revocable instances in `proxyToTarget`
@@ -3539,6 +3546,7 @@ export function applyNoEvalPatches(
 
   return {
     patchFailures,
+    isTampered: () => sessionTampered,
     ensureWebAssemblyPatched,
     ensureShadowRealmPatched,
     ensureStringTimersPatched,
