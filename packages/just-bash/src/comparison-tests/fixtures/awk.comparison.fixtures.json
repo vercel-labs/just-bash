@@ -44,6 +44,15 @@
     "stderr": "",
     "exitCode": 0
   },
+  "24c33fa6c32de228": {
+    "command": "awk '{n++; nextfile} END{print n; print \"done\"}' data.txt",
+    "files": {
+      "data.txt": "one\ntwo\n"
+    },
+    "stdout": "1\ndone\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "4fc1c901f73a2fbb": {
     "command": "awk '{print $0} END{print \"done\"}' data.txt",
     "files": {
@@ -107,6 +116,15 @@
     "stderr": "",
     "exitCode": 0
   },
+  "6abd27df815447ed": {
+    "command": "awk '{n++; next} END{print n; print \"done\"}' data.txt",
+    "files": {
+      "data.txt": "one\ntwo\n"
+    },
+    "stdout": "2\ndone\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "6db4e318ce10b410": {
     "command": "awk -F: '{print $1}' data.txt",
     "files": {
@@ -140,6 +158,15 @@
       "data.txt": "a\nb\nc\n"
     },
     "stdout": "1 a\n2 b\n3 c\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "acea4b48e6c599b4": {
+    "command": "awk '{a[NR]=$0; next} END{for (i=1; i<=NR; i++) print i, a[i]}' data.txt",
+    "files": {
+      "data.txt": "one\ntwo\n"
+    },
+    "stdout": "1 one\n2 two\n",
     "stderr": "",
     "exitCode": 0
   },

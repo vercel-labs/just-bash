@@ -216,4 +216,33 @@ describe("awk - Real Bash Comparison", () => {
       await compareOutputs(env, testDir, "awk '{print $1 \"-\" $2}' data.txt");
     });
   });
+
+  describe("END after next", () => {
+    it("should run all of END when the last record ended with next", async () => {
+      const env = await setupFiles(testDir, { "data.txt": "one\ntwo\n" });
+      await compareOutputs(
+        env,
+        testDir,
+        "awk '{n++; next} END{print n; print \"done\"}' data.txt",
+      );
+    });
+
+    it("should run all of END when the last file ended with nextfile", async () => {
+      const env = await setupFiles(testDir, { "data.txt": "one\ntwo\n" });
+      await compareOutputs(
+        env,
+        testDir,
+        "awk '{n++; nextfile} END{print n; print \"done\"}' data.txt",
+      );
+    });
+
+    it("should run a loop in END after next", async () => {
+      const env = await setupFiles(testDir, { "data.txt": "one\ntwo\n" });
+      await compareOutputs(
+        env,
+        testDir,
+        "awk '{a[NR]=$0; next} END{for (i=1; i<=NR; i++) print i, a[i]}' data.txt",
+      );
+    });
+  });
 });
