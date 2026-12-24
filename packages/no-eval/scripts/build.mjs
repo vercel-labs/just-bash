@@ -66,9 +66,11 @@ fs.writeFileSync(
   path.join(distDir, "lock.cjs"),
   [
     '"use strict";',
+    'Object.defineProperty(exports, "__esModule", { value: true });',
     'const { installNoEval } = require("./index.cjs");',
     "const handle = installNoEval({ allowOptOut: false, logViolations: true });",
-    "module.exports = { handle, default: handle };",
+    "exports.handle = handle;",
+    "exports.default = handle;",
     "",
   ].join("\n"),
 );
@@ -77,13 +79,15 @@ fs.writeFileSync(
   path.join(distDir, "audit.cjs"),
   [
     '"use strict";',
+    'Object.defineProperty(exports, "__esModule", { value: true });',
     'const { installNoEval } = require("./index.cjs");',
     "const handle = installNoEval({",
     "  auditMode: true,",
     "  allowOptOut: false,",
     "  logViolations: true,",
     "});",
-    "module.exports = { handle, default: handle };",
+    "exports.handle = handle;",
+    "exports.default = handle;",
     "",
   ].join("\n"),
 );

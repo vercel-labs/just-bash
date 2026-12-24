@@ -16,9 +16,13 @@ export interface AsyncScopeStore {
   readonly executionId: string;
   readonly config: ResolvedNoEvalConfig;
   readonly trusted: boolean;
-  /** Mutable liveness flag (flipped to `false` on `runTrusted` / `deactivate` exit). */
+  /** Handle executionId that a `runTrusted` frame is authorized to suspend. */
+  readonly trustedExecutionId?: string;
+  /** Suspends enclosing `trusted` frames while running untrusted callbacks (e.g. `Error.prepareStackTrace`). */
+  readonly suspendTrusted?: boolean;
+  /** Mutable liveness flag (flipped to `false` on `runTrusted` exit). */
   active: boolean;
-  /** Enclosing scope store for `runTrusted` frames so exiting restores parent protection. */
+  /** Enclosing scope store so nested scopes remain monotonic and `runTrusted` exit restores parents. */
   readonly parent?: AsyncScopeStore;
 }
 

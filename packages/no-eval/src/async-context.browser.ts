@@ -9,6 +9,8 @@ export interface AsyncScopeStore {
   readonly executionId: string;
   readonly config: ResolvedNoEvalConfig;
   readonly trusted: boolean;
+  readonly trustedExecutionId?: string;
+  readonly suspendTrusted?: boolean;
   active: boolean;
   readonly parent?: AsyncScopeStore;
 }
