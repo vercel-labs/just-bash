@@ -2137,7 +2137,13 @@ export function applyNoEvalPatches(
         safeArrayPush(patchFailures, path);
         return;
       }
-      recordOriginal(prototype, "constructor", originalDescriptor);
+      let fallbackValue = readOwnValue(prototype, "constructor");
+      let fallbackModified = false;
+      let assignedWhenUnblocked = false;
+      recordOriginal(prototype, "constructor", originalDescriptor, () => ({
+        modified: fallbackModified,
+        value: fallbackValue,
+      }));
       addProtectedProperty(prototype, "constructor");
       addProtectedTarget(prototype);
 
@@ -2189,19 +2195,27 @@ export function applyNoEvalPatches(
           );
         }
         if (!hardLock) {
-          nativeDefineProperty(
-            prototype,
-            "constructor",
-            createNullProtoDataDescriptor(value, true, false, true),
-          );
+          fallbackValue = value;
+          fallbackModified = true;
+          assignedWhenUnblocked = true;
         }
+      };
+
+      const ctorGet = function noEvalCtorGet(): unknown {
+        if (
+          assignedWhenUnblocked &&
+          !controller.shouldBlock("tamper_attempt", ctorGet as StackBoundaryFn)
+        ) {
+          return fallbackValue;
+        }
+        return proxyCtor;
       };
 
       nativeDefineProperty(
         prototype,
         "constructor",
         createNullProtoAccessorDescriptor(
-          () => proxyCtor,
+          ctorGet,
           ctorSet,
           originalDescriptor?.enumerable ?? false,
           !hardLock,
