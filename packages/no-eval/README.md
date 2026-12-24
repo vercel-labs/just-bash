@@ -125,22 +125,6 @@ Every violation writes a single grep-friendly, JSON-parseable line to **captured
 
 ---
 
-## Production Rollout Lessons
-
-### 1. Load order & Zod v4 JIT-less mode
-
-Always load `no-eval/lock` **first** (line 1 of `instrumentation.ts` or via `node --import no-eval/lock`). Zod v4 runs an empty `new Function("")` check on first import; when `no-eval/lock` loads first, Zod automatically falls back to its JIT-less validator with **zero `allowCallers` rules and zero `[NO_EVAL_VIOLATION]` alert noise**.
-
-### 2. `Error.prepareStackTrace` (`"sanitize"` default)
-
-`prepareStackTrace` defaults to `"sanitize"` (not `"block"`). V8 `CallSite.prototype.getFunction()` and `CallSite.prototype.getThis()` return `undefined` (stopping the classic stack-frame `Function` escape for both pre-installed and post-installed formatters), while `getFileName()`, `getLineNumber()`, `getColumnNumber()`, and `toString()` continue working normally for `depd`, Next.js React `componentStack`, `source-map-support`, `vitest`, and `dd-trace`. Set `prepareStackTrace: "block"` if your app never installs stack formatters.
-
-### 3. Schema compilers (`Ajv`, `TypeBox`, `Fastify`) & bundled apps
-
-Path-based `allowCallers` rules match file paths in V8 stack frames. In flattened single-file bundles (esbuild, Turbopack, Webpack), original `node_modules/ajv/...` paths disappear into the bundle filename. Prefer **capability-scoped `guard.allowEval(() => ajv.compile(schema), { types: ["function_constructor"] })`** — or pre-compile schemas at build time — instead of broad `allowCallers` substrings.
-
----
-
 ## What `no-eval` Blocks
 
 | Vector | Blocked by default? | Violation `type` |
@@ -204,7 +188,7 @@ Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty
 | Node.js 20 / 22 / 24 (ESM & CJS) | Full | Full (`AsyncLocalStorage`) |
 | Bun | Full | Full (`AsyncLocalStorage`) |
 | Deno | Full | Full (`AsyncLocalStorage`) |
-| Browsers (`no-eval/browser`, zero `node:*`) | Full | Sync stack fallback |
+| Browsers (`no-eval/browser`, zero `node:*`) | Full | Sync `allowEval()` only (`allowEvalAsync()` throws) |
 
 ## License
 
