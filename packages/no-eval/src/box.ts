@@ -158,6 +158,19 @@ function walkProtectedStores(
   });
 }
 
+function walkConfiguredStores(
+  store: AsyncScopeStore | undefined,
+  visitor: (configuredStore: AsyncScopeStore) => boolean,
+): void {
+  walkStoreChain(store, (current) => {
+    const isControlFrame =
+      (safeHasOwn(current, "trusted") && current.trusted === true) ||
+      (safeHasOwn(current, "suspendTrusted") &&
+        current.suspendTrusted === true);
+    return !isControlFrame && visitor(current);
+  });
+}
+
 function hasActiveTrustedFrame(store: AsyncScopeStore | undefined): boolean {
   let found = false;
   walkStoreChain(store, (current) => {
@@ -678,7 +691,7 @@ export class NoEvalBox {
       },
       isFeatureEnabled(feature: FeatureFlag): boolean {
         let enabled = false;
-        walkProtectedStores(als.getStore(), (s) => {
+        walkConfiguredStores(als.getStore(), (s) => {
           if (s.config[feature]) {
             enabled = true;
             return true;
@@ -689,7 +702,7 @@ export class NoEvalBox {
       },
       getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
         let strictest: NoEvalPrepareStackTraceMode = "allow";
-        walkProtectedStores(als.getStore(), (s) => {
+        walkConfiguredStores(als.getStore(), (s) => {
           const candidate = s.config.prepareStackTrace;
           if (
             prepareStackTraceRank(candidate) > prepareStackTraceRank(strictest)

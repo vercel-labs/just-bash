@@ -1881,4 +1881,51 @@ describe("no-eval core scoped API", () => {
       globalThis.setTimeout = origSetTimeout;
     }
   });
+
+  it("keeps feature-gated WebAssembly and Error proxies active during runTrusted so cached refs cannot bypass enforcement later", async () => {
+    const minimalWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const box = NoEvalBox.getInstance({ logViolations: false });
+    const handle = box.activate({
+      blockWebAssembly: true,
+      prepareStackTrace: "block",
+      logViolations: false,
+    });
+    try {
+      await handle.run(async () => {
+        let cachedModule!: typeof WebAssembly.Module;
+        let cachedCompile!: typeof WebAssembly.compile;
+        let cachedError!: ErrorConstructor;
+
+        // Inside runTrusted, WebAssembly calls succeed, but the returned
+        // references must still be context-checking proxies rather than raw
+        // fallback intrinsics.
+        handle.runTrusted(() => {
+          cachedModule = WebAssembly.Module;
+          cachedCompile = WebAssembly.compile;
+          cachedError = globalThis.Error;
+          expect(new cachedModule(minimalWasm)).toBeInstanceOf(
+            WebAssembly.Module,
+          );
+        });
+
+        await handle.runTrustedAsync(async () => {
+          const compiled = await cachedCompile(minimalWasm);
+          expect(compiled).toBeInstanceOf(WebAssembly.Module);
+        });
+
+        // Once back in the protected scope, invoking the cached references
+        // must still be blocked.
+        expect(() => new cachedModule(minimalWasm)).toThrow(
+          NoEvalViolationError,
+        );
+        expect(() => cachedCompile(minimalWasm)).toThrow(NoEvalViolationError);
+        expect(() => {
+          delete (cachedError as unknown as Record<string, unknown>)
+            .prepareStackTrace;
+        }).toThrow(NoEvalViolationError);
+      });
+    } finally {
+      handle.deactivate();
+    }
+  });
 });
