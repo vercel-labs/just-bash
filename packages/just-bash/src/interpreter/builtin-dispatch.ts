@@ -115,6 +115,7 @@ interface RevocableCommandContext {
 function createRevocableCommandContext(
   context: RuntimeCommandContext,
   commandName: string,
+  rawScope: ExecutionScope,
 ): RevocableCommandContext {
   let active = true;
   const facadeAbort = context.signal ? new AbortController() : undefined;
@@ -126,6 +127,11 @@ function createRevocableCommandContext(
         `bash: ${commandName} used its context after cancellation\n`,
       );
     }
+  };
+
+  const finishCall = (result: unknown): unknown => {
+    assertActive();
+    return wrapValue(result);
   };
 
   /**
@@ -169,8 +175,8 @@ function createRevocableCommandContext(
 
     if (value instanceof Promise) {
       const wrappedPromise = value.then((result) => {
-        assertActive();
-        return wrapValue(result);
+        const turn = rawScope.yieldToEventLoopIfDue();
+        return turn ? turn.then(() => finishCall(result)) : finishCall(result);
       });
       wrappedValues.set(value, wrappedPromise);
       return wrappedPromise;
@@ -390,6 +396,10 @@ async function runWithExecutionDeadline(
 
   try {
     const outcome = await Promise.race([settled, aborted]);
+    // A command can settle while a call it did not wait for, such as the rest
+    // of a failed Promise.all batch, is held for an event-loop turn. Let that
+    // call resume before the context is revoked, or it would reject late.
+    await rawScope.eventLoopYield;
     if (outcome.kind === "result") return outcome.result;
     if (outcome.kind === "error") throw outcome.error;
 
@@ -982,6 +992,7 @@ export async function executeExternalCommand(
     const originalRevocable = createRevocableCommandContext(
       originalCmdCtx,
       originalCommand.name,
+      ctx.executionScope,
     );
     const guardedOriginalCmdCtx = createDefenseAwareCommandContext(
       originalRevocable.context,
@@ -996,7 +1007,11 @@ export async function executeExternalCommand(
         : DefenseInDepthBox.runUntrustedAsync(executeOriginal);
     };
   }
-  const revocable = createRevocableCommandContext(cmdCtx, commandName);
+  const revocable = createRevocableCommandContext(
+    cmdCtx,
+    commandName,
+    ctx.executionScope,
+  );
   const guardedCmdCtx = createDefenseAwareCommandContext(
     revocable.context,
     commandName,

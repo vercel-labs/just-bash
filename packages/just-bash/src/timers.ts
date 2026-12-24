@@ -15,6 +15,9 @@ const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
 const nativeClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const nativeSetInterval = globalThis.setInterval.bind(globalThis);
 const nativeClearInterval = globalThis.clearInterval.bind(globalThis);
+// Not available in browsers.
+const nativeSetImmediate: ((callback: () => void) => unknown) | undefined =
+  globalThis.setImmediate?.bind(globalThis);
 
 type TimerCallback = (...args: unknown[]) => unknown;
 
@@ -32,6 +35,14 @@ export const _setTimeout: typeof globalThis.setTimeout = ((
 }) as typeof globalThis.setTimeout;
 
 export const _clearTimeout: typeof globalThis.clearTimeout = nativeClearTimeout;
+
+/** Resolve after the host event loop has had a turn to run timers and I/O. */
+export function _yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    if (nativeSetImmediate) nativeSetImmediate(resolve);
+    else nativeSetTimeout(resolve, 0);
+  });
+}
 
 const MAX_NATIVE_TIMEOUT_MS = 2_147_483_647;
 

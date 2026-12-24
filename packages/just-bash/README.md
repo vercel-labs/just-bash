@@ -193,7 +193,7 @@ await bash.exec("date"); // Mon Jun  1 09:30:00 EDT 2026
 | `stdin` | `string` | Standard input passed to the script |
 | `args` | `string[]` | Additional argv passed directly to the first command (bypasses shell parsing; does not change `$1`, `$2`, ...) |
 | `replaceEnv` | `boolean` | Start with empty env instead of merging (default: `false`) |
-| `signal` | `AbortSignal` | Cooperative cancellation; stops at next statement boundary |
+| `signal` | `AbortSignal` | Cooperative cancellation; stops at the next statement boundary, or inside a command at its next filesystem call |
 | `rawScript` | `boolean` | Skip leading-whitespace normalization (default: `false`) |
 
 ## Filesystem Options
