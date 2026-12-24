@@ -4,8 +4,8 @@
  */
 
 import {
+  capturedCallSiteMethods,
   hasUntrustedExternalPrepareStackTrace,
-  readSafeCallSiteMethod,
   withInternalPrepareMode,
 } from "./callsite.js";
 import {
@@ -282,10 +282,10 @@ function parseStackLines(rawStack: string): string[] {
 
 export function captureSafeStackString(): string | undefined {
   return withInternalPrepareMode("native", (prepareSecured) => {
-    if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
-      return undefined;
-    }
     try {
+      if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
+        return undefined;
+      }
       const err = new nativeError();
       nativeDefineProperty(
         err,
@@ -308,10 +308,10 @@ function captureExternalNativeStackLines(
   boundaryFn?: StackBoundaryFn,
 ): string[] {
   const raw = withInternalPrepareMode("native", (prepareSecured) => {
-    if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
-      return "";
-    }
     try {
+      if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
+        return "";
+      }
       if (nativeCaptureStackTrace && boundaryFn) {
         const holder = createCleanStackHolder();
         nativeCaptureStackTrace(holder, boundaryFn);
@@ -346,48 +346,61 @@ function isUntrustedCallerLocation(fileName: string): boolean {
 }
 
 function extractCallSiteLocation(site: unknown): string | undefined {
-  if (!isObjectLike(site)) {
+  if (!isObjectLike(site) || capturedCallSiteMethods === null) {
     return undefined;
   }
-  const isEvalFn = readSafeCallSiteMethod(site, "isEval");
-  if (
-    isEvalFn !== undefined &&
-    nativeReflectApply(isEvalFn, site, EMPTY_ARGS) === true
-  ) {
-    return undefined;
-  }
-  const getEvalOriginFn = readSafeCallSiteMethod(site, "getEvalOrigin");
-  if (getEvalOriginFn !== undefined) {
-    const evalOrigin = nativeReflectApply(getEvalOriginFn, site, EMPTY_ARGS);
-    if (typeof evalOrigin === "string" && evalOrigin !== "") {
+  try {
+    if (
+      capturedCallSiteMethods.isEval !== undefined &&
+      nativeReflectApply(capturedCallSiteMethods.isEval, site, EMPTY_ARGS) ===
+        true
+    ) {
       return undefined;
     }
-  }
-  let fileName: unknown;
-  const getFileName = readSafeCallSiteMethod(site, "getFileName");
-  if (getFileName !== undefined) {
-    fileName = nativeReflectApply(getFileName, site, EMPTY_ARGS);
-  }
-  if (typeof fileName !== "string" || isUntrustedCallerLocation(fileName)) {
-    return undefined;
-  }
-  const normalizedFile = replaceBackslashes(fileName);
-  let linePart = "";
-  const getLineNumber = readSafeCallSiteMethod(site, "getLineNumber");
-  if (getLineNumber !== undefined) {
-    const line = nativeReflectApply(getLineNumber, site, EMPTY_ARGS);
-    if (typeof line === "number") {
-      linePart = `:${line}`;
-      const getColumnNumber = readSafeCallSiteMethod(site, "getColumnNumber");
-      if (getColumnNumber !== undefined) {
-        const col = nativeReflectApply(getColumnNumber, site, EMPTY_ARGS);
-        if (typeof col === "number") {
-          linePart += `:${col}`;
+    if (capturedCallSiteMethods.getEvalOrigin !== undefined) {
+      const evalOrigin = nativeReflectApply(
+        capturedCallSiteMethods.getEvalOrigin,
+        site,
+        EMPTY_ARGS,
+      );
+      if (typeof evalOrigin === "string" && evalOrigin !== "") {
+        return undefined;
+      }
+    }
+    const fileName = nativeReflectApply(
+      capturedCallSiteMethods.getFileName,
+      site,
+      EMPTY_ARGS,
+    );
+    if (typeof fileName !== "string" || isUntrustedCallerLocation(fileName)) {
+      return undefined;
+    }
+    const normalizedFile = replaceBackslashes(fileName);
+    let linePart = "";
+    if (capturedCallSiteMethods.getLineNumber !== undefined) {
+      const line = nativeReflectApply(
+        capturedCallSiteMethods.getLineNumber,
+        site,
+        EMPTY_ARGS,
+      );
+      if (typeof line === "number") {
+        linePart = `:${line}`;
+        if (capturedCallSiteMethods.getColumnNumber !== undefined) {
+          const col = nativeReflectApply(
+            capturedCallSiteMethods.getColumnNumber,
+            site,
+            EMPTY_ARGS,
+          );
+          if (typeof col === "number") {
+            linePart += `:${col}`;
+          }
         }
       }
     }
+    return `${normalizedFile}${linePart}`;
+  } catch {
+    return undefined;
   }
-  return `${normalizedFile}${linePart}`;
 }
 
 function extractLocationFromStackLine(line: string): string {

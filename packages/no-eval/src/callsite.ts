@@ -18,6 +18,7 @@ import {
   NativeSet,
   NativeWeakMap,
   nativeArrayIsArray,
+  nativeCaptureStackTrace,
   nativeDefineProperty,
   nativeError,
   nativeFunctionProto,
@@ -29,7 +30,6 @@ import {
   nativeObjectHasOwn,
   nativeObjectProto,
   nativeReflectApply,
-  nativeReflectGet,
   type StackBoundaryFn,
   safeHasOwn,
   safeSetAdd,
@@ -203,35 +203,154 @@ export function isTrustedPrepareStackTraceActive(): boolean {
   );
 }
 
+export interface CapturedCallSiteMethods {
+  readonly getFileName: (...args: unknown[]) => unknown;
+  readonly getLineNumber: ((...args: unknown[]) => unknown) | undefined;
+  readonly getColumnNumber: ((...args: unknown[]) => unknown) | undefined;
+  readonly isEval: ((...args: unknown[]) => unknown) | undefined;
+  readonly getEvalOrigin: ((...args: unknown[]) => unknown) | undefined;
+}
+
+/**
+ * Capture V8's intrinsic `CallSite.prototype` methods ONCE at module load time
+ * (before untrusted code can obtain a raw `CallSite` and poison its prototype).
+ * `allowCallers` authentication invokes ONLY these saved native methods and
+ * fails closed if they could not be captured.
+ */
+export const capturedCallSiteMethods: CapturedCallSiteMethods | null = (() => {
+  if (nativeCaptureStackTrace === undefined) {
+    return null;
+  }
+  const origDesc = cloneDescriptorNullProto(
+    nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace"),
+  );
+  if (origDesc !== undefined && !origDesc.configurable) {
+    return null;
+  }
+  let rawSites: unknown;
+  try {
+    nativeDefineProperty(
+      nativeError,
+      "prepareStackTrace",
+      createNullProtoDataDescriptor(
+        (_err: unknown, sites: unknown) => sites,
+        true,
+        false,
+        true,
+      ),
+    );
+    const holder = nativeObjectCreate(null) as { stack?: unknown };
+    nativeCaptureStackTrace(holder);
+    rawSites = holder.stack;
+  } catch {
+    return null;
+  } finally {
+    try {
+      if (origDesc) {
+        nativeDefineProperty(nativeError, "prepareStackTrace", origDesc);
+      } else {
+        delete (nativeError as { prepareStackTrace?: unknown })
+          .prepareStackTrace;
+      }
+    } catch {
+      // Best-effort restoration
+    }
+  }
+  if (!nativeArrayIsArray(rawSites) || rawSites.length === 0) {
+    return null;
+  }
+  const sample = rawSites[0];
+  if (!isObjectLike(sample)) {
+    return null;
+  }
+  const getFileName = readSafeCallSiteMethod(sample, "getFileName");
+  if (getFileName === undefined) {
+    return null;
+  }
+  const methods = nativeObjectCreate(null) as Record<string, unknown>;
+  nativeDefineProperty(
+    methods,
+    "getFileName",
+    createNullProtoDataDescriptor(getFileName, false, true, false),
+  );
+  nativeDefineProperty(
+    methods,
+    "getLineNumber",
+    createNullProtoDataDescriptor(
+      readSafeCallSiteMethod(sample, "getLineNumber"),
+      false,
+      true,
+      false,
+    ),
+  );
+  nativeDefineProperty(
+    methods,
+    "getColumnNumber",
+    createNullProtoDataDescriptor(
+      readSafeCallSiteMethod(sample, "getColumnNumber"),
+      false,
+      true,
+      false,
+    ),
+  );
+  nativeDefineProperty(
+    methods,
+    "isEval",
+    createNullProtoDataDescriptor(
+      readSafeCallSiteMethod(sample, "isEval"),
+      false,
+      true,
+      false,
+    ),
+  );
+  nativeDefineProperty(
+    methods,
+    "getEvalOrigin",
+    createNullProtoDataDescriptor(
+      readSafeCallSiteMethod(sample, "getEvalOrigin"),
+      false,
+      true,
+      false,
+    ),
+  );
+  return nativeObjectFreeze(methods) as unknown as CapturedCallSiteMethods;
+})();
+
 /**
  * Fail closed if an untrusted external `Error.prepareStackTrace` formatter or
  * non-intrinsic object on `Error`'s prototype chain could forge stack frames.
+ * Never invokes inherited getters so a throwing getter on `Function.prototype`
+ * cannot escape into violation recording.
  */
 export function hasUntrustedExternalPrepareStackTrace(): boolean {
   if (isTrustedPrepareStackTraceActive()) {
     return false;
   }
-  let protoCursor: object | null = nativeGetPrototypeOf(nativeError);
-  while (protoCursor !== null) {
+  let cursor: object | null = nativeError;
+  while (cursor !== null) {
     if (
-      protoCursor !== nativeFunctionProto &&
-      protoCursor !== nativeObjectProto
+      cursor !== nativeError &&
+      cursor !== nativeFunctionProto &&
+      cursor !== nativeObjectProto
     ) {
       return true;
     }
-    protoCursor = nativeGetPrototypeOf(protoCursor);
+    const desc = nativeGetOwnPropertyDescriptor(cursor, "prepareStackTrace");
+    if (desc !== undefined) {
+      if (
+        (safeHasOwn(desc, "get") && typeof desc.get === "function") ||
+        (safeHasOwn(desc, "value") && desc.value !== undefined)
+      ) {
+        return true;
+      }
+      // Own `prepareStackTrace: undefined` on Error shadows inherited properties
+      if (cursor === nativeError) {
+        return false;
+      }
+    }
+    cursor = nativeGetPrototypeOf(cursor);
   }
-  const desc = nativeGetOwnPropertyDescriptor(nativeError, "prepareStackTrace");
-  if (desc === undefined) {
-    return (
-      nativeReflectGet(nativeError, "prepareStackTrace", nativeError) !==
-      undefined
-    );
-  }
-  if (typeof desc.get === "function") {
-    return true;
-  }
-  return desc.value !== undefined;
+  return false;
 }
 
 export function withInternalPrepareMode<T>(

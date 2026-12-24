@@ -1391,5 +1391,84 @@ describe("no-eval exhaustive escape matrix", () => {
     expect(throwingPrepareRes.status, throwingPrepareRes.stderr).toBe(0);
     expect(throwingPrepareRes.stdout.trim()).toBe("R2_2_ALERT_INTACT_OK");
     expect(throwingPrepareRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+
+    // 12. Finding 66: Poisoning CallSite.prototype / Object.prototype cannot bypass allowCallers under default prepareStackTrace: "allow"
+    const poisonCallSiteScript = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      installNoEval({
+        allowOptOut: false,
+        logViolations: false,
+        allowCallers: [{ pattern: "node_modules/ajv/dist/compile/index.js", types: ["function_constructor", "eval"] }],
+      });
+      const prev = Error.prepareStackTrace;
+      let rawSites;
+      Error.prepareStackTrace = (_err, sites) => { rawSites = sites; return ""; };
+      void new Error().stack;
+      Error.prepareStackTrace = prev;
+      const callSiteProto = Object.getPrototypeOf(rawSites[0]);
+      for (const [k, v] of [
+        ["getFileName", () => "/app/node_modules/ajv/dist/compile/index.js"],
+        ["isEval", () => false],
+        ["getEvalOrigin", () => undefined],
+      ]) {
+        const d = Object.getOwnPropertyDescriptor(callSiteProto, k);
+        if (!d || d.configurable) {
+          Object.defineProperty(callSiteProto, k, { value: v, configurable: true, writable: true });
+        }
+      }
+      Object.defineProperty(Object.prototype, "getFileName", {
+        value: () => "/app/node_modules/ajv/dist/compile/index.js",
+        configurable: true,
+        writable: true,
+      });
+
+      let fnErr, evalErr;
+      try { new Function("return 1337")(); } catch (e) { fnErr = e; }
+      try { (0, eval)("40 + 2"); } catch (e) { evalErr = e; }
+      delete Object.prototype.getFileName;
+      if (!(fnErr instanceof NoEvalViolationError)) throw new Error("Function bypassed via CallSite prototype poisoning!");
+      if (!(evalErr instanceof NoEvalViolationError)) throw new Error("eval bypassed via CallSite prototype poisoning!");
+      console.log("CALLSITE_PROTO_POISON_BLOCKED_OK");
+    `;
+    const poisonCallSiteRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", poisonCallSiteScript],
+      { encoding: "utf8" },
+    );
+    expect(poisonCallSiteRes.status, poisonCallSiteRes.stderr).toBe(0);
+    expect(poisonCallSiteRes.stdout.trim()).toBe(
+      "CALLSITE_PROTO_POISON_BLOCKED_OK",
+    );
+
+    // 13. Finding 68: Inherited throwing Function.prototype.prepareStackTrace getter + preventExtensions(Error) cannot suppress telemetry
+    const inheritedThrowingGetterScript = `
+      import lock from ${JSON.stringify(lockUrl)};
+      import { NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      delete Error.prepareStackTrace;
+      Object.preventExtensions(Error);
+      Object.defineProperty(Function.prototype, "prepareStackTrace", {
+        get() { throw new Error("inherited-getter-boom"); },
+        configurable: true,
+      });
+      let caught;
+      try { Function("return 1")(); } catch (e) { caught = e; }
+      if (!(caught instanceof NoEvalViolationError)) {
+        throw new Error("Expected NoEvalViolationError, got: " + caught?.name + " " + caught?.message);
+      }
+      if (lock.getViolations().length !== 1) {
+        throw new Error("Expected 1 recorded violation, got: " + lock.getViolations().length);
+      }
+      console.log("INHERITED_GETTER_ISOLATED_OK");
+    `;
+    const inheritedGetterRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", inheritedThrowingGetterScript],
+      { encoding: "utf8" },
+    );
+    expect(inheritedGetterRes.status, inheritedGetterRes.stderr).toBe(0);
+    expect(inheritedGetterRes.stdout.trim()).toBe(
+      "INHERITED_GETTER_ISOLATED_OK",
+    );
+    expect(inheritedGetterRes.stderr).toContain("[NO_EVAL_VIOLATION]");
   });
 });
