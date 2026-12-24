@@ -112,6 +112,8 @@ const nativeMathAbs = Math.abs;
 const nativeMathFloor = Math.floor;
 const nativeMathRandom = Math.random;
 const nativeNumberIsFinite = Number.isFinite;
+const NativePromise = Promise;
+const nativePromiseThen = Promise.prototype.then;
 const nativeNumberToString = Number.prototype.toString;
 const nativeCryptoRandomUUID: (() => string) | undefined =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -1323,7 +1325,7 @@ export function formatNoEvalViolationLog(
   return `${NO_EVAL_LOG_PREFIX} ${nativeJsonStringify(payload)}`;
 }
 
-function emitFallbackConsoleError(line: string): void {
+export function emitFallbackConsoleError(line: string): void {
   if (nativeConsoleError && nativeConsole) {
     try {
       nativeReflectApply(nativeConsoleError, nativeConsole, [line]);
@@ -1340,22 +1342,45 @@ export function observeAsyncCallback(
   if (!isObjectLike(result)) {
     return;
   }
-  try {
-    const then = (result as { then?: unknown }).then;
-    if (typeof then === "function") {
-      nativeReflectApply(then, result, [
-        undefined,
-        (): void => {
-          if (onRejected) {
-            onRejected();
-          }
-        },
-      ]);
-    }
-  } catch {
+  const handleRejected = (): void => {
     if (onRejected) {
       onRejected();
     }
+  };
+  let isNativePromise = false;
+  try {
+    isNativePromise = result instanceof NativePromise;
+  } catch {
+    isNativePromise = false;
+  }
+  if (isNativePromise) {
+    try {
+      nativeReflectApply(nativePromiseThen, result, [
+        undefined,
+        handleRejected,
+      ]);
+      return;
+    } catch {
+      handleRejected();
+      return;
+    }
+  }
+  // Also handle cross-realm native Promises without invoking a mutated
+  // Promise.prototype.then; non-Promise objects throw TypeError immediately
+  // and fall through to custom thenable inspection.
+  try {
+    nativeReflectApply(nativePromiseThen, result, [undefined, handleRejected]);
+    return;
+  } catch {
+    // Not a native Promise; inspect custom thenable below.
+  }
+  try {
+    const then = (result as { then?: unknown }).then;
+    if (typeof then === "function") {
+      nativeReflectApply(then, result, [undefined, handleRejected]);
+    }
+  } catch {
+    handleRejected();
   }
 }
 

@@ -16,6 +16,7 @@ import {
   cloneArray,
   configsEqual,
   createViolationStore,
+  emitFallbackConsoleError,
   emitNoEvalViolationLog,
   type FeatureFlag,
   generateExecutionId,
@@ -133,29 +134,6 @@ function mergeNestedNoEvalConfig(
   parent: ResolvedNoEvalConfig,
   child: ResolvedNoEvalConfig,
 ): ResolvedNoEvalConfig {
-  // An outer audit scope must not promote its optional flags (such as
-  // blockWebAssembly) into hard blocks inside an inner enforcing scope, and an
-  // inner audit scope must neither weaken an outer enforcing scope nor promote
-  // its own optional audit flags into hard blocks.
-  if (parent.auditMode && !child.auditMode) {
-    return child;
-  }
-  if (!parent.auditMode && child.auditMode) {
-    return parent;
-  }
-  const parentExcluded = safeSetToArray(parent.excludeViolationTypes);
-  const intersectedExcluded: NoEvalViolationType[] = [];
-  for (let i = 0; i < parentExcluded.length; i += 1) {
-    const type = parentExcluded[i];
-    if (safeSetHas(child.excludeViolationTypes, type)) {
-      safeArrayPush(intersectedExcluded, type);
-    }
-  }
-  const stricterPrepare =
-    prepareStackTraceRank(parent.prepareStackTrace) >=
-    prepareStackTraceRank(child.prepareStackTrace)
-      ? parent.prepareStackTrace
-      : child.prepareStackTrace;
   const parentCb = parent.onViolation;
   const childCb = child.onViolation;
   const onViolation =
@@ -186,8 +164,59 @@ function mergeNestedNoEvalConfig(
           }
           return parentLogger(line, violation);
         }
-      : parentLogger
+      : !parentLogger && childLogger
+        ? (line: string, violation: NoEvalViolation): void => {
+            try {
+              observeAsyncCallback(childLogger(line, violation));
+            } catch {
+              // Isolate child custom logger errors from outer default console sink
+            }
+            emitFallbackConsoleError(line);
+          }
+        : parentLogger
     : childLogger;
+
+  const logViolations = parent.logViolations || child.logViolations;
+  const logEmptyProbes = parent.logEmptyProbes || child.logEmptyProbes;
+
+  // An outer audit scope must not promote its optional flags (such as
+  // blockWebAssembly) into hard blocks inside an inner enforcing scope, and an
+  // inner audit scope must neither weaken an outer enforcing scope nor promote
+  // its own optional audit flags into hard blocks — while still preserving
+  // telemetry (onViolation & logger/logging) from both scopes.
+  if (parent.auditMode !== child.auditMode) {
+    const enforcing = parent.auditMode ? child : parent;
+    const mergedMixed = resolveNoEvalConfig({
+      enabled: true,
+      auditMode: false,
+      onViolation,
+      excludeViolationTypes: safeSetToArray(enforcing.excludeViolationTypes),
+      blockStringTimers: enforcing.blockStringTimers,
+      blockShadowRealm: enforcing.blockShadowRealm,
+      blockWebAssembly: enforcing.blockWebAssembly,
+      prepareStackTrace: enforcing.prepareStackTrace,
+      logViolations,
+      logEmptyProbes,
+      logger,
+    });
+    return enforcing.allowCallers.length === 0
+      ? mergedMixed
+      : safeCopyConfigWithAllowCallers(mergedMixed, enforcing.allowCallers);
+  }
+
+  const parentExcluded = safeSetToArray(parent.excludeViolationTypes);
+  const intersectedExcluded: NoEvalViolationType[] = [];
+  for (let i = 0; i < parentExcluded.length; i += 1) {
+    const type = parentExcluded[i];
+    if (safeSetHas(child.excludeViolationTypes, type)) {
+      safeArrayPush(intersectedExcluded, type);
+    }
+  }
+  const stricterPrepare =
+    prepareStackTraceRank(parent.prepareStackTrace) >=
+    prepareStackTraceRank(child.prepareStackTrace)
+      ? parent.prepareStackTrace
+      : child.prepareStackTrace;
 
   const merged = resolveNoEvalConfig({
     enabled: true,
@@ -198,8 +227,8 @@ function mergeNestedNoEvalConfig(
     blockShadowRealm: parent.blockShadowRealm || child.blockShadowRealm,
     blockWebAssembly: parent.blockWebAssembly || child.blockWebAssembly,
     prepareStackTrace: stricterPrepare,
-    logViolations: parent.logViolations || child.logViolations,
-    logEmptyProbes: parent.logEmptyProbes || child.logEmptyProbes,
+    logViolations,
+    logEmptyProbes,
     logger,
   });
   const sharedRules = intersectCallerRules(
@@ -342,6 +371,11 @@ export class NoEvalBox {
    */
   public activate(scopeOptions?: NoEvalConfig): NoEvalHandle {
     const scopeAllowCallers = readOwnConfigProp(scopeOptions, "allowCallers");
+    const explicitLogViolations = readOwnConfigProp(
+      scopeOptions,
+      "logViolations",
+    );
+    const explicitLogger = readOwnConfigProp(scopeOptions, "logger");
     const baseResolved = scopeOptions
       ? resolveNoEvalConfig({
           enabled:
@@ -368,13 +402,12 @@ export class NoEvalBox {
             readOwnConfigProp(scopeOptions, "prepareStackTrace") ??
             this.config.prepareStackTrace,
           logViolations:
-            readOwnConfigProp(scopeOptions, "logViolations") ??
-            this.config.logViolations,
+            explicitLogViolations ??
+            (explicitLogger !== undefined ? true : this.config.logViolations),
           logEmptyProbes:
             readOwnConfigProp(scopeOptions, "logEmptyProbes") ??
             this.config.logEmptyProbes,
-          logger:
-            readOwnConfigProp(scopeOptions, "logger") ?? this.config.logger,
+          logger: explicitLogger ?? this.config.logger,
           allowCallers: scopeAllowCallers,
         })
       : this.config;

@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import * as path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   NoEvalBox,
@@ -5,6 +8,9 @@ import {
   withNoEval,
   withNoEvalSync,
 } from "./index.js";
+
+const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const distIndexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
 
 describe("no-eval scoped hardening and violation store", () => {
   it("evicts emptyProbe entries before real violations, freezes recorded violations, and ignores inherited Object.prototype.value in CallSite", () => {
@@ -251,5 +257,128 @@ describe("no-eval scoped hardening and violation store", () => {
       (Function.prototype as { constructor: unknown }).constructor =
         originalCtor;
     }
+  });
+
+  it("preserves both inner custom logger and outer default console.error, and preserves telemetry across mixed audit/enforcing nesting", async () => {
+    // 1. Outer default withNoEval() + inner { logger } invokes BOTH inner logger and fallback console.error
+    const defaultPlusInnerLoggerScript = `
+      import { withNoEvalSync, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+      const innerLines = [];
+      withNoEvalSync(() => {
+        withNoEvalSync(() => {
+          try {
+            new Function("return 1")();
+          } catch (e) {
+            if (!(e instanceof NoEvalViolationError)) throw e;
+          }
+        }, {
+          logger(line) {
+            innerLines.push(line);
+          },
+        });
+      });
+      if (innerLines.length !== 1 || !innerLines[0].includes("[NO_EVAL_VIOLATION]")) {
+        throw new Error("Expected inner logger to receive violation line, got: " + JSON.stringify(innerLines));
+      }
+      console.log("BOTH_SINKS_OK");
+    `;
+    const res = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", defaultPlusInnerLoggerScript],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe("BOTH_SINKS_OK");
+    expect(res.stderr).toContain("[NO_EVAL_VIOLATION]");
+
+    // 2. Mixed audit/enforcing nesting preserves both onViolation and logger telemetry
+    //    without promoting audit-only blockWebAssembly into a hard block.
+    const minimalWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+
+    // 2a. Outer audit (blockWebAssembly: true) + inner enforcing (blockWebAssembly: false)
+    const outerAuditViolations: string[] = [];
+    const innerEnforcingViolations: string[] = [];
+    const outerAuditLogs: string[] = [];
+    const innerEnforcingLogs: string[] = [];
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            const mod = await WebAssembly.compile(minimalWasm);
+            expect(mod).toBeInstanceOf(WebAssembly.Module);
+            expect(() => new Function("return 1")()).toThrow(
+              NoEvalViolationError,
+            );
+          },
+          {
+            auditMode: false,
+            blockWebAssembly: false,
+            onViolation(v) {
+              innerEnforcingViolations.push(v.type);
+            },
+            logger(line) {
+              innerEnforcingLogs.push(line);
+            },
+          },
+        );
+      },
+      {
+        auditMode: true,
+        blockWebAssembly: true,
+        onViolation(v) {
+          outerAuditViolations.push(v.type);
+        },
+        logger(line) {
+          outerAuditLogs.push(line);
+        },
+      },
+    );
+    expect(outerAuditViolations).toEqual(["function_constructor"]);
+    expect(innerEnforcingViolations).toEqual(["function_constructor"]);
+    expect(outerAuditLogs).toHaveLength(1);
+    expect(innerEnforcingLogs).toHaveLength(1);
+
+    // 2b. Outer enforcing (blockWebAssembly: false) + inner audit (blockWebAssembly: true)
+    const outerEnforcingViolations: string[] = [];
+    const innerAuditViolations: string[] = [];
+    const outerEnforcingLogs: string[] = [];
+    const innerAuditLogs: string[] = [];
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            const mod = await WebAssembly.compile(minimalWasm);
+            expect(mod).toBeInstanceOf(WebAssembly.Module);
+            expect(() => new Function("return 1")()).toThrow(
+              NoEvalViolationError,
+            );
+          },
+          {
+            auditMode: true,
+            blockWebAssembly: true,
+            onViolation(v) {
+              innerAuditViolations.push(v.type);
+            },
+            logger(line) {
+              innerAuditLogs.push(line);
+            },
+          },
+        );
+      },
+      {
+        auditMode: false,
+        blockWebAssembly: false,
+        onViolation(v) {
+          outerEnforcingViolations.push(v.type);
+        },
+        logger(line) {
+          outerEnforcingLogs.push(line);
+        },
+      },
+    );
+    expect(outerEnforcingViolations).toEqual(["function_constructor"]);
+    expect(innerAuditViolations).toEqual(["function_constructor"]);
+    expect(outerEnforcingLogs).toHaveLength(1);
+    expect(innerAuditLogs).toHaveLength(1);
   });
 });

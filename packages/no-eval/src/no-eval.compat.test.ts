@@ -71,6 +71,36 @@ describe("no-eval compatibility and config validation", () => {
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout.trim()).toBe("NO_CRASH_OK");
     expect(res.stderr).toContain("[NO_EVAL_VIOLATION]");
+
+    // Even when Promise.prototype.then is mutated to throw, rejected async
+    // logger / onViolation callbacks stay isolated and fall back cleanly.
+    const poisonedThenScript = `
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      installNoEval({
+        auditMode: true,
+        async logger() { throw new Error("poisoned-then-logger-offline"); },
+        async onViolation() { throw new Error("poisoned-then-onViolation-offline"); },
+      });
+      const origThen = Promise.prototype.then;
+      Promise.prototype.then = function poisonedThen() {
+        throw new Error("Promise.prototype.then hijacked");
+      };
+      try {
+        new Function("return 1")();
+      } finally {
+        Promise.prototype.then = origThen;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      console.log("POISONED_THEN_NO_CRASH_OK");
+    `;
+    const poisonedRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", poisonedThenScript],
+      { encoding: "utf8" },
+    );
+    expect(poisonedRes.status, poisonedRes.stderr).toBe(0);
+    expect(poisonedRes.stdout.trim()).toBe("POISONED_THEN_NO_CRASH_OK");
+    expect(poisonedRes.stderr).toContain("[NO_EVAL_VIOLATION]");
   });
 
   it("preserves ordinary subclass checks in NoEvalViolationError[Symbol.hasInstance] and guards out-of-range timestamps", () => {
