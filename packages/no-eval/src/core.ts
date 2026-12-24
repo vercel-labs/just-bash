@@ -2507,7 +2507,10 @@ export function applyNoEvalPatches(
           if (mode !== "allow") {
             const violationType: NoEvalViolationType =
               mode === "block" ? "error_prepare_stack_trace" : "tamper_attempt";
-            if (controller.shouldBlock(violationType, boundaryFn)) {
+            if (
+              controller.shouldBlock(violationType, boundaryFn) ||
+              controller.shouldSanitizePrepareStackTrace?.(boundaryFn)
+            ) {
               const message = `Error.prepareStackTrace ${action} is blocked by no-eval`;
               const violation = controller.recordViolation(
                 violationType,
