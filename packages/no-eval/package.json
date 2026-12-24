@@ -21,15 +21,24 @@
     "./dist/lock.js",
     "./dist/lock.cjs",
     "./dist/lock.browser.js",
+    "./dist/lock.browser.cjs",
     "./dist/audit.js",
     "./dist/audit.cjs",
-    "./dist/audit.browser.js"
+    "./dist/audit.browser.js",
+    "./dist/audit.browser.cjs"
   ],
   "exports": {
     ".": {
       "browser": {
-        "types": "./dist/browser.d.ts",
-        "import": "./dist/browser.js"
+        "import": {
+          "types": "./dist/browser.d.ts",
+          "default": "./dist/browser.js"
+        },
+        "require": {
+          "types": "./dist/browser.d.cts",
+          "default": "./dist/browser.cjs"
+        },
+        "default": "./dist/browser.js"
       },
       "import": {
         "types": "./dist/index.d.ts",
@@ -42,8 +51,15 @@
     },
     "./lock": {
       "browser": {
-        "types": "./dist/lock.d.ts",
-        "import": "./dist/lock.browser.js"
+        "import": {
+          "types": "./dist/lock.d.ts",
+          "default": "./dist/lock.browser.js"
+        },
+        "require": {
+          "types": "./dist/lock.d.cts",
+          "default": "./dist/lock.browser.cjs"
+        },
+        "default": "./dist/lock.browser.js"
       },
       "import": {
         "types": "./dist/lock.d.ts",
@@ -56,8 +72,15 @@
     },
     "./audit": {
       "browser": {
-        "types": "./dist/audit.d.ts",
-        "import": "./dist/audit.browser.js"
+        "import": {
+          "types": "./dist/audit.d.ts",
+          "default": "./dist/audit.browser.js"
+        },
+        "require": {
+          "types": "./dist/audit.d.cts",
+          "default": "./dist/audit.browser.cjs"
+        },
+        "default": "./dist/audit.browser.js"
       },
       "import": {
         "types": "./dist/audit.d.ts",
@@ -69,8 +92,10 @@
       }
     },
     "./browser": {
-      "types": "./dist/browser.d.ts",
-      "import": "./dist/browser.js"
+      "import": {
+        "types": "./dist/browser.d.ts",
+        "default": "./dist/browser.js"
+      }
     }
   },
   "files": [
@@ -94,7 +119,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest",
     "test:run": "vitest run",
-    "test:unit": "vitest run src/no-eval.test.ts src/no-eval.escape-matrix.test.ts src/no-eval.dist.test.ts",
+    "test:unit": "vitest run src/no-eval.test.ts src/no-eval.escape-matrix.test.ts src/no-eval.compat.test.ts src/no-eval.scoped-hardening.test.ts src/no-eval.dist.test.ts",
     "test:integration": "vitest run src/no-eval.nextjs.test.ts",
     "test:dist": "vitest run src/no-eval.dist.test.ts",
     "lint:fix": "pnpm --workspace-root lint:fix"

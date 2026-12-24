@@ -80,6 +80,8 @@ const nativeStringIncludes = String.prototype.includes;
 const nativeStringIndexOf = String.prototype.indexOf;
 const nativeStringLastIndexOf = String.prototype.lastIndexOf;
 const nativeStringSlice = String.prototype.slice;
+// biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp constructor and prototype methods/getters before user code can tamper with them
+const NativeRegExp = RegExp;
 // biome-ignore lint/style/noRestrictedGlobals: captures intrinsic RegExp prototype methods/getters before user code can tamper with them
 const nativeRegExpExec = RegExp.prototype.exec;
 const nativeRegExpGlobalGet = nativeGetOwnPropertyDescriptor(
@@ -105,6 +107,8 @@ const nativeRegExpFlagsGet = nativeGetOwnPropertyDescriptor(
 const NativeDate = Date;
 const nativeDateNow = Date.now;
 const nativeDateToISOString = Date.prototype.toISOString;
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const nativeMathAbs = Math.abs;
 const nativeMathFloor = Math.floor;
 const nativeMathRandom = Math.random;
 const nativeNumberIsFinite = Number.isFinite;
@@ -480,6 +484,51 @@ export function safeArrayPush<T>(arr: T[], value: T): void {
 
 const MAX_STORED_VIOLATIONS = 1000;
 
+export interface ViolationStore {
+  record(violation: NoEvalViolation): NoEvalViolation;
+  getAll(): readonly NoEvalViolation[];
+  clear(): void;
+}
+
+export function createViolationStore(
+  maxStored: number = MAX_STORED_VIOLATIONS,
+): ViolationStore {
+  const entries: NoEvalViolation[] = [];
+  return {
+    record(violation: NoEvalViolation): NoEvalViolation {
+      const frozen = nativeObjectFreeze(violation);
+      if (entries.length < maxStored) {
+        safeArrayPush(entries, frozen);
+        return frozen;
+      }
+      if (!isViolationEmptyProbe(frozen)) {
+        // Evict the oldest emptyProbe entry so capability probes cannot crowd
+        // out real violations once the ring reaches capacity.
+        let evictIndex = -1;
+        for (let i = 0; i < entries.length; i++) {
+          if (isViolationEmptyProbe(entries[i])) {
+            evictIndex = i;
+            break;
+          }
+        }
+        if (evictIndex !== -1) {
+          for (let i = evictIndex; i < entries.length - 1; i++) {
+            defineIndexProperty(entries, i, entries[i + 1]);
+          }
+          defineIndexProperty(entries, entries.length - 1, frozen);
+        }
+      }
+      return frozen;
+    },
+    getAll(): readonly NoEvalViolation[] {
+      return cloneArray(entries);
+    },
+    clear(): void {
+      entries.length = 0;
+    },
+  };
+}
+
 /**
  * Default violation types permitted by `handle.allowEval()` / `allowCallers`
  * when `types` is omitted. Intentionally excludes `"tamper_attempt"` and
@@ -524,13 +573,60 @@ function resolveCallerAllowRules(
   const resolved = new NativeArray<ResolvedCallerAllowRule>(rules.length);
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
+    if (!isObjectLike(rule)) {
+      throw new nativeError(
+        `no-eval: allowCallers[${i}] must be a rule object`,
+      );
+    }
     const rawPattern = readOwnOption(rule, "pattern");
     const rawTypes = readOwnOption(rule, "types");
     const rawMatch = readOwnOption(rule, "match");
-    const pattern =
-      typeof rawPattern === "string"
-        ? replaceBackslashes(rawPattern)
-        : rawPattern;
+    if (
+      rawMatch !== undefined &&
+      rawMatch !== "caller" &&
+      rawMatch !== "stack"
+    ) {
+      throw new nativeError(
+        `no-eval: allowCallers[${i}].match must be "caller" or "stack"`,
+      );
+    }
+    // biome-ignore lint/style/noRestrictedGlobals: clones validated RegExp caller patterns
+    let pattern: RegExp | string;
+    if (typeof rawPattern === "string") {
+      if (rawPattern.length === 0) {
+        throw new nativeError(
+          `no-eval: allowCallers[${i}].pattern must not be an empty string`,
+        );
+      }
+      pattern = replaceBackslashes(rawPattern);
+    } else if (isObjectLike(rawPattern)) {
+      let source: string;
+      let flags: string;
+      try {
+        source = nativeRegExpSourceGet
+          ? nativeReflectApply(nativeRegExpSourceGet, rawPattern, EMPTY_ARGS)
+          : (rawPattern as { source: string }).source;
+        flags = nativeRegExpFlagsGet
+          ? nativeReflectApply(nativeRegExpFlagsGet, rawPattern, EMPTY_ARGS)
+          : (rawPattern as { flags: string }).flags;
+        // Clone so frozen `/.../g` patterns work and caller RegExp state is untouched.
+        pattern = new NativeRegExp(source, flags);
+      } catch {
+        throw new nativeError(
+          `no-eval: allowCallers[${i}].pattern must be a non-empty string or RegExp`,
+        );
+      }
+      if (nativeReflectApply(nativeRegExpExec, pattern, [""]) !== null) {
+        throw new nativeError(
+          `no-eval: allowCallers[${i}].pattern must not match the empty string`,
+        );
+      }
+      pattern.lastIndex = 0;
+    } else {
+      throw new nativeError(
+        `no-eval: allowCallers[${i}].pattern must be a non-empty string or RegExp`,
+      );
+    }
     const entry = nativeObjectCreate(null) as Record<string, unknown>;
     setOwnDataProperty(entry, "pattern", pattern);
     setOwnDataProperty(entry, "types", resolveAllowTypes(rawTypes));
@@ -634,7 +730,7 @@ function readSafeCallSiteMethod(
     depth++;
     const desc = nativeGetOwnPropertyDescriptor(current, methodName);
     if (desc !== undefined) {
-      return typeof desc.value === "function"
+      return safeHasOwn(desc, "value") && typeof desc.value === "function"
         ? (desc.value as (...a: unknown[]) => unknown)
         : undefined;
     }
@@ -1201,9 +1297,11 @@ export function formatNoEvalViolationLog(
     setOwnDataProperty(payload, "caller", violation.caller);
   }
   setOwnDataProperty(payload, "message", violation.message);
-  const safeMs = nativeNumberIsFinite(violation.timestamp)
-    ? violation.timestamp
-    : nativeDateNow();
+  const safeMs =
+    nativeNumberIsFinite(violation.timestamp) &&
+    nativeMathAbs(violation.timestamp) <= MAX_DATE_MS
+      ? violation.timestamp
+      : nativeDateNow();
   const isoTimestamp = nativeReflectApply(
     nativeDateToISOString,
     new NativeDate(safeMs),
@@ -1225,6 +1323,42 @@ export function formatNoEvalViolationLog(
   return `${NO_EVAL_LOG_PREFIX} ${nativeJsonStringify(payload)}`;
 }
 
+function emitFallbackConsoleError(line: string): void {
+  if (nativeConsoleError && nativeConsole) {
+    try {
+      nativeReflectApply(nativeConsoleError, nativeConsole, [line]);
+    } catch {
+      // Best-effort alert emission
+    }
+  }
+}
+
+export function observeAsyncCallback(
+  result: unknown,
+  onRejected?: () => void,
+): void {
+  if (!isObjectLike(result)) {
+    return;
+  }
+  try {
+    const then = (result as { then?: unknown }).then;
+    if (typeof then === "function") {
+      nativeReflectApply(then, result, [
+        undefined,
+        (): void => {
+          if (onRejected) {
+            onRejected();
+          }
+        },
+      ]);
+    }
+  } catch {
+    if (onRejected) {
+      onRejected();
+    }
+  }
+}
+
 export function emitNoEvalViolationLog(
   violation: NoEvalViolation,
   mode: "block" | "audit",
@@ -1242,20 +1376,18 @@ export function emitNoEvalViolationLog(
   const line = formatNoEvalViolationLog(violation, mode);
   if (typeof config.logger === "function") {
     try {
-      nativeReflectApply(config.logger, undefined, [line, violation]);
+      const result = nativeReflectApply(config.logger, undefined, [
+        line,
+        violation,
+      ]);
+      observeAsyncCallback(result, () => emitFallbackConsoleError(line));
       return;
     } catch {
       // Custom logger failed — fall through to captured native console.error
       // so [NO_EVAL_VIOLATION] alerts are never silently suppressed.
     }
   }
-  if (nativeConsoleError && nativeConsole) {
-    try {
-      nativeReflectApply(nativeConsoleError, nativeConsole, [line]);
-    } catch {
-      // Best-effort alert emission
-    }
-  }
+  emitFallbackConsoleError(line);
 }
 
 export interface ResolvedNoEvalConfig {
@@ -1305,10 +1437,21 @@ export function resolveNoEvalConfig(
     "blockWebAssembly",
     readOwnOption(options, "blockWebAssembly") ?? false,
   );
+  const rawPrepareStackTrace = readOwnOption(options, "prepareStackTrace");
+  if (
+    rawPrepareStackTrace !== undefined &&
+    rawPrepareStackTrace !== "sanitize" &&
+    rawPrepareStackTrace !== "block" &&
+    rawPrepareStackTrace !== "allow"
+  ) {
+    throw new nativeError(
+      'no-eval: prepareStackTrace must be "sanitize", "block", or "allow"',
+    );
+  }
   setOwnDataProperty(
     cfg,
     "prepareStackTrace",
-    readOwnOption(options, "prepareStackTrace") ?? "sanitize",
+    rawPrepareStackTrace ?? "sanitize",
   );
   setOwnDataProperty(
     cfg,
@@ -2021,7 +2164,14 @@ export function applyNoEvalPatches(
         safeArrayPush(patchFailures, path);
         return;
       }
-      recordOriginal(prototype, "constructor", originalDescriptor);
+      let fallbackValue: unknown = originalDescriptor?.value;
+      let fallbackModified = false;
+      let assignedWhenUnblocked = false;
+
+      recordOriginal(prototype, "constructor", originalDescriptor, () => ({
+        modified: fallbackModified,
+        value: fallbackValue,
+      }));
       addProtectedProperty(prototype, "constructor");
       addProtectedTarget(prototype);
 
@@ -2071,13 +2221,17 @@ export function applyNoEvalPatches(
             `${path} modification attempted (audit mode)`,
             { boundaryFn: ctorSet as StackBoundaryFn, mode: "audit" },
           );
+          fallbackValue = value;
+          fallbackModified = true;
+          assignedWhenUnblocked = true;
+          return;
         }
         if (!hardLock) {
-          nativeDefineProperty(
-            prototype,
-            "constructor",
-            createNullProtoDataDescriptor(value, true, false, true),
-          );
+          fallbackValue = value;
+          fallbackModified = true;
+          if (controller.isActive()) {
+            assignedWhenUnblocked = true;
+          }
         }
       };
 
@@ -2085,7 +2239,18 @@ export function applyNoEvalPatches(
         prototype,
         "constructor",
         createNullProtoAccessorDescriptor(
-          () => proxyCtor,
+          () => {
+            if (controller.isActive()) {
+              if (
+                assignedWhenUnblocked &&
+                !controller.shouldBlock("tamper_attempt")
+              ) {
+                return fallbackValue;
+              }
+              return proxyCtor;
+            }
+            return fallbackValue;
+          },
           ctorSet,
           originalDescriptor?.enumerable ?? false,
           !hardLock,
@@ -2534,6 +2699,7 @@ export function applyNoEvalPatches(
         ] as const) {
           reparentErrorSubclass(readOwnValue(globalThis, subName));
         }
+        reparentErrorSubclass(NoEvalViolationError);
 
         const rawWasmForErrors = readOwnValue(globalThis, "WebAssembly");
         if (isObjectLike(rawWasmForErrors)) {
@@ -3323,7 +3489,7 @@ interface InstalledPermanentPolicy {
   readonly logViolations: boolean;
 }
 
-function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
+function callerRulePatternKey(rule: ResolvedCallerAllowRule): string {
   const patternStr =
     typeof rule.pattern === "string"
       ? `s:${rule.pattern}`
@@ -3340,14 +3506,79 @@ function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
             ? nativeReflectApply(nativeRegExpFlagsGet, rule.pattern, EMPTY_ARGS)
             : rule.pattern.flags
         }`;
+  return `${rule.match}|${patternStr}`;
+}
+
+export function intersectCallerRules(
+  parentRules: readonly ResolvedCallerAllowRule[],
+  childRules: readonly ResolvedCallerAllowRule[],
+): readonly ResolvedCallerAllowRule[] {
+  if (parentRules.length === 0 || childRules.length === 0) {
+    return [];
+  }
+  const childTypesByKey = new NativeMap<string, Set<NoEvalViolationType>>();
+  for (let i = 0; i < childRules.length; i += 1) {
+    const rule = childRules[i];
+    const key = callerRulePatternKey(rule);
+    let typesSet = safeMapGet(childTypesByKey, key);
+    if (!typesSet) {
+      typesSet = new NativeSet<NoEvalViolationType>();
+      safeMapSet(childTypesByKey, key, typesSet);
+    }
+    const ruleTypes = safeSetToArray(rule.types);
+    for (let j = 0; j < ruleTypes.length; j += 1) {
+      safeSetAdd(typesSet, ruleTypes[j]);
+    }
+  }
+  const shared: ResolvedCallerAllowRule[] = [];
+  for (let i = 0; i < parentRules.length; i += 1) {
+    const rule = parentRules[i];
+    const childTypes = safeMapGet(childTypesByKey, callerRulePatternKey(rule));
+    if (!childTypes) {
+      continue;
+    }
+    const parentTypes = safeSetToArray(rule.types);
+    const overlap = new NativeSet<NoEvalViolationType>();
+    for (let j = 0; j < parentTypes.length; j += 1) {
+      const type = parentTypes[j];
+      if (safeSetHas(childTypes, type)) {
+        safeSetAdd(overlap, type);
+      }
+    }
+    if (safeSetSize(overlap) === 0) {
+      continue;
+    }
+    const entry = nativeObjectCreate(null) as Record<string, unknown>;
+    setOwnDataProperty(entry, "pattern", rule.pattern);
+    setOwnDataProperty(entry, "types", overlap);
+    setOwnDataProperty(entry, "match", rule.match);
+    safeArrayPush(
+      shared,
+      nativeObjectFreeze(entry) as unknown as ResolvedCallerAllowRule,
+    );
+  }
+  return shared;
+}
+
+function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
   const typesArr = safeSetToArray(rule.types);
-  // Deterministic insertion-order-independent fingerprint using fixed canonical order
+  // Deterministic insertion-order-independent fingerprint without calling
+  // Array.prototype.sort (which user code may have mutated).
+  for (let i = 1; i < typesArr.length; i++) {
+    const key = typesArr[i];
+    let j = i - 1;
+    while (j >= 0 && typesArr[j] > key) {
+      defineIndexProperty(typesArr, j + 1, typesArr[j]);
+      j -= 1;
+    }
+    defineIndexProperty(typesArr, j + 1, key);
+  }
   let typeMask = "";
   for (let i = 0; i < typesArr.length; i++) {
     if (i > 0) typeMask += ",";
     typeMask += typesArr[i];
   }
-  return `${rule.match}|${patternStr}|${typeMask}`;
+  return `${callerRulePatternKey(rule)}|${typeMask}`;
 }
 
 function fingerprintCallerRules(
@@ -3710,7 +3941,7 @@ export function installNoEval(
   }
 
   const resolved = requested;
-  const violations: NoEvalViolation[] = [];
+  const violationStore = createViolationStore(MAX_STORED_VIOLATIONS);
   let inCallback = false;
 
   interface OptOutToken {
@@ -3813,7 +4044,7 @@ export function installNoEval(
         meta !== undefined &&
         safeHasOwn(meta, "emptyProbe") &&
         meta.emptyProbe === true;
-      const violation: NoEvalViolation = {
+      const violation = violationStore.record({
         timestamp: getSafeTimestamp(),
         type,
         path,
@@ -3821,10 +4052,7 @@ export function installNoEval(
         ...(caller !== undefined ? { caller } : {}),
         stack: captureSafeStackString(),
         ...(isEmptyProbe ? { emptyProbe: true } : {}),
-      };
-      if (violations.length < MAX_STORED_VIOLATIONS) {
-        safeArrayPush(violations, violation);
-      }
+      });
       const mode: "block" | "audit" =
         meta?.mode ?? (resolved.auditMode ? "audit" : "block");
       if (!inCallback) {
@@ -3832,7 +4060,8 @@ export function installNoEval(
         try {
           emitNoEvalViolationLog(violation, mode, resolved);
           if (resolved.onViolation) {
-            resolved.onViolation(violation);
+            const cbResult = resolved.onViolation(violation);
+            observeAsyncCallback(cbResult);
           }
         } catch {
           // Never let user telemetry break runtime enforcement
@@ -3927,7 +4156,7 @@ export function installNoEval(
       return isEffectivelyLocked;
     },
     getViolations(): readonly NoEvalViolation[] {
-      return cloneArray(violations);
+      return violationStore.getAll();
     },
     clearViolations(): void {
       // Secondary read-only handles cannot clear the primary owner's violations
@@ -3945,10 +4174,10 @@ export function installNoEval(
         return isEffectivelyLocked;
       },
       getViolations(): readonly NoEvalViolation[] {
-        return cloneArray(violations);
+        return violationStore.getAll();
       },
       clearViolations(): void {
-        violations.length = 0;
+        violationStore.clear();
       },
       getPatchFailures(): readonly string[] {
         return cloneArray(patchFailuresSnapshot);
@@ -3964,10 +4193,10 @@ export function installNoEval(
       return isEffectivelyLocked;
     },
     getViolations(): readonly NoEvalViolation[] {
-      return cloneArray(violations);
+      return violationStore.getAll();
     },
     clearViolations(): void {
-      violations.length = 0;
+      violationStore.clear();
     },
     getPatchFailures(): readonly string[] {
       return cloneArray(patchFailuresSnapshot);

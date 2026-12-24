@@ -66,9 +66,11 @@ fs.writeFileSync(
   path.join(distDir, "lock.cjs"),
   [
     '"use strict";',
+    'Object.defineProperty(exports, "__esModule", { value: true });',
     'const { installNoEval } = require("./index.cjs");',
     "const handle = installNoEval({ allowOptOut: false, logViolations: true });",
-    "module.exports = { handle, default: handle };",
+    "exports.handle = handle;",
+    "exports.default = handle;",
     "",
   ].join("\n"),
 );
@@ -77,13 +79,15 @@ fs.writeFileSync(
   path.join(distDir, "audit.cjs"),
   [
     '"use strict";',
+    'Object.defineProperty(exports, "__esModule", { value: true });',
     'const { installNoEval } = require("./index.cjs");',
     "const handle = installNoEval({",
     "  auditMode: true,",
     "  allowOptOut: false,",
     "  logViolations: true,",
     "});",
-    "module.exports = { handle, default: handle };",
+    "exports.handle = handle;",
+    "exports.default = handle;",
     "",
   ].join("\n"),
 );
@@ -114,8 +118,57 @@ await esbuild.build({
   plugins: [browserAsyncContextPlugin],
 });
 
+// 4b. Browser CJS bundles (zero node:* imports; used by CJS browser bundlers
+// and CJS runners with `browser` export condition such as jest-environment-jsdom)
+await esbuild.build({
+  entryPoints: [path.join(pkgDir, "src", "browser.ts")],
+  bundle: true,
+  platform: "browser",
+  format: "cjs",
+  target: "es2022",
+  outfile: path.join(distDir, "browser.cjs"),
+  plugins: [browserAsyncContextPlugin],
+});
+
+fs.writeFileSync(
+  path.join(distDir, "lock.browser.cjs"),
+  [
+    '"use strict";',
+    'Object.defineProperty(exports, "__esModule", { value: true });',
+    'const { installNoEval } = require("./browser.cjs");',
+    "const handle = installNoEval({ allowOptOut: false, logViolations: true });",
+    "exports.handle = handle;",
+    "exports.default = handle;",
+    "",
+  ].join("\n"),
+);
+
+fs.writeFileSync(
+  path.join(distDir, "audit.browser.cjs"),
+  [
+    '"use strict";',
+    'Object.defineProperty(exports, "__esModule", { value: true });',
+    'const { installNoEval } = require("./browser.cjs");',
+    "const handle = installNoEval({",
+    "  auditMode: true,",
+    "  allowOptOut: false,",
+    "  logViolations: true,",
+    "});",
+    "exports.handle = handle;",
+    "exports.default = handle;",
+    "",
+  ].join("\n"),
+);
+
 // Verify zero node:* imports leaked into browser bundles
-for (const file of ["browser.js", "lock.browser.js", "audit.browser.js"]) {
+for (const file of [
+  "browser.js",
+  "lock.browser.js",
+  "audit.browser.js",
+  "browser.cjs",
+  "lock.browser.cjs",
+  "audit.browser.cjs",
+]) {
   const content = fs.readFileSync(path.join(distDir, file), "utf8");
   if (content.includes("node:")) {
     throw new Error(
