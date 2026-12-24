@@ -174,6 +174,21 @@ function mergeNestedNoEvalConfig(
         }
       : (childCb ?? parentCb);
 
+  const parentLogger = parent.logViolations ? parent.logger : undefined;
+  const childLogger = child.logViolations ? child.logger : undefined;
+  const logger = parent.logViolations
+    ? parentLogger && childLogger && parentLogger !== childLogger
+      ? (line: string, violation: NoEvalViolation): unknown => {
+          try {
+            observeAsyncCallback(childLogger(line, violation));
+          } catch {
+            // Isolate nested logger errors from parent telemetry
+          }
+          return parentLogger(line, violation);
+        }
+      : parentLogger
+    : childLogger;
+
   const merged = resolveNoEvalConfig({
     enabled: true,
     auditMode: parent.auditMode && child.auditMode,
@@ -185,7 +200,7 @@ function mergeNestedNoEvalConfig(
     prepareStackTrace: stricterPrepare,
     logViolations: parent.logViolations || child.logViolations,
     logEmptyProbes: parent.logEmptyProbes || child.logEmptyProbes,
-    logger: child.logger ?? parent.logger,
+    logger,
   });
   const sharedRules = intersectCallerRules(
     parent.allowCallers,

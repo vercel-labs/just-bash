@@ -137,6 +137,42 @@ describe("no-eval scoped hardening and violation store", () => {
       },
     );
 
+    // Nested scope logger cannot suppress or steal an enclosing scope's logger.
+    const outerLogs: string[] = [];
+    const innerLogs: string[] = [];
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            expect(() => new Function("return 1")()).toThrow(
+              NoEvalViolationError,
+            );
+          },
+          {
+            logViolations: false,
+            logger: (line) => innerLogs.push(line),
+          },
+        );
+        await withNoEval(
+          async () => {
+            expect(() => new Function("return 2")()).toThrow(
+              NoEvalViolationError,
+            );
+          },
+          {
+            logViolations: true,
+            logger: (line) => innerLogs.push(line),
+          },
+        );
+      },
+      {
+        logViolations: true,
+        logger: (line) => outerLogs.push(line),
+      },
+    );
+    expect(outerLogs).toHaveLength(2);
+    expect(innerLogs).toHaveLength(1);
+
     // Cached references obtained inside runTrusted remain proxied after runTrusted exits.
     const box = NoEvalBox.getInstance({ logViolations: false });
     const handle = box.activate({
