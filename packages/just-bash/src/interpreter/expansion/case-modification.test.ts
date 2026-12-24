@@ -37,6 +37,12 @@ describe("quoted case modification of argument lists", () => {
     ],
     ['a=(ab cd); : > Cd-end; set -- pre"${a[@]^}"*', "2\n<preAb>\n<Cd-end>\n"],
     ['shopt -s nullglob; a=(ab cd); set -- pre"${a[@]^}"*', "1\n<preAb>\n"],
+    [
+      'IFS=" :"; a=(ab cd); x=" : "; set -- pre$x"${a[@]^}"',
+      "3\n<pre>\n<Ab>\n<Cd>\n",
+    ],
+    ['IFS=:; a=(ab cd); x=:; set -- pre$x"${a[@]^}"', "3\n<pre>\n<Ab>\n<Cd>\n"],
+    ['IFS=:; a=(ab cd); x=:; set -- $x"${a[@]^}"', "3\n<>\n<Ab>\n<Cd>\n"],
     ['a=(ab cd); x="tail "; set -- $x"${a[@]^}"', "3\n<tail>\n<Ab>\n<Cd>\n"],
     ['a=(ab cd); x=" tail"; set -- "${a[@]^}"$x', "3\n<Ab>\n<Cd>\n<tail>\n"],
     ['a=(ab cd); x=" "; set -- pre$x"${a[@]^}"', "3\n<pre>\n<Ab>\n<Cd>\n"],
@@ -48,6 +54,14 @@ describe("quoted case modification of argument lists", () => {
     [
       'a=(ab cd); b=(ef gh); set -- "${a[@]:0:2}${b[@]^}"',
       "3\n<ab>\n<cdEf>\n<Gh>\n",
+    ],
+    [
+      'a=(x y); ref="a[@]"; b=(ab cd); set -- "${!ref}${b[@]^}"',
+      "3\n<x>\n<yAb>\n<Cd>\n",
+    ],
+    [
+      'a=(ab cd); set -- x "y z"; ref=@; set -- "${a[@]^}${!ref}"',
+      "3\n<Ab>\n<Cdx>\n<y z>\n",
     ],
     ['a=(x y); b=(z); set -- "${a[@]/x/X}${b[@]^}"', "2\n<X>\n<yZ>\n"],
     [
@@ -111,10 +125,28 @@ describe("quoted case modification of argument lists", () => {
     expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
   });
 
-  it("rejects multiple case-modified redirect targets", async () => {
-    const result = await new Bash().exec('set -- ab cd; : > "${@^}"');
+  it.each([
+    'set -- ab cd; : > "${@^}"',
+    'a=(ab cd); : > "${a[@]^}"',
+    'a=(ab cd); : >& "${a[@]^}"',
+    'a=(); : > "${a[@]^}"',
+  ])("rejects ambiguous case-modified targets for %s", async (script) => {
+    const bash = new Bash({ cwd: "/tmp", files: { "/tmp/Ab cd": "saved" } });
+    const result = await bash.exec(script);
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("ambiguous redirect");
+    expect(await bash.readFile("/tmp/Ab cd")).toBe("saved");
+  });
+
+  it("accepts one quoted target including spaces or a joined array", async () => {
+    const result = await new Bash().exec(
+      'a=("ab cd"); echo one > "${a[@]^}"; cat "Ab cd"; IFS=:; a=(ab cd); echo two > "${a[*]^}"; cat "Ab:Cd"',
+    );
+    expect(result).toMatchObject({
+      stdout: "one\ntwo\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   it("keeps the aggregate string limit when splitting case-modified words", async () => {

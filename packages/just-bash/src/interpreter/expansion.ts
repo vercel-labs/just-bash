@@ -20,6 +20,7 @@ import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import { GlobExpander } from "../shell/glob.js";
+import { serializeWord } from "../transform/serialize.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import {
   BadSubstitutionError,
@@ -83,6 +84,7 @@ import { applyTildeExpansion } from "./expansion/tilde.js";
 import { getVariable, isVariableSet } from "./expansion/variable.js";
 import {
   expandWordWithGlobImpl,
+  hasQuotedCaseModification,
   type WordGlobExpansionDeps,
 } from "./expansion/word-glob-expansion.js";
 import { smartWordSplit } from "./expansion/word-split.js";
@@ -533,7 +535,7 @@ function getWordText(parts: WordPart[]): string {
   return "";
 }
 
-export function hasQuotedMultiValueAt(
+function hasQuotedMultiValueAt(
   ctx: InterpreterContext,
   word: WordNode,
 ): boolean {
@@ -550,8 +552,7 @@ export function hasQuotedMultiValueAt(
           if (
             innerPart.type === "ParameterExpansion" &&
             innerPart.parameter === "@" &&
-            (!innerPart.operation ||
-              innerPart.operation.type === "CaseModification")
+            !innerPart.operation
           ) {
             return true;
           }
@@ -578,11 +579,23 @@ export function hasQuotedMultiValueAt(
 export async function expandRedirectTarget(
   ctx: InterpreterContext,
   word: WordNode,
+  isDup = false,
 ): Promise<{ target: string } | { error: string }> {
+  // Expand a case-modified list once, before a scalar expansion can join
+  // multiple targets into a single filename.
+  if (word.parts.some(hasQuotedCaseModification)) {
+    const { values } = await expandWordWithGlob(ctx, word);
+    return values.length === 1
+      ? { target: values[0] }
+      : { error: `bash: ${serializeWord(word)}: ambiguous redirect\n` };
+  }
+
   // Check for "$@" with multiple positional params - this is an ambiguous redirect
   if (hasQuotedMultiValueAt(ctx, word)) {
     return { error: "bash: $@: ambiguous redirect\n" };
   }
+
+  if (isDup) return { target: await expandWordAsync(ctx, word) };
 
   const wordParts = word.parts;
   const { hasQuoted } = analyzeWordParts(wordParts);

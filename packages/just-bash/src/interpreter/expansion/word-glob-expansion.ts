@@ -561,6 +561,7 @@ function isQuotedListParameter(part: WordPart): part is ParameterExpansionPart {
   return (
     part.type === "ParameterExpansion" &&
     (part.operation?.type === "ArrayKeys" ||
+      part.operation?.type === "Indirection" ||
       part.operation?.type === "VarNamePrefix" ||
       part.parameter === "@" ||
       part.parameter === "*" ||
@@ -667,7 +668,7 @@ function expandBraceTildePrefix(
   return home === prefix ? parts : [{ type: "SingleQuoted", value: home }];
 }
 
-function hasQuotedCaseModification(part: WordPart): boolean {
+export function hasQuotedCaseModification(part: WordPart): boolean {
   if (part.type === "BraceExpansion") {
     return part.items.some(
       (item) =>
@@ -729,6 +730,9 @@ async function expandQuotedCaseModification(
       getIfs(ctx.state.env),
       ctx.limits.maxArrayElements,
     );
+    // In a composed word, leading IFS whitespace and the adjacent
+    // non-whitespace delimiter form a single boundary.
+    if (split.hadLeadingDelimiter && split.words[0] === "") split.words.shift();
     startsNewWord ||= split.hadLeadingDelimiter;
     append(split.words, false);
     startsNewWord ||= split.hadTrailingDelimiter;
