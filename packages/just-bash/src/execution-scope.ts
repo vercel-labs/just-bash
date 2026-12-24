@@ -4,7 +4,11 @@ import {
   ExecutionLimitError,
 } from "./interpreter/errors.js";
 import type { ExecutionLimits } from "./limits.js";
-import { _clearFiniteTimeout, _setTimeoutIfFinite } from "./timers.js";
+import {
+  _clearFiniteTimeout,
+  _setTimeoutIfFinite,
+  _yieldToEventLoop,
+} from "./timers.js";
 import type { ExecResult } from "./types.js";
 
 export interface ResourceLease {
@@ -35,6 +39,10 @@ export interface CommandExecutionBudget {
 }
 
 type Cleanup = () => void | Promise<void>;
+
+/** Longest stretch of uninterrupted work before the host event loop gets a turn. */
+const EVENT_LOOP_YIELD_INTERVAL_MS = 50;
+
 const OUTPUT_RELEASE_AUTHORITY = Object.freeze(Object.create(null) as object);
 
 /**
@@ -58,6 +66,13 @@ export class ExecutionScope {
   private poisoned: ExecutionLimitError | ExecutionAbortedError | undefined;
   private closed = false;
   private readonly startedAt = Date.now();
+  private lastYieldAt = this.startedAt;
+  private pendingYield: Promise<void> | undefined;
+
+  /** The event-loop turn that capability calls are waiting for, if any. */
+  get eventLoopYield(): Promise<void> | undefined {
+    return this.pendingYield;
+  }
 
   /** Bytes still available for prospective intermediate allocations. */
   get remainingLiveBytes(): number {
@@ -376,6 +391,29 @@ export class ExecutionScope {
         ),
       );
     }
+  }
+
+  /**
+   * Give the host event loop a turn when none was given recently. In-memory
+   * filesystem calls settle as microtasks, so without this neither the deadline
+   * timer nor a host timer that aborts the signal can fire during a command.
+   *
+   * Returns undefined when no turn is due. Calls running beside the one that
+   * waits may use up another interval; after that they wait for the same turn.
+   */
+  yieldToEventLoopIfDue(): Promise<void> | undefined {
+    const now = Date.now();
+    if (now - this.lastYieldAt < EVENT_LOOP_YIELD_INTERVAL_MS) {
+      return undefined;
+    }
+    if (!this.pendingYield) {
+      this.lastYieldAt = now;
+      this.pendingYield = _yieldToEventLoop().then(() => {
+        this.pendingYield = undefined;
+        this.lastYieldAt = Date.now();
+      });
+    }
+    return this.pendingYield;
   }
 
   remainingTimeMs(): number {
