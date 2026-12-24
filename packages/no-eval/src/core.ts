@@ -2164,12 +2164,16 @@ export function applyNoEvalPatches(
         safeArrayPush(patchFailures, path);
         return;
       }
-      recordOriginal(prototype, "constructor", originalDescriptor);
+      let fallbackValue: unknown = originalDescriptor?.value;
+      let fallbackModified = false;
+      let assignedWhenUnblocked = false;
+
+      recordOriginal(prototype, "constructor", originalDescriptor, () => ({
+        modified: fallbackModified,
+        value: fallbackValue,
+      }));
       addProtectedProperty(prototype, "constructor");
       addProtectedTarget(prototype);
-
-      let fallbackValue: unknown = originalDescriptor?.value;
-      let assignedWhenUnblocked = false;
 
       const ctorSet = function noEvalCtorSet(
         this: unknown,
@@ -2218,11 +2222,13 @@ export function applyNoEvalPatches(
             { boundaryFn: ctorSet as StackBoundaryFn, mode: "audit" },
           );
           fallbackValue = value;
+          fallbackModified = true;
           assignedWhenUnblocked = true;
           return;
         }
         if (!hardLock) {
           fallbackValue = value;
+          fallbackModified = true;
           if (controller.isActive()) {
             assignedWhenUnblocked = true;
           }
@@ -3483,7 +3489,7 @@ interface InstalledPermanentPolicy {
   readonly logViolations: boolean;
 }
 
-export function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
+function callerRulePatternKey(rule: ResolvedCallerAllowRule): string {
   const patternStr =
     typeof rule.pattern === "string"
       ? `s:${rule.pattern}`
@@ -3500,6 +3506,61 @@ export function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
             ? nativeReflectApply(nativeRegExpFlagsGet, rule.pattern, EMPTY_ARGS)
             : rule.pattern.flags
         }`;
+  return `${rule.match}|${patternStr}`;
+}
+
+export function intersectCallerRules(
+  parentRules: readonly ResolvedCallerAllowRule[],
+  childRules: readonly ResolvedCallerAllowRule[],
+): readonly ResolvedCallerAllowRule[] {
+  if (parentRules.length === 0 || childRules.length === 0) {
+    return [];
+  }
+  const childTypesByKey = new NativeMap<string, Set<NoEvalViolationType>>();
+  for (let i = 0; i < childRules.length; i += 1) {
+    const rule = childRules[i];
+    const key = callerRulePatternKey(rule);
+    let typesSet = safeMapGet(childTypesByKey, key);
+    if (!typesSet) {
+      typesSet = new NativeSet<NoEvalViolationType>();
+      safeMapSet(childTypesByKey, key, typesSet);
+    }
+    const ruleTypes = safeSetToArray(rule.types);
+    for (let j = 0; j < ruleTypes.length; j += 1) {
+      safeSetAdd(typesSet, ruleTypes[j]);
+    }
+  }
+  const shared: ResolvedCallerAllowRule[] = [];
+  for (let i = 0; i < parentRules.length; i += 1) {
+    const rule = parentRules[i];
+    const childTypes = safeMapGet(childTypesByKey, callerRulePatternKey(rule));
+    if (!childTypes) {
+      continue;
+    }
+    const parentTypes = safeSetToArray(rule.types);
+    const overlap = new NativeSet<NoEvalViolationType>();
+    for (let j = 0; j < parentTypes.length; j += 1) {
+      const type = parentTypes[j];
+      if (safeSetHas(childTypes, type)) {
+        safeSetAdd(overlap, type);
+      }
+    }
+    if (safeSetSize(overlap) === 0) {
+      continue;
+    }
+    const entry = nativeObjectCreate(null) as Record<string, unknown>;
+    setOwnDataProperty(entry, "pattern", rule.pattern);
+    setOwnDataProperty(entry, "types", overlap);
+    setOwnDataProperty(entry, "match", rule.match);
+    safeArrayPush(
+      shared,
+      nativeObjectFreeze(entry) as unknown as ResolvedCallerAllowRule,
+    );
+  }
+  return shared;
+}
+
+function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
   const typesArr = safeSetToArray(rule.types);
   // Deterministic insertion-order-independent fingerprint without calling
   // Array.prototype.sort (which user code may have mutated).
@@ -3517,7 +3578,7 @@ export function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
     if (i > 0) typeMask += ",";
     typeMask += typesArr[i];
   }
-  return `${rule.match}|${patternStr}|${typeMask}`;
+  return `${callerRulePatternKey(rule)}|${typeMask}`;
 }
 
 function fingerprintCallerRules(

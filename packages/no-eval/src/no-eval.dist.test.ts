@@ -159,6 +159,26 @@ console.log("OK");`,
       expect(result.errors).toHaveLength(0);
       expect(text).not.toContain("node:async_hooks");
     }
+
+    // Also verify pure CommonJS require() under --conditions=browser (e.g. jest-environment-jsdom).
+    const cjsOut = execFileSync(
+      process.execPath,
+      [
+        "--conditions=browser",
+        "-e",
+        `const main = require("no-eval");
+const audit = require("no-eval/audit");
+if (!require.resolve("no-eval").endsWith("browser.cjs") || !require.resolve("no-eval/lock").endsWith("lock.browser.cjs") || !require.resolve("no-eval/audit").endsWith("audit.browser.cjs")) {
+  throw new Error("Expected browser CJS export targets");
+}
+if (typeof main.installNoEval !== "function" || audit.__esModule !== true || typeof audit.default.isLocked !== "function") {
+  throw new Error("browser CJS entry failed to load");
+}
+console.log("OK");`,
+      ],
+      { cwd: pkgDir, encoding: "utf8" },
+    );
+    expect(cjsOut.trim()).toBe("OK");
   });
 
   it("does not resolve no-eval/browser types for CommonJS .cts consumers under NodeNext", () => {

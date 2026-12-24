@@ -18,15 +18,14 @@ import {
   createViolationStore,
   emitNoEvalViolationLog,
   type FeatureFlag,
-  fingerprintCallerRule,
   generateExecutionId,
   getSafeTimestamp,
+  intersectCallerRules,
   isAllowedByCaller,
   isNoEvalLocked,
   observeAsyncCallback,
   type PatchController,
   type RecordViolationMeta,
-  type ResolvedCallerAllowRule,
   type ResolvedNoEvalConfig,
   registerBeforePermanentLockHook,
   resolveNoEvalConfig,
@@ -130,39 +129,19 @@ function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
   return 0;
 }
 
-function intersectAllowCallers(
-  parentRules: readonly ResolvedCallerAllowRule[],
-  childRules: readonly ResolvedCallerAllowRule[],
-): readonly ResolvedCallerAllowRule[] {
-  if (parentRules.length === 0 || childRules.length === 0) {
-    return [];
-  }
-  const childFingerprints = safeCreateNullProtoObject();
-  for (let i = 0; i < childRules.length; i += 1) {
-    safeDefineOwnProperty(
-      childFingerprints,
-      fingerprintCallerRule(childRules[i]),
-      true,
-    );
-  }
-  const shared: ResolvedCallerAllowRule[] = [];
-  for (let i = 0; i < parentRules.length; i += 1) {
-    const rule = parentRules[i];
-    if (safeHasOwn(childFingerprints, fingerprintCallerRule(rule))) {
-      safeArrayPush(shared, rule);
-    }
-  }
-  return shared;
-}
-
 function mergeNestedNoEvalConfig(
   parent: ResolvedNoEvalConfig,
   child: ResolvedNoEvalConfig,
 ): ResolvedNoEvalConfig {
-  // An outer observational audit scope must not promote its optional flags
-  // (such as blockWebAssembly) into hard blocks inside an inner enforcing scope.
+  // An outer audit scope must not promote its optional flags (such as
+  // blockWebAssembly) into hard blocks inside an inner enforcing scope, and an
+  // inner audit scope must neither weaken an outer enforcing scope nor promote
+  // its own optional audit flags into hard blocks.
   if (parent.auditMode && !child.auditMode) {
     return child;
+  }
+  if (!parent.auditMode && child.auditMode) {
+    return parent;
   }
   const parentExcluded = safeSetToArray(parent.excludeViolationTypes);
   const intersectedExcluded: NoEvalViolationType[] = [];
@@ -208,7 +187,7 @@ function mergeNestedNoEvalConfig(
     logEmptyProbes: parent.logEmptyProbes || child.logEmptyProbes,
     logger: child.logger ?? parent.logger,
   });
-  const sharedRules = intersectAllowCallers(
+  const sharedRules = intersectCallerRules(
     parent.allowCallers,
     child.allowCallers,
   );

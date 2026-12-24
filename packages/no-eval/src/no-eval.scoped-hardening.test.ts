@@ -90,6 +90,53 @@ describe("no-eval scoped hardening and violation store", () => {
       { auditMode: true, blockWebAssembly: true, logViolations: false },
     );
 
+    // Outer enforcing non-WebAssembly + inner audit WebAssembly must not falsely block WebAssembly.
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            const mod = await WebAssembly.compile(minimalWasm);
+            expect(mod).toBeInstanceOf(WebAssembly.Module);
+            expect(() => new Function("return 1")()).toThrow(
+              NoEvalViolationError,
+            );
+          },
+          { auditMode: true, blockWebAssembly: true, logViolations: false },
+        );
+      },
+      { auditMode: false, blockWebAssembly: false, logViolations: false },
+    );
+
+    // Nested allowCallers with the same pattern intersect their allowed types.
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            expect(new Function("return 42")()).toBe(42);
+            expect(() => setTimeout("1", 0)).toThrow(NoEvalViolationError);
+          },
+          {
+            allowCallers: [
+              {
+                pattern: "no-eval.scoped-hardening.test.ts",
+                types: ["function_constructor"],
+              },
+            ],
+            logViolations: false,
+          },
+        );
+      },
+      {
+        allowCallers: [
+          {
+            pattern: "no-eval.scoped-hardening.test.ts",
+            types: ["timer_string_eval", "function_constructor"],
+          },
+        ],
+        logViolations: false,
+      },
+    );
+
     // Cached references obtained inside runTrusted remain proxied after runTrusted exits.
     const box = NoEvalBox.getInstance({ logViolations: false });
     const handle = box.activate({
@@ -160,6 +207,8 @@ describe("no-eval scoped hardening and violation store", () => {
       releaseEnforcing();
       await enforcingTask;
       expect(observedInAudit).toBe(customCtor);
+      // Accepted audit-mode assignment survives final scoped restoration.
+      expect(Function.prototype.constructor).toBe(customCtor);
     } finally {
       releaseEnforcing();
       await enforcingTask.catch(() => {});

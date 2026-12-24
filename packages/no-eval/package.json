@@ -21,14 +21,23 @@
     "./dist/lock.js",
     "./dist/lock.cjs",
     "./dist/lock.browser.js",
+    "./dist/lock.browser.cjs",
     "./dist/audit.js",
     "./dist/audit.cjs",
-    "./dist/audit.browser.js"
+    "./dist/audit.browser.js",
+    "./dist/audit.browser.cjs"
   ],
   "exports": {
     ".": {
       "browser": {
-        "types": "./dist/browser.d.ts",
+        "import": {
+          "types": "./dist/browser.d.ts",
+          "default": "./dist/browser.js"
+        },
+        "require": {
+          "types": "./dist/browser.d.cts",
+          "default": "./dist/browser.cjs"
+        },
         "default": "./dist/browser.js"
       },
       "import": {
@@ -42,7 +51,14 @@
     },
     "./lock": {
       "browser": {
-        "types": "./dist/lock.d.ts",
+        "import": {
+          "types": "./dist/lock.d.ts",
+          "default": "./dist/lock.browser.js"
+        },
+        "require": {
+          "types": "./dist/lock.d.cts",
+          "default": "./dist/lock.browser.cjs"
+        },
         "default": "./dist/lock.browser.js"
       },
       "import": {
@@ -56,7 +72,14 @@
     },
     "./audit": {
       "browser": {
-        "types": "./dist/audit.d.ts",
+        "import": {
+          "types": "./dist/audit.d.ts",
+          "default": "./dist/audit.browser.js"
+        },
+        "require": {
+          "types": "./dist/audit.d.cts",
+          "default": "./dist/audit.browser.cjs"
+        },
         "default": "./dist/audit.browser.js"
       },
       "import": {
