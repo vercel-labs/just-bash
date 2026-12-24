@@ -2276,8 +2276,26 @@ export function applyNoEvalPatches(
 
   let errorPrepareStackTracePatched = false;
   let installedPrepareStackTraceGetter: (() => unknown) | undefined;
+  let installedPrepareStackTraceSetter: ((value: unknown) => void) | undefined;
   const ensureErrorPrepareStackTracePatched = (): void => {
-    if (errorPrepareStackTracePatched) return;
+    if (errorPrepareStackTracePatched) {
+      const descriptor = nativeGetOwnPropertyDescriptor(
+        nativeError,
+        "prepareStackTrace",
+      );
+      if (
+        !installedPrepareStackTraceGetter ||
+        !safeHasOwn(descriptor, "get") ||
+        !safeHasOwn(descriptor, "set") ||
+        descriptor?.get !== installedPrepareStackTraceGetter ||
+        descriptor?.set !== installedPrepareStackTraceSetter
+      ) {
+        throw new nativeError(
+          "no-eval: Error.prepareStackTrace guard was modified; refusing to activate another protected scope",
+        );
+      }
+      return;
+    }
     errorPrepareStackTracePatched = true;
 
     try {
@@ -2491,6 +2509,7 @@ export function applyNoEvalPatches(
           ),
         );
         installedPrepareStackTraceGetter = prepareStackTraceGet;
+        installedPrepareStackTraceSetter = prepareStackTraceSet;
         safeSetAdd(trustedPrepareStackTraceGetters, prepareStackTraceGet);
       }
 
@@ -3475,6 +3494,7 @@ export function applyNoEvalPatches(
         installedPrepareStackTraceGetter,
       );
       installedPrepareStackTraceGetter = undefined;
+      installedPrepareStackTraceSetter = undefined;
     }
     for (let i = originalPrototypes.length - 1; i >= 0; i--) {
       const entry = originalPrototypes[i];

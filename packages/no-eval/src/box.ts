@@ -513,21 +513,29 @@ export class NoEvalBox {
           throw error;
         }
       } else if (this.session) {
-        // Lazily attach optional feature patches if a nested/concurrent scope
-        // requests a feature that wasn't enabled on the first activation.
-        if (resolvedScope.blockWebAssembly) {
-          this.session.ensureWebAssemblyPatched();
+        try {
+          // Lazily attach optional feature patches if a nested/concurrent scope
+          // requests a feature that wasn't enabled on the first activation.
+          if (resolvedScope.blockWebAssembly) {
+            this.session.ensureWebAssemblyPatched();
+          }
+          if (resolvedScope.blockShadowRealm) {
+            this.session.ensureShadowRealmPatched();
+          }
+          if (resolvedScope.blockStringTimers) {
+            this.session.ensureStringTimersPatched();
+          }
+          if (resolvedScope.prepareStackTrace !== "allow") {
+            this.session.ensureErrorPrepareStackTracePatched();
+          }
+          this.patchFailures = [...this.session.patchFailures];
+        } catch (error) {
+          this.refCount -= 1;
+          if (isEnforcingScope) {
+            safeSetDelete(this.activeEnforcingIds, executionId);
+          }
+          throw error;
         }
-        if (resolvedScope.blockShadowRealm) {
-          this.session.ensureShadowRealmPatched();
-        }
-        if (resolvedScope.blockStringTimers) {
-          this.session.ensureStringTimersPatched();
-        }
-        if (resolvedScope.prepareStackTrace !== "allow") {
-          this.session.ensureErrorPrepareStackTracePatched();
-        }
-        this.patchFailures = [...this.session.patchFailures];
       }
     }
 
