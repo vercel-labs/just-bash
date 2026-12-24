@@ -350,16 +350,19 @@ export const awkCommand2: RuntimeCommand = {
   },
 };
 
+const ESCAPES = new Map([
+  ["t", "\t"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["a", "\x07"], // bell
+  ["v", "\v"],
+  ["\\", "\\"],
+]);
+
 function processEscapes(str: string): string {
-  return str
-    .replace(/\\t/g, "\t")
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/\\b/g, "\b")
-    .replace(/\\f/g, "\f")
-    .replace(/\\a/g, "\x07") // bell
-    .replace(/\\v/g, "\v")
-    .replace(/\\\\/g, "\\");
+  return str.replace(/\\(.)/g, (match, char) => ESCAPES.get(char) ?? match);
 }
 
 function createFieldSepRegex(

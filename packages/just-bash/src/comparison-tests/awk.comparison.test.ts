@@ -216,4 +216,17 @@ describe("awk - Real Bash Comparison", () => {
       await compareOutputs(env, testDir, "awk '{print $1 \"-\" $2}' data.txt");
     });
   });
+
+  describe("backslashes", () => {
+    it.each([
+      `awk '{gsub(/\\*/, "\\\\*")}1' data.txt`,
+      `awk '{sub(/b/, "x\\\\y&")}1' data.txt`,
+      `awk -v x='a\\\\nb\\tc' 'BEGIN{print x}'`,
+    ])("should match %s", async (command) => {
+      const env = await setupFiles(testDir, {
+        "data.txt": "a*b*c\n",
+      });
+      await compareOutputs(env, testDir, command);
+    });
+  });
 });

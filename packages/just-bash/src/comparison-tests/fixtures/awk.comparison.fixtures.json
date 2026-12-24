@@ -98,6 +98,15 @@
     "stderr": "",
     "exitCode": 0
   },
+  "6896158ce6fbf2b7": {
+    "command": "awk -v x='a\\\\nb\\tc' 'BEGIN{print x}'",
+    "files": {
+      "data.txt": "a*b*c\n"
+    },
+    "stdout": "a\\nb\tc\n",
+    "stderr": "",
+    "exitCode": 0
+  },
   "69c7e20c2d98cf61": {
     "command": "awk '/^a/' data.txt",
     "files": {
@@ -122,6 +131,15 @@
       "data.txt": "one\ntwo three\na b c d\n"
     },
     "stdout": "1\n2\n4\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "8c57c4d640bf3e69": {
+    "command": "awk '{gsub(/\\*/, \"\\\\*\")}1' data.txt",
+    "files": {
+      "data.txt": "a*b*c\n"
+    },
+    "stdout": "a\\*b\\*c\n",
     "stderr": "",
     "exitCode": 0
   },
@@ -190,6 +208,15 @@
       "data.txt": "a\nb\n"
     },
     "stdout": "start\na\nb\nend\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "f3af9e5992eea896": {
+    "command": "awk '{sub(/b/, \"x\\\\y&\")}1' data.txt",
+    "files": {
+      "data.txt": "a*b*c\n"
+    },
+    "stdout": "a*x\\yb*c\n",
     "stderr": "",
     "exitCode": 0
   }
