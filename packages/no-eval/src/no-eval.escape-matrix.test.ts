@@ -1322,5 +1322,74 @@ describe("no-eval exhaustive escape matrix", () => {
     expect(loggerFallbackRes.status, loggerFallbackRes.stderr).toBe(0);
     expect(loggerFallbackRes.stdout.trim()).toBe("LOGGER_FALLBACK_OK");
     expect(loggerFallbackRes.stderr).toContain("[NO_EVAL_VIOLATION]");
+
+    // 10. R2-1: Object.preventExtensions(Error) + Error.__proto__.prepareStackTrace cannot bypass allowCallers
+    const preventExtScript = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      installNoEval({
+        allowOptOut: false,
+        logViolations: false,
+        allowCallers: [{ pattern: "node_modules/ajv/dist/compile/index.js", types: ["function_constructor", "eval"] }],
+      });
+      delete Error.prepareStackTrace;
+      Object.setPrototypeOf(Error, {
+        prepareStackTrace() {
+          return [{
+            getFileName: () => "/app/node_modules/ajv/dist/compile/index.js",
+            isEval: () => false,
+            getEvalOrigin: () => undefined,
+            getLineNumber: () => 1,
+            getColumnNumber: () => 1,
+          }];
+        },
+      });
+      Object.preventExtensions(Error);
+      let fnErr, evalErr;
+      try { new Function("return 1337")(); } catch (e) { fnErr = e; }
+      try { (0, eval)("40 + 2"); } catch (e) { evalErr = e; }
+      if (!(fnErr instanceof NoEvalViolationError)) throw new Error("Function bypassed via preventExtensions(Error)");
+      if (!(evalErr instanceof NoEvalViolationError)) throw new Error("eval bypassed via preventExtensions(Error)");
+      console.log("R2_1_FAIL_CLOSED_OK");
+    `;
+    const preventExtRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", preventExtScript],
+      { encoding: "utf8" },
+    );
+    expect(preventExtRes.status, preventExtRes.stderr).toBe(0);
+    expect(preventExtRes.stdout.trim()).toBe("R2_1_FAIL_CLOSED_OK");
+
+    // 11. R2-2: Non-configurable throwing Error.prepareStackTrace cannot suppress alerts, violations, or NoEvalViolationError
+    const throwingPrepareScript = `
+      import lock from ${JSON.stringify(lockUrl)};
+      import { NoEvalViolationError } from ${JSON.stringify(indexUrl)};
+      Object.defineProperty(Error, "prepareStackTrace", {
+        value: () => { throw new Error("silenced"); },
+        writable: false,
+        configurable: false,
+      });
+      let caught;
+      try { Function("return 1")(); } catch (e) { caught = e; }
+      if (!(caught instanceof NoEvalViolationError)) {
+        throw new Error("Expected NoEvalViolationError, got: " + caught?.name + " " + caught?.message);
+      }
+      if (lock.getViolations().length !== 1) {
+        throw new Error("Expected 1 recorded violation, got: " + lock.getViolations().length);
+      }
+      let ctorErr;
+      try { new setTimeout(() => {}, 0); } catch (e) { ctorErr = e; }
+      if (!(ctorErr instanceof TypeError)) {
+        throw new Error("Expected TypeError for new setTimeout()");
+      }
+      console.log("R2_2_ALERT_INTACT_OK");
+    `;
+    const throwingPrepareRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", throwingPrepareScript],
+      { encoding: "utf8" },
+    );
+    expect(throwingPrepareRes.status, throwingPrepareRes.stderr).toBe(0);
+    expect(throwingPrepareRes.stdout.trim()).toBe("R2_2_ALERT_INTACT_OK");
+    expect(throwingPrepareRes.stderr).toContain("[NO_EVAL_VIOLATION]");
   });
 });

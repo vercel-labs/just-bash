@@ -5,7 +5,6 @@
 
 import {
   hasUntrustedExternalPrepareStackTrace,
-  isTrustedPrepareStackTraceActive,
   readSafeCallSiteMethod,
   withInternalPrepareMode,
 } from "./callsite.js";
@@ -22,7 +21,6 @@ import {
   nativeCaptureStackTrace,
   nativeDefineProperty,
   nativeError,
-  nativeGetOwnPropertyDescriptor,
   nativeObjectCreate,
   nativeObjectFreeze,
   nativeReflectApply,
@@ -283,32 +281,46 @@ function parseStackLines(rawStack: string): string[] {
 }
 
 export function captureSafeStackString(): string | undefined {
-  return withInternalPrepareMode("native", () => {
-    const err = new nativeError();
-    nativeDefineProperty(
-      err,
-      "name",
-      createNullProtoDataDescriptor("Error", true, false, true),
-    );
-    nativeDefineProperty(
-      err,
-      "message",
-      createNullProtoDataDescriptor("", true, false, true),
-    );
-    return typeof err.stack === "string" ? err.stack : undefined;
+  return withInternalPrepareMode("native", (prepareSecured) => {
+    if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
+      return undefined;
+    }
+    try {
+      const err = new nativeError();
+      nativeDefineProperty(
+        err,
+        "name",
+        createNullProtoDataDescriptor("Error", true, false, true),
+      );
+      nativeDefineProperty(
+        err,
+        "message",
+        createNullProtoDataDescriptor("", true, false, true),
+      );
+      return typeof err.stack === "string" ? err.stack : undefined;
+    } catch {
+      return undefined;
+    }
   });
 }
 
 function captureExternalNativeStackLines(
   boundaryFn?: StackBoundaryFn,
 ): string[] {
-  const raw = withInternalPrepareMode("native", () => {
-    if (nativeCaptureStackTrace && boundaryFn) {
-      const holder = createCleanStackHolder();
-      nativeCaptureStackTrace(holder, boundaryFn);
-      return typeof holder.stack === "string" ? holder.stack : "";
+  const raw = withInternalPrepareMode("native", (prepareSecured) => {
+    if (!prepareSecured && hasUntrustedExternalPrepareStackTrace()) {
+      return "";
     }
-    return captureSafeStackString() ?? "";
+    try {
+      if (nativeCaptureStackTrace && boundaryFn) {
+        const holder = createCleanStackHolder();
+        nativeCaptureStackTrace(holder, boundaryFn);
+        return typeof holder.stack === "string" ? holder.stack : "";
+      }
+      return captureSafeStackString() ?? "";
+    } catch {
+      return "";
+    }
   });
   return raw ? parseStackLines(raw) : [];
 }
@@ -405,21 +417,22 @@ function captureAuthenticCallerLocations(
   // CallSites — never falling back to string stack parsing where `//# sourceURL=`
   // or user formatters could spoof paths.
   if (nativeCaptureStackTrace !== undefined && boundaryFn !== undefined) {
-    if (!isTrustedPrepareStackTraceActive()) {
-      const prepDesc = nativeGetOwnPropertyDescriptor(
-        nativeError,
-        "prepareStackTrace",
-      );
-      if (prepDesc !== undefined && prepDesc.configurable === false) {
-        return [];
-      }
-    }
     const capture = nativeCaptureStackTrace;
-    const rawStructured = withInternalPrepareMode("structured", () => {
-      const holder = createCleanStackHolder();
-      capture(holder, boundaryFn);
-      return holder.stack;
-    });
+    const rawStructured = withInternalPrepareMode(
+      "structured",
+      (prepareSecured) => {
+        if (!prepareSecured) {
+          return undefined;
+        }
+        try {
+          const holder = createCleanStackHolder();
+          capture(holder, boundaryFn);
+          return holder.stack;
+        } catch {
+          return undefined;
+        }
+      },
+    );
     if (!nativeArrayIsArray(rawStructured)) {
       return [];
     }

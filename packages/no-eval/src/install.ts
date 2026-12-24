@@ -62,6 +62,7 @@ import {
   nativeReflectApply,
   nativeReflectConstruct,
   nativeStringTrim,
+  nativeTypeError,
   readOwnOption,
   readOwnValue,
   type StackBoundaryFn,
@@ -920,6 +921,9 @@ export function installNoEval(
         a2?: unknown,
         a3?: unknown,
       ): unknown {
+        if (new.target !== undefined) {
+          throw new nativeTypeError(`${timerName} is not a constructor`);
+        }
         // biome-ignore lint/complexity/noArguments: zero-allocation fast path for hot setTimeout/setInterval calls
         const len = arguments.length;
         if (typeof callback === "function") {

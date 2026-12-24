@@ -236,7 +236,7 @@ export function hasUntrustedExternalPrepareStackTrace(): boolean {
 
 export function withInternalPrepareMode<T>(
   mode: InternalPrepareMode,
-  fn: () => T,
+  fn: (prepareSecured: boolean) => T,
 ): T {
   const previous = internalPrepareMode;
   internalPrepareMode = mode;
@@ -251,6 +251,7 @@ export function withInternalPrepareMode<T>(
   // `Error.prepareStackTrace` only for the synchronous internal capture.
   let savedPrepareDesc: PropertyDescriptor | undefined;
   let swappedPrepare = false;
+  let prepareSecured = isTrustedPrepareStackTraceActive();
 
   if (mode !== "none") {
     const desc = nativeGetOwnPropertyDescriptor(nativeError, "stackTraceLimit");
@@ -284,7 +285,7 @@ export function withInternalPrepareMode<T>(
       }
     }
 
-    if (!isTrustedPrepareStackTraceActive()) {
+    if (!prepareSecured) {
       const prepDesc = nativeGetOwnPropertyDescriptor(
         nativeError,
         "prepareStackTrace",
@@ -303,14 +304,15 @@ export function withInternalPrepareMode<T>(
             ),
           );
           swappedPrepare = true;
+          prepareSecured = true;
         } catch {
-          // Non-extensible Error; proceed best-effort
+          // Non-extensible Error — prepareSecured stays false so callers fail closed
         }
       }
     }
   }
   try {
-    return fn();
+    return fn(prepareSecured);
   } finally {
     if (swappedPrepare) {
       try {

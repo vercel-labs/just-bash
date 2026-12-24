@@ -33,6 +33,7 @@ export const nativeObjectHasOwn: (obj: object, prop: PropertyKey) => boolean =
 
 export const nativeProxy: ProxyConstructor = Proxy;
 export const nativeError: ErrorConstructor = Error;
+export const nativeTypeError: TypeErrorConstructor = TypeError;
 export const nativeCaptureStackTrace:
   | ((targetObject: object, constructorOpt?: StackBoundaryFn) => void)
   | undefined =
