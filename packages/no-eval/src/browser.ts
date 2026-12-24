@@ -2,27 +2,20 @@
  * Browser entrypoint for `no-eval` (zero Node.js imports).
  *
  * Use `installNoEval()` (or `import "no-eval/lock"`) for permanent realm
- * lockdown in browsers. `NoEvalBox` / `withNoEval` are also exported and
- * cleanly report `supported: false` when `AsyncLocalStorage` is unavailable.
+ * lockdown in browsers.
  */
 
-export { NoEvalBox, withNoEval, withNoEvalSync } from "./box.js";
-export {
-  formatNoEvalViolationLog,
-  installNoEval,
-  isNoEvalLocked,
-  NO_EVAL_LOG_PREFIX,
-} from "./core.js";
+export { installNoEval, isNoEvalLocked } from "./install.js";
+export { formatNoEvalViolationLog, NO_EVAL_LOG_PREFIX } from "./log.js";
 export {
   type InstallNoEvalOptions,
   type NoEvalAllowOptions,
   type NoEvalCallerAllowRule,
-  type NoEvalConfig,
-  type NoEvalHandle,
   type NoEvalLockHandle,
   type NoEvalPrepareStackTraceMode,
-  type NoEvalStatus,
   type NoEvalViolation,
+  type NoEvalViolationCallback,
   NoEvalViolationError,
+  type NoEvalViolationLogger,
   type NoEvalViolationType,
 } from "./types.js";

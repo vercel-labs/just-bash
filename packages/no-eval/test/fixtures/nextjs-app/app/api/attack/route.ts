@@ -30,6 +30,26 @@ function runProbe(name: string, fn: () => unknown): ProbeResult {
   }
 }
 
+function runNativeLockProbe(name: string, fn: () => unknown): ProbeResult {
+  try {
+    fn();
+    return {
+      name,
+      blocked: false,
+      violationType: null,
+      errorName: null,
+    };
+  } catch (err) {
+    const isTypeError = err instanceof TypeError;
+    return {
+      name,
+      blocked: isTypeError,
+      violationType: null,
+      errorName: err instanceof Error ? err.name : typeof err,
+    };
+  }
+}
+
 export async function GET(): Promise<Response> {
   const results: ProbeResult[] = [
     runProbe("indirect_eval", () =>
@@ -45,10 +65,13 @@ export async function GET(): Promise<Response> {
     runProbe("timer_string_eval", () =>
       setTimeout("1+1" as unknown as () => void, 0),
     ),
-    runProbe("define_property_function", () =>
+    runProbe("assign_global_eval", () => {
+      (globalThis as unknown as { eval: unknown }).eval = () => 1;
+    }),
+    runNativeLockProbe("define_property_function", () =>
       Object.defineProperty(globalThis, "Function", { value: () => {} }),
     ),
-    runProbe("define_property_prepare_stack_trace", () =>
+    runNativeLockProbe("define_property_prepare_stack_trace", () =>
       Object.defineProperty(Error, "prepareStackTrace", {
         value: (_err: unknown, stack: unknown) => stack,
       }),

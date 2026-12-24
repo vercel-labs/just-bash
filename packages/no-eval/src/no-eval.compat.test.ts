@@ -6,54 +6,15 @@ import {
   formatNoEvalViolationLog,
   type NoEvalViolation,
   NoEvalViolationError,
-  withNoEvalSync,
 } from "./index.js";
 
 const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const distIndexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
 
 describe("no-eval compatibility and config validation", () => {
-  it("re-parents NoEvalViolationError to the Error proxy and preserves ES5 Error subclassing alongside Error.prototype.constructor guards", () => {
-    withNoEvalSync(
-      () => {
-        expect(Error.prototype.constructor).toBe(Error);
-        expect(Object.getPrototypeOf(NoEvalViolationError)).toBe(Error);
-
-        function LegacyError(this: Error, message: string): void {
-          this.message = message;
-        }
-        LegacyError.prototype = Object.create(Error.prototype);
-        LegacyError.prototype.constructor = LegacyError;
-        expect(LegacyError.prototype.constructor).toBe(LegacyError);
-
-        expect(() => {
-          (Error.prototype as { constructor: unknown }).constructor =
-            LegacyError;
-        }).toThrow(NoEvalViolationError);
-        expect(() => {
-          Object.defineProperty(Error.prototype, "constructor", {
-            value: LegacyError,
-          });
-        }).toThrow(NoEvalViolationError);
-        expect(() => {
-          delete (
-            new Error("x").constructor as unknown as Record<string, unknown>
-          ).prepareStackTrace;
-        }).toThrow(NoEvalViolationError);
-      },
-      { logViolations: false },
-    );
-  });
-
-  it("isolates async logger and onViolation rejections without crashing the process", () => {
+  it("isolates async logger and onViolation rejections even when Promise.prototype.then is mutated", () => {
     const script = `
-      import { installNoEval, withNoEvalSync } from ${JSON.stringify(distIndexUrl)};
-      withNoEvalSync(() => {
-        try { new Function("return 1")(); } catch {}
-      }, {
-        logViolations: false,
-        async onViolation() { throw new Error("scoped-onViolation-offline"); },
-      });
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
       installNoEval({
         auditMode: true,
         async logger() { throw new Error("perm-logger-offline"); },
@@ -72,8 +33,6 @@ describe("no-eval compatibility and config validation", () => {
     expect(res.stdout.trim()).toBe("NO_CRASH_OK");
     expect(res.stderr).toContain("[NO_EVAL_VIOLATION]");
 
-    // Even when Promise.prototype.then is mutated to throw, rejected async
-    // logger / onViolation callbacks stay isolated and fall back cleanly.
     const poisonedThenScript = `
       import { installNoEval } from ${JSON.stringify(distIndexUrl)};
       installNoEval({
@@ -103,7 +62,7 @@ describe("no-eval compatibility and config validation", () => {
     expect(poisonedRes.stderr).toContain("[NO_EVAL_VIOLATION]");
   });
 
-  it("preserves ordinary subclass checks in NoEvalViolationError[Symbol.hasInstance] and guards out-of-range timestamps", () => {
+  it("preserves ordinary subclass checks and rejects forged NoEvalViolationError brands, and clamps out-of-range timestamps", () => {
     class ChildViolationError extends NoEvalViolationError {}
     const violation: NoEvalViolation = {
       type: "eval",
@@ -119,46 +78,55 @@ describe("no-eval compatibility and config validation", () => {
     expect(child instanceof ChildViolationError).toBe(true);
     expect(base instanceof ChildViolationError).toBe(false);
 
+    const brandSym = Symbol.for("no-eval.NoEvalViolationError");
+    expect({ [brandSym]: false } instanceof NoEvalViolationError).toBe(false);
+    expect(
+      { [brandSym]: true, violation: "fake" } instanceof NoEvalViolationError,
+    ).toBe(false);
+    expect(
+      { [brandSym]: true, violation: { type: "eval" } } instanceof
+        NoEvalViolationError,
+    ).toBe(false);
+
     const formatted = formatNoEvalViolationLog(violation, "audit");
     expect(formatted).toContain("[NO_EVAL_VIOLATION]");
   });
 
   it("validates prepareStackTrace and allowCallers config, clones frozen /g RegExps, and ignores types order in policy fingerprints", () => {
-    expect(() =>
-      withNoEvalSync(() => {}, {
-        prepareStackTrace: "sanitise" as "sanitize",
-        logViolations: false,
-      }),
-    ).toThrow(/prepareStackTrace/i);
-    expect(() =>
-      withNoEvalSync(() => {}, {
-        allowCallers: [{ pattern: "" }],
-        logViolations: false,
-      }),
-    ).toThrow(/allowCallers/);
-    expect(() =>
-      withNoEvalSync(() => {}, {
-        allowCallers: [{ pattern: /(?:)/ }],
-        logViolations: false,
-      }),
-    ).toThrow(/empty/i);
-    expect(() =>
-      withNoEvalSync(() => {}, {
-        allowCallers: [{ pattern: "foo", match: "invalid" as "caller" }],
-        logViolations: false,
-      }),
-    ).toThrow(/match/);
+    const validationScript = `
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      const cases = [
+        [{ prepareStackTrace: "sanitise" }, /prepareStackTrace/i],
+        [{ allowCallers: [{ pattern: "" }] }, /allowCallers/],
+        [{ allowCallers: [{ pattern: /(?:)/ }] }, /empty/i],
+        [{ allowCallers: [{ pattern: "foo", match: "invalid" }] }, /match/],
+        [{ allowCallers: [{ pattern: "foo", types: [] }] }, /types/],
+      ];
+      for (const [opts, pattern] of cases) {
+        let caught;
+        try { installNoEval(opts); } catch (e) { caught = e; }
+        if (!(caught instanceof Error) || !pattern.test(caught.message)) {
+          throw new Error("Expected error matching " + pattern + ", got: " + String(caught));
+        }
+      }
 
-    const frozenRegex = Object.freeze(/no-eval\.compat\.test\.ts/g);
-    withNoEvalSync(
-      () => {
-        expect(new Function("return 42")()).toBe(42);
-      },
-      {
+      // Frozen /g RegExp must work across repeated invocations without lastIndex drift
+      const frozenRegex = Object.freeze(/\\[eval1\\]/g);
+      installNoEval({
         allowCallers: [{ pattern: frozenRegex }],
         logViolations: false,
-      },
+      });
+      if (new Function("return 42")() !== 42) throw new Error("1st frozen /g failed");
+      if (new Function("return 43")() !== 43) throw new Error("2nd frozen /g failed");
+      console.log("VALIDATION_AND_FROZEN_REGEX_OK");
+    `;
+    const valRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", validationScript],
+      { encoding: "utf8" },
     );
+    expect(valRes.status, valRes.stderr).toBe(0);
+    expect(valRes.stdout.trim()).toBe("VALIDATION_AND_FROZEN_REGEX_OK");
 
     const reorderedScript = `
       import { installNoEval } from ${JSON.stringify(distIndexUrl)};
@@ -182,5 +150,39 @@ describe("no-eval compatibility and config validation", () => {
       { encoding: "utf8" },
     );
     expect(out.trim()).toBe("OK");
+  });
+
+  it("evicts emptyProbe entries before real violations, freezes recorded violations, and ignores inherited Object.prototype.value in CallSite", () => {
+    const script = `
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      const handle = installNoEval({ logViolations: false });
+      for (let i = 0; i < 1005; i++) {
+        try { new Function(""); } catch {}
+      }
+      try { new Function("return 1"); } catch {}
+      const recorded = handle.getViolations();
+      if (recorded.length !== 1000) throw new Error("Expected 1000 violations, got " + recorded.length);
+      const last = recorded[recorded.length - 1];
+      if (last.emptyProbe !== undefined) throw new Error("Expected real violation to evict emptyProbe");
+      if (!Object.isFrozen(last)) throw new Error("Expected recorded violation to be frozen");
+
+      let capturedFile;
+      Error.prepareStackTrace = (_err, sites) => sites[0].getFileName();
+      Object.prototype.value = () => "polluted";
+      try {
+        capturedFile = new Error("stack-check").stack;
+      } finally {
+        delete Object.prototype.value;
+      }
+      if (capturedFile === "polluted") throw new Error("CallSite leaked Object.prototype.value");
+      console.log("VIOLATION_STORE_AND_CALLSITE_OK");
+    `;
+    const res = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8" },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout.trim()).toBe("VIOLATION_STORE_AND_CALLSITE_OK");
   });
 });

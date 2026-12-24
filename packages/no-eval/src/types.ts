@@ -13,8 +13,8 @@ export type NoEvalViolationType =
   | "async_generator_function_constructor"
   | "timer_string_eval"
   | "shadow_realm"
-  | "error_prepare_stack_trace"
   | "webassembly"
+  | "error_prepare_stack_trace"
   | "tamper_attempt";
 
 export type NoEvalPrepareStackTraceMode = "sanitize" | "block" | "allow";
@@ -27,7 +27,6 @@ export interface NoEvalViolation {
   /** Immediate external (non-`no-eval`) stack frame that triggered this violation, when available. */
   readonly caller?: string;
   readonly stack?: string;
-  readonly executionId?: string;
   /**
    * `true` when this violation was an empty-body Function capability probe
    * (`Function()` or `new Function("")`, such as Zod v4's `allowsEval` check).
@@ -37,21 +36,134 @@ export interface NoEvalViolation {
   readonly emptyProbe?: boolean;
 }
 
+export type NoEvalViolationCallback = (
+  violation: NoEvalViolation,
+) => void | Promise<void>;
+
+export type NoEvalViolationLogger = (
+  line: string,
+  violation: NoEvalViolation,
+) => void | Promise<void>;
+
+/**
+ * Stack-trace caller allow-list rule.
+ *
+ * Default `match: "caller"` only inspects the **immediate** external frame
+ * invoking `eval` / `Function` so callback trampolines cannot piggyback on an
+ * allowlisted library. Set `match: "stack"` only when an allowlisted library
+ * legitimately delegates to internal helper frames.
+ */
+export interface NoEvalCallerAllowRule {
+  /** Substring or RegExp matched against normalized `/` file paths (prefer anchored RegExps). */
+  // biome-ignore lint/style/noRestrictedGlobals: standalone zero-dependency package accepts caller RegExp patterns
+  readonly pattern: string | RegExp;
+  /**
+   * Violation types permitted for this caller. Defaults to code-generation
+   * types (`eval`, `*_function_constructor`, `timer_string_eval`,
+   * `shadow_realm`, `webassembly`). Never permits `tamper_attempt` or
+   * `error_prepare_stack_trace` unless explicitly listed.
+   */
+  readonly types?: readonly NoEvalViolationType[];
+  /** `"caller"` (default, safest) checks frame 0 only; `"stack"` checks any frame. */
+  readonly match?: "caller" | "stack";
+}
+
+export interface NoEvalAllowOptions {
+  /**
+   * Violation types permitted inside `allowEval()` / `allowEvalAsync()`.
+   * Defaults to code-generation types only (`tamper_attempt` and
+   * `error_prepare_stack_trace` remain blocked unless explicitly listed).
+   */
+  readonly types?: readonly NoEvalViolationType[];
+}
+
+export interface InstallNoEvalOptions {
+  /**
+   * Log and record violations without throwing (`no-eval/audit` uses `true`).
+   * Keeps patched descriptors configurable so polyfills and fake timers remain
+   * observational. Default: `false`.
+   */
+  auditMode?: boolean;
+  /** Optional telemetry callback invoked on every violation (sync or async errors are isolated). */
+  onViolation?: NoEvalViolationCallback;
+  /** Violation types to exclude from blocking/auditing. */
+  excludeViolationTypes?: readonly NoEvalViolationType[];
+  /** Block string-form `setTimeout("...")` / `setInterval("...")` (default: `true`). */
+  blockStringTimers?: boolean;
+  /** Block `ShadowRealm` and `ShadowRealm.prototype.{evaluate,importValue}` (default: `true`). */
+  blockShadowRealm?: boolean;
+  /** Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` (default: `false`). */
+  blockWebAssembly?: boolean;
+  /**
+   * How to handle V8 `Error.prepareStackTrace` (default: `"sanitize"`):
+   * - `"sanitize"`: allows stack formatters while forcing `CallSite.getFunction()` / `getThis()` to `undefined`.
+   * - `"block"`: throws `NoEvalViolationError` on any write to `Error.prepareStackTrace`.
+   * - `"allow"`: leaves `Error.prepareStackTrace` untouched.
+   */
+  prepareStackTrace?: NoEvalPrepareStackTraceMode;
+  /**
+   * Allow the returned primary `NoEvalLockHandle` to call `allowEval()` /
+   * `allowEvalAsync()` (default: `true`). `no-eval/lock` sets this to `false`.
+   */
+  allowOptOut?: boolean;
+  /** Stack-trace allow-list rules for trusted libraries (default: `[]`). */
+  allowCallers?: readonly NoEvalCallerAllowRule[];
+  /**
+   * Emit alert-ready `[NO_EVAL_VIOLATION] {...}` JSON lines to native
+   * `console.error` (or custom `logger`) on every violation (default: `true`).
+   */
+  logViolations?: boolean;
+  /**
+   * Also emit `[NO_EVAL_VIOLATION]` logs for empty-body Function capability
+   * probes (`Function()` / `new Function("")`, default: `false`).
+   */
+  logEmptyProbes?: boolean;
+  /** Optional custom sink replacing captured native `console.error`. */
+  logger?: NoEvalViolationLogger;
+}
+
+export interface NoEvalLockHandle {
+  /** Returns `true` when permanent enforcing lockdown succeeded on all critical targets. */
+  isLocked(): boolean;
+  /** Returns a shallow copy of recorded violations (each violation object is frozen). */
+  getViolations(): readonly NoEvalViolation[];
+  /** Clears recorded violations (no-op on secondary read-only handles). */
+  clearViolations(): void;
+  /** Returns any paths that could not be patched during installation. */
+  getPatchFailures(): readonly string[];
+  /**
+   * Capability-scoped opt-out for the synchronous dynamic extent of `fn`
+   * (isolated via `AsyncLocalStorage` in Node/Bun/Deno, or a synchronous guard
+   * in browsers). Only the primary handle can opt out; secondary handles throw.
+   */
+  allowEval<T>(fn: () => T, options?: NoEvalAllowOptions): T;
+  /**
+   * Async variant of `allowEval()` isolated to the current async execution
+   * context via `AsyncLocalStorage`. Concurrent tasks remain blocked.
+   */
+  allowEvalAsync<T>(
+    fn: () => Promise<T>,
+    options?: NoEvalAllowOptions,
+  ): Promise<T>;
+}
+
 const NO_EVAL_ERROR_BRAND: unique symbol = Symbol.for(
   "no-eval.NoEvalViolationError",
 ) as never;
 
 const nativeDefineProperty = Object.defineProperty;
 const nativeObjectCreate = Object.create;
-const nativeObjectFreeze = Object.freeze;
+const nativeGetPrototypeOf = Object.getPrototypeOf;
 const nativeReflectApply = Reflect.apply;
-const nativeFunctionHasInstance = Function.prototype[Symbol.hasInstance];
-const nativeHasOwnProperty = Object.prototype.hasOwnProperty;
+const nativeHasOwnProp = Object.prototype.hasOwnProperty;
 const nativeObjectHasOwn: (obj: object, prop: PropertyKey) => boolean =
   typeof Object.hasOwn === "function"
     ? Object.hasOwn
-    : (obj: object, prop: PropertyKey): boolean =>
-        nativeReflectApply(nativeHasOwnProperty, obj, [prop]);
+    : (obj, prop) => nativeReflectApply(nativeHasOwnProp, obj, [prop]);
+const NativeWeakSet = WeakSet;
+const nativeWeakSetAdd = WeakSet.prototype.add;
+const nativeWeakSetHas = WeakSet.prototype.has;
+const constructedNoEvalErrors = new NativeWeakSet<object>();
 
 function createNullProtoDataDesc(
   value: unknown,
@@ -67,18 +179,18 @@ function createNullProtoDataDesc(
   return desc;
 }
 
-const BRAND_DESCRIPTOR: PropertyDescriptor = nativeObjectFreeze(
-  createNullProtoDataDesc(true, false, false, false),
+const BRAND_DESCRIPTOR: PropertyDescriptor = createNullProtoDataDesc(
+  true,
+  false,
+  false,
+  false,
 );
-
-const NAME_DESCRIPTOR: PropertyDescriptor = nativeObjectFreeze(
-  createNullProtoDataDesc("NoEvalViolationError", true, false, true),
+const NAME_DESCRIPTOR: PropertyDescriptor = createNullProtoDataDesc(
+  "NoEvalViolationError",
+  false,
+  false,
+  false,
 );
-
-const NativeWeakSet = WeakSet;
-const nativeWeakSetAdd = WeakSet.prototype.add;
-const nativeWeakSetHas = WeakSet.prototype.has;
-const constructedNoEvalErrors = new NativeWeakSet<object>();
 
 function isValidViolationShape(value: unknown): boolean {
   if (typeof value !== "object" || value === null) {
@@ -97,6 +209,10 @@ function isValidViolationShape(value: unknown): boolean {
   );
 }
 
+/**
+ * Error thrown whenever `no-eval` blocks dynamic code generation or a
+ * guarded tamper attempt. Supports cross-bundle `instanceof` checks safely.
+ */
 export class NoEvalViolationError extends Error {
   public declare readonly violation: NoEvalViolation;
 
@@ -111,173 +227,48 @@ export class NoEvalViolationError extends Error {
     nativeDefineProperty(this, NO_EVAL_ERROR_BRAND, BRAND_DESCRIPTOR);
     nativeReflectApply(nativeWeakSetAdd, constructedNoEvalErrors, [this]);
   }
+}
 
-  public static [Symbol.hasInstance](instance: unknown): boolean {
-    // biome-ignore lint/complexity/noThisInStatic: static [Symbol.hasInstance] receives the subclass constructor as `this`
-    if (this !== NoEvalViolationError) {
-      // biome-ignore lint/complexity/noThisInStatic: delegate subclass instanceof checks with the subclass constructor as receiver
-      return nativeReflectApply(nativeFunctionHasInstance, this, [instance]);
-    }
-    if (typeof instance !== "object" || instance === null) {
+function hasNoEvalViolationErrorInstance(
+  this: unknown,
+  instance: unknown,
+): boolean {
+  if (typeof instance !== "object" || instance === null) {
+    return false;
+  }
+  if (this !== NoEvalViolationError) {
+    if (typeof this !== "function") {
       return false;
     }
-    if (
-      nativeReflectApply(nativeWeakSetHas, constructedNoEvalErrors, [instance])
-    ) {
-      return true;
+    const targetProto = (this as { prototype?: unknown }).prototype;
+    if (typeof targetProto !== "object" || targetProto === null) {
+      return false;
     }
-    const rec = instance as Record<PropertyKey, unknown>;
-    return (
-      nativeObjectHasOwn(rec, NO_EVAL_ERROR_BRAND) &&
-      rec[NO_EVAL_ERROR_BRAND] === true &&
-      nativeObjectHasOwn(rec, "violation") &&
-      isValidViolationShape(rec.violation)
-    );
+    let current = nativeGetPrototypeOf(instance);
+    while (current !== null) {
+      if (current === targetProto) {
+        return true;
+      }
+      current = nativeGetPrototypeOf(current);
+    }
+    return false;
   }
+  if (
+    nativeReflectApply(nativeWeakSetHas, constructedNoEvalErrors, [instance])
+  ) {
+    return true;
+  }
+  const rec = instance as Record<PropertyKey, unknown>;
+  return (
+    nativeObjectHasOwn(rec, NO_EVAL_ERROR_BRAND) &&
+    rec[NO_EVAL_ERROR_BRAND] === true &&
+    nativeObjectHasOwn(rec, "violation") &&
+    isValidViolationShape(rec.violation)
+  );
 }
 
-export interface NoEvalAllowOptions {
-  /**
-   * Optional subset of violation types to allow in this scope.
-   * Defaults to code-generation types (`tamper_attempt` and
-   * `error_prepare_stack_trace` remain protected unless explicitly listed).
-   */
-  types?: readonly NoEvalViolationType[];
-}
-
-export interface NoEvalCallerAllowRule {
-  /**
-   * Pattern matched against normalized caller frame strings (backslashes
-   * normalized to `/`). String patterns match via substring inclusion.
-   */
-  // biome-ignore lint/style/noRestrictedGlobals: public API accepts user-supplied RegExp caller patterns
-  pattern: RegExp | string;
-  /**
-   * Optional subset of violation types permitted for this caller.
-   * Defaults to code-generation types (`tamper_attempt` and
-   * `error_prepare_stack_trace` remain protected unless explicitly listed).
-   */
-  types?: readonly NoEvalViolationType[];
-  /**
-   * `"caller"` (default, safest): matches ONLY the immediate non-`no-eval`
-   * caller frame that directly invoked the blocked API. Prevents an attacker
-   * from invoking `eval`/`Function` inside a callback passed to an allowlisted
-   * library.
-   * `"stack"`: matches any non-`no-eval` frame in the stack trace (use sparingly).
-   */
-  match?: "caller" | "stack";
-}
-
-export interface InstallNoEvalOptions {
-  /** Log/record violations without throwing (default: `false`). */
-  auditMode?: boolean;
-  /** Optional callback invoked whenever a violation is detected. */
-  onViolation?: (violation: NoEvalViolation) => void;
-  /** Violation types to exclude from blocking and auditing. */
-  excludeViolationTypes?: readonly NoEvalViolationType[];
-  /** Block non-function first arguments to `setTimeout`/`setInterval` (default: `true`). */
-  blockStringTimers?: boolean;
-  /** Block `ShadowRealm` when present in the runtime (default: `true`). */
-  blockShadowRealm?: boolean;
-  /** Block `WebAssembly` compilation/instantiation APIs (default: `false`). */
-  blockWebAssembly?: boolean;
-  /**
-   * How `Error.prepareStackTrace` is hardened (default: `"sanitize"`):
-   * - `"sanitize"`: allows libraries like `depd`, `source-map-support`, and
-   *   `callsites` to assign `Error.prepareStackTrace`, while wrapping every V8
-   *   `CallSite` so `getFunction()` and `getThis()` always return `undefined`.
-   * - `"block"`: throws `NoEvalViolationError` (`"error_prepare_stack_trace"`)
-   *   on any write/deletion of `Error.prepareStackTrace`.
-   * - `"allow"`: leaves `Error.prepareStackTrace` untouched.
-   */
-  prepareStackTrace?: NoEvalPrepareStackTraceMode;
-  /**
-   * Emit a structured `[NO_EVAL_VIOLATION] {...}` JSON log line via captured
-   * native `console.error` (or custom `logger`) whenever a violation occurs
-   * (default: `true`).
-   */
-  logViolations?: boolean;
-  /**
-   * Emit alert logs for empty-body Function capability probes (`Function()` or
-   * `new Function("")`, such as Zod v4's `allowsEval` check). Even when
-   * `false` (default), empty probes are still blocked, recorded in
-   * `getViolations()`, and passed to `onViolation`.
-   */
-  logEmptyProbes?: boolean;
-  /**
-   * Optional custom log sink replacing captured native `console.error` when
-   * `logViolations` is `true`.
-   */
-  logger?: (line: string, violation: NoEvalViolation) => void;
-  /**
-   * Whether the capability handle returned by `installNoEval()` may temporarily
-   * opt out scoped executions via `handle.allowEval()` / `handle.allowEvalAsync()`
-   * (default: `true`; `no-eval/lock` and `no-eval/audit` set this to `false`).
-   */
-  allowOptOut?: boolean;
-  /**
-   * Minimal stack-trace allow-list for unavoidable third-party callers
-   * (e.g. `{ pattern: "node_modules/ajv/", types: ["function_constructor"] }`).
-   */
-  allowCallers?: readonly NoEvalCallerAllowRule[];
-}
-
-export interface NoEvalLockHandle {
-  /** Returns `true` when permanent lockdown is installed. */
-  isLocked(): boolean;
-  /** Returns a snapshot of recorded violations (capped at 1000). */
-  getViolations(): readonly NoEvalViolation[];
-  /** Clears recorded violations. */
-  clearViolations(): void;
-  /** Returns any paths that could not be patched during installation. */
-  getPatchFailures(): readonly string[];
-  /**
-   * Opt out of global lockdown for the duration of `fn` (scoped via
-   * `AsyncLocalStorage` when available, or a synchronous stack guard in
-   * browsers). Only holders of the original capability handle returned by
-   * `installNoEval()` can opt out.
-   *
-   * By default, `tamper_attempt` remains blocked unless explicitly listed in
-   * `options.types`.
-   */
-  allowEval<T>(fn: () => T, options?: NoEvalAllowOptions): T;
-  /**
-   * Async variant of `allowEval()` isolated to the current async execution
-   * context via `AsyncLocalStorage`. Concurrent tasks remain blocked.
-   */
-  allowEvalAsync<T>(
-    fn: () => Promise<T>,
-    options?: NoEvalAllowOptions,
-  ): Promise<T>;
-}
-
-export interface NoEvalConfig extends InstallNoEvalOptions {
-  /** Enable or disable scoped protection (default: `true`). */
-  enabled?: boolean;
-}
-
-export interface NoEvalHandle {
-  /** Execute a sync or async callback inside this protected async scope. */
-  run<T>(fn: () => T): T;
-  /**
-   * Temporarily suspend scoped blocking for trusted synchronous infrastructure
-   * code inside this handle's async context. Capability-scoped to holders of
-   * this handle; does NOT bypass permanent `installNoEval()`.
-   */
-  runTrusted<T>(fn: () => T): T;
-  /**
-   * Async variant of `handle.runTrusted()`.
-   */
-  runTrustedAsync<T>(fn: () => Promise<T>): Promise<T>;
-  /** Release this activation handle and restore patches once the final handle deactivates. */
-  deactivate(): void;
-  /** Unique identifier for correlating violations to this execution scope. */
-  readonly executionId: string;
-}
-
-export interface NoEvalStatus {
-  readonly supported: boolean;
-  readonly active: boolean;
-  readonly permanentlyLocked: boolean;
-  readonly reason?: string;
-}
+nativeDefineProperty(
+  NoEvalViolationError,
+  Symbol.hasInstance,
+  createNullProtoDataDesc(hasNoEvalViolationErrorInstance, false, false, false),
+);

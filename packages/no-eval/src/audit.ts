@@ -8,7 +8,7 @@
  *   require("no-eval/audit");
  */
 
-import { installNoEval } from "./core.js";
+import { installNoEval } from "./install.js";
 import type { NoEvalLockHandle } from "./types.js";
 
 export const handle: NoEvalLockHandle = installNoEval({

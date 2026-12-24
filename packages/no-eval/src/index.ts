@@ -4,23 +4,17 @@
  * `Error.prepareStackTrace` escapes.
  */
 
-export { NoEvalBox, withNoEval, withNoEvalSync } from "./box.js";
-export {
-  formatNoEvalViolationLog,
-  installNoEval,
-  isNoEvalLocked,
-  NO_EVAL_LOG_PREFIX,
-} from "./core.js";
+export { installNoEval, isNoEvalLocked } from "./install.js";
+export { formatNoEvalViolationLog, NO_EVAL_LOG_PREFIX } from "./log.js";
 export {
   type InstallNoEvalOptions,
   type NoEvalAllowOptions,
   type NoEvalCallerAllowRule,
-  type NoEvalConfig,
-  type NoEvalHandle,
   type NoEvalLockHandle,
   type NoEvalPrepareStackTraceMode,
-  type NoEvalStatus,
   type NoEvalViolation,
+  type NoEvalViolationCallback,
   NoEvalViolationError,
+  type NoEvalViolationLogger,
   type NoEvalViolationType,
 } from "./types.js";

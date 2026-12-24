@@ -119,8 +119,10 @@ describe("no-eval dist and package release verification", () => {
       expect(content).not.toMatch(/from\s+["']\.\/[^"']+\.js["']/);
     }
     expect(fs.existsSync(path.join(distDir, "types.d.cts"))).toBe(true);
-    expect(fs.existsSync(path.join(distDir, "core.d.cts"))).toBe(true);
-    expect(fs.existsSync(path.join(distDir, "box.d.cts"))).toBe(true);
+    expect(fs.existsSync(path.join(distDir, "install.d.cts"))).toBe(true);
+    expect(fs.existsSync(path.join(distDir, "log.d.cts"))).toBe(true);
+    expect(fs.existsSync(path.join(distDir, "box.d.cts"))).toBe(false);
+    expect(fs.existsSync(path.join(distDir, "core.d.cts"))).toBe(false);
   });
 
   it("exposes __esModule CJS default interop on dist/lock.cjs and dist/audit.cjs", () => {

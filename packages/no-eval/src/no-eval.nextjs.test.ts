@@ -262,16 +262,22 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
           errorName: "NoEvalViolationError",
         },
         {
-          name: "define_property_function",
+          name: "assign_global_eval",
           blocked: true,
           violationType: "tamper_attempt",
           errorName: "NoEvalViolationError",
         },
         {
+          name: "define_property_function",
+          blocked: true,
+          violationType: null,
+          errorName: "TypeError",
+        },
+        {
           name: "define_property_prepare_stack_trace",
           blocked: true,
-          violationType: "tamper_attempt",
-          errorName: "NoEvalViolationError",
+          violationType: null,
+          errorName: "TypeError",
         },
       ]);
 
