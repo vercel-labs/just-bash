@@ -45,6 +45,7 @@ const nativeDefineProperty = Object.defineProperty;
 const nativeObjectCreate = Object.create;
 const nativeObjectFreeze = Object.freeze;
 const nativeReflectApply = Reflect.apply;
+const nativeFunctionHasInstance = Function.prototype[Symbol.hasInstance];
 const nativeHasOwnProperty = Object.prototype.hasOwnProperty;
 const nativeObjectHasOwn: (obj: object, prop: PropertyKey) => boolean =
   typeof Object.hasOwn === "function"
@@ -112,6 +113,11 @@ export class NoEvalViolationError extends Error {
   }
 
   public static [Symbol.hasInstance](instance: unknown): boolean {
+    // biome-ignore lint/complexity/noThisInStatic: static [Symbol.hasInstance] receives the subclass constructor as `this`
+    if (this !== NoEvalViolationError) {
+      // biome-ignore lint/complexity/noThisInStatic: delegate subclass instanceof checks with the subclass constructor as receiver
+      return nativeReflectApply(nativeFunctionHasInstance, this, [instance]);
+    }
     if (typeof instance !== "object" || instance === null) {
       return false;
     }

@@ -1,0 +1,170 @@
+import { describe, expect, it } from "vitest";
+import {
+  NoEvalBox,
+  NoEvalViolationError,
+  withNoEval,
+  withNoEvalSync,
+} from "./index.js";
+
+describe("no-eval scoped hardening and violation store", () => {
+  it("evicts emptyProbe entries before real violations, freezes recorded violations, and ignores inherited Object.prototype.value in CallSite", () => {
+    const box = NoEvalBox.getInstance({ logViolations: false });
+    box.clearViolations();
+    const objProto = Object.prototype as Record<string, unknown>;
+    try {
+      withNoEvalSync(
+        () => {
+          for (let i = 0; i < 1005; i += 1) {
+            try {
+              new Function("");
+            } catch {}
+          }
+          try {
+            new Function("return 1");
+          } catch {}
+          let capturedFile: unknown;
+          const prevPrepare = Error.prepareStackTrace;
+          Error.prepareStackTrace = (_err, sites) => {
+            const first = sites[0] as unknown as { getFileName(): unknown };
+            return first.getFileName();
+          };
+          objProto.value = () => "polluted";
+          try {
+            capturedFile = new Error("stack-check").stack;
+          } finally {
+            delete objProto.value;
+            Error.prepareStackTrace = prevPrepare;
+          }
+          expect(capturedFile).not.toBe("polluted");
+        },
+        { logViolations: false },
+      );
+
+      const recorded = box.getViolations();
+      expect(recorded).toHaveLength(1000);
+      const real = recorded[recorded.length - 1];
+      expect(real?.emptyProbe).toBeUndefined();
+      expect(Object.isFrozen(real)).toBe(true);
+    } finally {
+      delete objProto.value;
+      box.clearViolations();
+    }
+  });
+
+  it("preserves outer enforcing options in nested withNoEval, isolates audit WebAssembly flags, and keeps proxies active in runTrusted", async () => {
+    const minimalWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+
+    // Outer enforcing WebAssembly stays enforced inside default inner withNoEval.
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            expect(() => WebAssembly.compile(minimalWasm)).toThrow(
+              NoEvalViolationError,
+            );
+            expect(() => new Function("return 1")()).toThrow(
+              NoEvalViolationError,
+            );
+          },
+          {
+            auditMode: true,
+            excludeViolationTypes: ["function_constructor"],
+            logViolations: false,
+          },
+        );
+      },
+      { blockWebAssembly: true, logViolations: false },
+    );
+
+    // Outer audit WebAssembly + inner enforcing non-WebAssembly must not falsely block WebAssembly.
+    await withNoEval(
+      async () => {
+        await withNoEval(
+          async () => {
+            const mod = await WebAssembly.compile(minimalWasm);
+            expect(mod).toBeInstanceOf(WebAssembly.Module);
+          },
+          { auditMode: false, blockWebAssembly: false, logViolations: false },
+        );
+      },
+      { auditMode: true, blockWebAssembly: true, logViolations: false },
+    );
+
+    // Cached references obtained inside runTrusted remain proxied after runTrusted exits.
+    const box = NoEvalBox.getInstance({ logViolations: false });
+    const handle = box.activate({
+      blockWebAssembly: true,
+      prepareStackTrace: "block",
+      logViolations: false,
+    });
+    try {
+      await handle.run(async () => {
+        let cachedCompile!: typeof WebAssembly.compile;
+        let cachedError!: ErrorConstructor;
+        handle.runTrusted(() => {
+          cachedCompile = WebAssembly.compile;
+          cachedError = globalThis.Error;
+        });
+        await handle.runTrustedAsync(async () => {
+          const mod = await cachedCompile(minimalWasm);
+          expect(mod).toBeInstanceOf(WebAssembly.Module);
+        });
+        expect(() => cachedCompile(minimalWasm)).toThrow(NoEvalViolationError);
+        expect(() => {
+          delete (cachedError as unknown as Record<string, unknown>)
+            .prepareStackTrace;
+        }).toThrow(NoEvalViolationError);
+      });
+    } finally {
+      handle.deactivate();
+    }
+  });
+
+  it("keeps Function.prototype.constructor guarded for concurrent enforcing scopes during audit assignments", async () => {
+    const originalCtor = Function.prototype.constructor;
+    const customCtor = function customAuditCtor(): void {};
+    const makeDeferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    const { promise: enforcingDone, resolve: releaseEnforcing } =
+      makeDeferred();
+    const { promise: waitEnforcingReady, resolve: enforcingReady } =
+      makeDeferred();
+
+    const enforcingTask = withNoEval(
+      async () => {
+        enforcingReady();
+        await enforcingDone;
+        expect(() => {
+          (() => {}).constructor("return 1")();
+        }).toThrow(NoEvalViolationError);
+      },
+      { auditMode: false, logViolations: false },
+    );
+
+    try {
+      await waitEnforcingReady;
+      let observedInAudit: unknown;
+      await withNoEval(
+        async () => {
+          (Function.prototype as { constructor: unknown }).constructor =
+            customCtor;
+          observedInAudit = Function.prototype.constructor;
+        },
+        { auditMode: true, logViolations: false },
+      );
+      releaseEnforcing();
+      await enforcingTask;
+      expect(observedInAudit).toBe(customCtor);
+    } finally {
+      releaseEnforcing();
+      await enforcingTask.catch(() => {});
+      (Function.prototype as { constructor: unknown }).constructor =
+        originalCtor;
+    }
+  });
+});

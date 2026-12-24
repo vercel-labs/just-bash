@@ -1,6 +1,9 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -118,5 +121,59 @@ describe("no-eval dist and package release verification", () => {
     expect(fs.existsSync(path.join(distDir, "types.d.cts"))).toBe(true);
     expect(fs.existsSync(path.join(distDir, "core.d.cts"))).toBe(true);
     expect(fs.existsSync(path.join(distDir, "box.d.cts"))).toBe(true);
+  });
+
+  it("exposes __esModule CJS default interop on dist/lock.cjs and dist/audit.cjs", () => {
+    for (const entry of ["lock.cjs", "audit.cjs"]) {
+      const target = path.join(distDir, entry);
+      const output = execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `const mod = require(${JSON.stringify(target)});
+const interopDefault = mod && mod.__esModule ? mod.default : mod;
+if (mod.__esModule !== true) throw new Error("Missing __esModule marker");
+if (mod.default !== mod.handle) throw new Error("default !== handle");
+if (typeof interopDefault.isLocked !== "function") throw new Error("Default interop did not unwrap handle");
+console.log("OK");`,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(output.trim()).toBe("OK");
+    }
+  });
+
+  it("bundles CommonJS browser consumers without pulling in node:async_hooks", () => {
+    for (const specifier of ["no-eval", "no-eval/lock", "no-eval/audit"]) {
+      const result = esbuild.buildSync({
+        stdin: {
+          contents: `const mod = require(${JSON.stringify(specifier)}); console.log(Boolean(mod));`,
+          resolveDir: pkgDir,
+          loader: "js",
+        },
+        bundle: true,
+        platform: "browser",
+        write: false,
+      });
+      const text = result.outputFiles[0]?.text ?? "";
+      expect(result.errors).toHaveLength(0);
+      expect(text).not.toContain("node:async_hooks");
+    }
+  });
+
+  it("does not resolve no-eval/browser types for CommonJS .cts consumers under NodeNext", () => {
+    const resolved = ts.resolveModuleName(
+      "no-eval/browser",
+      path.join(pkgDir, "consumer.cts"),
+      {
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+      },
+      ts.sys,
+      undefined,
+      undefined,
+      ts.ModuleKind.CommonJS,
+    );
+    expect(resolved.resolvedModule).toBeUndefined();
   });
 });

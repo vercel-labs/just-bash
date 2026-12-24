@@ -15,14 +15,18 @@ import {
   captureSafeStackString,
   cloneArray,
   configsEqual,
+  createViolationStore,
   emitNoEvalViolationLog,
   type FeatureFlag,
+  fingerprintCallerRule,
   generateExecutionId,
   getSafeTimestamp,
   isAllowedByCaller,
   isNoEvalLocked,
+  observeAsyncCallback,
   type PatchController,
   type RecordViolationMeta,
+  type ResolvedCallerAllowRule,
   type ResolvedNoEvalConfig,
   registerBeforePermanentLockHook,
   resolveNoEvalConfig,
@@ -36,6 +40,7 @@ import {
   safeHasOwn,
   safeSetHas,
   safeSetToArray,
+  type ViolationStore,
 } from "./core.js";
 import type {
   NoEvalConfig,
@@ -119,6 +124,99 @@ function readOwnConfigProp<K extends keyof NoEvalConfig>(
   return options[key];
 }
 
+function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
+  if (mode === "block") return 2;
+  if (mode === "sanitize") return 1;
+  return 0;
+}
+
+function intersectAllowCallers(
+  parentRules: readonly ResolvedCallerAllowRule[],
+  childRules: readonly ResolvedCallerAllowRule[],
+): readonly ResolvedCallerAllowRule[] {
+  if (parentRules.length === 0 || childRules.length === 0) {
+    return [];
+  }
+  const childFingerprints = safeCreateNullProtoObject();
+  for (let i = 0; i < childRules.length; i += 1) {
+    safeDefineOwnProperty(
+      childFingerprints,
+      fingerprintCallerRule(childRules[i]),
+      true,
+    );
+  }
+  const shared: ResolvedCallerAllowRule[] = [];
+  for (let i = 0; i < parentRules.length; i += 1) {
+    const rule = parentRules[i];
+    if (safeHasOwn(childFingerprints, fingerprintCallerRule(rule))) {
+      safeArrayPush(shared, rule);
+    }
+  }
+  return shared;
+}
+
+function mergeNestedNoEvalConfig(
+  parent: ResolvedNoEvalConfig,
+  child: ResolvedNoEvalConfig,
+): ResolvedNoEvalConfig {
+  // An outer observational audit scope must not promote its optional flags
+  // (such as blockWebAssembly) into hard blocks inside an inner enforcing scope.
+  if (parent.auditMode && !child.auditMode) {
+    return child;
+  }
+  const parentExcluded = safeSetToArray(parent.excludeViolationTypes);
+  const intersectedExcluded: NoEvalViolationType[] = [];
+  for (let i = 0; i < parentExcluded.length; i += 1) {
+    const type = parentExcluded[i];
+    if (safeSetHas(child.excludeViolationTypes, type)) {
+      safeArrayPush(intersectedExcluded, type);
+    }
+  }
+  const stricterPrepare =
+    prepareStackTraceRank(parent.prepareStackTrace) >=
+    prepareStackTraceRank(child.prepareStackTrace)
+      ? parent.prepareStackTrace
+      : child.prepareStackTrace;
+  const parentCb = parent.onViolation;
+  const childCb = child.onViolation;
+  const onViolation =
+    parentCb && childCb && parentCb !== childCb
+      ? (violation: NoEvalViolation): void => {
+          try {
+            observeAsyncCallback(parentCb(violation));
+          } catch {
+            // Isolate parent telemetry callback errors
+          }
+          try {
+            observeAsyncCallback(childCb(violation));
+          } catch {
+            // Isolate child telemetry callback errors
+          }
+        }
+      : (childCb ?? parentCb);
+
+  const merged = resolveNoEvalConfig({
+    enabled: true,
+    auditMode: parent.auditMode && child.auditMode,
+    onViolation,
+    excludeViolationTypes: intersectedExcluded,
+    blockStringTimers: parent.blockStringTimers || child.blockStringTimers,
+    blockShadowRealm: parent.blockShadowRealm || child.blockShadowRealm,
+    blockWebAssembly: parent.blockWebAssembly || child.blockWebAssembly,
+    prepareStackTrace: stricterPrepare,
+    logViolations: parent.logViolations || child.logViolations,
+    logEmptyProbes: parent.logEmptyProbes || child.logEmptyProbes,
+    logger: child.logger ?? parent.logger,
+  });
+  const sharedRules = intersectAllowCallers(
+    parent.allowCallers,
+    child.allowCallers,
+  );
+  return sharedRules.length === 0
+    ? merged
+    : safeCopyConfigWithAllowCallers(merged, sharedRules);
+}
+
 /**
  * Managed, reference-counted reversible protection box backed by
  * `AsyncLocalStorage`.
@@ -137,7 +235,9 @@ export class NoEvalBox {
   private generation = 0;
   private session: AppliedPatchSession | null = null;
   private patchFailures: string[] = [];
-  private violations: NoEvalViolation[] = [];
+  private violationStore: ViolationStore = createViolationStore(
+    MAX_STORED_VIOLATIONS,
+  );
 
   private constructor(config: ResolvedNoEvalConfig) {
     this.config = config;
@@ -231,11 +331,11 @@ export class NoEvalBox {
   }
 
   public getViolations(): readonly NoEvalViolation[] {
-    return cloneArray(this.violations);
+    return this.violationStore.getAll();
   }
 
   public clearViolations(): void {
-    this.violations.length = 0;
+    this.violationStore.clear();
   }
 
   public getPatchFailures(): readonly string[] {
@@ -386,7 +486,16 @@ export class NoEvalBox {
     return {
       run: <T>(fn: () => T): T => {
         assertHandleValid();
-        return als.run(store, fn);
+        const parent = getEffectiveProtectedStore(als.getStore());
+        const runStore = parent
+          ? createAsyncScopeStore(
+              executionId,
+              mergeNestedNoEvalConfig(parent.config, resolvedScope),
+              false,
+              parent,
+            )
+          : store;
+        return als.run(runStore, fn);
       },
       runTrusted: <T>(fn: () => T): T => {
         assertHandleValid();
@@ -541,7 +650,7 @@ export class NoEvalBox {
           meta !== undefined &&
           safeHasOwn(meta, "emptyProbe") &&
           meta.emptyProbe === true;
-        const violation: NoEvalViolation = {
+        const violation = box.violationStore.record({
           timestamp: getSafeTimestamp(),
           type,
           path,
@@ -552,10 +661,7 @@ export class NoEvalBox {
             ? { executionId: store.executionId }
             : {}),
           ...(isEmptyProbe ? { emptyProbe: true } : {}),
-        };
-        if (box.violations.length < MAX_STORED_VIOLATIONS) {
-          safeArrayPush(box.violations, violation);
-        }
+        });
         const mode: "block" | "audit" =
           meta?.mode ?? (activeConfig.auditMode ? "audit" : "block");
         const callback = activeConfig.onViolation;
@@ -568,7 +674,7 @@ export class NoEvalBox {
             emitNoEvalViolationLog(violation, mode, activeConfig);
             if (callback) {
               try {
-                callback(violation);
+                observeAsyncCallback(callback(violation));
               } catch {
                 // Ignore user callback errors so protection stays intact
               }
