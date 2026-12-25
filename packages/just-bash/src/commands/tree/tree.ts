@@ -1,5 +1,6 @@
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
+import { describeFsError } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -130,7 +131,7 @@ async function buildTree(
     }
   } catch (error) {
     rethrowFatalExecutionError(error);
-    result.stderr = `tree: ${path}: No such file or directory\n`;
+    result.stderr = `tree: ${path}: ${describeFsError(error)}\n`;
     return result;
   }
 
