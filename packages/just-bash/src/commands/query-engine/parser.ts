@@ -286,6 +286,10 @@ function tokenize(input: string): Token[] {
       // Track \( ... ) interpolation depth so an inner `"` (nested string
       // literal) inside the interpolation doesn't terminate the outer string.
       let interpDepth = 0;
+      // Decoding turns `\\(` (a backslash, then a parenthesis) into the same
+      // two characters as `\(`, so record what was actually written.
+      let interpolated = false;
+      const literalBackslashes: number[] = [];
       while (!isEof()) {
         const ch = peek();
         if (interpDepth === 0 && ch === '"') break;
@@ -304,6 +308,7 @@ function tokenize(input: string): Token[] {
               str += "\t";
               break;
             case "\\":
+              literalBackslashes.push(str.length);
               str += "\\";
               break;
             case '"':
@@ -312,6 +317,7 @@ function tokenize(input: string): Token[] {
             case "(":
               str += "\\(";
               interpDepth = 1;
+              interpolated = true;
               break; // Keep for string interpolation
             default:
               str += escaped;
@@ -344,7 +350,12 @@ function tokenize(input: string): Token[] {
         str += advance();
       }
       if (!isEof()) advance(); // closing quote
-      tokens.push({ type: "STRING", value: str, pos: start });
+      const template = interpolated
+        ? [0, ...literalBackslashes]
+            .map((from, n) => str.slice(from, literalBackslashes[n]))
+            .join("\\")
+        : undefined;
+      tokens.push({ type: "STRING", value: str, template, pos: start });
       continue;
     }
 
@@ -882,13 +893,11 @@ class Parser {
       return { type: "Literal", value: tok.value };
     }
     if (this.check("STRING")) {
-      const tok = this.advance();
-      const str = tok.value as string;
-      // Check for string interpolation
-      if (str.includes("\\(")) {
-        return this.parseStringInterpolation(str);
+      const token = this.advance();
+      if (token.template !== undefined) {
+        return this.parseStringInterpolation(token.template);
       }
-      return { type: "Literal", value: str };
+      return { type: "Literal", value: token.value as string };
     }
 
     // Array construction
@@ -1215,6 +1224,10 @@ class Parser {
         const tokens = tokenize(exprStr);
         const parser = new Parser(tokens, this.maxDepth, this.depth);
         parts.push(parser.parse());
+      } else if (str[i] === "\\" && str[i + 1] === "\\") {
+        // An escaped literal backslash in the template.
+        current += "\\";
+        i += 2;
       } else {
         current += str[i];
         i++;
