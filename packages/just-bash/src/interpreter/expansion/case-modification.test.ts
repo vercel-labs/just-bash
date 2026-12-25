@@ -39,6 +39,15 @@ describe("quoted case modification of argument lists", () => {
       'b=(ef gh); v=1; set -- ab cd; set -- "${v:+pre$@post}${b[@]^}"',
       "3\n<preab>\n<cdpostEf>\n<Gh>\n",
     ],
+    ['a=(ab cd); b=ok; set -- "${b[*]:+${a[@]^}}"', "2\n<Ab>\n<Cd>\n"],
+    ['a=(ab cd); set --; set -- "${*:+${a[@]^}}"', "1\n<>\n"],
+    ['a=(ab cd); b=(); set -- "${b[*]+${a[@]^}}"', "1\n<>\n"],
+    ['a=(ab cd); set --; set -- "${@:+${a[@]^}}"', "0\n"],
+    [
+      'a=(ab cd); set -- ""; set -- "${*:+${a[@]^}}" "${@:+${a[@]^}}"',
+      "2\n<>\n<>\n",
+    ],
+    ['a=(ab cd); set --; set -- "${*:+${a[@]^}}$@"', "0\n"],
     ['a=(ab cd); set -- "${v:-${a[@]^}}"', "2\n<Ab>\n<Cd>\n"],
     [
       'v=ok; set -- ab cd; set -- "${v:+pre${@^}post}"',

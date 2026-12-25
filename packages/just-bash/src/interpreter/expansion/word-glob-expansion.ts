@@ -81,6 +81,7 @@ import {
   handleUnquotedVarNamePrefix,
 } from "./unquoted-expansion.js";
 import { getArrayElements } from "./variable.js";
+import { shouldUseOperationWord } from "./word-split.js";
 
 /**
  * Dependencies injected to avoid circular imports
@@ -788,16 +789,17 @@ async function expandQuotedCaseModification(
     startsNewWord ||= split.hadTrailingDelimiter;
   };
 
-  const appendPart = async (part: WordPart, quoted = false): Promise<void> => {
+  const appendPart = async (
+    part: WordPart,
+    quoted = false,
+  ): Promise<"emptyList" | undefined> => {
     if (part.type === "DoubleQuoted" && part.parts.length) {
-      for (const inner of part.parts) await appendPart(inner, true);
-      // Empty scalar quotes still form a field. An empty "$@" or "${a[@]}" does not.
-      if (
-        (startsNewWord || words.length === 0) &&
-        !part.parts.some((inner) =>
-          isQuotedListParameter(resolveQuotedList(ctx, inner)),
-        )
-      ) {
+      // Only a list that actually produced zero arguments suppresses an empty field.
+      let emptyList = false;
+      for (const inner of part.parts) {
+        if ((await appendPart(inner, true)) === "emptyList") emptyList = true;
+      }
+      if (!emptyList && (startsNewWord || words.length === 0)) {
         append([""], true);
       }
       return;
@@ -810,6 +812,13 @@ async function expandQuotedCaseModification(
       (part.operation?.type === "DefaultValue" ||
         part.operation?.type === "UseAlternative")
     ) {
+      if (quoted && isQuotedListParameter(part)) {
+        // Test the joined value of a quoted star, including a single empty argument.
+        const selected = await shouldUseOperationWord(ctx, part);
+        if (!selected) return appendPart({ ...part, operation: null }, true);
+        for (const inner of selected) await appendPart(inner, true);
+        return;
+      }
       let selected: WordPart[] | undefined;
       const value = await deps.expandParameterAsync(
         ctx,
@@ -840,15 +849,22 @@ async function expandQuotedCaseModification(
     if (quoted) {
       const list = resolveQuotedList(ctx, part);
       if (isQuotedListParameter(list)) {
-        append(
-          await expandQuotedListParameter(
-            ctx,
-            list,
-            deps,
-            ctx.limits.maxStringLength - bytes,
-          ),
-          true,
+        const values = await expandQuotedListParameter(
+          ctx,
+          list,
+          deps,
+          ctx.limits.maxStringLength - bytes,
         );
+        if (!values.length) return "emptyList";
+        // An empty joined string behaves like a scalar within this quote.
+        if (
+          values.length === 1 &&
+          values[0] === "" &&
+          (list.parameter === "*" || list.parameter.endsWith("[*]"))
+        ) {
+          return;
+        }
+        append(values, true);
       } else {
         const value = await deps.expandPart(ctx, part, true);
         if (value) append([value], true);
