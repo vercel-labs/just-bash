@@ -40,11 +40,19 @@ export type DriveFsBatchOpLike =
   | { op: "rm"; path: string; recursive?: boolean | undefined }
   | { op: "rename"; oldPath: string; newPath: string };
 
-export interface DriveFsReaddirResultLike
-  extends AsyncIterable<DriveFsStatLike> {
-  entries?: readonly DriveFsStatLike[] | undefined;
-  toArray?: (() => Promise<DriveFsStatLike[]>) | undefined;
-}
+export type DriveFsReaddirResultLike =
+  | (AsyncIterable<DriveFsStatLike> & {
+      entries?: readonly DriveFsStatLike[] | undefined;
+      toArray?: (() => Promise<DriveFsStatLike[]>) | undefined;
+    })
+  | {
+      entries: readonly DriveFsStatLike[];
+      toArray?: (() => Promise<DriveFsStatLike[]>) | undefined;
+    }
+  | {
+      toArray: () => Promise<DriveFsStatLike[]>;
+      entries?: readonly DriveFsStatLike[] | undefined;
+    };
 
 export interface DriveFsLike {
   stat(

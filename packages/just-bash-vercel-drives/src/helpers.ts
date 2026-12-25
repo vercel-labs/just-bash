@@ -25,7 +25,7 @@ export const DEFAULT_MAX_MEMORY_BYTES: number = 64 * 1024 * 1024;
 export interface PlannedRmOp {
   kind: "rm";
   virtualPath: string;
-  op: { op: "rm"; path: string; recursive: true };
+  op: { op: "rm"; path: string; recursive?: true };
   rawBytes: 0;
   encodedBytes: number;
 }
@@ -223,7 +223,10 @@ export function normalizeDriveError(
 export async function collectReaddirEntries(
   result: DriveFsReaddirResultLike,
 ): Promise<DriveFsStatLike[]> {
-  if (typeof result[Symbol.asyncIterator] === "function") {
+  if (
+    Symbol.asyncIterator in result &&
+    typeof result[Symbol.asyncIterator] === "function"
+  ) {
     const items: DriveFsStatLike[] = [];
     for await (const entry of result) {
       items.push(entry);

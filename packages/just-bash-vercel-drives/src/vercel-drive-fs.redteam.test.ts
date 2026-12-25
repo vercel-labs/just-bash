@@ -50,6 +50,7 @@ function createStrictDrive(
     entries.set(k, v);
   }
   const batchModes: Array<{ op: string; path: string; mode?: number }> = [];
+  const batchOps: DriveFsBatchOpLike[] = [];
   let rev = 1;
   let statCalls = 0;
   let readdirCalls = 0;
@@ -123,10 +124,19 @@ function createStrictDrive(
       options?: { flush?: boolean },
     ): Promise<DriveFsFlushResultLike> {
       for (const op of ops) {
+        batchOps.push(op);
         if (op.op === "rm") {
           const prefix = `${op.path}/`;
+          const hasChildren = Array.from(entries.keys()).some((k) =>
+            k.startsWith(prefix),
+          );
+          if (hasChildren && !op.recursive) {
+            throw new MockDriveError("ENOTEMPTY");
+          }
           for (const k of Array.from(entries.keys())) {
-            if (k === op.path || k.startsWith(prefix)) entries.delete(k);
+            if (k === op.path || (op.recursive && k.startsWith(prefix))) {
+              entries.delete(k);
+            }
           }
         } else if (op.op === "mkdir") {
           checkMode(op.mode);
@@ -170,6 +180,7 @@ function createStrictDrive(
     driveFs,
     entries,
     batchModes,
+    batchOps,
     getStatCalls: () => statCalls,
     getReaddirCalls: () => readdirCalls,
   };
@@ -720,5 +731,165 @@ describe("VercelDriveFs red-team regression suite (Findings 2–12)", () => {
     ).rejects.toThrow("ENOENT");
     expect(await fs.exists("/newparent")).toBe(false);
     expect(fs.hasPendingChanges()).toBe(false);
+  });
+
+  it("PR-review-1: rm('/link/', { recursive: true }) never follows directory symlink to delete target tree", async () => {
+    const mock = createStrictDrive([
+      ["/target", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/target/keep.txt",
+        { type: "file", data: enc.encode("safe"), mode: 0o644, mtime: 1000 },
+      ],
+      [
+        "/link",
+        { type: "symlink", linkTarget: "/target", mode: 0o777, mtime: 1000 },
+      ],
+    ]);
+
+    const fs = new VercelDriveFs({ drive: mock.driveFs, allowSymlinks: true });
+    await expect(fs.rm("/link/", { recursive: true })).rejects.toThrow(
+      "ENOTDIR",
+    );
+    await expect(fs.rm("/link/.", { recursive: true })).rejects.toThrow(
+      "ENOTDIR",
+    );
+    expect(await fs.readFile("/target/keep.txt")).toBe("safe");
+    expect(fs.hasPendingChanges()).toBe(false);
+
+    // Unlinking without trailing slash removes only the symlink, preserving /target/keep.txt
+    await fs.rm("/link", { recursive: true });
+    await fs.flush();
+    expect(mock.entries.has("/link")).toBe(false);
+    expect(mock.entries.get("/target/keep.txt")?.data).toEqual(
+      enc.encode("safe"),
+    );
+  });
+
+  it("PR-review-2: DriveFsReaddirResultLike accepts entries-only and toArray-only clients without AsyncIterable", async () => {
+    const statEntry: DriveFsStatLike = {
+      path: "/hello.txt",
+      type: "file",
+      size: 5,
+      mode: 0o644,
+      mtime: 1000,
+    };
+    const rootStat: DriveFsStatLike = {
+      path: "/",
+      type: "dir",
+      size: 0,
+      mode: 0o755,
+      mtime: 1000,
+    };
+
+    const entriesOnlyDrive: DriveFsLike = {
+      async stat(p) {
+        if (p === "/") return rootStat;
+        if (p === "/hello.txt") return statEntry;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      async readdir() {
+        return { entries: [statEntry] };
+      },
+      async readFile() {
+        return enc.encode("hello");
+      },
+    };
+
+    const toArrayOnlyDrive: DriveFsLike = {
+      async stat(p) {
+        if (p === "/") return rootStat;
+        if (p === "/hello.txt") return statEntry;
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      async readdir() {
+        return { toArray: async () => [statEntry] };
+      },
+      async readFile() {
+        return enc.encode("hello");
+      },
+    };
+
+    const fs1 = new VercelDriveFs({ drive: entriesOnlyDrive });
+    expect(await fs1.readdir("/")).toEqual(["hello.txt"]);
+
+    const fs2 = new VercelDriveFs({ drive: toArrayOnlyDrive });
+    expect(await fs2.readdir("/")).toEqual(["hello.txt"]);
+  });
+
+  it("PR-review-3: flush emits non-recursive rm for files, symlinks, and non-recursive rmdir, and recursive rm only when requested", async () => {
+    const mock = createStrictDrive([
+      [
+        "/single.txt",
+        { type: "file", data: enc.encode("x"), mode: 0o644, mtime: 1000 },
+      ],
+      ["/empty-dir", { type: "dir", mode: 0o755, mtime: 1000 }],
+      ["/dir-then-rmdir", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/dir-then-rmdir/child.txt",
+        { type: "file", data: enc.encode("c"), mode: 0o644, mtime: 1000 },
+      ],
+      ["/tree", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/tree/leaf.txt",
+        { type: "file", data: enc.encode("l"), mode: 0o644, mtime: 1000 },
+      ],
+    ]);
+
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.rm("/single.txt");
+    await fs.rm("/empty-dir");
+    await fs.rm("/dir-then-rmdir/child.txt");
+    await fs.rm("/dir-then-rmdir");
+    await fs.rm("/tree", { recursive: true });
+    await fs.flush();
+
+    const rmOps = mock.batchOps.filter(
+      (op): op is Extract<DriveFsBatchOpLike, { op: "rm" }> => op.op === "rm",
+    );
+    expect(rmOps).toEqual([
+      { op: "rm", path: "/dir-then-rmdir/child.txt" },
+      { op: "rm", path: "/dir-then-rmdir" },
+      { op: "rm", path: "/empty-dir" },
+      { op: "rm", path: "/single.txt" },
+      { op: "rm", path: "/tree", recursive: true },
+    ]);
+
+    // Also verify non-batch fallback forwards recursive only when true
+    const rmCalls: Array<{
+      path: string;
+      recursive?: boolean | undefined;
+    }> = [];
+    const fallbackDrive: DriveFsLike = {
+      stat: mock.driveFs.stat,
+      readdir: mock.driveFs.readdir,
+      readFile: mock.driveFs.readFile,
+      async rm(p, opts) {
+        rmCalls.push({ path: p, recursive: opts?.recursive });
+      },
+      async flush() {
+        return { revision: "rev_fallback" };
+      },
+    };
+    mock.entries.set("/f.txt", {
+      type: "file",
+      data: enc.encode("f"),
+      mode: 0o644,
+      mtime: 1000,
+    });
+    mock.entries.set("/d", { type: "dir", mode: 0o755, mtime: 1000 });
+    mock.entries.set("/d/a", {
+      type: "file",
+      data: enc.encode("a"),
+      mode: 0o644,
+      mtime: 1000,
+    });
+    const fallbackFs = new VercelDriveFs({ drive: fallbackDrive });
+    await fallbackFs.rm("/f.txt");
+    await fallbackFs.rm("/d", { recursive: true });
+    await fallbackFs.flush();
+    expect(rmCalls).toEqual([
+      { path: "/d", recursive: true },
+      { path: "/f.txt", recursive: undefined },
+    ]);
   });
 });

@@ -100,6 +100,11 @@ interface OverlayDirEntry {
 
 type OverlayEntry = OverlayFileEntry | OverlayDirEntry;
 
+interface PendingRemoteDelete {
+  type: DriveFsStatLike["type"];
+  recursive: boolean;
+}
+
 interface CachedStatEntry {
   /** A null stat records a confirmed deletion. */
   stat: DriveFsStatLike | null;
@@ -151,10 +156,10 @@ export class VercelDriveFs implements IFileSystem {
    */
   private readonly opaqueDirs: Set<string> = new Set();
   /**
-   * Remote virtual paths that require `rm({ recursive: true })` on `flush()`,
-   * mapped to their remote entry type.
+   * Remote virtual paths that require `rm` on `flush()`, mapped to their
+   * remote entry type and whether recursive deletion was requested.
    */
-  private readonly pendingRemoteDeletes: Map<string, DriveFsStatLike["type"]> =
+  private readonly pendingRemoteDeletes: Map<string, PendingRemoteDelete> =
     new Map();
 
   /** Clean remote metadata cache (`stat: null` = negative ENOENT cache). */
@@ -983,6 +988,7 @@ export class VercelDriveFs implements IFileSystem {
     path: string,
     options: {
       followFinal: boolean;
+      followTrailingSlash?: boolean;
       operation: string;
       allowMissingFinal?: boolean;
     },
@@ -1008,7 +1014,10 @@ export class VercelDriveFs implements IFileSystem {
 
       const hasMore = queue.length > 0;
       const mustBeDir = hasMore || trailingSlash;
-      const shouldFollow = hasMore || trailingSlash || options.followFinal;
+      const shouldFollow =
+        hasMore ||
+        options.followFinal ||
+        (trailingSlash && options.followTrailingSlash !== false);
       const candidate = `${resolved}/${part}`;
 
       if (this.isMountOrAncestor(candidate)) {
@@ -1028,6 +1037,11 @@ export class VercelDriveFs implements IFileSystem {
 
       if (raw.source === "remote" && raw.stat.type === "symlink") {
         if (!shouldFollow) {
+          if (mustBeDir) {
+            throw new Error(
+              `ENOTDIR: not a directory, ${options.operation} '${path}'`,
+            );
+          }
           return candidate;
         }
         if (!this.allowSymlinks) {
@@ -1182,10 +1196,10 @@ export class VercelDriveFs implements IFileSystem {
 
   private finalizeOverlayFileStaging(path: string): void {
     const wasWhiteout = this.whiteouts.delete(path);
-    const pendingRemoteType = this.pendingRemoteDeletes.get(path);
-    if (pendingRemoteType === "file") {
+    const pendingRemote = this.pendingRemoteDeletes.get(path);
+    if (pendingRemote?.type === "file") {
       this.pendingRemoteDeletes.delete(path);
-    } else if (wasWhiteout && pendingRemoteType !== undefined) {
+    } else if (wasWhiteout && pendingRemote !== undefined) {
       this.opaqueDirs.add(path);
     }
   }
@@ -1833,6 +1847,7 @@ export class VercelDriveFs implements IFileSystem {
     try {
       target = await this.resolvePathComponents(path, {
         followFinal: false,
+        followTrailingSlash: false,
         operation: "rm",
       });
     } catch (error) {
@@ -1890,14 +1905,24 @@ export class VercelDriveFs implements IFileSystem {
         this.opaqueDirs.delete(key);
       }
     }
-    for (const key of Array.from(this.pendingRemoteDeletes.keys())) {
-      if (isSameOrDescendantPath(target, key)) {
-        this.pendingRemoteDeletes.delete(key);
+    const recursiveDelete = remoteType === "dir" && Boolean(options?.recursive);
+    if (recursiveDelete) {
+      for (const key of Array.from(this.pendingRemoteDeletes.keys())) {
+        if (isSameOrDescendantPath(target, key)) {
+          this.pendingRemoteDeletes.delete(key);
+        }
       }
+    } else {
+      this.pendingRemoteDeletes.delete(target);
     }
 
     if (remoteType !== undefined) this.whiteouts.add(target);
-    if (remoteType) this.pendingRemoteDeletes.set(target, remoteType);
+    if (remoteType) {
+      this.pendingRemoteDeletes.set(target, {
+        type: remoteType,
+        recursive: recursiveDelete,
+      });
+    }
 
     for (const [source, destinations] of this.moves) {
       for (const destination of [...destinations]) {
@@ -2025,7 +2050,7 @@ export class VercelDriveFs implements IFileSystem {
     overlayBytes: number;
     whiteouts: Set<string>;
     opaqueDirs: Set<string>;
-    pendingRemoteDeletes: Map<string, DriveFsStatLike["type"]>;
+    pendingRemoteDeletes: Map<string, PendingRemoteDelete>;
     moves: Map<string, Set<string>>;
   } {
     const overlay = new Map<string, OverlayEntry>();
@@ -2041,6 +2066,10 @@ export class VercelDriveFs implements IFileSystem {
         overlay.set(k, { ...entry });
       }
     }
+    const pendingRemoteDeletes = new Map<string, PendingRemoteDelete>();
+    for (const [k, v] of this.pendingRemoteDeletes) {
+      pendingRemoteDeletes.set(k, { ...v });
+    }
     const moves = new Map<string, Set<string>>();
     for (const [k, v] of this.moves) {
       moves.set(k, new Set(v));
@@ -2050,7 +2079,7 @@ export class VercelDriveFs implements IFileSystem {
       overlayBytes: this.overlayBytes,
       whiteouts: new Set(this.whiteouts),
       opaqueDirs: new Set(this.opaqueDirs),
-      pendingRemoteDeletes: new Map(this.pendingRemoteDeletes),
+      pendingRemoteDeletes,
       moves,
     };
   }
@@ -2060,7 +2089,7 @@ export class VercelDriveFs implements IFileSystem {
     overlayBytes: number;
     whiteouts: Set<string>;
     opaqueDirs: Set<string>;
-    pendingRemoteDeletes: Map<string, DriveFsStatLike["type"]>;
+    pendingRemoteDeletes: Map<string, PendingRemoteDelete>;
     moves: Map<string, Set<string>>;
   }): void {
     this.overlay.clear();
@@ -2072,7 +2101,7 @@ export class VercelDriveFs implements IFileSystem {
     for (const k of snapshot.opaqueDirs) this.opaqueDirs.add(k);
     this.pendingRemoteDeletes.clear();
     for (const [k, v] of snapshot.pendingRemoteDeletes) {
-      this.pendingRemoteDeletes.set(k, v);
+      this.pendingRemoteDeletes.set(k, { ...v });
     }
     this.moves.clear();
     for (const [k, v] of snapshot.moves) this.moves.set(k, v);
@@ -2162,7 +2191,10 @@ export class VercelDriveFs implements IFileSystem {
           this.isUnderMount(destResolved) &&
           !this.hasBlockedAncestor(destResolved)
         ) {
-          this.pendingRemoteDeletes.set(destResolved, "symlink");
+          this.pendingRemoteDeletes.set(destResolved, {
+            type: "symlink",
+            recursive: false,
+          });
         }
         this.insertOverlayFile(destResolved, data, srcStat.mode, new Date());
       } else {
@@ -2487,22 +2519,34 @@ export class VercelDriveFs implements IFileSystem {
     );
     const dedupedDeletes: string[] = [];
     for (const candidate of deletePaths) {
-      const coveredByAncestor = dedupedDeletes.some((ancestor) =>
-        isSameOrDescendantPath(ancestor, candidate),
+      const coveredByAncestor = dedupedDeletes.some(
+        (ancestor) =>
+          this.pendingRemoteDeletes.get(ancestor)?.recursive === true &&
+          isSameOrDescendantPath(ancestor, candidate),
       );
       if (!coveredByAncestor) {
         dedupedDeletes.push(candidate);
       }
     }
+    // Emit deeper deletes before shallower non-recursive directory deletes
+    // (e.g., `rm /d/a.txt` followed by non-recursive `rm /d`).
+    dedupedDeletes.sort((a, b) => {
+      const depthDiff = b.split("/").length - a.split("/").length;
+      return depthDiff !== 0 ? depthDiff : compareCodeUnits(a, b);
+    });
 
     const rmOps: PlannedRmOp[] = [];
     for (const virtualPath of dedupedDeletes) {
       const drivePath = this.toDrivePath(virtualPath);
       if (drivePath === null) continue;
+      const recursive =
+        this.pendingRemoteDeletes.get(virtualPath)?.recursive === true;
       rmOps.push({
         kind: "rm",
         virtualPath,
-        op: { op: "rm", path: drivePath, recursive: true },
+        op: recursive
+          ? { op: "rm", path: drivePath, recursive: true }
+          : { op: "rm", path: drivePath },
         rawBytes: 0,
         encodedBytes: estimateBatchOpEncodedBytes(drivePath, 0),
       });
@@ -2657,11 +2701,12 @@ export class VercelDriveFs implements IFileSystem {
             const ifRevision = nextIfRevision();
             if (item.kind === "rm") {
               await this.runDriveCall(async () => {
-                await this.driveFs.rm?.(item.op.path, {
-                  recursive: true,
-                  ifRevision,
-                  signal,
-                });
+                await this.driveFs.rm?.(
+                  item.op.path,
+                  item.op.recursive
+                    ? { recursive: true, ifRevision, signal }
+                    : { ifRevision, signal },
+                );
               });
             } else if (item.kind === "mkdir") {
               await this.runDriveCall(async () => {
@@ -2736,7 +2781,12 @@ export class VercelDriveFs implements IFileSystem {
     const deleteRoots = new Map(
       [...this.moves.keys()].map((source) => [
         source,
-        dedupedDeletes.find((path) => isSameOrDescendantPath(path, source)),
+        dedupedDeletes.find(
+          (path) =>
+            path === source ||
+            (this.pendingRemoteDeletes.get(path)?.recursive === true &&
+              isSameOrDescendantPath(path, source)),
+        ),
       ]),
     );
     const pendingSources = new Set(this.moves.keys());
@@ -2803,13 +2853,18 @@ export class VercelDriveFs implements IFileSystem {
       this.markOverlayApplied(target);
       return;
     }
-    for (const key of this.pendingRemoteDeletes.keys()) {
-      if (isSameOrDescendantPath(target, key)) {
-        this.pendingRemoteDeletes.delete(key);
+    if (item.op.recursive) {
+      for (const key of this.pendingRemoteDeletes.keys()) {
+        if (isSameOrDescendantPath(target, key)) {
+          this.pendingRemoteDeletes.delete(key);
+        }
       }
-    }
-    for (const key of this.applied.keys()) {
-      if (isSameOrDescendantPath(target, key)) this.applied.delete(key);
+      for (const key of this.applied.keys()) {
+        if (isSameOrDescendantPath(target, key)) this.applied.delete(key);
+      }
+    } else {
+      this.pendingRemoteDeletes.delete(target);
+      this.applied.delete(target);
     }
     this.invalidateCache(target);
     this.applied.set(target, null);
