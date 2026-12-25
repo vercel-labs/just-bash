@@ -306,12 +306,6 @@ export class DefenseInDepthBox {
   private static strictViolations: Map<string, SecurityViolationError> =
     new Map();
   private static importHooksRegistered = false;
-  /**
-   * Tracks active trusted scopes per executionId.
-   * Needed for async machinery that may not preserve `store.trusted` all the
-   * way into Node.js internals (e.g. dynamic import resolution hooks).
-   */
-  private static trustedExecutionDepth = new Map<string, number>();
 
   private config: ResolvedDefenseConfig;
   private refCount = 0;
@@ -319,6 +313,8 @@ export class DefenseInDepthBox {
   private activeExecutionIds = new Set<string>();
   /** Reusable DefenseContext objects keyed by executionId (avoids per-.then() allocation). */
   private contextCache = new Map<string, DefenseContext>();
+  /** Reusable forced-untrusted DefenseContext objects keyed by executionId. */
+  private forcedUntrustedContextCache = new Map<string, DefenseContext>();
   private originalDescriptors: Array<{
     target: object;
     prop: string;
@@ -384,7 +380,6 @@ export class DefenseInDepthBox {
       DefenseInDepthBox.instance.forceDeactivate();
       DefenseInDepthBox.instance = null;
     }
-    DefenseInDepthBox.trustedExecutionDepth.clear();
     DefenseInDepthBox.strictViolations.clear();
   }
 
@@ -439,31 +434,6 @@ export class DefenseInDepthBox {
     return executionContext?.getStore()?.executionId;
   }
 
-  private static enterTrustedScope(executionId: string): void {
-    const current =
-      DefenseInDepthBox.trustedExecutionDepth.get(executionId) ?? 0;
-    DefenseInDepthBox.trustedExecutionDepth.set(executionId, current + 1);
-  }
-
-  private static leaveTrustedScope(executionId: string): void {
-    const current = DefenseInDepthBox.trustedExecutionDepth.get(executionId);
-    if (!current) return;
-    if (current === 1) {
-      DefenseInDepthBox.trustedExecutionDepth.delete(executionId);
-      return;
-    }
-    DefenseInDepthBox.trustedExecutionDepth.set(executionId, current - 1);
-  }
-
-  // biome-ignore lint/correctness/noUnusedPrivateClassMembers: inspected by defense-in-depth-trusted-scope.test.ts
-  private static isTrustedScopeActive(
-    executionId: string | undefined,
-  ): boolean {
-    if (!executionId) return false;
-    const depth = DefenseInDepthBox.trustedExecutionDepth.get(executionId);
-    return (depth ?? 0) > 0;
-  }
-
   private static isTrustedContext(store: DefenseContext | undefined): boolean {
     if (!store || store.forceUntrusted) return false;
     return store.trusted === true;
@@ -481,7 +451,18 @@ export class DefenseInDepthBox {
    * Avoids allocating a new {sandboxActive, executionId} object on every
    * Promise.then / timer call.
    */
-  private getCachedContext(executionId: string): DefenseContext {
+  private getCachedContext(
+    executionId: string,
+    forceUntrusted = false,
+  ): DefenseContext {
+    if (forceUntrusted) {
+      let ctx = this.forcedUntrustedContextCache.get(executionId);
+      if (!ctx) {
+        ctx = { sandboxActive: true, executionId, forceUntrusted: true };
+        this.forcedUntrustedContextCache.set(executionId, ctx);
+      }
+      return ctx;
+    }
     let ctx = this.contextCache.get(executionId);
     if (!ctx) {
       ctx = { sandboxActive: true, executionId };
@@ -510,16 +491,22 @@ export class DefenseInDepthBox {
       current?.sandboxActive === true ? current.executionId : undefined;
     if (!executionId) return fn;
 
+    const forceUntrusted = Boolean(current?.forceUntrusted);
     const box = DefenseInDepthBox.instance;
-    const baseContext = box?.getCachedContext(executionId) ?? {
-      sandboxActive: true as const,
-      executionId,
-    };
     // Trusted mode remains tightly scoped, but an explicit untrusted boundary
     // must survive infrastructure callback rebinding.
-    const captured = current?.forceUntrusted
-      ? { ...baseContext, forceUntrusted: true }
-      : baseContext;
+    const captured =
+      box?.getCachedContext(executionId, forceUntrusted) ??
+      (forceUntrusted
+        ? {
+            sandboxActive: true as const,
+            executionId,
+            forceUntrusted: true,
+          }
+        : {
+            sandboxActive: true as const,
+            executionId,
+          });
     return ((...args: TArgs): TResult => {
       const activeBox = DefenseInDepthBox.instance;
       if (activeBox && !activeBox.isExecutionIdActive(executionId)) {
@@ -698,10 +685,7 @@ export class DefenseInDepthBox {
         deactivated = true;
         this.activeExecutionIds.delete(executionId);
         this.contextCache.delete(executionId);
-        // A trusted scope can only be live while its execution is. Releasing it
-        // here keeps a scope that was opened for abandoned work from outliving
-        // the execution and leaking the entry.
-        DefenseInDepthBox.trustedExecutionDepth.delete(executionId);
+        this.forcedUntrustedContextCache.delete(executionId);
         DefenseInDepthBox.strictViolations.delete(executionId);
 
         this.refCount--;
@@ -729,6 +713,7 @@ export class DefenseInDepthBox {
     }
     this.activeExecutionIds.clear();
     this.contextCache.clear();
+    this.forcedUntrustedContextCache.clear();
     DefenseInDepthBox.strictViolations.clear();
     this.refCount = 0;
   }
@@ -804,30 +789,9 @@ export class DefenseInDepthBox {
     if (!executionContext) return fn();
     const current = executionContext.getStore();
     if (!current) return fn();
-    const { executionId } = current;
     return executionContext.run(
       { ...current, trusted: true, forceUntrusted: false },
-      () => {
-        DefenseInDepthBox.enterTrustedScope(executionId);
-        try {
-          const result = fn();
-          if (
-            typeof result === "object" &&
-            result !== null &&
-            "finally" in result &&
-            typeof result.finally === "function"
-          ) {
-            return result.finally(() => {
-              DefenseInDepthBox.leaveTrustedScope(executionId);
-            });
-          }
-          DefenseInDepthBox.leaveTrustedScope(executionId);
-          return result;
-        } catch (error) {
-          DefenseInDepthBox.leaveTrustedScope(executionId);
-          throw error;
-        }
-      },
+      fn,
     );
   }
 
@@ -838,19 +802,11 @@ export class DefenseInDepthBox {
     if (!executionContext) return fn();
     const current = executionContext.getStore();
     if (!current) return fn();
-    const { executionId } = current;
     // Return the value, not the promise: adopting it would go through the
     // patched Promise.prototype.then, which is blocked after deactivation.
     return await executionContext.run(
       { ...current, trusted: true, forceUntrusted: false },
-      async () => {
-        DefenseInDepthBox.enterTrustedScope(executionId);
-        try {
-          return await fn();
-        } finally {
-          DefenseInDepthBox.leaveTrustedScope(executionId);
-        }
-      },
+      fn,
     );
   }
 
@@ -861,7 +817,9 @@ export class DefenseInDepthBox {
     if (!executionContext) return fn();
     const current = executionContext.getStore();
     if (!current) return fn();
-    return executionContext.run(
+    // Return the value, not the promise: adopting it would go through the
+    // patched Promise.prototype.then, which is blocked after deactivation.
+    return await executionContext.run(
       { ...current, trusted: false, forceUntrusted: true },
       fn,
     );
@@ -1918,10 +1876,10 @@ export class DefenseInDepthBox {
             return Reflect.apply(originalThen, this, [onFulfilled, onRejected]);
           }
 
-          const baseContext = box.getCachedContext(executionId);
-          const captured = store?.forceUntrusted
-            ? { ...baseContext, forceUntrusted: true }
-            : baseContext;
+          const captured = box.getCachedContext(
+            executionId,
+            Boolean(store?.forceUntrusted),
+          );
 
           const wrapCallback = (
             cb: unknown,
