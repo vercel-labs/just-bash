@@ -1,0 +1,141 @@
+{
+  "name": "no-eval",
+  "version": "0.0.0",
+  "description": "Runtime defense-in-depth blocking eval, Function constructors, .constructor chains, string-form timers, and ShadowRealm in any JavaScript app.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vercel-labs/just-bash.git",
+    "directory": "packages/no-eval"
+  },
+  "homepage": "https://github.com/vercel-labs/just-bash/tree/main/packages/no-eval#readme",
+  "bugs": {
+    "url": "https://github.com/vercel-labs/just-bash/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "sideEffects": [
+    "./dist/lock.js",
+    "./dist/lock.cjs",
+    "./dist/lock.browser.js",
+    "./dist/lock.browser.cjs",
+    "./dist/audit.js",
+    "./dist/audit.cjs",
+    "./dist/audit.browser.js",
+    "./dist/audit.browser.cjs"
+  ],
+  "exports": {
+    ".": {
+      "browser": {
+        "import": {
+          "types": "./dist/browser.d.ts",
+          "default": "./dist/browser.js"
+        },
+        "require": {
+          "types": "./dist/browser.d.cts",
+          "default": "./dist/browser.cjs"
+        },
+        "default": "./dist/browser.js"
+      },
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./lock": {
+      "browser": {
+        "import": {
+          "types": "./dist/lock.d.ts",
+          "default": "./dist/lock.browser.js"
+        },
+        "require": {
+          "types": "./dist/lock.d.cts",
+          "default": "./dist/lock.browser.cjs"
+        },
+        "default": "./dist/lock.browser.js"
+      },
+      "import": {
+        "types": "./dist/lock.d.ts",
+        "default": "./dist/lock.js"
+      },
+      "require": {
+        "types": "./dist/lock.d.cts",
+        "default": "./dist/lock.cjs"
+      }
+    },
+    "./audit": {
+      "browser": {
+        "import": {
+          "types": "./dist/audit.d.ts",
+          "default": "./dist/audit.browser.js"
+        },
+        "require": {
+          "types": "./dist/audit.d.cts",
+          "default": "./dist/audit.browser.cjs"
+        },
+        "default": "./dist/audit.browser.js"
+      },
+      "import": {
+        "types": "./dist/audit.d.ts",
+        "default": "./dist/audit.js"
+      },
+      "require": {
+        "types": "./dist/audit.d.cts",
+        "default": "./dist/audit.cjs"
+      }
+    },
+    "./browser": {
+      "import": {
+        "types": "./dist/browser.d.ts",
+        "default": "./dist/browser.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "no-eval",
+    "eval",
+    "security",
+    "defense-in-depth",
+    "runtime-hardening",
+    "nextjs",
+    "nodejs"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "test:unit": "vitest run src/no-eval.test.ts src/no-eval.escape-matrix.test.ts src/no-eval.compat.test.ts src/no-eval.dist.test.ts",
+    "test:integration": "vitest run src/no-eval.nextjs.test.ts",
+    "test:dist": "vitest run src/no-eval.dist.test.ts",
+    "lint:fix": "pnpm --workspace-root lint:fix"
+  },
+  "license": "Apache-2.0",
+  "author": "Vercel",
+  "devDependencies": {
+    "@types/node": "^25.9.5",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "esbuild": "^0.28.2",
+    "next": "16.5.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "zod": "^4.6.6"
+  }
+}
