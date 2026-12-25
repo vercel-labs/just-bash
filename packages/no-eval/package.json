@@ -1,6 +1,6 @@
 {
   "name": "no-eval",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Runtime defense-in-depth blocking eval, Function constructors, .constructor chains, string-form timers, and ShadowRealm in any JavaScript app.",
   "repository": {
     "type": "git",
