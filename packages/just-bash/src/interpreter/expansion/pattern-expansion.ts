@@ -8,6 +8,7 @@
 import type { ScriptNode } from "../../ast/types.js";
 import { utf8ByteLength } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { Parser } from "../../parser/parser.js";
 import { ExecutionLimitError, ExitError } from "../errors.js";
 import { recordSubstitutionExit } from "../helpers/substitution-status.js";
@@ -121,7 +122,7 @@ function findCommandSubstitutionEnd(
  * Execute a command substitution from a raw command string.
  * Parses and executes the command, returning stdout with trailing newlines stripped.
  */
-async function executeCommandSubstitutionFromString(
+export async function executeCommandSubstitutionFromString(
   ctx: InterpreterContext,
   commandStr: string,
 ): Promise<string> {
@@ -132,7 +133,11 @@ async function executeCommandSubstitutionFromString(
     ast = parser.parse(commandStr);
   } catch (error) {
     rethrowFatalExecutionError(error);
-    // Parse error - return empty string
+    // Parse error: report it like bash does, and substitute nothing.
+    recordSubstitutionExit(ctx.state, 2);
+    ctx.state.expansionStderr =
+      (ctx.state.expansionStderr || "") +
+      `bash: syntax error: ${sanitizeErrorMessage((error as Error).message)}\n`;
     return "";
   }
 
@@ -180,6 +185,10 @@ async function executeCommandSubstitutionFromString(
     rethrowFatalExecutionError(error);
     if (error instanceof ExitError) {
       recordSubstitutionExit(ctx.state, error.exitCode);
+      if (error.stderr) {
+        ctx.state.expansionStderr =
+          (ctx.state.expansionStderr || "") + error.stderr;
+      }
       const output = error.stdout?.replace(/\n+$/, "") ?? "";
       if (utf8ByteLength(output) > ctx.limits.maxStringLength) {
         throw new ExecutionLimitError(
