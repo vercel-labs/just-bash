@@ -487,12 +487,12 @@ export const yqCommand: RuntimeCommand = {
         throw e;
       }
       if (e instanceof ExecutionLimitError) {
-        const message = sanitizeErrorMessage(e.message);
-        return {
-          stdout: "",
-          stderr: `yq: ${message}\n`,
-          exitCode: ExecutionLimitError.EXIT_CODE,
-        };
+        throw new ExecutionLimitError(
+          e.message,
+          e.limitType,
+          "",
+          `yq: ${sanitizeErrorMessage(e.message)}\n`,
+        );
       }
       const msg = sanitizeErrorMessage((e as Error).message);
       if (msg.includes("Unknown function")) {
