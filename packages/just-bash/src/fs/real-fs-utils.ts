@@ -228,6 +228,102 @@ export function resolvePathComponentsWithinRoot(
   return isPathWithinRoot(current, canonicalRoot) ? current : null;
 }
 
+/** Errno codes ReadWriteFs reports for a path it cannot resolve, with their messages. */
+export const UNRESOLVABLE_PATH_ERRORS = {
+  ENOTDIR: "not a directory",
+  EACCES: "permission denied",
+  ELOOP: "too many symbolic links encountered",
+} as const;
+
+export type UnresolvablePathCode = keyof typeof UNRESOLVABLE_PATH_ERRORS;
+
+/**
+ * Explain why `realPath` could not be resolved, for a path that
+ * `resolveCanonicalPath` rejected. Returns `ENOTDIR`, `EACCES` or `ELOOP` when
+ * the OS refused the lookup and the failure can be shown without revealing
+ * anything outside the sandbox: the requested path is inside `root`, and every
+ * component up to the failure is a plain entry or (when `allowSymlinks`) a
+ * symlink that stays inside `canonicalRoot`. Returns `null` otherwise, and the
+ * caller keeps its fail-closed "resolves outside sandbox" error.
+ */
+export function classifyUnresolvablePath(
+  realPath: string,
+  root: string,
+  canonicalRoot: string,
+  allowSymlinks: boolean,
+): UnresolvablePathCode | null {
+  let code: unknown;
+  try {
+    nativeRealpathSync(realPath);
+    return null; // resolves fine: it really does escape the root
+  } catch (e) {
+    code = (e as NodeJS.ErrnoException).code;
+  }
+  if (code !== "ENOTDIR" && code !== "EACCES" && code !== "ELOOP") return null;
+
+  const resolved = nodePath.resolve(realPath);
+  if (!isPathWithinRoot(resolved, root)) return null;
+  const sepRe = nodePath.sep === "\\" ? /[/\\]+/ : /\/+/;
+  const pending = resolved
+    .slice(root.length)
+    .split(sepRe)
+    .filter(Boolean)
+    .reverse();
+  let current = canonicalRoot;
+  let currentIsNonDir = false;
+  let hops = 0;
+  while (pending.length > 0) {
+    const segment = pending.pop() as string;
+    // Like the kernel, nothing (not even "..") can follow a non-directory.
+    if (currentIsNonDir) return code === "ENOTDIR" ? code : null;
+    if (segment === ".") continue;
+    if (segment === "..") {
+      // `current` has no symlinks left in it, so its parent is its dirname.
+      if (current === canonicalRoot) return null;
+      current = nodePath.dirname(current);
+      continue;
+    }
+    const next = nodePath.join(current, segment);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== code) return null;
+      // Recheck that no directory on the way was swapped for a symlink.
+      try {
+        return nativeRealpathSync(current) === current ? code : null;
+      } catch {
+        return null;
+      }
+    }
+    if (!stat.isSymbolicLink()) {
+      current = next;
+      currentIsNonDir = !stat.isDirectory();
+      continue;
+    }
+    if (!allowSymlinks) return null;
+    if (++hops > MAX_SYMLINK_RESOLUTIONS) {
+      return code === "ELOOP" ? "ELOOP" : null;
+    }
+    let target: string;
+    try {
+      target = fs.readlinkSync(next);
+    } catch {
+      return null;
+    }
+    // Follow the target one component at a time. Normalizing it first would
+    // drop a ".." together with the symlink before it.
+    if (nodePath.isAbsolute(target)) {
+      // Compare as written: a normalizing check would hide a ".." in the target.
+      if (!target.startsWith(canonicalRoot + nodePath.sep)) return null;
+      target = target.slice(canonicalRoot.length);
+      current = canonicalRoot;
+    }
+    pending.push(...target.split(sepRe).filter(Boolean).reverse());
+  }
+  return null;
+}
+
 /**
  * Validate that a real filesystem path stays within the sandbox root after
  * resolving all OS-level symlinks (including in parent components).
