@@ -2779,15 +2779,21 @@ export class VercelDriveFs implements IFileSystem {
     // Plan every stage before submitting any operation, so a cycle fails
     // without partially changing the drive.
     const deleteRoots = new Map(
-      [...this.moves.keys()].map((source) => [
-        source,
-        dedupedDeletes.find(
-          (path) =>
-            path === source ||
-            (this.pendingRemoteDeletes.get(path)?.recursive === true &&
-              isSameOrDescendantPath(path, source)),
-        ),
-      ]),
+      [...this.moves.keys()].map((source) => {
+        // Pick the shallowest ancestor delete covering `source` (including
+        // non-recursive `rmdir` parents), so removing a now-empty parent waits
+        // until after the deferred move-source deletion runs.
+        let shallowest: string | undefined;
+        for (const path of dedupedDeletes) {
+          if (
+            isSameOrDescendantPath(path, source) &&
+            (shallowest === undefined || path.length < shallowest.length)
+          ) {
+            shallowest = path;
+          }
+        }
+        return [source, shallowest];
+      }),
     );
     const pendingSources = new Set(this.moves.keys());
     const stages: Array<{

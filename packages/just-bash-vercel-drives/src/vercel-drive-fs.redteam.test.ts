@@ -892,4 +892,73 @@ describe("VercelDriveFs red-team regression suite (Findings 2–12)", () => {
       { path: "/f.txt", recursive: undefined },
     ]);
   });
+
+  it("defers non-recursive parent rmdir until after deferred move-source deletion", async () => {
+    const mock = createStrictDrive([
+      ["/dir", { type: "dir", mode: 0o755, mtime: 1000 }],
+      ["/dir/sub", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/dir/sub/child.txt",
+        { type: "file", data: enc.encode("moved"), mode: 0o644, mtime: 1000 },
+      ],
+    ]);
+    // Wrap batch() to enforce ENOTEMPTY on non-recursive rm of a non-empty dir
+    const origBatch = mock.driveFs.batch;
+    const batches: Array<
+      Array<{ op: string; path?: string; recursive?: boolean }>
+    > = [];
+    mock.driveFs.batch = async (ops, opts) => {
+      batches.push(
+        ops.map((o) =>
+          o.op === "rm"
+            ? { op: o.op, path: o.path, recursive: o.recursive }
+            : { op: o.op, path: "path" in o ? o.path : undefined },
+        ),
+      );
+      for (const op of ops) {
+        if (op.op === "rm" && !op.recursive) {
+          const entry = mock.entries.get(op.path);
+          if (entry?.type === "dir") {
+            const prefix = `${op.path}/`;
+            for (const key of mock.entries.keys()) {
+              if (key.startsWith(prefix)) {
+                throw Object.assign(
+                  new Error(
+                    `ENOTEMPTY: directory not empty, rmdir '${op.path}'`,
+                  ),
+                  { code: "ENOTEMPTY" },
+                );
+              }
+            }
+          }
+        }
+        await origBatch?.([op], { flush: false });
+      }
+      if (opts?.flush) {
+        return { revision: "rev_strict_rmdir" };
+      }
+      return undefined;
+    };
+
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.mv("/dir/sub/child.txt", "/elsewhere.txt");
+    await fs.rm("/dir/sub");
+    await fs.rm("/dir");
+
+    const flushed = await fs.flush();
+    expect(flushed.revision).toBe("rev_strict_rmdir");
+    expect(mock.entries.has("/elsewhere.txt")).toBe(true);
+    expect(mock.entries.has("/dir/sub/child.txt")).toBe(false);
+    expect(mock.entries.has("/dir/sub")).toBe(false);
+    expect(mock.entries.has("/dir")).toBe(false);
+    // Stage 1 writes destination; final stage deletes deepest-first
+    expect(batches).toEqual([
+      [{ op: "writeFile", path: "/elsewhere.txt" }],
+      [
+        { op: "rm", path: "/dir/sub/child.txt", recursive: undefined },
+        { op: "rm", path: "/dir/sub", recursive: undefined },
+        { op: "rm", path: "/dir", recursive: undefined },
+      ],
+    ]);
+  });
 });
