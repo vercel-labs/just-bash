@@ -13,6 +13,7 @@
 
 import type { ExecResult } from "../../types.js";
 import { PosixFatalError } from "../errors.js";
+import { positionalCount } from "../helpers/positional-count.js";
 import { failure, OK } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
 
@@ -37,7 +38,7 @@ export function handleShift(
   }
 
   // Get current positional parameter count
-  const currentCount = Number.parseInt(ctx.state.env.get("#") || "0", 10);
+  const currentCount = positionalCount(ctx);
 
   // Check if shift count exceeds available parameters
   if (n > currentCount) {
