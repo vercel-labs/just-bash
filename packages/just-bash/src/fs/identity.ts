@@ -2,6 +2,15 @@ import type { IFileSystem } from "./interface.js";
 
 const identities = new WeakMap<IFileSystem, object>();
 const identityTokens = new WeakSet<object>();
+const privateMemory = new WeakSet<object>();
+
+export function registerPrivateMemoryFs(fs: IFileSystem): void {
+  privateMemory.add(getFileSystemIdentity(fs));
+}
+
+export function isPrivateMemoryFs(identity: object): boolean {
+  return privateMemory.has(identity);
+}
 
 /**
  * Return an inert identity token for a filesystem. The token deliberately has

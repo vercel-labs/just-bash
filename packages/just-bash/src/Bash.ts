@@ -27,6 +27,7 @@ import {
 } from "./custom-commands.js";
 import { encodeUtf8ToBytes, latin1FromBytes } from "./encoding.js";
 import { ExecutionScope } from "./execution-scope.js";
+import { registerPrivateMemoryFs } from "./fs/identity.js";
 import { InMemoryFs } from "./fs/in-memory-fs/in-memory-fs.js";
 import { initFilesystem } from "./fs/init.js";
 import type { IFileSystem, InitialFiles } from "./fs/interface.js";
@@ -375,6 +376,7 @@ export class Bash {
       new InMemoryFs(options.files, {
         maxTotalBytes: this.limits.maxFileSystemBytes,
       });
+    if (!options.fs) registerPrivateMemoryFs(fs);
     this.fs = fs;
 
     this.useDefaultLayout = !options.cwd && !options.files;
