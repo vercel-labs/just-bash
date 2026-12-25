@@ -98,6 +98,57 @@ export function joinPath(parent: string, child: string): string {
   return parent === "/" ? `/${child}` : `${parent}/${child}`;
 }
 
+/**
+ * Split a virtual path into segments while preserving `..` (never lexically
+ * collapsing `..` ahead of symlinks) and recording trailing-slash semantics.
+ */
+export function splitRawPathSegments(path: string): {
+  segments: string[];
+  trailingSlash: boolean;
+} {
+  const trailingSlash = path.length > 1 && path.endsWith("/");
+  const normalizedInput = path.startsWith("/") ? path : `/${path}`;
+  const segments = normalizedInput
+    .split("/")
+    .filter((part) => part.length > 0 && part !== ".");
+  return { segments, trailingSlash };
+}
+
+/**
+ * Compute a relative virtual path from `fromDir` to `toPath`, staying strictly
+ * inside the virtual namespace (never disclosing any drive root prefix).
+ */
+export function relativeVirtualPath(fromDir: string, toPath: string): string {
+  const fromParts = normalizePath(fromDir).split("/").filter(Boolean);
+  const toParts = normalizePath(toPath).split("/").filter(Boolean);
+  let common = 0;
+  while (
+    common < fromParts.length &&
+    common < toParts.length &&
+    fromParts[common] === toParts[common]
+  ) {
+    common++;
+  }
+  const up = new Array<string>(fromParts.length - common).fill("..");
+  const down = toParts.slice(common);
+  const rel = [...up, ...down].join("/");
+  return rel.length > 0 ? rel : ".";
+}
+
+/**
+ * Mask permission bits to `0..0o777` so `@vercel/drives`'s `formatMode()`
+ * never throws `RangeError` on file-type or special bits (e.g. `0o100644` or `0o4755`).
+ */
+export function normalizePermissionMode(
+  mode: number,
+  fallback: number,
+): number {
+  if (!Number.isInteger(mode) || mode < 0) {
+    return fallback & 0o777;
+  }
+  return mode & 0o777;
+}
+
 /** Code-unit ascending order matching POSIX/InMemoryFs/OverlayFs sorting. */
 export function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;

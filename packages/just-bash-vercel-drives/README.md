@@ -1,29 +1,28 @@
 # @just-bash/vercel-drives
 
-Buffered copy-on-write `IFileSystem` adapter for [`just-bash`](../just-bash) and a compatible `DriveFsLike` client.
+Buffered copy-on-write `IFileSystem` adapter for [`just-bash`](../just-bash) backed by [`@vercel/drives`](https://www.npmjs.com/package/@vercel/drives) (`>= 1.3.3`, which exposes `drive.fs`) or any compatible `DriveFsLike` client.
 
-**Node.js ESM only, Node.js 20.19 or later.** Supply a client that implements `DriveFsLike`, either directly or wrapped as `{ fs: client }`. The adapter uses the Node entry point of `just-bash` for defense in depth.
-
-The public `@vercel/drives` SDK does not provide a client that implements this interface. The adapter does not look up drives by name.
+**Node.js ESM only, Node.js 20.19 or later.** Pass a `Drive` instance from `@vercel/drives` (`>= 1.3.3`), `drive.fs`, or any custom `DriveFsLike` client (directly or wrapped as `{ fs: client }`). The adapter uses the Node entry point of `just-bash` for defense in depth.
 
 ## Installation
 
 ```bash
-npm install just-bash @just-bash/vercel-drives
+npm install just-bash @just-bash/vercel-drives @vercel/drives
 ```
 
 ## Quick Start
 
 ```typescript
+import { Drive } from "@vercel/drives";
 import { Bash } from "just-bash";
-import { type DriveFsLike, VercelDriveFs } from "@just-bash/vercel-drives";
+import { VercelDriveFs } from "@just-bash/vercel-drives";
 
-async function saveNotes(drive: DriveFsLike) {
-  const fs = new VercelDriveFs({ drive, root: "/workspace" });
-  const bash = new Bash({ fs, cwd: "/" });
-  await bash.exec('echo "hello" > notes.txt && cat notes.txt');
-  return fs.flush();
-}
+const drive = await Drive.getOrCreate({ name: "my-drive" });
+const fs = new VercelDriveFs({ drive, root: "/workspace" });
+const bash = new Bash({ fs, cwd: "/" });
+
+await bash.exec('echo "hello" > notes.txt && cat notes.txt');
+await fs.flush();
 ```
 
 ### Mounting with `MountableFs`

@@ -12,7 +12,7 @@ export interface DriveFsStatLike {
   /** Modification time in milliseconds since Unix epoch. */
   mtime: number;
   /** Present when `type === "symlink"`. */
-  linkTarget?: string;
+  linkTarget?: string | undefined;
 }
 
 export interface DriveFsFlushResultLike {
@@ -25,81 +25,108 @@ export interface DriveFsCapabilitiesLike {
 }
 
 export type DriveFsBatchOpLike =
-  | { op: "writeFile"; path: string; data: string | Uint8Array; mode?: number }
-  | { op: "mkdir"; path: string; recursive?: boolean; mode?: number }
-  | { op: "rm"; path: string; recursive?: boolean }
+  | {
+      op: "writeFile";
+      path: string;
+      data: string | Uint8Array;
+      mode?: number | undefined;
+    }
+  | {
+      op: "mkdir";
+      path: string;
+      recursive?: boolean | undefined;
+      mode?: number | undefined;
+    }
+  | { op: "rm"; path: string; recursive?: boolean | undefined }
   | { op: "rename"; oldPath: string; newPath: string };
 
 export interface DriveFsReaddirResultLike
   extends AsyncIterable<DriveFsStatLike> {
-  entries?: readonly DriveFsStatLike[];
-  toArray?: () => Promise<DriveFsStatLike[]>;
+  entries?: readonly DriveFsStatLike[] | undefined;
+  toArray?: (() => Promise<DriveFsStatLike[]>) | undefined;
 }
 
 export interface DriveFsLike {
   stat(
     path: string,
-    options?: { ref?: string; signal?: AbortSignal },
+    options?: { ref?: string | undefined; signal?: AbortSignal | undefined },
   ): Promise<DriveFsStatLike>;
   readdir(
     path?: string,
     options?: {
-      ref?: string;
-      recursive?: boolean;
-      limit?: number;
-      cursor?: string;
-      signal?: AbortSignal;
+      ref?: string | undefined;
+      recursive?: boolean | undefined;
+      limit?: number | undefined;
+      cursor?: string | undefined;
+      signal?: AbortSignal | undefined;
     },
   ): Promise<DriveFsReaddirResultLike>;
   readFile(
     path: string,
     options?: {
-      ref?: string;
-      encoding?: "utf8" | "utf-8" | null;
-      signal?: AbortSignal;
+      ref?: string | undefined;
+      encoding?: "utf8" | "utf-8" | null | undefined;
+      signal?: AbortSignal | undefined;
     },
   ): Promise<string | Uint8Array>;
   writeFile?(
     path: string,
     data: string | Uint8Array,
-    options?: { mode?: number; ifRevision?: string; signal?: AbortSignal },
+    options?: {
+      mode?: number | undefined;
+      ifRevision?: string | undefined;
+      signal?: AbortSignal | undefined;
+    },
   ): Promise<void>;
   mkdir?(
     path: string,
     options?: {
-      recursive?: boolean;
-      mode?: number;
-      ifRevision?: string;
-      signal?: AbortSignal;
+      recursive?: boolean | undefined;
+      mode?: number | undefined;
+      ifRevision?: string | undefined;
+      signal?: AbortSignal | undefined;
     },
   ): Promise<void>;
   rm?(
     path: string,
     options?: {
-      recursive?: boolean;
-      ifRevision?: string;
-      signal?: AbortSignal;
+      recursive?: boolean | undefined;
+      ifRevision?: string | undefined;
+      signal?: AbortSignal | undefined;
     },
   ): Promise<void>;
   rename?(
     oldPath: string,
     newPath: string,
-    options?: { ifRevision?: string; signal?: AbortSignal },
+    options?: {
+      ifRevision?: string | undefined;
+      signal?: AbortSignal | undefined;
+    },
   ): Promise<void>;
   /** Batched mutations require standalone `flush()` to recover partial batches. */
   batch?(
     ops: DriveFsBatchOpLike[],
-    options?: { ifRevision?: string; flush?: boolean; signal?: AbortSignal },
+    options?: {
+      ifRevision?: string | undefined;
+      flush?: boolean | undefined;
+      signal?: AbortSignal | undefined;
+    },
     // biome-ignore lint/suspicious/noConfusingVoidType: structural interface accepts batch() implementations returning Promise<void>
   ): Promise<DriveFsFlushResultLike | void>;
-  flush?(options?: { signal?: AbortSignal }): Promise<DriveFsFlushResultLike>;
+  flush?(options?: {
+    signal?: AbortSignal | undefined;
+  }): Promise<DriveFsFlushResultLike>;
   capabilities?(options?: {
-    ref?: string;
-    signal?: AbortSignal;
+    ref?: string | undefined;
+    signal?: AbortSignal | undefined;
   }): Promise<DriveFsCapabilitiesLike>;
   import?(
     archive: Uint8Array | Blob | ReadableStream<Uint8Array>,
-    options?: { path?: string; ifRevision?: string; signal?: AbortSignal },
+    options?: {
+      path?: string | undefined;
+      ifRevision?: string | undefined;
+      signal?: AbortSignal | undefined;
+    },
   ): Promise<DriveFsFlushResultLike>;
 }
 

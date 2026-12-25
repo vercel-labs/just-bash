@@ -65,8 +65,11 @@ import {
   joinPath,
   MAX_SYMLINK_DEPTH,
   normalizePath,
+  normalizePermissionMode,
+  relativeVirtualPath,
   resolvePath as resolveVPath,
   rethrowFatalExecutionError,
+  splitRawPathSegments,
   toBuffer,
   validatePath,
 } from "./utils.js";
@@ -112,6 +115,7 @@ interface CachedStatEntry {
 interface CachedDirEntry {
   children: string[];
   fetchedAt: number;
+  inferredDirs?: Set<string>;
 }
 
 interface CachedContentEntry {
@@ -324,8 +328,25 @@ export class VercelDriveFs implements IFileSystem {
   ): Promise<number> {
     const targetPath = path ?? this.mountPoint;
     validatePath(targetPath, "preload");
-    const normalized = normalizePath(targetPath);
-    const drivePath = this.toDrivePath(normalized);
+    const resolved = await this.resolvePathComponents(targetPath, {
+      followFinal: true,
+      operation: "preload",
+    });
+    const raw = await this.inspectRawEntry(resolved);
+    if (!raw) {
+      throw new Error(
+        `ENOENT: no such file or directory, preload '${targetPath}'`,
+      );
+    }
+    const isDir =
+      raw.source === "synthetic-root" ||
+      (raw.source === "overlay" && raw.entry.type === "directory") ||
+      (raw.source === "remote" && raw.stat.type === "dir");
+    if (!isDir) {
+      throw new Error(`ENOTDIR: not a directory, preload '${targetPath}'`);
+    }
+
+    const drivePath = this.toDrivePath(resolved);
     if (drivePath === null) {
       return 0;
     }
@@ -353,13 +374,15 @@ export class VercelDriveFs implements IFileSystem {
 
     const now = Date.now();
     const dirChildren = new Map<string, Set<string>>();
-    dirChildren.set(normalized, new Set());
+    const dirInferred = new Map<string, Set<string>>();
+    dirChildren.set(resolved, new Set());
     let cachedCount = 0;
 
-    for (const entry of entries) {
+    for (const rawEntry of entries) {
+      const entry = this.normalizeRemoteStat(rawEntry);
       const vPath = this.fromDrivePath(entry.path);
       if (vPath === null) continue;
-      if (!isSameOrDescendantPath(normalized, vPath)) continue;
+      if (!isSameOrDescendantPath(resolved, vPath)) continue;
 
       if (!this.cacheListingStat(vPath, entry, now)) continue;
       cachedCount++;
@@ -370,16 +393,27 @@ export class VercelDriveFs implements IFileSystem {
         }
       }
 
-      if (vPath !== normalized) {
+      if (vPath !== resolved) {
         let cur = vPath;
-        while (cur !== normalized && cur !== "/") {
+        let childIsInferredDir = false;
+        while (cur !== resolved && cur !== "/") {
           const parent = dirname(cur);
+          const childName = basename(cur);
           let set = dirChildren.get(parent);
           if (!set) {
             set = new Set();
             dirChildren.set(parent, set);
           }
-          set.add(basename(cur));
+          set.add(childName);
+          if (childIsInferredDir) {
+            let inferred = dirInferred.get(parent);
+            if (!inferred) {
+              inferred = new Set();
+              dirInferred.set(parent, inferred);
+            }
+            inferred.add(childName);
+          }
+          childIsInferredDir = true;
           cur = parent;
         }
       }
@@ -389,6 +423,7 @@ export class VercelDriveFs implements IFileSystem {
       this.dirCache.set(dirPath, {
         children: Array.from(childSet).sort(compareCodeUnits),
         fetchedAt: now,
+        inferredDirs: dirInferred.get(dirPath),
       });
     }
 
@@ -706,6 +741,12 @@ export class VercelDriveFs implements IFileSystem {
     return false;
   }
 
+  private normalizeRemoteStat(stat: DriveFsStatLike): DriveFsStatLike {
+    const fallback = stat.type === "dir" ? DEFAULT_DIR_MODE : DEFAULT_FILE_MODE;
+    const mode = normalizePermissionMode(stat.mode, fallback);
+    return mode === stat.mode ? stat : { ...stat, mode };
+  }
+
   private cacheListingStat(
     path: string,
     stat: DriveFsStatLike,
@@ -713,7 +754,10 @@ export class VercelDriveFs implements IFileSystem {
   ): boolean {
     if (this.belowReplacedDir(path)) return false;
     if (!this.committedStat(path)) {
-      this.statCache.set(path, { stat, fetchedAt: now });
+      this.statCache.set(path, {
+        stat: this.normalizeRemoteStat(stat),
+        fetchedAt: now,
+      });
     }
     return true;
   }
@@ -730,7 +774,9 @@ export class VercelDriveFs implements IFileSystem {
     }
     if (this.belowReplacedDir(virtualNormalized)) return null;
 
-    if (virtualNormalized !== this.mountPoint) {
+    // Never trust a stale parent dirCache negative shortcut for a path that had
+    // a committed mutation (whose statCache TTL may have expired before dirCache).
+    if (virtualNormalized !== this.mountPoint && !cached?.committed) {
       const parent = dirname(virtualNormalized);
       const cachedParentDir = this.dirCache.get(parent);
       if (cachedParentDir && this.isCacheFresh(cachedParentDir.fetchedAt)) {
@@ -740,12 +786,13 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     try {
-      const stat = await this.runDriveCall(() =>
+      const rawStat = await this.runDriveCall(() =>
         this.driveFs.stat(drivePath, {
           ref: this.ref,
           signal: this.defaultSignal,
         }),
       );
+      const stat = this.normalizeRemoteStat(rawStat);
       const committed = this.committedStat(virtualNormalized);
       if (committed) return committed.stat;
       if (this.belowReplacedDir(virtualNormalized)) return null;
@@ -753,6 +800,16 @@ export class VercelDriveFs implements IFileSystem {
         stat,
         fetchedAt: Date.now(),
       });
+      if (virtualNormalized !== this.mountPoint) {
+        const parent = dirname(virtualNormalized);
+        const cachedParentDir = this.dirCache.get(parent);
+        const name = basename(virtualNormalized);
+        if (cachedParentDir && !cachedParentDir.children.includes(name)) {
+          cachedParentDir.children = [...cachedParentDir.children, name].sort(
+            compareCodeUnits,
+          );
+        }
+      }
       return stat;
     } catch (error) {
       rethrowFatalExecutionError(error);
@@ -768,13 +825,27 @@ export class VercelDriveFs implements IFileSystem {
     virtualDir: string,
     originalPath: string,
     allowMissing: boolean,
-  ): Promise<string[]> {
+  ): Promise<{
+    children: string[];
+    freshStats: Map<string, DriveFsStatLike>;
+    inferredDirs: Set<string>;
+  }> {
     const drivePath = this.toDrivePath(virtualDir);
-    if (drivePath === null) return [];
+    if (drivePath === null) {
+      return {
+        children: [],
+        freshStats: new Map(),
+        inferredDirs: new Set(),
+      };
+    }
 
     const cached = this.dirCache.get(virtualDir);
     if (cached && this.isCacheFresh(cached.fetchedAt)) {
-      return cached.children;
+      return {
+        children: cached.children,
+        freshStats: new Map(),
+        inferredDirs: cached.inferredDirs ?? new Set(),
+      };
     }
 
     let entries: DriveFsStatLike[];
@@ -791,16 +862,23 @@ export class VercelDriveFs implements IFileSystem {
       rethrowFatalExecutionError(error);
       const { code } = getDriveErrorDetails(error);
       if (allowMissing && (code === "ENOENT" || code === "ENOTDIR")) {
-        return [];
+        return {
+          children: [],
+          freshStats: new Map(),
+          inferredDirs: new Set(),
+        };
       }
       normalizeDriveError(error, originalPath, "scandir");
     }
 
     const now = Date.now();
     const childNames = new Set<string>();
+    const freshStats = new Map<string, DriveFsStatLike>();
+    const inferredDirs = new Set<string>();
     const prefix = virtualDir === "/" ? "/" : `${virtualDir}/`;
 
-    for (const entry of entries) {
+    for (const rawEntry of entries) {
+      const entry = this.normalizeRemoteStat(rawEntry);
       const vPath = this.fromDrivePath(entry.path);
       if (vPath === null) continue;
       if (!this.cacheListingStat(vPath, entry, now)) continue;
@@ -810,15 +888,22 @@ export class VercelDriveFs implements IFileSystem {
         const slashIdx = rest.indexOf("/");
         if (slashIdx === -1 && rest.length > 0) {
           childNames.add(rest);
+          freshStats.set(vPath, entry);
         } else if (slashIdx > 0) {
-          childNames.add(rest.slice(0, slashIdx));
+          const subDir = rest.slice(0, slashIdx);
+          childNames.add(subDir);
+          inferredDirs.add(subDir);
         }
       }
     }
 
     const sorted = Array.from(childNames).sort(compareCodeUnits);
-    this.dirCache.set(virtualDir, { children: sorted, fetchedAt: now });
-    return sorted;
+    this.dirCache.set(virtualDir, {
+      children: sorted,
+      fetchedAt: now,
+      inferredDirs: inferredDirs.size > 0 ? inferredDirs : undefined,
+    });
+    return { children: sorted, freshStats, inferredDirs };
   }
 
   private async inspectRawEntry(
@@ -902,17 +987,28 @@ export class VercelDriveFs implements IFileSystem {
       allowMissingFinal?: boolean;
     },
   ): Promise<string> {
-    const normalized = normalizePath(path);
-    if (normalized === "/") return "/";
+    const { segments, trailingSlash } = splitRawPathSegments(path);
+    if (segments.length === 0) return "/";
 
-    let queue = normalized.slice(1).split("/");
+    let queue = [...segments];
     let resolved = "";
     let hops = 0;
 
     while (queue.length > 0) {
       const part = queue.shift();
       if (!part) continue;
-      const isFinal = queue.length === 0;
+
+      if (part === "..") {
+        if (resolved !== "") {
+          const parent = dirname(resolved);
+          resolved = parent === "/" ? "" : parent;
+        }
+        continue;
+      }
+
+      const hasMore = queue.length > 0;
+      const mustBeDir = hasMore || trailingSlash;
+      const shouldFollow = hasMore || trailingSlash || options.followFinal;
       const candidate = `${resolved}/${part}`;
 
       if (this.isMountOrAncestor(candidate)) {
@@ -922,7 +1018,7 @@ export class VercelDriveFs implements IFileSystem {
 
       const raw = await this.inspectRawEntry(candidate);
       if (!raw) {
-        if (isFinal && options.allowMissingFinal) {
+        if (!hasMore && !trailingSlash && options.allowMissingFinal) {
           return candidate;
         }
         throw new Error(
@@ -931,7 +1027,7 @@ export class VercelDriveFs implements IFileSystem {
       }
 
       if (raw.source === "remote" && raw.stat.type === "symlink") {
-        if (isFinal && !options.followFinal) {
+        if (!shouldFollow) {
           return candidate;
         }
         if (!this.allowSymlinks) {
@@ -963,7 +1059,7 @@ export class VercelDriveFs implements IFileSystem {
         (raw.source === "overlay" && raw.entry.type === "directory") ||
         (raw.source === "remote" && raw.stat.type === "dir");
 
-      if (!isFinal && !isDir) {
+      if (mustBeDir && !isDir) {
         throw new Error(
           `ENOTDIR: not a directory, ${options.operation} '${path}'`,
         );
@@ -980,26 +1076,35 @@ export class VercelDriveFs implements IFileSystem {
     operation: string,
     createParents: boolean,
   ): Promise<{ parent: string; name: string }> {
-    const normalized = normalizePath(path);
-    if (normalized === "/") {
+    const { segments } = splitRawPathSegments(path);
+    if (segments.length === 0 || segments[segments.length - 1] === "..") {
       throw new Error(
         `EISDIR: illegal operation on a directory, ${operation} '${path}'`,
       );
     }
 
-    const parentRaw = dirname(normalized);
-    const name = basename(normalized);
-    if (parentRaw === "/") {
+    const name = segments[segments.length - 1];
+    const parentSegments = segments.slice(0, -1);
+    if (parentSegments.length === 0) {
       return { parent: "/", name };
     }
 
-    let queue = parentRaw.slice(1).split("/");
+    let queue = [...parentSegments];
     let resolved = "";
     let hops = 0;
 
     while (queue.length > 0) {
       const part = queue.shift();
       if (!part) continue;
+
+      if (part === "..") {
+        if (resolved !== "") {
+          const parent = dirname(resolved);
+          resolved = parent === "/" ? "" : parent;
+        }
+        continue;
+      }
+
       const candidate = `${resolved}/${part}`;
 
       if (this.isMountOrAncestor(candidate)) {
@@ -1057,14 +1162,25 @@ export class VercelDriveFs implements IFileSystem {
     return { parent: resolved || "/", name };
   }
 
+  private finalizeOverlayFileStaging(path: string): void {
+    const wasWhiteout = this.whiteouts.delete(path);
+    const pendingRemoteType = this.pendingRemoteDeletes.get(path);
+    if (pendingRemoteType === "file") {
+      this.pendingRemoteDeletes.delete(path);
+    } else if (wasWhiteout && pendingRemoteType !== undefined) {
+      this.opaqueDirs.add(path);
+    }
+  }
+
   private insertOverlayDir(path: string, mode: number, mtime: Date): void {
     const dirty = this.isUnderMount(path);
+    const normalizedMode = normalizePermissionMode(mode, DEFAULT_DIR_MODE);
     if (this.whiteouts.delete(path)) {
       this.opaqueDirs.add(path);
     }
     this.setOverlayEntry(path, {
       type: "directory",
-      mode,
+      mode: normalizedMode,
       mtime,
       dirty,
     });
@@ -1077,20 +1193,15 @@ export class VercelDriveFs implements IFileSystem {
     mtime: Date,
   ): void {
     const dirty = this.isUnderMount(path);
+    const normalizedMode = normalizePermissionMode(mode, DEFAULT_FILE_MODE);
     this.setOverlayEntry(path, {
       type: "file",
       content,
-      mode,
+      mode: normalizedMode,
       mtime,
       dirty,
     });
-    const wasWhiteout = this.whiteouts.delete(path);
-    const pendingRemoteType = this.pendingRemoteDeletes.get(path);
-    if (pendingRemoteType === "file") {
-      this.pendingRemoteDeletes.delete(path);
-    } else if (wasWhiteout && pendingRemoteType !== undefined) {
-      this.opaqueDirs.add(path);
-    }
+    this.finalizeOverlayFileStaging(path);
   }
 
   private rawEntryToStat(virtualPath: string, raw: RawEntry): FsStat {
@@ -1406,19 +1517,20 @@ export class VercelDriveFs implements IFileSystem {
     const totalAdded = existingBuffer.byteLength + newChunk.byteLength;
     this.assertOverlayCapacity(totalAdded, 0);
     const dirty = this.isUnderMount(targetPath);
+    const normalizedMode = normalizePermissionMode(
+      existingMode ?? DEFAULT_FILE_MODE,
+      DEFAULT_FILE_MODE,
+    );
     this.overlay.set(targetPath, {
       type: "file",
       content: existingBuffer,
       appendChunks: [newChunk],
-      mode: existingMode ?? DEFAULT_FILE_MODE,
+      mode: normalizedMode,
       mtime: new Date(),
       dirty,
     });
     this.overlayBytes += totalAdded;
-    this.whiteouts.delete(targetPath);
-    if (this.pendingRemoteDeletes.get(targetPath) === "file") {
-      this.pendingRemoteDeletes.delete(targetPath);
-    }
+    this.finalizeOverlayFileStaging(targetPath);
   }
 
   async exists(path: string): Promise<boolean> {
@@ -1427,7 +1539,7 @@ export class VercelDriveFs implements IFileSystem {
     }
     try {
       const resolved = await this.resolvePathComponents(path, {
-        followFinal: false,
+        followFinal: true,
         operation: "stat",
       });
       const raw = await this.inspectRawEntry(resolved);
@@ -1554,11 +1666,11 @@ export class VercelDriveFs implements IFileSystem {
         raw.source === "overlay" ||
         raw.source === "synthetic-root" ||
         !!committed;
-      const remoteChildren = await this.getRemoteDirChildren(
-        resolved,
-        path,
-        allowMissing,
-      );
+      const {
+        children: remoteChildren,
+        freshStats,
+        inferredDirs,
+      } = await this.getRemoteDirChildren(resolved, path, allowMissing);
       // Keep the listing as a remote snapshot. Overlay confirmed direct
       // children at read time so each mutation expires on its own TTL.
       const names = new Set(
@@ -1580,22 +1692,46 @@ export class VercelDriveFs implements IFileSystem {
       for (const name of names) {
         const childPath = joinPath(resolved, name);
         if (this.whiteouts.has(childPath)) continue;
-        const cached = this.statCache.get(childPath);
-        let cachedStat = cached?.stat;
-        if (withFileTypes && cached && !this.isCacheFresh(cached.fetchedAt)) {
-          cachedStat = await this.getRemoteStat(childPath);
+
+        const committedChild = this.committedStat(childPath);
+        let resolvedStat: DriveFsStatLike | null | undefined =
+          committedChild !== undefined
+            ? committedChild.stat
+            : freshStats.get(childPath);
+
+        if (resolvedStat === undefined) {
+          const cached = this.statCache.get(childPath);
+          if (cached && this.isCacheFresh(cached.fetchedAt)) {
+            resolvedStat = cached.stat;
+          } else if (inferredDirs.has(name)) {
+            entries.set(name, {
+              name,
+              isFile: false,
+              isDirectory: true,
+              isSymbolicLink: false,
+            });
+            continue;
+          } else if (withFileTypes) {
+            resolvedStat = await this.getRemoteStat(childPath);
+          }
         }
-        if (cachedStat) {
+
+        if (resolvedStat === null) {
+          // Entry vanished or was confirmed deleted; omit instead of misclassifying.
+          continue;
+        }
+        if (resolvedStat !== undefined) {
           entries.set(name, {
             name,
-            isFile: cachedStat.type === "file",
-            isDirectory: cachedStat.type === "dir",
-            isSymbolicLink: cachedStat.type === "symlink",
+            isFile: resolvedStat.type === "file",
+            isDirectory: resolvedStat.type === "dir",
+            isSymbolicLink: resolvedStat.type === "symlink",
           });
         } else {
+          // Non-typed `readdir()` only uses keys; keep name when no stat was needed.
           entries.set(name, {
             name,
-            isFile: true,
+            isFile: false,
             isDirectory: false,
             isSymbolicLink: false,
           });
@@ -1749,7 +1885,12 @@ export class VercelDriveFs implements IFileSystem {
         if (isSameOrDescendantPath(target, destination)) {
           destinations.delete(destination);
           if (movingTo !== undefined) {
-            destinations.add(movingTo + destination.slice(target.length));
+            const nextDest = movingTo + destination.slice(target.length);
+            // Moving an entire entry back onto its own remote source collapses
+            // into a delete-and-recreate at `source`, not a self-cyclic move.
+            if (nextDest !== source) {
+              destinations.add(nextDest);
+            }
           }
         } else if (
           movingTo !== undefined &&
@@ -1762,9 +1903,11 @@ export class VercelDriveFs implements IFileSystem {
       if (destinations.size === 0) this.moves.delete(source);
     }
     if (movingTo !== undefined && this.pendingRemoteDeletes.has(target)) {
-      const destinations = this.moves.get(target) ?? new Set<string>();
-      destinations.add(movingTo);
-      this.moves.set(target, destinations);
+      if (movingTo !== target) {
+        const destinations = this.moves.get(target) ?? new Set<string>();
+        destinations.add(movingTo);
+        this.moves.set(target, destinations);
+      }
     }
   }
 
@@ -1836,7 +1979,10 @@ export class VercelDriveFs implements IFileSystem {
       await this.mkdirUnlocked(destTarget, { recursive: true });
       const dirOverlay = this.overlay.get(destTarget);
       if (dirOverlay?.type === "directory") {
-        dirOverlay.mode = srcStat.mode;
+        dirOverlay.mode = normalizePermissionMode(
+          srcStat.mode,
+          DEFAULT_DIR_MODE,
+        );
       }
       const children = await this.readdir(srcResolved);
       for (const child of children) {
@@ -1852,6 +1998,64 @@ export class VercelDriveFs implements IFileSystem {
 
   mv(src: string, dest: string): Promise<void> {
     return this.serialize(() => this.mvUnlocked(src, dest));
+  }
+
+  private captureStagingSnapshot(): {
+    overlay: Map<string, OverlayEntry>;
+    overlayBytes: number;
+    whiteouts: Set<string>;
+    opaqueDirs: Set<string>;
+    pendingRemoteDeletes: Map<string, DriveFsStatLike["type"]>;
+    moves: Map<string, Set<string>>;
+  } {
+    const overlay = new Map<string, OverlayEntry>();
+    for (const [k, entry] of this.overlay) {
+      if (entry.type === "file") {
+        overlay.set(k, {
+          ...entry,
+          appendChunks: entry.appendChunks
+            ? [...entry.appendChunks]
+            : undefined,
+        });
+      } else {
+        overlay.set(k, { ...entry });
+      }
+    }
+    const moves = new Map<string, Set<string>>();
+    for (const [k, v] of this.moves) {
+      moves.set(k, new Set(v));
+    }
+    return {
+      overlay,
+      overlayBytes: this.overlayBytes,
+      whiteouts: new Set(this.whiteouts),
+      opaqueDirs: new Set(this.opaqueDirs),
+      pendingRemoteDeletes: new Map(this.pendingRemoteDeletes),
+      moves,
+    };
+  }
+
+  private restoreStagingSnapshot(snapshot: {
+    overlay: Map<string, OverlayEntry>;
+    overlayBytes: number;
+    whiteouts: Set<string>;
+    opaqueDirs: Set<string>;
+    pendingRemoteDeletes: Map<string, DriveFsStatLike["type"]>;
+    moves: Map<string, Set<string>>;
+  }): void {
+    this.overlay.clear();
+    for (const [k, v] of snapshot.overlay) this.overlay.set(k, v);
+    this.overlayBytes = snapshot.overlayBytes;
+    this.whiteouts.clear();
+    for (const k of snapshot.whiteouts) this.whiteouts.add(k);
+    this.opaqueDirs.clear();
+    for (const k of snapshot.opaqueDirs) this.opaqueDirs.add(k);
+    this.pendingRemoteDeletes.clear();
+    for (const [k, v] of snapshot.pendingRemoteDeletes) {
+      this.pendingRemoteDeletes.set(k, v);
+    }
+    this.moves.clear();
+    for (const [k, v] of snapshot.moves) this.moves.set(k, v);
   }
 
   private async mvUnlocked(src: string, dest: string): Promise<void> {
@@ -1873,6 +2077,10 @@ export class VercelDriveFs implements IFileSystem {
     }
     const srcStat = this.rawEntryToStat(srcResolved, srcRaw);
 
+    if (dest.endsWith("/") && !srcStat.isDirectory) {
+      throw new Error(`EISDIR: illegal operation on a directory, mv '${dest}'`);
+    }
+
     const destParentInfo = await this.resolveParentForCreate(dest, "mv", true);
     const destResolved = joinPath(destParentInfo.parent, destParentInfo.name);
 
@@ -1886,8 +2094,8 @@ export class VercelDriveFs implements IFileSystem {
       throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
     }
 
+    const destRaw = await this.inspectRawEntry(destResolved);
     if (srcStat.isDirectory) {
-      const destRaw = await this.inspectRawEntry(destResolved);
       if (destRaw) {
         const destIsDir =
           destRaw.source === "synthetic-root" ||
@@ -1901,10 +2109,43 @@ export class VercelDriveFs implements IFileSystem {
           throw new Error(`ENOTEMPTY: directory not empty, mv '${dest}'`);
         }
       }
+    } else if (srcStat.isFile && destRaw) {
+      const destIsDir =
+        destRaw.source === "synthetic-root" ||
+        (destRaw.source === "overlay" && destRaw.entry.type === "directory") ||
+        (destRaw.source === "remote" && destRaw.stat.type === "dir");
+      if (destIsDir) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, mv '${dest}'`,
+        );
+      }
     }
 
-    await this.cpUnlocked(srcResolved, destResolved, { recursive: true });
-    await this.rmUnlocked(srcResolved, { recursive: true }, destResolved);
+    // Snapshot local staging state so any mid-move failure (e.g. ENOSPC or
+    // unsupported symlink inside a source directory) rolls back atomically.
+    const snapshot = this.captureStagingSnapshot();
+    try {
+      const destIsSymlink =
+        destRaw?.source === "remote" && destRaw.stat.type === "symlink";
+      if (srcStat.isFile && destIsSymlink) {
+        // POSIX rename(2): moving onto an existing symlink replaces the link
+        // entry itself without following it (under both allowSymlinks modes).
+        const data = await this.readFileBuffer(srcResolved);
+        if (
+          this.isUnderMount(destResolved) &&
+          !this.hasBlockedAncestor(destResolved)
+        ) {
+          this.pendingRemoteDeletes.set(destResolved, "symlink");
+        }
+        this.insertOverlayFile(destResolved, data, srcStat.mode, new Date());
+      } else {
+        await this.cpUnlocked(srcResolved, destResolved, { recursive: true });
+      }
+      await this.rmUnlocked(srcResolved, { recursive: true }, destResolved);
+    } catch (error) {
+      this.restoreStagingSnapshot(snapshot);
+      throw error;
+    }
   }
 
   resolvePath(base: string, path: string): string {
@@ -1940,6 +2181,10 @@ export class VercelDriveFs implements IFileSystem {
   private async chmodUnlocked(path: string, mode: number): Promise<void> {
     validatePath(path, "chmod");
     this.assertWritable(`chmod '${path}'`);
+    if (!Number.isInteger(mode) || mode < 0) {
+      throw new Error(`EINVAL: invalid mode, chmod '${path}'`);
+    }
+    const normalizedMode = mode & 0o777;
     const resolved = await this.resolvePathComponents(path, {
       followFinal: true,
       operation: "chmod",
@@ -1960,14 +2205,19 @@ export class VercelDriveFs implements IFileSystem {
       raw.source === "overlay" &&
       (!underMount || raw.entry.type === "file" || raw.entry.dirty)
     ) {
-      raw.entry.mode = mode;
+      raw.entry.mode = normalizedMode;
       raw.entry.dirty = underMount;
       return;
     }
 
     if (raw.source === "remote" && raw.stat.type === "file") {
       const data = await this.readFileBuffer(resolved);
-      this.insertOverlayFile(resolved, data, mode, new Date(raw.stat.mtime));
+      this.insertOverlayFile(
+        resolved,
+        data,
+        normalizedMode,
+        new Date(raw.stat.mtime),
+      );
       return;
     }
     // mkdir can set mode on creation, but does not promise to change an
@@ -2044,11 +2294,28 @@ export class VercelDriveFs implements IFileSystem {
         return virtualTarget ?? basename(normalizePath(rawTarget));
       }
 
-      const resolvedDrive = normalizePath(
-        joinPath(dirname(symlinkDrivePath), rawTarget),
-      );
-      if (!isSameOrDescendantPath(this.root, resolvedDrive)) {
-        return basename(resolvedDrive);
+      // Walk relative target step-by-step to detect any intermediate escape
+      // out of `this.root` (e.g. `../secret-tenant/file.txt` must never
+      // disclose the root prefix name even if it re-enters `this.root`).
+      let cur = dirname(symlinkDrivePath);
+      let escapedRoot = false;
+      for (const seg of rawTarget.split("/")) {
+        if (!seg || seg === ".") continue;
+        cur = seg === ".." ? dirname(cur) : joinPath(cur, seg);
+        if (!isSameOrDescendantPath(this.root, cur)) {
+          escapedRoot = true;
+        }
+      }
+
+      if (!isSameOrDescendantPath(this.root, cur)) {
+        return basename(cur);
+      }
+      if (escapedRoot) {
+        const virtualTarget = this.fromDrivePath(cur);
+        if (virtualTarget !== null) {
+          return relativeVirtualPath(dirname(resolved), virtualTarget);
+        }
+        return basename(cur);
       }
       return rawTarget;
     }
@@ -2165,7 +2432,7 @@ export class VercelDriveFs implements IFileSystem {
         largeFiles.push({
           virtualPath,
           tarEntryName,
-          mode: entry.mode,
+          mode: normalizePermissionMode(entry.mode, DEFAULT_FILE_MODE),
           mtime: entry.mtime,
           bytes,
         });
@@ -2177,7 +2444,7 @@ export class VercelDriveFs implements IFileSystem {
             op: "writeFile",
             path: drivePath,
             data: bytes,
-            mode: entry.mode,
+            mode: normalizePermissionMode(entry.mode, DEFAULT_FILE_MODE),
           },
           rawBytes: bytes.byteLength,
           encodedBytes: estimateBatchOpEncodedBytes(
@@ -2244,7 +2511,7 @@ export class VercelDriveFs implements IFileSystem {
           op: "mkdir",
           path: drivePath,
           recursive: true,
-          mode: entry.mode,
+          mode: normalizePermissionMode(entry.mode, DEFAULT_DIR_MODE),
         },
         rawBytes: 0,
         encodedBytes: estimateBatchOpEncodedBytes(drivePath, 0),
@@ -2397,21 +2664,37 @@ export class VercelDriveFs implements IFileSystem {
       if (imports.length > 0) {
         const tarBytes = await packLargeFilesTar(imports);
         const ifRevision = nextIfRevision();
-        const importRes = await this.runDriveCall(async () =>
-          this.driveFs.import?.(tarBytes, {
-            path: this.root,
-            ifRevision,
-            signal,
-          }),
-        );
-        for (const largeFile of imports) {
-          this.markOverlayApplied(largeFile.virtualPath);
-        }
-        this.markCommitted();
-        opsApplied += imports.length;
-        importedFiles += imports.length;
-        if (importRes && typeof importRes.revision === "string") {
-          lastRevision = importRes.revision;
+        try {
+          const importRes = await this.runDriveCall(async () =>
+            this.driveFs.import?.(tarBytes, {
+              path: this.root,
+              ifRevision,
+              signal,
+            }),
+          );
+          for (const largeFile of imports) {
+            this.markOverlayApplied(largeFile.virtualPath);
+          }
+          this.markCommitted();
+          opsApplied += imports.length;
+          importedFiles += imports.length;
+          if (importRes && typeof importRes.revision === "string") {
+            lastRevision = importRes.revision;
+          }
+        } catch (error) {
+          rethrowFatalExecutionError(error);
+          const { entriesApplied, revision } = getDriveErrorDetails(error);
+          const confirmedCount = Math.min(
+            Math.max(0, Math.floor(entriesApplied ?? 0)),
+            imports.length,
+          );
+          for (let k = 0; k < confirmedCount; k++) {
+            this.markOverlayApplied(imports[k].virtualPath);
+          }
+          if (confirmedCount > 0 && typeof revision === "string") {
+            this.markCommitted();
+          }
+          throw error;
         }
       } else if (this.applied.size > 0) {
         await commit();

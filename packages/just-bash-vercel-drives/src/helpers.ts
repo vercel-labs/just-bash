@@ -60,6 +60,7 @@ export interface DriveErrorDetails {
   code?: string;
   appliedOps?: number;
   opIndex?: number;
+  entriesApplied?: number;
   revision?: string | null;
 }
 
@@ -105,16 +106,24 @@ export function unwrapDriveFs(drive: unknown): DriveFsLike {
 }
 
 /**
- * Safely inspect `code`, `appliedOps`, and `opIndex` on an error thrown by `drive.fs`.
+ * Safely inspect `code`, `appliedOps`, `opIndex`, `entriesApplied`, and `revision`
+ * on an error thrown by `drive.fs`.
  */
 export function getDriveErrorDetails(error: unknown): DriveErrorDetails {
   if (!error || typeof error !== "object") {
-    return { code: undefined, appliedOps: undefined, opIndex: undefined };
+    return {
+      code: undefined,
+      appliedOps: undefined,
+      opIndex: undefined,
+      entriesApplied: undefined,
+      revision: undefined,
+    };
   }
   const obj = error as {
     code?: unknown;
     appliedOps?: unknown;
     opIndex?: unknown;
+    entriesApplied?: unknown;
     revision?: unknown;
   };
   return {
@@ -130,6 +139,11 @@ export function getDriveErrorDetails(error: unknown): DriveErrorDetails {
     opIndex:
       typeof obj.opIndex === "number" && Number.isFinite(obj.opIndex)
         ? obj.opIndex
+        : undefined,
+    entriesApplied:
+      typeof obj.entriesApplied === "number" &&
+      Number.isFinite(obj.entriesApplied)
+        ? obj.entriesApplied
         : undefined,
   };
 }
@@ -280,7 +294,7 @@ export async function packLargeFilesTar(
   const entries: TarEntry[] = files.map((file) => ({
     header: {
       name: file.tarEntryName,
-      mode: file.mode,
+      mode: file.mode & 0o777,
       uid: 0,
       gid: 0,
       size: file.bytes.byteLength,
