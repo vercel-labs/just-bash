@@ -224,4 +224,65 @@ describe("no-eval compatibility and config validation", () => {
     expect(res.status, res.stderr).toBe(0);
     expect(res.stdout.trim()).toBe("BOOL_AND_ZERO_LIMIT_IMPORT_OK");
   });
+
+  it("preserves direct lexical eval when eval is excluded and preserves outer allowEval permissions across nested opt-outs", () => {
+    const excludeEvalScript = `
+      import { installNoEval, isNoEvalLocked, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+      const origEval = globalThis.eval;
+      const handle = installNoEval({
+        excludeViolationTypes: ["eval"],
+        logViolations: false,
+      });
+      if (!handle.isLocked() || !isNoEvalLocked()) {
+        throw new Error("Expected realm to be locked when eval is explicitly excluded");
+      }
+      if (globalThis.eval !== origEval) {
+        throw new Error("Expected globalThis.eval to remain unproxied when eval is excluded");
+      }
+      const localSecret = 42;
+      // Direct lexical eval MUST retain local-scope access
+      if (eval("localSecret") !== 42) {
+        throw new Error("Direct lexical eval lost local scope!");
+      }
+      // Function constructor must still be blocked
+      let fnErr;
+      try { new Function("return 1")(); } catch (e) { fnErr = e; }
+      if (!(fnErr instanceof NoEvalViolationError)) {
+        throw new Error("Expected Function constructor to remain blocked");
+      }
+      console.log("EXCLUDE_EVAL_DIRECT_OK");
+    `;
+    const excludeRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", excludeEvalScript],
+      { encoding: "utf8" },
+    );
+    expect(excludeRes.status, excludeRes.stderr).toBe(0);
+    expect(excludeRes.stdout.trim()).toBe("EXCLUDE_EVAL_DIRECT_OK");
+
+    const nestedOptOutScript = `
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+      const handle = installNoEval({ logViolations: false });
+      const res = handle.allowEval(() => {
+        // Inner narrower opt-out must NOT revoke outer eval permission
+        return handle.allowEval(() => {
+          return (0, eval)("20 + 22") + new Function("return 0")();
+        }, { types: ["function_constructor"] });
+      }, { types: ["eval"] });
+      if (res !== 42) throw new Error("Expected 42 from nested allowEval, got " + res);
+      let afterErr;
+      try { (0, eval)("1+1"); } catch (e) { afterErr = e; }
+      if (!(afterErr instanceof NoEvalViolationError)) {
+        throw new Error("Expected eval blocked after nested allowEval exit");
+      }
+      console.log("NESTED_ALLOW_EVAL_OK");
+    `;
+    const nestedRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", nestedOptOutScript],
+      { encoding: "utf8" },
+    );
+    expect(nestedRes.status, nestedRes.stderr).toBe(0);
+    expect(nestedRes.stdout.trim()).toBe("NESTED_ALLOW_EVAL_OK");
+  });
 });

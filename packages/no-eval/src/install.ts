@@ -124,6 +124,7 @@ interface InstalledPermanentPolicy {
 interface OptOutToken {
   active: boolean;
   readonly types: ReadonlySet<NoEvalViolationType>;
+  readonly parent?: OptOutToken;
 }
 
 const CRITICAL_PATCH_PATH_TYPES: ReadonlyArray<
@@ -411,10 +412,17 @@ function isRealmLockedAcrossBundles(): boolean {
   if (policy === null || policy.locked !== true || policy.auditMode) {
     return false;
   }
+  let evalExcluded = false;
+  for (let i = 0; i < policy.excludeViolationTypes.length; i++) {
+    if (policy.excludeViolationTypes[i] === "eval") {
+      evalExcluded = true;
+      break;
+    }
+  }
   return (
     isNonConfigurableAccessor(nativeFunctionProto, "constructor") &&
-    isNonConfigurableAccessor(globalThis, "eval") &&
-    isNonConfigurableAccessor(globalThis, "Function")
+    isNonConfigurableAccessor(globalThis, "Function") &&
+    (evalExcluded || isNonConfigurableAccessor(globalThis, "eval"))
   );
 }
 
@@ -629,15 +637,16 @@ export function installNoEval(
       return false;
     }
     if (optOutAls !== null) {
-      const token = optOutAls.getStore();
-      if (
-        token !== undefined &&
-        isObjectLike(token) &&
-        safeWeakSetHas(validOptOutTokens, token) &&
-        token.active &&
-        safeSetHas(token.types, type)
+      let current = optOutAls.getStore();
+      while (
+        current !== undefined &&
+        isObjectLike(current) &&
+        safeWeakSetHas(validOptOutTokens, current)
       ) {
-        return true;
+        if (current.active && safeSetHas(current.types, type)) {
+          return true;
+        }
+        current = current.parent;
       }
     }
     for (let i = syncOptOutStack.length - 1; i >= 0; i--) {
@@ -869,15 +878,18 @@ export function installNoEval(
   ): boolean =>
     installGuardedAccessor(prototype, "constructor", proxyValue, path, true);
 
-  // 1. globalThis.eval
-  const rawEval = readOwnValue(globalThis, "eval");
-  if (typeof rawEval === "function") {
-    const evalProxy = createBlockingFunctionProxy(
-      rawEval as (...args: unknown[]) => unknown,
-      "globalThis.eval",
-      "eval",
-    );
-    installGuardedAccessor(globalThis, "eval", evalProxy, "globalThis.eval");
+  // 1. globalThis.eval — skip patching when "eval" is excluded so direct
+  // lexical `eval("localVar")` retains intrinsic `%eval%` local-scope semantics.
+  if (!safeSetHas(resolved.excludeViolationTypes, "eval")) {
+    const rawEval = readOwnValue(globalThis, "eval");
+    if (typeof rawEval === "function") {
+      const evalProxy = createBlockingFunctionProxy(
+        rawEval as (...args: unknown[]) => unknown,
+        "globalThis.eval",
+        "eval",
+      );
+      installGuardedAccessor(globalThis, "eval", evalProxy, "globalThis.eval");
+    }
   }
 
   // 2. Function family (globalThis.Function + 4 .prototype.constructor chains)
@@ -1221,6 +1233,13 @@ export function installNoEval(
       rawTypes !== undefined
         ? createSetFromArray(rawTypes)
         : createSetFromArray(DEFAULT_CODEGEN_VIOLATION_TYPES);
+    const parent = optOutAls !== null ? optOutAls.getStore() : undefined;
+    const validParent =
+      parent !== undefined &&
+      isObjectLike(parent) &&
+      safeWeakSetHas(validOptOutTokens, parent)
+        ? parent
+        : undefined;
     const token = nativeObjectCreate(null) as OptOutToken;
     nativeDefineProperty(
       token,
@@ -1232,6 +1251,13 @@ export function installNoEval(
       "types",
       createNullProtoDataDescriptor(types, false, true, false),
     );
+    if (validParent !== undefined) {
+      nativeDefineProperty(
+        token,
+        "parent",
+        createNullProtoDataDescriptor(validParent, false, true, false),
+      );
+    }
     safeWeakSetAdd(validOptOutTokens, token);
     return token;
   };
