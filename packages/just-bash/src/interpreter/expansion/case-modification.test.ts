@@ -39,6 +39,21 @@ describe("quoted case modification of argument lists", () => {
       'b=(ef gh); v=1; set -- ab cd; set -- "${v:+pre$@post}${b[@]^}"',
       "3\n<preab>\n<cdpostEf>\n<Gh>\n",
     ],
+    ['a=(ab cd); set -- "${v:-${a[@]^}}"', "2\n<Ab>\n<Cd>\n"],
+    [
+      'v=ok; set -- ab cd; set -- "${v:+pre${@^}post}"',
+      "2\n<preAb>\n<Cdpost>\n",
+    ],
+    [
+      'a=(ab cd); v=ok; i=0; set -- "${v:-$((++i))${a[@]^}}" "$i"',
+      "2\n<ok>\n<0>\n",
+    ],
+    ['a=(ab cd); b=(ef gh); set -- "${b[@]:-${a[@]^}}"', "2\n<ef>\n<gh>\n"],
+    ['a=(ab cd); b=(); set -- ${b[1]:-"x y"}"${a[@]^}"', "2\n<x yAb>\n<Cd>\n"],
+    [
+      'a=(ab cd); b=(ok); set -- ${b[0]:+"x y"}"${a[@]^}"',
+      "2\n<x yAb>\n<Cd>\n",
+    ],
     ['a=(ab cd); set -- ${v:-"x y"}"${a[@]^}"', "2\n<x yAb>\n<Cd>\n"],
     [
       'a=(ab cd); : > hitAb; v=ok; set -- ${v:+"*"}"${a[@]^}"',
@@ -55,7 +70,8 @@ describe("quoted case modification of argument lists", () => {
       'a=(ab cd); set -- ${v:-x"a b"c d}"${a[@]^}"',
       "3\n<xa bc>\n<dAb>\n<Cd>\n",
     ],
-    ['a=(ᾈ ǅ); set -- "${a[@],}"', "2\n<ᾈ>\n<ǅ>\n"],
+    // glibc C.UTF-8 maps titlecase letters in both directions.
+    ['a=(ᾈ ǅ); set -- "${a[@]^}" "${a[@],}"', "4\n<ᾈ>\n<Ǆ>\n<ᾀ>\n<ǆ>\n"],
     ['a=(ᾀ ᾳ); set -- "${a[@]^}"', "2\n<ᾈ>\n<ᾼ>\n"],
     ['a=(ab cd); set -- pre"${a[@]^}"post', "2\n<preAb>\n<Cdpost>\n"],
     [
@@ -166,6 +182,7 @@ describe("quoted case modification of argument lists", () => {
 
   it.each([
     'set -- ab cd; : > "${@^}"',
+    'a=(ab cd); : > "${v:-${a[@]^}}"',
     'a=(ab cd); : > "${a[@]^}"',
     'a=(ab cd); : >& "${a[@]^}"',
     'a=(); : > "${a[@]^}"',

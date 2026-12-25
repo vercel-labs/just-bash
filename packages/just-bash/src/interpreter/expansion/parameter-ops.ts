@@ -529,10 +529,9 @@ export async function handleSubstring(
 }
 
 // Bash converts one character at a time. JS full case mappings can expand
-// a character (ß → SS), change titlecase letters or drop an iota subscript.
+// a character (ß → SS) or drop an iota subscript.
 function simpleCaseMapping(char: string, mapped: string): string {
   if (char === mapped || char <= "\x7f") return mapped;
-  if (/\p{Lt}/u.test(char)) return char;
   if (mapped.length === char.length) return mapped;
   if (char === "İ") return "i";
   const decomposed = char.normalize("NFD");

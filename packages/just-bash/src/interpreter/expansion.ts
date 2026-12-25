@@ -943,6 +943,7 @@ async function expandParameterAsync(
   ctx: InterpreterContext,
   part: ParameterExpansionPart,
   inDoubleQuotes = false,
+  expandSelectedWord = expandWordPartsAsync,
 ): Promise<string> {
   let { parameter } = part;
   const { operation } = part;
@@ -1041,7 +1042,7 @@ async function expandParameterAsync(
 
   switch (operation.type) {
     case "DefaultValue":
-      return handleDefaultValue(ctx, operation, opCtx, expandWordPartsAsync);
+      return handleDefaultValue(ctx, operation, opCtx, expandSelectedWord);
 
     case "AssignDefault":
       return handleAssignDefault(
@@ -1062,7 +1063,7 @@ async function expandParameterAsync(
       );
 
     case "UseAlternative":
-      return handleUseAlternative(ctx, operation, opCtx, expandWordPartsAsync);
+      return handleUseAlternative(ctx, operation, opCtx, expandSelectedWord);
 
     case "PatternRemoval": {
       const result = await handlePatternRemoval(

@@ -81,7 +81,6 @@ import {
   handleUnquotedVarNamePrefix,
 } from "./unquoted-expansion.js";
 import { getArrayElements } from "./variable.js";
-import { shouldUseOperationWord } from "./word-split.js";
 
 /**
  * Dependencies injected to avoid circular imports
@@ -115,6 +114,7 @@ export interface WordGlobExpansionDeps {
     ctx: InterpreterContext,
     part: ParameterExpansionPart,
     inDoubleQuotes?: boolean,
+    expandSelectedWord?: WordGlobExpansionDeps["expandWordPartsAsync"],
   ) => Promise<string>;
   hasBraceExpansion: (parts: WordPart[]) => boolean;
   evaluateArithmetic: (
@@ -706,24 +706,31 @@ function expandBraceTildePrefix(
 export function hasQuotedCaseModification(
   ctx: InterpreterContext,
   parts: WordPart[],
+  quoted = false,
 ): boolean {
   return parts.some((part) => {
     if (part.type === "BraceExpansion") {
       return part.items.some(
         (item) =>
           item.type === "Word" &&
-          hasQuotedCaseModification(ctx, item.word.parts),
+          hasQuotedCaseModification(ctx, item.word.parts, quoted),
       );
     }
+    if (part.type === "DoubleQuoted") {
+      return hasQuotedCaseModification(ctx, part.parts, true);
+    }
+    if (part.type !== "ParameterExpansion") return false;
+    const op = part.operation;
+    if (
+      (op?.type === "DefaultValue" || op?.type === "UseAlternative") &&
+      op.word
+    ) {
+      return hasQuotedCaseModification(ctx, op.word.parts, quoted);
+    }
+    if (!quoted) return false;
+    const list = resolveQuotedList(ctx, part);
     return (
-      part.type === "DoubleQuoted" &&
-      part.parts.some((inner) => {
-        const list = resolveQuotedList(ctx, inner);
-        return (
-          isQuotedListParameter(list) &&
-          list.operation?.type === "CaseModification"
-        );
-      })
+      isQuotedListParameter(list) && list.operation?.type === "CaseModification"
     );
   });
 }
@@ -796,21 +803,38 @@ async function expandQuotedCaseModification(
       return;
     }
 
-    // Only a selected default or alternative contributes its own quote boundaries.
+    // Let the parameter handler choose the operand, but keep its parts
+    // so a selected list or quoted string is never flattened into one scalar.
     if (
       part.type === "ParameterExpansion" &&
       (part.operation?.type === "DefaultValue" ||
-        part.operation?.type === "UseAlternative") &&
-      !part.parameter.includes("[")
+        part.operation?.type === "UseAlternative")
     ) {
-      const selected = await shouldUseOperationWord(ctx, part);
+      let selected: WordPart[] | undefined;
+      const value = await deps.expandParameterAsync(
+        ctx,
+        part,
+        quoted,
+        async (_, parts) => {
+          selected = parts;
+          return "";
+        },
+      );
       if (selected) {
         for (const inner of selected) {
           if (!quoted && inner.type === "Literal") appendUnquoted(inner.value);
           else await appendPart(inner, quoted);
         }
-        return;
+      } else if (isQuotedListParameter(part)) {
+        if (part.operation.type === "DefaultValue") {
+          await appendPart({ ...part, operation: null }, quoted);
+        }
+      } else if (quoted) {
+        if (value) append([value], true);
+      } else {
+        appendUnquoted(value);
       }
+      return;
     }
 
     if (quoted) {
