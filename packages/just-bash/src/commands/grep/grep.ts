@@ -22,7 +22,7 @@ import {
  */
 const STDIN_FILENAME = "(standard input)";
 
-/** File entry with optional type info from glob expansion */
+/** File entry with optional type info from directory listings */
 interface FileEntry {
   path: string;
   isFile?: boolean; // undefined means we need to stat
@@ -540,7 +540,8 @@ export const grepCommand: RuntimeCommand = {
     let anyMatch = false;
     let anyError = false;
 
-    // Collect all files to search (expand globs first)
+    // Collect all files to search. The shell has already expanded globs, so
+    // operands are literal names even when they contain `*`, `?` or `[`.
     // FileEntry includes type info when available to skip stat calls
     const filesToSearch: FileEntry[] = [];
     const traversalBudget: GrepTraversalBudget = {
@@ -571,9 +572,9 @@ export const grepCommand: RuntimeCommand = {
     let hasFileTarget = false;
     for (const file of files) {
       if (file === "-") {
-        // GNU treats `-` as an operand naming standard input. It bypasses glob
-        // expansion, recursion and --include/--exclude entirely: those all
-        // filter on a file name, and stdin has none.
+        // GNU treats `-` as an operand naming standard input. It bypasses
+        // recursion and --include/--exclude entirely: those all filter on a
+        // file name, and stdin has none.
         if (filesToSearch.length >= traversalBudget.maxResults) {
           throw new ExecutionLimitError(
             `grep: array element limit exceeded (${traversalBudget.maxResults})`,
@@ -590,30 +591,7 @@ export const grepCommand: RuntimeCommand = {
         continue;
       }
       hasFileTarget = true;
-      // Check if this is a glob pattern
-      if (file.includes("*") || file.includes("?") || file.includes("[")) {
-        const expanded = await expandGlobPatternWithTypes(
-          file,
-          ctx,
-          traversalBudget,
-        );
-        if (recursive) {
-          for (const f of expanded) {
-            const recursiveExpanded = await expandRecursiveWithTypes(
-              f.path,
-              ctx,
-              includePatterns,
-              excludePatterns,
-              excludeDirPatterns,
-              f.isFile,
-              traversalBudget,
-            );
-            appendFiles(recursiveExpanded);
-          }
-        } else {
-          appendFiles(expanded);
-        }
-      } else if (recursive) {
+      if (recursive) {
         const expanded = await expandRecursiveWithTypes(
           file,
           ctx,
@@ -635,7 +613,7 @@ export const grepCommand: RuntimeCommand = {
       }
     }
 
-    // Determine if we should show filename (after glob expansion)
+    // Determine if we should show filename (after recursive expansion)
     const showFilename =
       (filesToSearch.length > 1 || (recursive && hasFileTarget)) && !noFilename;
 
@@ -685,7 +663,7 @@ export const grepCommand: RuntimeCommand = {
             } else {
               const filePath = ctx.fs.resolvePath(ctx.cwd, file);
 
-              // Skip stat if we already know it's a file from glob expansion
+              // Skip stat if we already know it from listing the directory
               let isDirectory = false;
               if (fileEntry.isFile === undefined) {
                 const stat = await ctx.fs.stat(filePath);
@@ -822,143 +800,6 @@ export const grepCommand: RuntimeCommand = {
 
 /** Safety limit to prevent stack overflow on deeply nested directories */
 const MAX_GREP_DEPTH = 256;
-
-async function expandRecursiveGlob(
-  baseDir: string,
-  afterGlob: string,
-  ctx: RuntimeCommandContext,
-  result: string[],
-  budget: GrepTraversalBudget,
-  depth = 0,
-): Promise<void> {
-  if (depth >= MAX_GREP_DEPTH) return;
-  const fullBasePath = ctx.fs.resolvePath(ctx.cwd, baseDir);
-
-  try {
-    useTraversalOperation(budget);
-    const stat = await ctx.fs.stat(fullBasePath);
-
-    if (!stat.isDirectory) {
-      // Check if the file matches afterGlob pattern
-      const filename = baseDir.split("/").pop() || "";
-      if (afterGlob) {
-        const pattern = afterGlob.replace(/^\//, "");
-        if (matchGlob(filename, pattern, { stripQuotes: true })) {
-          addTraversalResult(budget);
-          result.push(baseDir);
-        }
-      }
-      return;
-    }
-
-    // Check files in current directory
-    useTraversalOperation(budget);
-    const entries = await ctx.fs.readdir(fullBasePath);
-    for (const entry of entries) {
-      const entryPath = baseDir === "." ? entry : `${baseDir}/${entry}`;
-      const fullEntryPath = ctx.fs.resolvePath(ctx.cwd, entryPath);
-      useTraversalOperation(budget);
-      const entryStat = await ctx.fs.stat(fullEntryPath);
-
-      if (entryStat.isDirectory) {
-        // Recurse into directory
-        await expandRecursiveGlob(
-          entryPath,
-          afterGlob,
-          ctx,
-          result,
-          budget,
-          depth + 1,
-        );
-      } else if (afterGlob) {
-        // Check if file matches afterGlob pattern
-        const pattern = afterGlob.replace(/^\//, "");
-        if (matchGlob(entry, pattern, { stripQuotes: true })) {
-          addTraversalResult(budget);
-          result.push(entryPath);
-        }
-      }
-    }
-  } catch (error) {
-    rethrowFatalExecutionError(error);
-    // Ignore errors
-  }
-}
-
-/**
- * Optimized glob expansion that returns FileEntry with type info
- * Uses readdirWithFileTypes when available to avoid stat calls
- */
-async function expandGlobPatternWithTypes(
-  pattern: string,
-  ctx: RuntimeCommandContext,
-  budget: GrepTraversalBudget,
-): Promise<FileEntry[]> {
-  const result: FileEntry[] = [];
-
-  // Find the directory part and the glob part
-  const lastSlash = pattern.lastIndexOf("/");
-  let dirPath: string;
-  let globPart: string;
-
-  if (lastSlash === -1) {
-    dirPath = ctx.cwd;
-    globPart = pattern;
-  } else {
-    dirPath = pattern.slice(0, lastSlash) || "/";
-    globPart = pattern.slice(lastSlash + 1);
-  }
-
-  // Handle ** (recursive glob) - fall back to old method
-  if (pattern.includes("**")) {
-    const oldResult: string[] = [];
-    const parts = pattern.split("**");
-    const baseDir = parts[0].replace(/\/$/, "") || ".";
-    const afterGlob = parts[1] || "";
-    await expandRecursiveGlob(baseDir, afterGlob, ctx, oldResult, budget);
-    return oldResult.map((p) => ({ path: p }));
-  }
-
-  // Resolve the directory path
-  const fullDirPath = ctx.fs.resolvePath(ctx.cwd, dirPath);
-
-  try {
-    // Use readdirWithFileTypes if available for better performance
-    if (ctx.fs.readdirWithFileTypes) {
-      useTraversalOperation(budget);
-      const entries = await ctx.fs.readdirWithFileTypes(fullDirPath);
-      for (const entry of entries) {
-        useTraversalOperation(budget);
-        if (matchGlob(entry.name, globPart, { stripQuotes: true })) {
-          const fullPath =
-            lastSlash === -1 ? entry.name : `${dirPath}/${entry.name}`;
-          addTraversalResult(budget);
-          result.push({
-            path: fullPath,
-            isFile: entry.isFile,
-          });
-        }
-      }
-    } else {
-      // Fall back to regular readdir
-      useTraversalOperation(budget);
-      const entries = await ctx.fs.readdir(fullDirPath);
-      for (const entry of entries) {
-        useTraversalOperation(budget);
-        if (matchGlob(entry, globPart, { stripQuotes: true })) {
-          const fullPath = lastSlash === -1 ? entry : `${dirPath}/${entry}`;
-          addTraversalResult(budget);
-          result.push({ path: fullPath });
-        }
-      }
-    }
-  } catch (error) {
-    rethrowFatalExecutionError(error);
-    // Directory doesn't exist - return empty
-  }
-
-  return result.sort((a, b) => a.path.localeCompare(b.path));
-}
 
 /**
  * Optimized recursive expansion that returns FileEntry with type info

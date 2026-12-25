@@ -1,0 +1,155 @@
+{
+  "08fc6d86b9926186": {
+    "command": "grep needle 'q?.md'",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "needle question\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "179b75c8b0d687ee": {
+    "command": "grep -l needle a*.txt",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "a [x].txt\na x.txt\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "53397d366d33a443": {
+    "command": "grep needle no*.txt 2>&1",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "grep: no*.txt: No such file or directory\n",
+    "stderr": "",
+    "exitCode": 2
+  },
+  "7540fe03860562a0": {
+    "command": "grep -r needle 'dir [y]'",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "dir [y]/z.txt:needle right\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "856ff8d9e5d22d86": {
+    "command": "grep needle 's*r.md'",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "needle star\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "aedd9cac7a2a0fa0": {
+    "command": "grep needle '*.txt' 2>&1",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "grep: *.txt: No such file or directory\n",
+    "stderr": "",
+    "exitCode": 2
+  },
+  "cdba76bcc705689f": {
+    "command": "set -f; grep needle a*.txt 2>&1",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "grep: a*.txt: No such file or directory\n",
+    "stderr": "",
+    "exitCode": 2
+  },
+  "ceb86d1f054969f8": {
+    "command": "grep needle 'a [x].txt'",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "needle right\n",
+    "stderr": "",
+    "exitCode": 0
+  },
+  "f53ae7b0be384bce": {
+    "command": "grep needle 'only [1].txt'",
+    "files": {
+      "a [x].txt": "needle right\n",
+      "a x.txt": "needle wrong\n",
+      "only [1].txt": "needle\n",
+      "dir [y]/z.txt": "needle right\n",
+      "dir y/z.txt": "needle wrong\n",
+      "s*r.md": "needle star\n",
+      "s-r.md": "needle wrong\n",
+      "q?.md": "needle question\n",
+      "qq.md": "needle wrong\n"
+    },
+    "stdout": "needle\n",
+    "stderr": "",
+    "exitCode": 0
+  }
+}

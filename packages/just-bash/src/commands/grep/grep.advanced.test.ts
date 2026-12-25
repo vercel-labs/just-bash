@@ -398,7 +398,7 @@ describe("grep advanced", () => {
       expect(result.exitCode).toBe(0);
     });
 
-    it("should handle no matches from glob", async () => {
+    it("should report a glob that matches no file", async () => {
       const env = new Bash({
         files: {
           "/dir/file.js": "content\n",
@@ -406,7 +406,10 @@ describe("grep advanced", () => {
       });
       const result = await env.exec("grep test /dir/*.ts");
       expect(result.stdout).toBe("");
-      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toBe(
+        "grep: /dir/*.ts: No such file or directory\n",
+      );
+      expect(result.exitCode).toBe(2);
     });
   });
 
