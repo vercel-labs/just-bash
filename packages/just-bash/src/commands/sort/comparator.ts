@@ -30,9 +30,32 @@ const MONTHS = new Map<string, number>([
 ]);
 
 /**
+ * Compare the leading numbers of two strings (0 if there is none)
+ */
+function compareNumbers(a: string, b: string): number {
+  const numA = parseFloat(a) || 0;
+  const numB = parseFloat(b) || 0;
+  if (numA !== numB) return numA < numB ? -1 : 1;
+  if (Math.abs(numA) <= Number.MAX_SAFE_INTEGER) return 0;
+
+  // Different integers above 2^53 can parse to the same float
+  const intA = BigInt(a.match(/^\s*(-?\d+)/)?.[1] ?? 0);
+  const intB = BigInt(b.match(/^\s*(-?\d+)/)?.[1] ?? 0);
+  return intA < intB ? -1 : intA > intB ? 1 : 0;
+}
+
+/**
+ * Compare two strings, returning 0 only if they are identical
+ */
+function compareStrings(a: string, b: string): number {
+  // localeCompare returns 0 for some different strings, such as "\u00e9" and "e\u0301"
+  return a.localeCompare(b) || (a < b ? -1 : a > b ? 1 : 0);
+}
+
+/**
  * Parse a human-readable size like "1K", "2.5M", "3G"
  */
-function parseHumanSize(s: string): number {
+function parseHumanSize(s: string): { size: number; unit: number } {
   const trimmed = s.trim();
   const match = trimmed.match(
     /^([+-]?\d*\.?\d+)\s*([kmgtpeKMGTPE])?[iI]?[bB]?$/,
@@ -40,12 +63,22 @@ function parseHumanSize(s: string): number {
   if (!match) {
     // Try to parse as plain number
     const num = parseFloat(trimmed);
-    return Number.isNaN(num) ? 0 : num;
+    return { size: Number.isNaN(num) ? 0 : num, unit: 1 };
   }
   const num = parseFloat(match[1]);
   const suffix = (match[2] || "").toLowerCase();
   const multiplier = SIZE_SUFFIXES.get(suffix) ?? 1;
-  return num * multiplier;
+  return { size: num * multiplier, unit: multiplier };
+}
+
+/**
+ * Compare human-readable sizes. Equal sizes are ordered by unit: 1024 < 1K
+ */
+function compareHumanSizes(a: string, b: string): number {
+  const sizeA = parseHumanSize(a);
+  const sizeB = parseHumanSize(b);
+  if (sizeA.size !== sizeB.size) return sizeA.size < sizeB.size ? -1 : 1;
+  return Math.sign(sizeA.size) * (sizeA.unit - sizeB.unit);
 }
 
 /**
@@ -69,16 +102,11 @@ function compareVersions(a: string, b: string): number {
     const partB = partsB[i] || "";
 
     // Check if both parts are numeric
-    const numA = /^\d+$/.test(partA) ? parseInt(partA, 10) : null;
-    const numB = /^\d+$/.test(partB) ? parseInt(partB, 10) : null;
-
-    if (numA !== null && numB !== null) {
-      // Both numeric - compare as numbers
-      if (numA !== numB) return numA - numB;
-    } else {
-      // At least one is non-numeric - compare as strings
-      if (partA !== partB) return partA.localeCompare(partB);
-    }
+    const bothNumeric = /^\d+$/.test(partA) && /^\d+$/.test(partB);
+    const result = bothNumeric
+      ? compareNumbers(partA, partB)
+      : compareStrings(partA, partB);
+    if (result !== 0) return result;
   }
   return 0;
 }
@@ -200,9 +228,7 @@ function compareValues(a: string, b: string, opts: CompareOptions): number {
 
   // Human numeric sort (1K, 2M, etc.)
   if (opts.humanNumeric) {
-    const sizeA = parseHumanSize(valA);
-    const sizeB = parseHumanSize(valB);
-    return sizeA - sizeB;
+    return compareHumanSizes(valA, valB);
   }
 
   // Version sort
@@ -212,13 +238,10 @@ function compareValues(a: string, b: string, opts: CompareOptions): number {
 
   // Numeric sort
   if (opts.numeric) {
-    const numA = parseFloat(valA) || 0;
-    const numB = parseFloat(valB) || 0;
-    return numA - numB;
+    return compareNumbers(valA, valB);
   }
 
-  // String comparison
-  return valA.localeCompare(valB);
+  return compareStrings(valA, valB);
 }
 
 /**
@@ -318,31 +341,9 @@ export function createComparator(
  * Filter unique lines based on key values or whole line
  */
 export function filterUnique(lines: string[], options: SortOptions): string[] {
-  if (options.keys.length === 0) {
-    // No keys - use whole line for uniqueness
-    if (options.ignoreCase) {
-      const seen = new Set<string>();
-      return lines.filter((line) => {
-        const key = line.toLowerCase();
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-    }
-    return [...new Set(lines)];
-  }
-
-  // Use first key for uniqueness comparison
-  const key = options.keys[0];
-  const seen = new Set<string>();
-
-  return lines.filter((line) => {
-    let keyVal = extractKeyValue(line, key, options.fieldDelimiter);
-    if (key.ignoreCase ?? options.ignoreCase) {
-      keyVal = keyVal.toLowerCase();
-    }
-    if (seen.has(keyVal)) return false;
-    seen.add(keyVal);
-    return true;
-  });
+  // Equal lines are adjacent because the input is sorted
+  const comparator = createComparator({ ...options, stable: true });
+  return lines.filter(
+    (line, i) => i === 0 || comparator(lines[i - 1], line) !== 0,
+  );
 }
