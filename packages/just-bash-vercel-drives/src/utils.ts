@@ -100,17 +100,18 @@ export function joinPath(parent: string, child: string): string {
 
 /**
  * Split a virtual path into segments while preserving `..` (never lexically
- * collapsing `..` ahead of symlinks) and recording trailing-slash semantics.
+ * collapsing `..` ahead of symlinks) and recording trailing-slash / `/.` semantics.
  */
 export function splitRawPathSegments(path: string): {
   segments: string[];
   trailingSlash: boolean;
 } {
-  const trailingSlash = path.length > 1 && path.endsWith("/");
   const normalizedInput = path.startsWith("/") ? path : `/${path}`;
-  const segments = normalizedInput
-    .split("/")
-    .filter((part) => part.length > 0 && part !== ".");
+  const rawParts = normalizedInput.split("/").filter((part) => part.length > 0);
+  const trailingDot =
+    rawParts.length > 0 && rawParts[rawParts.length - 1] === ".";
+  const trailingSlash = (path.length > 1 && path.endsWith("/")) || trailingDot;
+  const segments = rawParts.filter((part) => part !== ".");
   return { segments, trailingSlash };
 }
 

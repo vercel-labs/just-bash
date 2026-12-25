@@ -1075,9 +1075,17 @@ export class VercelDriveFs implements IFileSystem {
     path: string,
     operation: string,
     createParents: boolean,
+    allowTrailingSlash = false,
   ): Promise<{ parent: string; name: string }> {
-    const { segments } = splitRawPathSegments(path);
-    if (segments.length === 0 || segments[segments.length - 1] === "..") {
+    const { segments, trailingSlash } = splitRawPathSegments(path);
+    const endsWithDotSegment =
+      path === "." || path.endsWith("/.") || /\/\.\/+$/.test(path);
+    if (
+      segments.length === 0 ||
+      segments[segments.length - 1] === ".." ||
+      endsWithDotSegment ||
+      (trailingSlash && !allowTrailingSlash)
+    ) {
       throw new Error(
         `EISDIR: illegal operation on a directory, ${operation} '${path}'`,
       );
@@ -1089,77 +1097,87 @@ export class VercelDriveFs implements IFileSystem {
       return { parent: "/", name };
     }
 
+    const snapshot = createParents ? this.captureStagingSnapshot() : undefined;
     let queue = [...parentSegments];
     let resolved = "";
     let hops = 0;
 
-    while (queue.length > 0) {
-      const part = queue.shift();
-      if (!part) continue;
+    try {
+      while (queue.length > 0) {
+        const part = queue.shift();
+        if (!part) continue;
 
-      if (part === "..") {
-        if (resolved !== "") {
-          const parent = dirname(resolved);
-          resolved = parent === "/" ? "" : parent;
+        if (part === "..") {
+          if (resolved !== "") {
+            const parent = dirname(resolved);
+            resolved = parent === "/" ? "" : parent;
+          }
+          continue;
         }
-        continue;
-      }
 
-      const candidate = `${resolved}/${part}`;
+        const candidate = `${resolved}/${part}`;
 
-      if (this.isMountOrAncestor(candidate)) {
-        resolved = candidate;
-        continue;
-      }
+        if (this.isMountOrAncestor(candidate)) {
+          resolved = candidate;
+          continue;
+        }
 
-      const raw = await this.inspectRawEntry(candidate);
-      if (!raw) {
-        if (!createParents) {
-          throw new Error(
-            `ENOENT: no such file or directory, ${operation} '${path}'`,
+        const raw = await this.inspectRawEntry(candidate);
+        if (!raw) {
+          if (!createParents || queue[0] === "..") {
+            throw new Error(
+              `ENOENT: no such file or directory, ${operation} '${path}'`,
+            );
+          }
+          this.insertOverlayDir(candidate, DEFAULT_DIR_MODE, new Date());
+          resolved = candidate;
+          continue;
+        }
+
+        if (raw.source === "remote" && raw.stat.type === "symlink") {
+          if (!this.allowSymlinks) {
+            throw new Error(
+              `EACCES: permission denied, ${operation} '${path}'`,
+            );
+          }
+          hops++;
+          if (hops > MAX_SYMLINK_DEPTH) {
+            throw new Error(
+              `ELOOP: too many levels of symbolic links, ${operation} '${path}'`,
+            );
+          }
+          const target = this.resolveSymlinkEntryTarget(
+            candidate,
+            raw,
+            path,
+            operation,
           );
+          const remaining = queue;
+          const targetParts = target === "/" ? [] : target.slice(1).split("/");
+          queue = [...targetParts, ...remaining];
+          resolved = "";
+          continue;
         }
-        this.insertOverlayDir(candidate, DEFAULT_DIR_MODE, new Date());
+
+        const isDir =
+          raw.source === "synthetic-root" ||
+          (raw.source === "overlay" && raw.entry.type === "directory") ||
+          (raw.source === "remote" && raw.stat.type === "dir");
+
+        if (!isDir) {
+          throw new Error(`ENOTDIR: not a directory, ${operation} '${path}'`);
+        }
+
         resolved = candidate;
-        continue;
       }
 
-      if (raw.source === "remote" && raw.stat.type === "symlink") {
-        if (!this.allowSymlinks) {
-          throw new Error(`EACCES: permission denied, ${operation} '${path}'`);
-        }
-        hops++;
-        if (hops > MAX_SYMLINK_DEPTH) {
-          throw new Error(
-            `ELOOP: too many levels of symbolic links, ${operation} '${path}'`,
-          );
-        }
-        const target = this.resolveSymlinkEntryTarget(
-          candidate,
-          raw,
-          path,
-          operation,
-        );
-        const remaining = queue;
-        const targetParts = target === "/" ? [] : target.slice(1).split("/");
-        queue = [...targetParts, ...remaining];
-        resolved = "";
-        continue;
+      return { parent: resolved || "/", name };
+    } catch (error) {
+      if (snapshot) {
+        this.restoreStagingSnapshot(snapshot);
       }
-
-      const isDir =
-        raw.source === "synthetic-root" ||
-        (raw.source === "overlay" && raw.entry.type === "directory") ||
-        (raw.source === "remote" && raw.stat.type === "dir");
-
-      if (!isDir) {
-        throw new Error(`ENOTDIR: not a directory, ${operation} '${path}'`);
-      }
-
-      resolved = candidate;
+      throw error;
     }
-
-    return { parent: resolved || "/", name };
   }
 
   private finalizeOverlayFileStaging(path: string): void {
@@ -1438,7 +1456,7 @@ export class VercelDriveFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "write");
     this.assertWritable(`write '${path}'`);
-    if (path.endsWith("/")) {
+    if (splitRawPathSegments(path).trailingSlash) {
       throw new Error(
         `EISDIR: illegal operation on a directory, write '${path}'`,
       );
@@ -1478,7 +1496,7 @@ export class VercelDriveFs implements IFileSystem {
   ): Promise<void> {
     validatePath(path, "append");
     this.assertWritable(`append '${path}'`);
-    if (path.endsWith("/")) {
+    if (splitRawPathSegments(path).trailingSlash) {
       throw new Error(
         `EISDIR: illegal operation on a directory, append '${path}'`,
       );
@@ -1599,6 +1617,7 @@ export class VercelDriveFs implements IFileSystem {
       path,
       "mkdir",
       Boolean(options?.recursive),
+      true,
     );
     const targetPath = joinPath(parent, name);
     const existingRaw = await this.inspectRawEntry(targetPath);
@@ -1886,9 +1905,9 @@ export class VercelDriveFs implements IFileSystem {
           destinations.delete(destination);
           if (movingTo !== undefined) {
             const nextDest = movingTo + destination.slice(target.length);
-            // Moving an entire entry back onto its own remote source collapses
-            // into a delete-and-recreate at `source`, not a self-cyclic move.
-            if (nextDest !== source) {
+            // Moving an entire entry back onto or inside its own remote source
+            // collapses into a delete-and-recreate at `source`, not a cyclic move.
+            if (!isSameOrDescendantPath(source, nextDest)) {
               destinations.add(nextDest);
             }
           }
@@ -1952,7 +1971,7 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     if (srcStat.isFile) {
-      if (dest.endsWith("/")) {
+      if (splitRawPathSegments(dest).trailingSlash) {
         throw new Error(
           `EISDIR: illegal operation on a directory, cp '${dest}'`,
         );
@@ -1970,6 +1989,7 @@ export class VercelDriveFs implements IFileSystem {
       const destParentInfo = await this.resolveParentForCreate(
         dest,
         "cp",
+        true,
         true,
       );
       const destTarget = joinPath(destParentInfo.parent, destParentInfo.name);
@@ -2077,54 +2097,61 @@ export class VercelDriveFs implements IFileSystem {
     }
     const srcStat = this.rawEntryToStat(srcResolved, srcRaw);
 
-    if (dest.endsWith("/") && !srcStat.isDirectory) {
+    if (splitRawPathSegments(dest).trailingSlash && !srcStat.isDirectory) {
       throw new Error(`EISDIR: illegal operation on a directory, mv '${dest}'`);
     }
 
-    const destParentInfo = await this.resolveParentForCreate(dest, "mv", true);
-    const destResolved = joinPath(destParentInfo.parent, destParentInfo.name);
+    // Snapshot local staging state before resolveParentForCreate so any failure
+    // (including missing-parent errors, ENOSPC, or unsupported symlinks inside a
+    // source directory) rolls back newly created parent directories atomically.
+    const snapshot = this.captureStagingSnapshot();
+    try {
+      const destParentInfo = await this.resolveParentForCreate(
+        dest,
+        "mv",
+        true,
+        srcStat.isDirectory,
+      );
+      const destResolved = joinPath(destParentInfo.parent, destParentInfo.name);
 
-    if (srcResolved === destResolved) {
-      return;
-    }
-    if (
-      srcStat.isDirectory &&
-      isSameOrDescendantPath(srcResolved, destResolved)
-    ) {
-      throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
-    }
+      if (srcResolved === destResolved) {
+        return;
+      }
+      if (
+        srcStat.isDirectory &&
+        isSameOrDescendantPath(srcResolved, destResolved)
+      ) {
+        throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
+      }
 
-    const destRaw = await this.inspectRawEntry(destResolved);
-    if (srcStat.isDirectory) {
-      if (destRaw) {
+      const destRaw = await this.inspectRawEntry(destResolved);
+      if (srcStat.isDirectory) {
+        if (destRaw) {
+          const destIsDir =
+            destRaw.source === "synthetic-root" ||
+            (destRaw.source === "overlay" &&
+              destRaw.entry.type === "directory") ||
+            (destRaw.source === "remote" && destRaw.stat.type === "dir");
+          if (!destIsDir) {
+            throw new Error(`ENOTDIR: not a directory, mv '${dest}'`);
+          }
+          if ((await this.readdir(destResolved)).length > 0) {
+            throw new Error(`ENOTEMPTY: directory not empty, mv '${dest}'`);
+          }
+        }
+      } else if (srcStat.isFile && destRaw) {
         const destIsDir =
           destRaw.source === "synthetic-root" ||
           (destRaw.source === "overlay" &&
             destRaw.entry.type === "directory") ||
           (destRaw.source === "remote" && destRaw.stat.type === "dir");
-        if (!destIsDir) {
-          throw new Error(`ENOTDIR: not a directory, mv '${dest}'`);
-        }
-        if ((await this.readdir(destResolved)).length > 0) {
-          throw new Error(`ENOTEMPTY: directory not empty, mv '${dest}'`);
+        if (destIsDir) {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, mv '${dest}'`,
+          );
         }
       }
-    } else if (srcStat.isFile && destRaw) {
-      const destIsDir =
-        destRaw.source === "synthetic-root" ||
-        (destRaw.source === "overlay" && destRaw.entry.type === "directory") ||
-        (destRaw.source === "remote" && destRaw.stat.type === "dir");
-      if (destIsDir) {
-        throw new Error(
-          `EISDIR: illegal operation on a directory, mv '${dest}'`,
-        );
-      }
-    }
 
-    // Snapshot local staging state so any mid-move failure (e.g. ENOSPC or
-    // unsupported symlink inside a source directory) rolls back atomically.
-    const snapshot = this.captureStagingSnapshot();
-    try {
       const destIsSymlink =
         destRaw?.source === "remote" && destRaw.stat.type === "symlink";
       if (srcStat.isFile && destIsSymlink) {

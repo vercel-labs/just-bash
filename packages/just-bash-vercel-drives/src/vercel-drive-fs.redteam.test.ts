@@ -610,4 +610,115 @@ describe("VercelDriveFs red-team regression suite (Findings 2–12)", () => {
     };
     expect(stat.linkTarget).toBeUndefined();
   });
+
+  it("NEW-1: failed mv() rolls back newly created destination parent directories atomically", async () => {
+    const mock = createStrictDrive([
+      ["/src", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/src/a.txt",
+        { type: "file", data: enc.encode("hello"), mode: 0o644, mtime: 1000 },
+      ],
+      [
+        "/src/bad_link",
+        {
+          type: "symlink",
+          linkTarget: "/src/a.txt",
+          mode: 0o777,
+          mtime: 1000,
+        },
+      ],
+    ]);
+
+    const fs = new VercelDriveFs({ drive: mock.driveFs, allowSymlinks: false });
+    await expect(fs.mv("/src", "/brand-new-parent/sub/dst")).rejects.toThrow(
+      "EACCES",
+    );
+
+    expect(await fs.exists("/brand-new-parent")).toBe(false);
+    expect(await fs.exists("/brand-new-parent/sub")).toBe(false);
+    expect(await fs.exists("/brand-new-parent/sub/dst")).toBe(false);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
+
+  it("NEW-2: treats trailing /. as requiring a directory across reads, stats, rm, and writes", async () => {
+    const mock = createStrictDrive([
+      [
+        "/file.txt",
+        { type: "file", data: enc.encode("orig"), mode: 0o644, mtime: 1000 },
+      ],
+      ["/realdir", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/dirlink",
+        { type: "symlink", linkTarget: "/realdir", mode: 0o777, mtime: 1000 },
+      ],
+    ]);
+
+    const noSym = new VercelDriveFs({
+      drive: mock.driveFs,
+      allowSymlinks: false,
+    });
+    await expect(noSym.readFile("/file.txt/.")).rejects.toThrow("ENOTDIR");
+    await expect(noSym.stat("/file.txt/.")).rejects.toThrow("ENOTDIR");
+    await expect(noSym.lstat("/file.txt/.")).rejects.toThrow("ENOTDIR");
+    await expect(noSym.rm("/file.txt/.")).rejects.toThrow("ENOTDIR");
+    await expect(noSym.lstat("/dirlink/.")).rejects.toThrow("EACCES");
+    await expect(noSym.writeFile("/file.txt/.", "clobber")).rejects.toThrow(
+      "EISDIR",
+    );
+    await expect(noSym.writeFile("/ghost/.", "bad")).rejects.toThrow("EISDIR");
+    await expect(noSym.appendFile("/ghost/.", "bad")).rejects.toThrow("EISDIR");
+    expect(await noSym.readFile("/file.txt")).toBe("orig");
+    expect(await noSym.exists("/ghost")).toBe(false);
+    expect(noSym.hasPendingChanges()).toBe(false);
+
+    const withSym = new VercelDriveFs({
+      drive: mock.driveFs,
+      allowSymlinks: true,
+    });
+    const dirLinkStat = await withSym.lstat("/dirlink/.");
+    expect(dirLinkStat.isDirectory).toBe(true);
+    expect(dirLinkStat.isSymbolicLink).toBe(false);
+  });
+
+  it("NEW-3: descendant self-move mv /a /b && mv /b /a/child flushes cleanly without cyclic deadlock", async () => {
+    const mock = createStrictDrive([
+      ["/a", { type: "dir", mode: 0o755, mtime: 1000 }],
+      [
+        "/a/item.txt",
+        { type: "file", data: enc.encode("payload"), mode: 0o644, mtime: 1000 },
+      ],
+    ]);
+
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+    await fs.mv("/a", "/b");
+    await fs.mv("/b", "/a/child");
+
+    const res = await fs.flush();
+    expect(res.revision).toBe("rev_1");
+    expect(fs.hasPendingChanges()).toBe(false);
+    expect(mock.entries.get("/a/child/item.txt")?.data).toEqual(
+      enc.encode("payload"),
+    );
+    expect(mock.entries.has("/b")).toBe(false);
+    expect(mock.entries.has("/a/item.txt")).toBe(false);
+  });
+
+  it("NEW-4: writeFile('/ghost/../real.txt') throws ENOENT without creating a phantom /ghost directory", async () => {
+    const mock = createStrictDrive([]);
+    const fs = new VercelDriveFs({ drive: mock.driveFs });
+
+    await expect(fs.writeFile("/ghost/../real.txt", "hi")).rejects.toThrow(
+      "ENOENT",
+    );
+    expect(await fs.exists("/ghost")).toBe(false);
+    expect(await fs.exists("/real.txt")).toBe(false);
+    expect(fs.hasPendingChanges()).toBe(false);
+
+    // Also verifies nested missing ancestor before /ghost/.. is rolled back cleanly
+    await expect(
+      fs.writeFile("/newparent/ghost/../real.txt", "hi"),
+    ).rejects.toThrow("ENOENT");
+    expect(await fs.exists("/newparent")).toBe(false);
+    expect(fs.hasPendingChanges()).toBe(false);
+  });
 });
