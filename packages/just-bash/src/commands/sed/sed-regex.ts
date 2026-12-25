@@ -51,6 +51,9 @@ export function breToEre(pattern: string): string {
   // Monotonic caches for next `:]]` and `:]` indices (-2 = unknown, -1 = none left)
   let nextCloseStandalone = -2;
   let nextClosePosix = -2;
+  // Length of `result` right after the last group open or alternation, where a
+  // BRE ^ is still an anchor
+  let branchStart = 0;
 
   while (i < pattern.length) {
     // Handle bracket expressions - copy contents mostly verbatim
@@ -172,11 +175,13 @@ export function breToEre(pattern: string): string {
         // BRE escaped chars that become special in ERE
         if (next === "+" || next === "?" || next === "|") {
           result += next; // Remove backslash to make it special
+          if (next === "|") branchStart = result.length;
           i += 2;
           continue;
         }
         if (next === "(" || next === ")") {
           result += next; // Remove backslash for grouping
+          if (next === "(") branchStart = result.length;
           i += 2;
           continue;
         }
@@ -214,7 +219,9 @@ export function breToEre(pattern: string): string {
       pattern[i] === "?" ||
       pattern[i] === "|" ||
       pattern[i] === "(" ||
-      pattern[i] === ")"
+      pattern[i] === ")" ||
+      pattern[i] === "{" ||
+      pattern[i] === "}"
     ) {
       result += `\\${pattern[i]}`; // Add backslash to make it literal
       i++;
@@ -222,11 +229,11 @@ export function breToEre(pattern: string): string {
     }
 
     // Handle ^ anchor: In BRE, ^ is only an anchor at the start of the pattern
-    // or immediately after \( (which becomes ( in ERE). When ^ appears
+    // or immediately after \( or \| (which become ( and | in ERE). When ^ appears
     // elsewhere, it should be treated as a literal character.
     if (pattern[i] === "^") {
-      // Check if we're at the start of result OR after an opening group paren
-      const isAnchor = result === "" || result.endsWith("(");
+      // Check if we're at the start of result OR after a group open / alternation
+      const isAnchor = result === "" || result.length === branchStart;
       if (!isAnchor) {
         result += "\\^"; // Escape to make it literal in ERE
         i++;
@@ -235,17 +242,17 @@ export function breToEre(pattern: string): string {
     }
 
     // Handle $ anchor: In BRE, $ is only an anchor at the end of the pattern
-    // or immediately before \) (which becomes ) in ERE). When $ appears
+    // or immediately before \) or \| (which become ) and | in ERE). When $ appears
     // elsewhere, it should be treated as a literal character.
     if (pattern[i] === "$") {
-      // Check if we're at the end of pattern OR before a closing group
+      // Check if we're at the end of pattern OR before a group close / alternation
       const isEnd = i === pattern.length - 1;
-      // Check if next char is \) in original BRE pattern
-      const beforeGroupClose =
+      // Check if next char is \) or \| in original BRE pattern
+      const beforeBranchEnd =
         i + 2 < pattern.length &&
         pattern[i + 1] === "\\" &&
-        pattern[i + 2] === ")";
-      if (!isEnd && !beforeGroupClose) {
+        (pattern[i + 2] === ")" || pattern[i + 2] === "|");
+      if (!isEnd && !beforeBranchEnd) {
         result += "\\$"; // Escape to make it literal in ERE
         i++;
         continue;
@@ -296,6 +303,10 @@ export function normalizeForJs(pattern: string): string {
     } else if (pattern[i] === "]" && inBracket) {
       inBracket = false;
       result += "]";
+    } else if (!inBracket && pattern[i] === "\\" && i + 1 < pattern.length) {
+      // Copy escapes whole, so a literal \{ or \[ is not read as an operator
+      result += pattern[i] + pattern[i + 1];
+      i++;
     } else if (!inBracket && pattern[i] === "{" && pattern[i + 1] === ",") {
       // Found {,n} pattern - convert to {0,n}
       result += "{0,";

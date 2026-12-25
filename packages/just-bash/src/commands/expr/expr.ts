@@ -6,6 +6,7 @@ import type {
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
+import { breToEre } from "../sed/sed-regex.js";
 
 /**
  * expr - evaluate expressions
@@ -49,6 +50,21 @@ export const exprCommand: RuntimeCommand = {
     }
   },
 };
+
+/**
+ * Match a BRE at the start of a string: the text of \(...\) when the pattern
+ * has a group (empty if it did not take part), otherwise the match length.
+ */
+function matchBre(str: string, pattern: string): string {
+  const ere = breToEre(pattern);
+  const match = createUserRegex(`^(?:${ere})`).match(str);
+  // A group that did not take part is undefined or null, depending on the engine
+  if (typeof match?.[1] === "string") return match[1];
+  // The empty alternative always matches, so the result lists every group.
+  const groups = createUserRegex(`(?:${ere})|`).match("");
+  if (groups && groups.length > 1) return "";
+  return String(match ? match[0].length : 0);
+}
 
 function evaluateExpr(
   args: string[],
@@ -180,17 +196,7 @@ function evaluateExpr(
     let left = parsePrimary();
     while (i < args.length && args[i] === ":") {
       i++;
-      const pattern = parsePrimary();
-      // Match from beginning of string
-      const regex = createUserRegex(`^${pattern}`);
-      const match = regex.match(left);
-      if (match) {
-        // If pattern has capturing group, return the captured string
-        // Otherwise return length of match
-        left = match[1] !== undefined ? match[1] : String(match[0].length);
-      } else {
-        left = "0";
-      }
+      left = matchBre(left, parsePrimary());
     }
     return left;
   }
@@ -207,12 +213,7 @@ function evaluateExpr(
       i++;
       const str = parsePrimary();
       const pattern = parsePrimary();
-      const regex = createUserRegex(pattern);
-      const match = regex.match(str);
-      if (match) {
-        return match[1] !== undefined ? match[1] : String(match[0].length);
-      }
-      return "0";
+      return matchBre(str, pattern);
     }
 
     if (token === "substr") {
