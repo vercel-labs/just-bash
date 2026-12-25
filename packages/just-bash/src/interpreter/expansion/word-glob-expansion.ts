@@ -784,6 +784,15 @@ async function expandQuotedCaseModification(
   const appendPart = async (part: WordPart, quoted = false): Promise<void> => {
     if (part.type === "DoubleQuoted" && part.parts.length) {
       for (const inner of part.parts) await appendPart(inner, true);
+      // Empty scalar quotes still form a field. An empty "$@" or "${a[@]}" does not.
+      if (
+        (startsNewWord || words.length === 0) &&
+        !part.parts.some((inner) =>
+          isQuotedListParameter(resolveQuotedList(ctx, inner)),
+        )
+      ) {
+        append([""], true);
+      }
       return;
     }
 

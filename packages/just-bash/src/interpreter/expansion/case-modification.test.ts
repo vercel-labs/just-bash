@@ -82,6 +82,9 @@ describe("quoted case modification of argument lists", () => {
     ['a=(ab cd); x="tail "; set -- $x"${a[@]^}"', "3\n<tail>\n<Ab>\n<Cd>\n"],
     ['a=(ab cd); x=" tail"; set -- "${a[@]^}"$x', "3\n<Ab>\n<Cd>\n<tail>\n"],
     ['a=(ab cd); x=" "; set -- pre$x"${a[@]^}"', "3\n<pre>\n<Ab>\n<Cd>\n"],
+    ['a=(ab cd); x=" "; e=; set -- "${a[@]^}"$x"$e"', "3\n<Ab>\n<Cd>\n<>\n"],
+    ['a=(ab cd); x=" "; e=; set -- "$e"$x"${a[@]^}"', "3\n<>\n<Ab>\n<Cd>\n"],
+    ['a=(ab cd); x=" "; set --; set -- "${a[@]^}"$x"$@"', "2\n<Ab>\n<Cd>\n"],
     ['a=(ab cd); x="tail"; set -- $x"${a[@]^}"', "2\n<tailAb>\n<Cd>\n"],
     [
       'shopt -s extglob; : > AbX; a=(x); set -- @("$(printf Ab)"|Other)"${a[@]^}"',
