@@ -105,6 +105,12 @@ export async function runTestCase(
     ...options.bashEnvOptions,
   });
 
+  // Some Oils cases write into _tmp without creating it. Others glob the cwd,
+  // so only scripts that name _tmp get one.
+  if (testCase.script.includes("_tmp/")) {
+    await env.fs.mkdir("/tmp/_tmp/spec-tmp", { recursive: true });
+  }
+
   // Set up /tmp with sticky bit (mode 1777) for tests that check it
   await env.fs.chmod("/tmp", 0o1777);
 

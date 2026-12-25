@@ -7,7 +7,7 @@ describe("find -exec quoting and argument boundary safety", () => {
 
     const result = await bash.exec(`
       rm -f /tmp/find-exec-injected-marker
-      mkdir -p /tmp/find-exec-injection
+      mkdir -p '/tmp/find-exec-injection/a" ; echo FIND_EXEC_INJECTED > /tmp'
       touch '/tmp/find-exec-injection/a" ; echo FIND_EXEC_INJECTED > /tmp/find-exec-injected-marker ; #.txt'
       find /tmp/find-exec-injection -type f -exec echo {} \\;
       if [ -f /tmp/find-exec-injected-marker ]; then
