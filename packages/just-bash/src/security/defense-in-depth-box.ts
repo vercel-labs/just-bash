@@ -455,6 +455,7 @@ export class DefenseInDepthBox {
     DefenseInDepthBox.trustedExecutionDepth.set(executionId, current - 1);
   }
 
+  // biome-ignore lint/correctness/noUnusedPrivateClassMembers: inspected by defense-in-depth-trusted-scope.test.ts
   private static isTrustedScopeActive(
     executionId: string | undefined,
   ): boolean {
@@ -465,10 +466,7 @@ export class DefenseInDepthBox {
 
   private static isTrustedContext(store: DefenseContext | undefined): boolean {
     if (!store || store.forceUntrusted) return false;
-    return (
-      store.trusted === true ||
-      DefenseInDepthBox.isTrustedScopeActive(store.executionId)
-    );
+    return store.trusted === true;
   }
 
   /**
