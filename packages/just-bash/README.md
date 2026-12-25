@@ -335,6 +335,8 @@ const fs = new MountableFs({
 });
 ```
 
+For a buffered copy-on-write filesystem in Node.js backed by `@vercel/drives` (`>= 1.3.3`, which exposes `drive.fs`) or any compatible `DriveFsLike` client, see [**`@just-bash/vercel-drives`**](../just-bash-vercel-drives/README.md).
+
 ## Optional Capabilities
 
 ### Network Access
