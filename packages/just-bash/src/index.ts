@@ -136,6 +136,9 @@ export type {
 } from "./transform/types.js";
 export type {
   BashExecResult,
+  BinaryExecContext,
+  BinaryExecResult,
+  BinaryExecutor,
   Command,
   CommandContext,
   ExecResult,

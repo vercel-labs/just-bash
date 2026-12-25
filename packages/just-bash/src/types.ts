@@ -330,5 +330,69 @@ export interface RuntimeCommand extends Omit<Command, "execute"> {
 }
 export type CommandRegistry = Map<string, RuntimeCommand>;
 
+/**
+ * Everything a {@link BinaryExecutor} needs to run one executable.
+ *
+ * `stdin` and the result streams are raw bytes: the shell's byte buffers are
+ * latin1-shaped strings, and the executor must not see that representation.
+ */
+export interface BinaryExecContext {
+  /** Path the shell resolved for the executable, as found in the filesystem. */
+  path: string;
+  /**
+   * Name the command was invoked by, before PATH resolution. This is what
+   * bash puts in `argv[0]` for an executed program (`prog`, `./prog`).
+   */
+  argv0: string;
+  /** Arguments after `argv0`. */
+  args: string[];
+  /** Exported environment variables visible to the command. */
+  env: Record<string, string>;
+  /** Working directory of the calling shell. */
+  cwd: string;
+  /** Command's standard input, already resolved (redirection, pipe, or shell stdin). */
+  stdin: Uint8Array;
+  /** Filesystem the executable was resolved from, for reading its data files. */
+  fs: IFileSystem;
+  /** Cooperative cancellation signal; aborts when the execution is canceled or times out. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Result of running an executable through a {@link BinaryExecutor}.
+ *
+ * Omitted streams are treated as empty, and `exitCode` becomes the command's
+ * exit status. Bytes are carried out of the executor unchanged, so a program's
+ * output reaches the next stage of a pipeline without a UTF-8 round trip.
+ */
+export interface BinaryExecResult {
+  stdout?: Uint8Array;
+  stderr?: Uint8Array;
+  exitCode: number;
+}
+
+/**
+ * Host-supplied runner for executable files that the shell resolves on PATH
+ * or by explicit path but cannot interpret itself.
+ *
+ * The shell calls it with the file's bytes before it tries to read the file as
+ * a shell script. Return a result to run the program, or `null` to decline and
+ * let the file be executed as a shell script as usual. A browser host can use
+ * this to run compiled programs through an emulator it provides.
+ *
+ * @example
+ * ```ts
+ * const bash = new Bash({
+ *   files: { "/usr/local/bin/prog": binaryProgram },
+ *   binaryExecutor: async (bytes, ctx) =>
+ *     looksLikeElf(bytes) ? runElf(bytes, ctx) : null,
+ * });
+ * ```
+ */
+export type BinaryExecutor = (
+  bytes: Uint8Array,
+  ctx: BinaryExecContext,
+) => Promise<BinaryExecResult | null> | BinaryExecResult | null;
+
 // Re-export IFileSystem for convenience
 export type { IFileSystem };

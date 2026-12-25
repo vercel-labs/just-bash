@@ -59,6 +59,9 @@ export {
 } from "./network/index.js";
 export type {
   BashExecResult,
+  BinaryExecContext,
+  BinaryExecResult,
+  BinaryExecutor,
   Command,
   CommandContext,
   ExecResult,
