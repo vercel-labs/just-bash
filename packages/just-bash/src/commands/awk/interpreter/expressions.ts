@@ -21,6 +21,7 @@ import type {
   AwkVariable,
 } from "../ast.js";
 import { awkBuiltins } from "../builtins.js";
+import { chargeStep } from "./budget.js";
 import type { AwkRuntimeContext } from "./context.js";
 import { getField, setCurrentLine, setField } from "./fields.js";
 import {
@@ -419,6 +420,7 @@ async function callUserFunction(
   args: AwkExpr[],
 ): Promise<AwkValue> {
   assertAwkDefenseContext(ctx, "user function call");
+  await withDefenseContext(ctx, "call budget", () => chargeStep(ctx));
   // Check recursion depth limit
   ctx.currentRecursionDepth++;
   if (ctx.currentRecursionDepth > ctx.maxRecursionDepth) {

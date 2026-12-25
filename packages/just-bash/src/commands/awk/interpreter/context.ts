@@ -4,6 +4,7 @@
  * Holds all state for AWK program execution.
  */
 
+import type { CommandExecutionBudget } from "../../../execution-scope.js";
 import { ConstantRegex, type RegexLike } from "../../../regex/index.js";
 import type { FeatureCoverageWriter } from "../../../types.js";
 import type { AwkFunctionDef } from "../ast.js";
@@ -58,6 +59,8 @@ export interface AwkRuntimeContext {
   fieldSep: RegexLike;
 
   // Execution limits
+  executionScope?: CommandExecutionBudget;
+  lastYield: number;
   maxIterations: number;
   maxRecursionDepth: number;
   maxOutputSize: number;
@@ -111,6 +114,7 @@ export interface CreateContextOptions {
   maxRecursionDepth?: number;
   maxOutputSize?: number;
   maxArrayElements?: number;
+  executionScope?: CommandExecutionBudget;
   fs?: AwkFileSystem;
   cwd?: string;
   exec?: (
@@ -134,9 +138,12 @@ export function createRuntimeContext(
     exec,
     coverage,
     requireDefenseContext,
+    executionScope,
   } = options;
 
   return {
+    executionScope,
+    lastYield: Date.now(),
     FS: " ",
     OFS: " ",
     ORS: "\n",
