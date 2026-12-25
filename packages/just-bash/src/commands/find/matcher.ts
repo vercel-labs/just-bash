@@ -48,7 +48,8 @@ export function evaluateExpressionWithPrune(
       // Fast path 1: Check for required directory segments (e.g., "*/pulls/*" requires "/pulls/")
       // Look for literal path segments in the pattern
       const segments = pattern.split("/");
-      for (let i = 0; i < segments.length - 1; i++) {
+      // The first segment has no "/" before it, so it cannot be required as "/seg/"
+      for (let i = 1; i < segments.length - 1; i++) {
         const seg = segments[i];
         // If segment is literal (no wildcards) and not special (. or ..), path must contain this segment
         if (
@@ -402,7 +403,8 @@ export function evaluateSimpleExpression(
       const pattern = expr.pattern;
       // Fast path: Check for required directory segments
       const segments = pattern.split("/");
-      for (let i = 0; i < segments.length - 1; i++) {
+      // The first segment has no "/" before it, so it cannot be required as "/seg/"
+      for (let i = 1; i < segments.length - 1; i++) {
         const seg = segments[i];
         if (
           seg &&
