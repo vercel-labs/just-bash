@@ -20,6 +20,7 @@ import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { parseArithmeticExpression } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
 import { GlobExpander } from "../shell/glob.js";
+import { serializeWord } from "../transform/serialize.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import {
   BadSubstitutionError,
@@ -62,7 +63,6 @@ import {
   computeIsEmpty,
   handleArrayKeys,
   handleAssignDefault,
-  handleCaseModification,
   handleDefaultValue,
   handleErrorIfUnset,
   handleIndirection,
@@ -73,6 +73,7 @@ import {
   handleTransform,
   handleUseAlternative,
   handleVarNamePrefix,
+  prepareCaseModification,
 } from "./expansion/parameter-ops.js";
 import {
   expandVariablesInPattern,
@@ -83,6 +84,7 @@ import { applyTildeExpansion } from "./expansion/tilde.js";
 import { getVariable, isVariableSet } from "./expansion/variable.js";
 import {
   expandWordWithGlobImpl,
+  hasQuotedCaseModification,
   type WordGlobExpansionDeps,
 } from "./expansion/word-glob-expansion.js";
 import { smartWordSplit } from "./expansion/word-split.js";
@@ -325,6 +327,7 @@ type BraceExpandedPart = string | WordPart;
 async function expandBracesInPartsAsync(
   ctx: InterpreterContext,
   parts: WordPart[],
+  preserveParts = false,
   operationCounter: { count: number } = { count: 0 },
 ): Promise<BraceExpandedPart[][]> {
   const chargeBraceOperation = (): void => {
@@ -336,7 +339,10 @@ async function expandBracesInPartsAsync(
       "brace expansion",
     );
   };
-  const pushBraceValue = (values: string[], value: string): void => {
+  const pushBraceValue = (
+    values: BraceExpandedPart[][],
+    value: BraceExpandedPart[],
+  ): void => {
     if (values.length >= ctx.limits.maxBraceExpansionResults) {
       throw new ExecutionLimitError(
         `brace expansion result limit exceeded (${ctx.limits.maxBraceExpansionResults})`,
@@ -351,7 +357,7 @@ async function expandBracesInPartsAsync(
 
   for (const part of parts) {
     if (part.type === "BraceExpansion") {
-      const braceValues: string[] = [];
+      const braceValues: BraceExpandedPart[][] = [];
       let hasInvalidRange = false;
       let invalidRangeLiteral = "";
       for (const item of part.items) {
@@ -369,7 +375,7 @@ async function expandBracesInPartsAsync(
           );
           if (range.expanded) {
             for (const val of range.expanded) {
-              pushBraceValue(braceValues, val);
+              pushBraceValue(braceValues, [val]);
             }
           } else {
             hasInvalidRange = true;
@@ -381,9 +387,21 @@ async function expandBracesInPartsAsync(
           const expanded = await expandBracesInPartsAsync(
             ctx,
             item.word.parts,
+            preserveParts,
             operationCounter,
           );
           for (const exp of expanded) {
+            if (preserveParts) {
+              pushBraceValue(
+                braceValues,
+                exp.map((part) =>
+                  typeof part !== "string" && part.type === "TildeExpansion"
+                    ? `~${part.user ?? ""}`
+                    : part,
+                ),
+              );
+              continue;
+            }
             // Join all parts, expanding any deferred WordParts
             const joinedParts: string[] = [];
             for (const p of exp) {
@@ -393,7 +411,7 @@ async function expandBracesInPartsAsync(
                 joinedParts.push(await expandPart(ctx, p));
               }
             }
-            pushBraceValue(braceValues, joinedParts.join(""));
+            pushBraceValue(braceValues, [joinedParts.join("")]);
           }
         }
       }
@@ -427,7 +445,7 @@ async function expandBracesInPartsAsync(
             );
           }
           chargeBraceOperation();
-          newResults.push([...result, val]);
+          newResults.push([...result, ...val]);
         }
       }
       results = newResults;
@@ -484,6 +502,7 @@ function createWordGlobDeps(): WordGlobExpansionDeps {
     expandWordAsync,
     expandWordForGlobbing,
     expandWordWithBracesAsync,
+    expandBracesInPartsAsync,
     expandWordPartsAsync,
     expandPart,
     expandParameterAsync,
@@ -516,7 +535,7 @@ function getWordText(parts: WordPart[]): string {
   return "";
 }
 
-export function hasQuotedMultiValueAt(
+function hasQuotedMultiValueAt(
   ctx: InterpreterContext,
   word: WordNode,
 ): boolean {
@@ -533,7 +552,7 @@ export function hasQuotedMultiValueAt(
           if (
             innerPart.type === "ParameterExpansion" &&
             innerPart.parameter === "@" &&
-            !innerPart.operation // plain $@ without operations
+            !innerPart.operation
           ) {
             return true;
           }
@@ -560,11 +579,23 @@ export function hasQuotedMultiValueAt(
 export async function expandRedirectTarget(
   ctx: InterpreterContext,
   word: WordNode,
+  isDup = false,
 ): Promise<{ target: string } | { error: string }> {
+  // Expand a case-modified list once, before a scalar expansion can join
+  // multiple targets into a single filename.
+  if (hasQuotedCaseModification(ctx, word.parts)) {
+    const { values } = await expandWordWithGlob(ctx, word);
+    return values.length === 1
+      ? { target: values[0] }
+      : { error: `bash: ${serializeWord(word)}: ambiguous redirect\n` };
+  }
+
   // Check for "$@" with multiple positional params - this is an ambiguous redirect
   if (hasQuotedMultiValueAt(ctx, word)) {
     return { error: "bash: $@: ambiguous redirect\n" };
   }
+
+  if (isDup) return { target: await expandWordAsync(ctx, word) };
 
   const wordParts = word.parts;
   const { hasQuoted } = analyzeWordParts(wordParts);
@@ -912,6 +943,7 @@ async function expandParameterAsync(
   ctx: InterpreterContext,
   part: ParameterExpansionPart,
   inDoubleQuotes = false,
+  expandSelectedWord = expandWordPartsAsync,
 ): Promise<string> {
   let { parameter } = part;
   const { operation } = part;
@@ -1010,7 +1042,7 @@ async function expandParameterAsync(
 
   switch (operation.type) {
     case "DefaultValue":
-      return handleDefaultValue(ctx, operation, opCtx, expandWordPartsAsync);
+      return handleDefaultValue(ctx, operation, opCtx, expandSelectedWord);
 
     case "AssignDefault":
       return handleAssignDefault(
@@ -1031,7 +1063,7 @@ async function expandParameterAsync(
       );
 
     case "UseAlternative":
-      return handleUseAlternative(ctx, operation, opCtx, expandWordPartsAsync);
+      return handleUseAlternative(ctx, operation, opCtx, expandSelectedWord);
 
     case "PatternRemoval": {
       const result = await handlePatternRemoval(
@@ -1074,13 +1106,13 @@ async function expandParameterAsync(
       return handleSubstring(ctx, parameter, value, operation);
 
     case "CaseModification": {
-      const result = await handleCaseModification(
+      const transform = await prepareCaseModification(
         ctx,
-        value,
         operation,
         expandWordPartsAsync,
         expandParameterAsync,
       );
+      const result = transform(value);
       checkStringLength(
         result,
         ctx.limits.maxStringLength,

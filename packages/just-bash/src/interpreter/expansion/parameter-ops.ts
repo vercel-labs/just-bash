@@ -528,17 +528,34 @@ export async function handleSubstring(
   return chars.slice(start).join("");
 }
 
+// Bash converts one character at a time. JS full case mappings can expand
+// a character (ß → SS) or drop an iota subscript.
+function simpleCaseMapping(char: string, mapped: string): string {
+  if (char === mapped || char <= "\x7f") return mapped;
+  if (mapped.length === char.length) return mapped;
+  if (char === "İ") return "i";
+  const decomposed = char.normalize("NFD");
+  if (decomposed.endsWith("\u0345")) {
+    const upper = `${decomposed.slice(0, -1).toUpperCase()}\u0345`.normalize(
+      "NFC",
+    );
+    if (upper.length === 1) return upper;
+  }
+  return char;
+}
+
 /**
- * Handle CaseModification operation: ${param^pattern}, ${param,pattern}
+ * Prepare the case transformation once, including any pattern expansion: ${param^pattern}, ${param,pattern}
  */
-export async function handleCaseModification(
+export async function prepareCaseModification(
   ctx: InterpreterContext,
-  value: string,
   operation: CaseModificationOp,
   expandWordPartsAsync: ExpandWordPartsAsyncFn,
   expandParameterAsync: ExpandParameterAsyncFn,
-): Promise<string> {
+  singleCodePoint = false,
+): Promise<(value: string) => string> {
   ctx.coverage?.hit("bash:expansion:case_modification");
+  let charPattern: ReturnType<typeof createUserRegex> | undefined;
   if (operation.pattern) {
     const extglob = ctx.state.shoptOptions.extglob;
     let patternRegexStr = "";
@@ -557,41 +574,43 @@ export async function handleCaseModification(
         patternRegexStr += patternToRegex(expanded, true, extglob);
       }
     }
-    let charPattern: ReturnType<typeof createUserRegex>;
     try {
       charPattern = createUserRegex(`^(?:${patternRegexStr})$`);
     } catch (error) {
       rethrowFatalExecutionError(error);
-      return value;
+      return (value) => value;
     }
-    const transform =
-      operation.direction === "upper"
-        ? (c: string) => c.toUpperCase()
-        : (c: string) => c.toLowerCase();
+  }
 
-    let result = "";
-    let converted = false;
-    for (const char of value) {
-      if (!operation.all && converted) {
-        result += char;
-      } else if (charPattern.test(char)) {
+  if (charPattern || singleCodePoint) {
+    const transform = (char: string) => {
+      if (charPattern && !charPattern.test(char)) return char;
+      const mapped =
+        operation.direction === "upper"
+          ? char.toUpperCase()
+          : char.toLowerCase();
+      return singleCodePoint ? simpleCaseMapping(char, mapped) : mapped;
+    };
+    return (value) => {
+      let result = "";
+      for (const char of value) {
         result += transform(char);
-        converted = true;
-      } else {
-        result += char;
+        if (!operation.all) {
+          return result + value.slice(char.length);
+        }
       }
-    }
-    return result;
+      return result;
+    };
   }
 
   if (operation.direction === "upper") {
     return operation.all
-      ? value.toUpperCase()
-      : value.charAt(0).toUpperCase() + value.slice(1);
+      ? (value) => value.toUpperCase()
+      : (value) => value.charAt(0).toUpperCase() + value.slice(1);
   }
   return operation.all
-    ? value.toLowerCase()
-    : value.charAt(0).toLowerCase() + value.slice(1);
+    ? (value) => value.toLowerCase()
+    : (value) => value.charAt(0).toLowerCase() + value.slice(1);
 }
 
 /**

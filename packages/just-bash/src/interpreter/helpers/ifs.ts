@@ -358,6 +358,7 @@ export function splitByIfsForExpansionEx(
     while (pos < value.length && whitespace.has(value[pos])) {
       pos++;
     }
+    hadTrailingDelimiter = pos === value.length;
   }
 
   // Now process words
