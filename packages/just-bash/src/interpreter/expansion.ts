@@ -583,7 +583,7 @@ export async function expandRedirectTarget(
 ): Promise<{ target: string } | { error: string }> {
   // Expand a case-modified list once, before a scalar expansion can join
   // multiple targets into a single filename.
-  if (word.parts.some(hasQuotedCaseModification)) {
+  if (hasQuotedCaseModification(ctx, word.parts)) {
     const { values } = await expandWordWithGlob(ctx, word);
     return values.length === 1
       ? { target: values[0] }

@@ -21,6 +21,42 @@ describe("quoted case modification of argument lists", () => {
     ['IFS=:; a=(ab cd); set -- "pre${a[*]^}post"', "1\n<preAb:Cdpost>\n"],
     ['a=(ab ba); set -- "${a[@]^[b]}"', "2\n<ab>\n<Ba>\n"],
     ['a=AB BA=BA; set -- "${a,[B]}" "${BA,[B]}"', "2\n<AB>\n<bA>\n"],
+    [
+      'a=(ab cd); ref="a[@]"; set -- "pre${!ref^}post"',
+      "2\n<preAb>\n<Cdpost>\n",
+    ],
+    ['set -- ef gh; ref=@; set -- "pre${!ref^}post"', "2\n<preEf>\n<Ghpost>\n"],
+    [
+      'a=(ab cd); b=(ef gh); declare -n ref="a[@]"; set -- "${ref}${b[@]^}"',
+      "3\n<ab>\n<cdEf>\n<Gh>\n",
+    ],
+    ['v=abc; ref=v; set -- "pre${!ref^}post"', "1\n<preAbcpost>\n"],
+    [
+      'a=(ab cd); b=(ef gh); set -- "${v:-${a[@]}}${b[@]^}"',
+      "3\n<ab>\n<cdEf>\n<Gh>\n",
+    ],
+    [
+      'b=(ef gh); v=1; set -- ab cd; set -- "${v:+pre$@post}${b[@]^}"',
+      "3\n<preab>\n<cdpostEf>\n<Gh>\n",
+    ],
+    ['a=(ab cd); set -- ${v:-"x y"}"${a[@]^}"', "2\n<x yAb>\n<Cd>\n"],
+    [
+      'a=(ab cd); : > hitAb; v=ok; set -- ${v:+"*"}"${a[@]^}"',
+      "2\n<*Ab>\n<Cd>\n",
+    ],
+    [
+      'a=(ab cd); v="x y"; set -- ${v:-"no"}"${a[@]^}"',
+      "3\n<x>\n<yAb>\n<Cd>\n",
+    ],
+    ['a=(ßa ﬃ 𐐨x); set -- "${a[@]^}"', "3\n<ßa>\n<ﬃ>\n<𐐀x>\n"],
+    ['set -- Straße; set -- "${@^^?}"', "1\n<STRAßE>\n"],
+    ['a=(İ ΣΣ); set -- "${a[@],,}"', "2\n<i>\n<σσ>\n"],
+    [
+      'a=(ab cd); set -- ${v:-x"a b"c d}"${a[@]^}"',
+      "3\n<xa bc>\n<dAb>\n<Cd>\n",
+    ],
+    ['a=(ᾈ ǅ); set -- "${a[@],}"', "2\n<ᾈ>\n<ǅ>\n"],
+    ['a=(ᾀ ᾳ); set -- "${a[@]^}"', "2\n<ᾈ>\n<ᾼ>\n"],
     ['a=(ab cd); set -- pre"${a[@]^}"post', "2\n<preAb>\n<Cdpost>\n"],
     [
       'a=(ab cd); b=(ef gh); set -- "${a[@]^}-${b[@]^}"',

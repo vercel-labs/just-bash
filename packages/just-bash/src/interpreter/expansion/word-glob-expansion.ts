@@ -25,7 +25,11 @@ import {
   splitByIfsForExpansion,
   splitByIfsForExpansionEx,
 } from "../helpers/ifs.js";
-import { resolveNameref } from "../helpers/nameref.js";
+import {
+  getNamerefTarget,
+  isNameref,
+  resolveNameref,
+} from "../helpers/nameref.js";
 import type { InterpreterContext } from "../types.js";
 import { analyzeWordParts } from "./analysis.js";
 import {
@@ -77,6 +81,7 @@ import {
   handleUnquotedVarNamePrefix,
 } from "./unquoted-expansion.js";
 import { getArrayElements } from "./variable.js";
+import { shouldUseOperationWord } from "./word-split.js";
 
 /**
  * Dependencies injected to avoid circular imports
@@ -147,7 +152,7 @@ export async function expandWordWithGlobImpl(
     hasIndirection,
   } = analyzeWordParts(wordParts);
 
-  if (wordParts.some(hasQuotedCaseModification)) {
+  if (hasQuotedCaseModification(ctx, wordParts)) {
     const hasBraces = deps.hasBraceExpansion(wordParts);
     const alternatives = hasBraces
       ? await deps.expandBracesInPartsAsync(ctx, wordParts, true)
@@ -569,6 +574,35 @@ function isQuotedListParameter(part: WordPart): part is ParameterExpansionPart {
   );
 }
 
+// Leave scalar references and indirection on a nameref to the normal handlers.
+function resolveQuotedList(ctx: InterpreterContext, part: WordPart): WordPart {
+  if (part.type !== "ParameterExpansion") return part;
+  const { parameter, operation } = part;
+  if (!operation) {
+    const target = getNamerefTarget(ctx, parameter);
+    if (target && arrayListParameter.test(target)) {
+      return { type: "ParameterExpansion", parameter: target, operation };
+    }
+  } else if (
+    operation.type === "Indirection" &&
+    operation.innerOp?.type === "CaseModification" &&
+    !isNameref(ctx, parameter)
+  ) {
+    const target = ctx.state.env.get(parameter);
+    if (
+      target &&
+      (target === "@" || target === "*" || arrayListParameter.test(target))
+    ) {
+      return {
+        type: "ParameterExpansion",
+        parameter: target,
+        operation: operation.innerOp,
+      };
+    }
+  }
+  return part;
+}
+
 async function expandQuotedListParameter(
   ctx: InterpreterContext,
   part: ParameterExpansionPart,
@@ -613,6 +647,7 @@ async function expandQuotedListParameter(
           part.operation,
           deps.expandWordPartsAsync,
           deps.expandParameterAsync,
+          true,
         )
       : undefined;
   const join = (array?.[2] ?? part.parameter) === "*";
@@ -668,21 +703,29 @@ function expandBraceTildePrefix(
   return home === prefix ? parts : [{ type: "SingleQuoted", value: home }];
 }
 
-export function hasQuotedCaseModification(part: WordPart): boolean {
-  if (part.type === "BraceExpansion") {
-    return part.items.some(
-      (item) =>
-        item.type === "Word" && item.word.parts.some(hasQuotedCaseModification),
+export function hasQuotedCaseModification(
+  ctx: InterpreterContext,
+  parts: WordPart[],
+): boolean {
+  return parts.some((part) => {
+    if (part.type === "BraceExpansion") {
+      return part.items.some(
+        (item) =>
+          item.type === "Word" &&
+          hasQuotedCaseModification(ctx, item.word.parts),
+      );
+    }
+    return (
+      part.type === "DoubleQuoted" &&
+      part.parts.some((inner) => {
+        const list = resolveQuotedList(ctx, inner);
+        return (
+          isQuotedListParameter(list) &&
+          list.operation?.type === "CaseModification"
+        );
+      })
     );
-  }
-  return (
-    part.type === "DoubleQuoted" &&
-    part.parts.some(
-      (inner) =>
-        isQuotedListParameter(inner) &&
-        inner.operation?.type === "CaseModification",
-    )
-  );
+  });
 }
 
 /** Stitch neighboring expansions by joining the last word to the next first word. */
@@ -738,26 +781,44 @@ async function expandQuotedCaseModification(
     startsNewWord ||= split.hadTrailingDelimiter;
   };
 
-  for (const part of wordParts) {
+  const appendPart = async (part: WordPart, quoted = false): Promise<void> => {
+    if (part.type === "DoubleQuoted" && part.parts.length) {
+      for (const inner of part.parts) await appendPart(inner, true);
+      return;
+    }
+
+    // Only a selected default or alternative contributes its own quote boundaries.
     if (
-      part.type === "DoubleQuoted" &&
-      part.parts.some(isQuotedListParameter)
+      part.type === "ParameterExpansion" &&
+      (part.operation?.type === "DefaultValue" ||
+        part.operation?.type === "UseAlternative") &&
+      !part.parameter.includes("[")
     ) {
-      for (const inner of part.parts) {
-        if (isQuotedListParameter(inner)) {
-          append(
-            await expandQuotedListParameter(
-              ctx,
-              inner,
-              deps,
-              ctx.limits.maxStringLength - bytes,
-            ),
-            true,
-          );
-        } else {
-          const value = await deps.expandPart(ctx, inner, true);
-          if (value) append([value], true);
+      const selected = await shouldUseOperationWord(ctx, part);
+      if (selected) {
+        for (const inner of selected) {
+          if (!quoted && inner.type === "Literal") appendUnquoted(inner.value);
+          else await appendPart(inner, quoted);
         }
+        return;
+      }
+    }
+
+    if (quoted) {
+      const list = resolveQuotedList(ctx, part);
+      if (isQuotedListParameter(list)) {
+        append(
+          await expandQuotedListParameter(
+            ctx,
+            list,
+            deps,
+            ctx.limits.maxStringLength - bytes,
+          ),
+          true,
+        );
+      } else {
+        const value = await deps.expandPart(ctx, part, true);
+        if (value) append([value], true);
       }
     } else if (part.type === "Glob") {
       const pattern = await deps.expandWordForGlobbing(ctx, {
@@ -795,7 +856,8 @@ async function expandQuotedCaseModification(
         appendUnquoted(value);
       }
     }
-  }
+  };
+  for (const part of wordParts) await appendPart(part);
 
   const expanded: string[] = [];
   for (const { value, globPattern, hasGlob } of words) {
