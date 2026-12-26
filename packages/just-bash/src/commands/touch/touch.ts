@@ -80,20 +80,27 @@ async function getParentError(
   // ReadWriteFs, so a file directly in the cwd is always left to the write.
   if (parent === ctx.cwd) return undefined;
 
-  // When the parent is missing, look further up for a file standing in the path.
-  for (let dir = parent; ; dir = dirname(dir)) {
+  // When the parent is missing, look from the top down for a file standing in
+  // the path. The first missing directory ends the search, so a deep path that
+  // does not exist costs a few lookups rather than one per level.
+  let dir = parent;
+  let end = 0;
+  for (;;) {
     try {
       const stat = await ctx.fs.stat(dir);
       if (!stat.isDirectory) return "Not a directory";
-      return dir === parent ? undefined : "No such file or directory";
+      if (dir === parent) return undefined;
     } catch (error) {
       rethrowFatalExecutionError(error);
       const code = getErrorCode(error);
       if (code === "ENOTDIR") return "Not a directory";
       if (code === "ELOOP") return "Too many levels of symbolic links";
-      if (code !== "ENOENT" && dir === parent) return undefined;
-      if (code !== "ENOENT" || dir === "/") return "No such file or directory";
+      if (dir !== parent) return "No such file or directory";
+      if (code !== "ENOENT") return undefined;
     }
+    end = parent.indexOf("/", end + 1);
+    if (end === -1) return "No such file or directory";
+    dir = parent.slice(0, end);
   }
 }
 

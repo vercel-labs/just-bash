@@ -113,6 +113,25 @@ describe("touch parent lookup", () => {
     });
   });
 
+  it("does not look up every level of a deep missing path", async () => {
+    let lookups = 0;
+    class CountingFs extends InMemoryFs {
+      override async stat(path: string) {
+        lookups++;
+        return super.stat(path);
+      }
+    }
+    const env = new Bash({ fs: new CountingFs(), cwd: "/" });
+    const file = `/${"a/".repeat(500)}new`;
+    lookups = 0;
+    expect(await env.exec(`touch ${file}`)).toMatchObject({
+      stdout: "",
+      stderr: `touch: cannot touch '${file}': No such file or directory\n`,
+      exitCode: 1,
+    });
+    expect(lookups).toBeLessThan(10);
+  });
+
   it("reports a symlink loop", async () => {
     const env = new Bash();
     await env.exec("ln -s loop loop");
