@@ -1,6 +1,10 @@
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { dirname } from "../../fs/path-utils.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import { getErrorMessage } from "../../interpreter/helpers/errors.js";
+import {
+  getErrorCode,
+  getErrorMessage,
+} from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -60,6 +64,44 @@ function parseDateString(dateStr: string): Date | null {
   }
 
   return null;
+}
+
+/**
+ * Why a new file cannot be created at `path`, judged by its parent directory.
+ * writeFile creates missing parents, so touch has to ask before it writes.
+ * Any other lookup failure returns undefined and is left to the write.
+ */
+async function getParentError(
+  ctx: RuntimeCommandContext,
+  path: string,
+): Promise<string | undefined> {
+  const parent = dirname(path);
+  // The default cwd is not created on a filesystem without sync writes, such as
+  // ReadWriteFs, so a file directly in the cwd is always left to the write.
+  if (parent === ctx.cwd) return undefined;
+
+  // When the parent is missing, look from the top down for a file standing in
+  // the path. The first missing directory ends the search, so a deep path that
+  // does not exist costs a few lookups rather than one per level.
+  let dir = parent;
+  let end = 0;
+  for (;;) {
+    try {
+      const stat = await ctx.fs.stat(dir);
+      if (!stat.isDirectory) return "Not a directory";
+      if (dir === parent) return undefined;
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      const code = getErrorCode(error);
+      if (code === "ENOTDIR") return "Not a directory";
+      if (code === "ELOOP") return "Too many levels of symbolic links";
+      if (dir !== parent) return "No such file or directory";
+      if (code !== "ENOENT") return undefined;
+    }
+    end = parent.indexOf("/", end + 1);
+    if (end === -1) return "No such file or directory";
+    dir = parent.slice(0, end);
+  }
 }
 
 export const touchCommand: RuntimeCommand = {
@@ -171,6 +213,12 @@ export const touchCommand: RuntimeCommand = {
         if (!exists) {
           if (noCreate) {
             // -c: don't create, just skip
+            continue;
+          }
+          const parentError = await getParentError(ctx, fullPath);
+          if (parentError) {
+            stderr += `touch: cannot touch '${file}': ${parentError}\n`;
+            exitCode = 1;
             continue;
           }
           await ctx.fs.writeFile(fullPath, "");
