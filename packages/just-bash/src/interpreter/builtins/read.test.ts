@@ -230,15 +230,32 @@ describe("read builtin", () => {
       expect(result.stderr).toBe("");
     });
 
-    it("should stop at a multibyte -d delimiter in piped input", async () => {
+    // Expected bytes recorded from GNU bash 5.3 with LC_ALL=C.UTF-8.
+    it.each([
+      ["-rd é", "aébéc", "61", "a9 62 c3 a9 63"],
+      ["-rd é", "aèb", "61", "a8 62"],
+      ["-rn 5 -d é", "abécd", "61 62", "a9 63 64"],
+      ["-d é", "a\\\\ébéc", "61 c3 a9 62", "a9 63"],
+      ["-n 2 -d é", "a\\\\ébc", "61 c3 a9", "62 63"],
+      ["-n 3 -d é", "a\\\\ébc", "61 c3 a9 62", "63"],
+    ])("should delimit piped input at the first byte of a multibyte -d: read %s < %s", async (flags, input, value, rest) => {
       const env = new Bash();
       const result = await env.exec(`
-        printf 'aébéc' | { read -rd é A; read -rd é B; read -rd é C; echo "$A|$B|$C"; }
-        printf 'abécd' | { read -rn 5 -d é A; read -r B; echo "$A|$B"; }
-        printf 'a\\\\ébéc' | { read -d é A; echo "$A"; }
-        printf 'a😀b' | { read -rd 😀 A; echo "$A"; }
+        printf '${input}' | { IFS= read ${flags} A; printf %s "$A" | od -An -t x1; od -An -t x1; }
       `);
-      expect(result.stdout).toBe("a|b|c\nab|cd\naéb\na\n");
+      const lines = result.stdout.trimEnd().split("\n");
+      expect(lines.map((l) => l.trim())).toEqual([value, rest]);
+      expect(result.stderr).toBe("");
+    });
+
+    it("should use the first byte of a multibyte -d in the C locale", async () => {
+      const env = new Bash();
+      const result = await env.exec(`
+        export LC_ALL=C
+        printf 'aéb' | { IFS= read -rd é A; printf %s "$A" | od -An -t x1; od -An -t x1; }
+      `);
+      const lines = result.stdout.trimEnd().split("\n");
+      expect(lines.map((l) => l.trim())).toEqual(["61", "a9 62"]);
       expect(result.stderr).toBe("");
     });
 

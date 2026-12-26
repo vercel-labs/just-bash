@@ -321,12 +321,11 @@ export function handleRead(
   const byteAt = (index: number): number => effectiveStdin.charCodeAt(index);
   const charLengthAt = (pos: number): number =>
     decodeUtf8 ? utf8SequenceLengthAt(byteAt, pos) : 1;
-  // The delimiter as it appears in the input: its UTF-8 bytes when decoding
-  // byte input, so `-d é` matches the two bytes of a piped `é`.
-  const delimiterInput =
-    decodeUtf8 && utf8ByteLength(effectiveDelimiter) > 1
-      ? latin1FromBytes(encodeUtf8ToBytes(effectiveDelimiter))
-      : effectiveDelimiter;
+  // Bash compares input with the first byte of the -d argument in any locale,
+  // so `-d é` stops at 0xC3 and leaves 0xA9 for the next read.
+  const delimiterInput = inputIsBytes
+    ? latin1FromBytes(encodeUtf8ToBytes(effectiveDelimiter)).slice(0, 1)
+    : effectiveDelimiter;
   const isDelimiterAt = (pos: number): boolean =>
     effectiveStdin.startsWith(delimiterInput, pos);
 
@@ -422,9 +421,14 @@ export function handleRead(
         }
         if (isDelimiterAt(inputPos + 1)) {
           // Backslash-delimiter (non-newline): counts as one char (the escaped delimiter)
-          inputPos += 1 + delimiterInput.length;
+          // and keeps the rest of a multibyte character it starts.
+          const length = Math.max(
+            delimiterInput.length,
+            charLengthAt(inputPos + 1),
+          );
+          appendLine(effectiveStdin.slice(inputPos + 1, inputPos + 1 + length));
+          inputPos += 1 + length;
           charCount++;
-          appendLine(delimiterInput);
           consumed = inputPos;
           continue;
         }
