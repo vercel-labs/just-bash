@@ -12,6 +12,7 @@
 
 import type {
   ArithAssignmentOperator,
+  ArithBinaryNode,
   ArithExpr,
   ArithmeticExpressionNode,
 } from "../ast/types.js";
@@ -148,6 +149,7 @@ function parseArithComma(
 
   currentPos = skipArithWhitespace(input, currentPos);
   while (input[currentPos] === ",") {
+    p.checkIterationLimit();
     const op = ",";
     currentPos++; // Skip comma
     if (isMissingOperand(input, currentPos)) {
@@ -155,6 +157,9 @@ function parseArithComma(
     }
     const { expr: right, pos: p2 } = parseArithTernary(p, input, currentPos);
     left = { type: "ArithBinary", operator: ",", left, right };
+    if (p2 <= currentPos) {
+      break;
+    }
     currentPos = skipArithWhitespace(input, p2);
   }
 
@@ -166,7 +171,7 @@ function parseArithTernary(
   input: string,
   pos: number,
 ): { expr: ArithExpr; pos: number } {
-  let { expr: condition, pos: currentPos } = parseArithLogicalOr(p, input, pos);
+  let { expr: condition, pos: currentPos } = parseArithBinary(p, input, pos);
 
   currentPos = skipArithWhitespace(input, currentPos);
   if (input[currentPos] === "?") {
@@ -194,318 +199,113 @@ function parseArithTernary(
   return { expr: condition, pos: currentPos };
 }
 
-function parseArithLogicalOr(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithLogicalAnd(p, input, pos);
+type ArithBinaryOperator = ArithBinaryNode["operator"];
 
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (input.slice(currentPos, currentPos + 2) === "||") {
-      const op = "||";
-      currentPos += 2;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithLogicalAnd(
-        p,
-        input,
-        currentPos,
-      );
-      left = { type: "ArithBinary", operator: "||", left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
-  }
-
-  return { expr: left, pos: currentPos };
+interface BinaryOpMatch {
+  op: ArithBinaryOperator;
+  prec: number;
+  length: number;
 }
 
-function parseArithLogicalAnd(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithBitwiseOr(p, input, pos);
+/**
+ * Peek a left-associative binary arithmetic operator at `pos` with its
+ * precedence level (1 = lowest `||`, 10 = highest `* / %`).
+ */
+function peekArithBinaryOp(input: string, pos: number): BinaryOpMatch | null {
+  const ch = input[pos];
+  if (ch === undefined) return null;
+  const next = input[pos + 1];
 
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (input.slice(currentPos, currentPos + 2) === "&&") {
-      const op = "&&";
-      currentPos += 2;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithBitwiseOr(
-        p,
-        input,
-        currentPos,
-      );
-      left = { type: "ArithBinary", operator: "&&", left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
+  switch (ch) {
+    case "|":
+      return next === "|"
+        ? { op: "||", prec: 1, length: 2 }
+        : { op: "|", prec: 3, length: 1 };
+    case "&":
+      return next === "&"
+        ? { op: "&&", prec: 2, length: 2 }
+        : { op: "&", prec: 5, length: 1 };
+    case "^":
+      return { op: "^", prec: 4, length: 1 };
+    case "=":
+      return next === "=" ? { op: "==", prec: 6, length: 2 } : null;
+    case "!":
+      return next === "=" ? { op: "!=", prec: 6, length: 2 } : null;
+    case "<":
+      if (next === "<") return { op: "<<", prec: 8, length: 2 };
+      if (next === "=") return { op: "<=", prec: 7, length: 2 };
+      return { op: "<", prec: 7, length: 1 };
+    case ">":
+      if (next === ">") return { op: ">>", prec: 8, length: 2 };
+      if (next === "=") return { op: ">=", prec: 7, length: 2 };
+      return { op: ">", prec: 7, length: 1 };
+    case "+":
+      return next === "+" ? null : { op: "+", prec: 9, length: 1 };
+    case "-":
+      return next === "-" ? null : { op: "-", prec: 9, length: 1 };
+    case "*":
+      return next === "*" ? null : { op: "*", prec: 10, length: 1 };
+    case "/":
+      return { op: "/", prec: 10, length: 1 };
+    case "%":
+      return { op: "%", prec: 10, length: 1 };
+    default:
+      return null;
   }
-
-  return { expr: left, pos: currentPos };
 }
 
-function parseArithBitwiseOr(
+/**
+ * Parse all left-associative binary operators (`||` through `* / %`) in a
+ * single iterative shunting-yard loop so nested arithmetic expressions do not
+ * multiply JS call-stack depth across 10 recursive precedence functions.
+ */
+function parseArithBinary(
   p: Parser,
   input: string,
   pos: number,
 ): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithBitwiseXor(p, input, pos);
+  const first = parseArithPower(p, input, pos);
+  const values: ArithExpr[] = [first.expr];
+  const ops: Array<{ op: ArithBinaryOperator; prec: number }> = [];
+  let currentPos = first.pos;
+
+  const reduce = () => {
+    const top = ops.pop();
+    const right = values.pop();
+    const left = values.pop();
+    if (top && left && right) {
+      values.push({ type: "ArithBinary", operator: top.op, left, right });
+    }
+  };
 
   while (true) {
     currentPos = skipArithWhitespace(input, currentPos);
-    if (input[currentPos] === "|" && input[currentPos + 1] !== "|") {
-      const op = "|";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithBitwiseXor(
-        p,
-        input,
-        currentPos,
-      );
-      left = { type: "ArithBinary", operator: "|", left, right };
-      currentPos = p2;
-    } else {
+    const match = peekArithBinaryOp(input, currentPos);
+    if (!match) {
       break;
     }
-  }
-
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithBitwiseXor(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithBitwiseAnd(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (input[currentPos] === "^") {
-      const op = "^";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithBitwiseAnd(
-        p,
-        input,
-        currentPos,
-      );
-      left = { type: "ArithBinary", operator: "^", left, right };
-      currentPos = p2;
-    } else {
+    p.checkIterationLimit();
+    currentPos += match.length;
+    if (isMissingOperand(input, currentPos)) {
+      return makeMissingOperandError(match.op, currentPos);
+    }
+    while (ops.length > 0 && ops[ops.length - 1].prec >= match.prec) {
+      reduce();
+    }
+    const { expr: rhs, pos: p2 } = parseArithPower(p, input, currentPos);
+    ops.push({ op: match.op, prec: match.prec });
+    values.push(rhs);
+    if (p2 <= currentPos) {
       break;
     }
+    currentPos = p2;
   }
 
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithBitwiseAnd(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithEquality(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (input[currentPos] === "&" && input[currentPos + 1] !== "&") {
-      const op = "&";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithEquality(p, input, currentPos);
-      left = { type: "ArithBinary", operator: "&", left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
+  while (ops.length > 0) {
+    reduce();
   }
 
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithEquality(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithRelational(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (
-      input.slice(currentPos, currentPos + 2) === "==" ||
-      input.slice(currentPos, currentPos + 2) === "!="
-    ) {
-      const op = input.slice(currentPos, currentPos + 2) as "==" | "!=";
-      currentPos += 2;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithRelational(
-        p,
-        input,
-        currentPos,
-      );
-      left = { type: "ArithBinary", operator: op, left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
-  }
-
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithRelational(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithShift(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (
-      input.slice(currentPos, currentPos + 2) === "<=" ||
-      input.slice(currentPos, currentPos + 2) === ">="
-    ) {
-      const op = input.slice(currentPos, currentPos + 2) as "<=" | ">=";
-      currentPos += 2;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithShift(p, input, currentPos);
-      left = { type: "ArithBinary", operator: op, left, right };
-      currentPos = p2;
-    } else if (input[currentPos] === "<" || input[currentPos] === ">") {
-      const op = input[currentPos] as "<" | ">";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithShift(p, input, currentPos);
-      left = { type: "ArithBinary", operator: op, left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
-  }
-
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithShift(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithAdditive(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (
-      input.slice(currentPos, currentPos + 2) === "<<" ||
-      input.slice(currentPos, currentPos + 2) === ">>"
-    ) {
-      const op = input.slice(currentPos, currentPos + 2) as "<<" | ">>";
-      currentPos += 2;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithAdditive(p, input, currentPos);
-      left = { type: "ArithBinary", operator: op, left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
-  }
-
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithAdditive(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithMultiplicative(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (
-      (input[currentPos] === "+" || input[currentPos] === "-") &&
-      input[currentPos + 1] !== input[currentPos]
-    ) {
-      const op = input[currentPos] as "+" | "-";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithMultiplicative(
-        p,
-        input,
-        currentPos,
-      );
-      left = { type: "ArithBinary", operator: op, left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
-  }
-
-  return { expr: left, pos: currentPos };
-}
-
-function parseArithMultiplicative(
-  p: Parser,
-  input: string,
-  pos: number,
-): { expr: ArithExpr; pos: number } {
-  let { expr: left, pos: currentPos } = parseArithPower(p, input, pos);
-
-  while (true) {
-    currentPos = skipArithWhitespace(input, currentPos);
-    if (input[currentPos] === "*" && input[currentPos + 1] !== "*") {
-      const op = "*";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithPower(p, input, currentPos);
-      left = { type: "ArithBinary", operator: "*", left, right };
-      currentPos = p2;
-    } else if (input[currentPos] === "/" || input[currentPos] === "%") {
-      const op = input[currentPos] as "/" | "%";
-      currentPos++;
-      if (isMissingOperand(input, currentPos)) {
-        return makeMissingOperandError(op, currentPos);
-      }
-      const { expr: right, pos: p2 } = parseArithPower(p, input, currentPos);
-      left = { type: "ArithBinary", operator: op, left, right };
-      currentPos = p2;
-    } else {
-      break;
-    }
-  }
-
-  return { expr: left, pos: currentPos };
+  return { expr: values[0], pos: currentPos };
 }
 
 function parseArithPower(
@@ -608,12 +408,16 @@ function parseArithPostfix(
   // because assignment applies to the full concatenated name
   const parts: ArithExpr[] = [expr];
   while (canStartConcatPrimary(input, currentPos)) {
+    p.checkIterationLimit();
     const { expr: nextExpr, pos: nextPos } = parseArithPrimary(
       p,
       input,
       currentPos,
       true, // Skip assignment check for concat parts
     );
+    if (nextPos <= currentPos) {
+      break;
+    }
     parts.push(nextExpr);
     currentPos = nextPos;
   }

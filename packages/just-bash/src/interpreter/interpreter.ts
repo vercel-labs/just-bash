@@ -28,6 +28,10 @@ import {
 } from "../encoding.js";
 import { ExecutionOutputAccumulator } from "../execution-output.js";
 import type { ExecutionScope } from "../execution-scope.js";
+import {
+  isFatalExecutionError,
+  rethrowFatalExecutionError,
+} from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { mapToRecord } from "../helpers/env.js";
 import type { ExecutionLimits } from "../limits.js";
@@ -70,6 +74,7 @@ import {
   BraceExpansionError,
   BreakError,
   ContinueError,
+  ControlFlowError,
   ErrexitError,
   ExecutionAbortedError,
   ExecutionLimitError,
@@ -244,6 +249,7 @@ export class Interpreter {
     );
 
     for (const statement of node.statements) {
+      this.ctx.executionScope.throwIfAborted("script");
       try {
         const result = await this.executeStatement(statement);
         // Decode each statement's stdout to text via its explicit `stdoutKind`
@@ -430,6 +436,7 @@ export class Interpreter {
 
   private async executeStatement(node: StatementNode): Promise<ExecResult> {
     this.assertDefenseContext("statement");
+    this.ctx.executionScope.throwIfAborted("statement");
 
     // Check for abort signal (cooperative cancellation by timeout command)
     if (this.ctx.state.signal?.aborted) {
@@ -552,7 +559,11 @@ export class Interpreter {
       result = await this.executeCommandInner(node, stdin, stdinOwned);
     } catch (error) {
       await releaseProcessSubstitutions(this.ctx, procSubMark).catch(
-        () => undefined,
+        (cleanupError: unknown) => {
+          if (!isFatalExecutionError(error)) {
+            rethrowFatalExecutionError(cleanupError);
+          }
+        },
       );
       throw error;
     }
@@ -576,6 +587,7 @@ export class Interpreter {
     stdinOwned: boolean,
   ): Promise<ExecResult> {
     this.assertDefenseContext("command");
+    this.ctx.executionScope.throwIfAborted("command");
 
     this.ctx.coverage?.hit(`bash:cmd:${node.type}`);
     switch (node.type) {
@@ -975,6 +987,7 @@ export class Interpreter {
         preparedRedirections.stdinUnavailable,
       );
     } catch (error) {
+      rethrowFatalExecutionError(error);
       // For break/continue, we still need to apply redirections before propagating
       // This handles cases like "break > file" where the file should be created
       if (error instanceof BreakError || error instanceof ContinueError) {
@@ -1213,6 +1226,10 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) {
+            throw error;
+          }
           return failure(
             `bash: arithmetic expression: ${(error as Error).message}\n`,
           );
@@ -1249,6 +1266,10 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) {
+            throw error;
+          }
           const exitCode = error instanceof ArithmeticError ? 1 : 2;
           return failure(
             `bash: conditional expression: ${(error as Error).message}\n`,

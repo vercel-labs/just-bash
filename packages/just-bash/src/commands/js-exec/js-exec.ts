@@ -2,6 +2,11 @@
 
 import { decodeBytesToUtf8 } from "../../encoding.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
+import { SecurityViolationError } from "../../security/defense-in-depth-box.js";
 import type { ExecResult, RuntimeCommand } from "../../types.js";
 import { hasHelpFlag } from "../help.js";
 import { executeWithRun } from "./run-runtime.js";
@@ -142,6 +147,13 @@ export const jsExecCommand: RuntimeCommand = {
         source = await ctx.fs.readFile(filePath);
         scriptPath = filePath;
       } catch (error) {
+        if (
+          error instanceof SecurityViolationError ||
+          error instanceof ExecutionLimitError ||
+          error instanceof ExecutionAbortedError
+        ) {
+          throw error;
+        }
         return {
           exitCode: 2,
           stderr: `js-exec: can't open file '${parsed.scriptFile}': ${sanitizeErrorMessage((error as Error).message)}\n`,

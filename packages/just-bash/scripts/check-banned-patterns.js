@@ -36,16 +36,19 @@ import { fileURLToPath } from "node:url";
  * @property {RegExp[]} [fileAutoSafe] - Patterns that make the containing file safe
  * @property {RegExp} [filePattern] - Optional file path regex to scope the rule
  * @property {boolean} [scanSecurity] - Run this rule in audited security modules
+ * @property {boolean} [matchTwoLines] - Test pattern against `${line}\n${nextLine}` (for wrapped multi-line declarations)
  */
 
 /** @type {BannedPattern[]} */
 const BANNED_PATTERNS = [
   {
     name: "Record<string, T> variable declaration",
-    // Match: const/let/var NAME: Record<string, or NAME = {} as Record<string,
-    // This targets actual object creation, not type annotations
+    // Match: const/let/var NAME: Record<string, (including Biome-wrapped multi-line)
+    // or NAME = {} as Record<string,
+    // Anchored on line i so matchTwoLines never double-reports on line i+1.
     pattern:
-      /(?:const|let|var)\s+\w+\s*(?::\s*Record\s*<\s*string\s*,|=\s*\{[^}]*\}\s*as\s*Record\s*<\s*string\s*,)/,
+      /^[^\n]*(?:const|let|var)\s+\w+\s*(?::\s*Record\s*<\s*(?:string\s*,|\r?\n\s*string\s*,)|=\s*\{[^}]*\}\s*as\s*Record\s*<\s*(?:string\s*,|\r?\n\s*string\s*,))/,
+    matchTwoLines: true,
     message:
       "Record<string, T> objects are vulnerable to prototype pollution when\n" +
       "accessed with user-controlled keys (e.g., obj[userInput] could access __proto__).",
@@ -310,6 +313,19 @@ const BANNED_PATTERNS = [
     ],
   },
   {
+    name: "Direct new Worker() construction outside isolated-worker.ts",
+    // Skip comment lines
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bnew\s+Worker\s*\(/,
+    filePattern:
+      /src\/(?!commands\/worker-bridge\/isolated-worker\.ts$).*\.ts$/,
+    scanSecurity: true,
+    message:
+      "Direct new Worker() calls bypass host process.env stripping and resource-limit defaults.",
+    solutions: [
+      "Use createIsolatedWorker() from src/commands/worker-bridge/isolated-worker.ts",
+    ],
+  },
+  {
     name: "Module._load/_resolveFilename access outside approved worker module",
     // Skip comment lines
     pattern: /^(?!\s*(?:\/\/|\/?\*)).*\._(?:load|resolveFilename)\s*\(/,
@@ -515,6 +531,29 @@ const BANNED_PATTERNS = [
       "Use asQueryRecord(value) for auditable, type-safe property access.",
     solutions: ["Use asQueryRecord(value) from safe-object.ts"],
     autoSafe: [/asQueryRecord/],
+  },
+  {
+    name: "Raw JSON.stringify() in query-engine/yq",
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bJSON\.stringify\s*\(/,
+    filePattern: /src\/commands\/(?:query-engine|yq)\/.*\.ts$/,
+    message:
+      "Raw JSON.stringify() on QueryValue inputs bypasses output/string size limits and\n" +
+      "expands shared-reference DAGs exponentially.",
+    solutions: [
+      "Use formatJsonValue() from query-engine/json-output.ts for bounded serialization",
+      "Use formatValueForError() from query-engine/json-output.ts for error previews",
+    ],
+  },
+  {
+    name: "Raw Array.prototype.flat() in query-engine/yq",
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\.flat\s*\(/,
+    filePattern: /src\/commands\/(?:query-engine|yq)\/.*\.ts$/,
+    message:
+      "Raw .flat() bypasses query element, depth, and work limits and expands shared\n" +
+      "DAGs exponentially into multi-million-element arrays.",
+    solutions: [
+      "Use an iterative bounded loop enforcing assertQueryResultCapacity(), maxDepth, and chargeQueryWork()",
+    ],
   },
   {
     name: "Inline WASM hook callback in worker modules",
@@ -778,6 +817,21 @@ const BANNED_PATTERNS = [
       "Route nested execution through InterpreterContext.execFn",
     ],
   },
+  {
+    name: "Raw JSON.parse() call outside safeJsonParse wrapper",
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bJSON\.parse\s*\(/,
+    filePattern:
+      /src\/(?!utils\/json\.ts$)(?!comparison-tests\/)(?!.*\.test\.ts$).*\.ts$/,
+    scanSecurity: true,
+    message:
+      "Raw JSON.parse() returns `any` (bypassing TypeScript shape checks, enabling\n" +
+      'fake array-like `{ "length": 1e8 }` DoS bugs) and creates prototypal objects\n' +
+      "without input length, nesting depth, or element bounds.",
+    solutions: [
+      "Use safeJsonParse(), safeJsonParseObject(), or safeJsonParseArray() from src/utils/json.ts",
+      "Always validate the parsed shape (e.g. safeJsonParseArray/safeJsonParseObject)",
+    ],
+  },
 ];
 
 // A suppression must state a concrete reason. Merely placing the token in a
@@ -983,7 +1037,10 @@ function scanFile(filePath) {
         pattern.pattern.source,
         pattern.pattern.flags,
       );
-      if (testPattern.test(line)) {
+      const target = pattern.matchTwoLines
+        ? `${line}\n${lines[i + 1] ?? ""}`
+        : line;
+      if (testPattern.test(target)) {
         const result = isLineSafe(lines, i, pattern, filePath);
         if (!result.safe) {
           violations.push({

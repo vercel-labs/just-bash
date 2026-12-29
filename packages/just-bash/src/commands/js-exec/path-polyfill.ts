@@ -67,21 +67,27 @@ export const PATH_MODULE_SOURCE = `
   function dirname(p) {
     if (p.length === 0) return '.';
     var hasRoot = p.charCodeAt(0) === 47;
-    var end = -1;
-    for (var i = p.length - 1; i >= 1; i--) {
-      if (p.charCodeAt(i) === 47) { end = i; break; }
+    var end = p.length - 1;
+    while (end >= 1 && p.charCodeAt(end) === 47) end--;
+    var slash = -1;
+    for (var i = end; i >= 1; i--) {
+      if (p.charCodeAt(i) === 47) { slash = i; break; }
     }
-    if (end === -1) return hasRoot ? '/' : '.';
-    if (hasRoot && end === 0) return '/';
-    return p.slice(0, end);
+    if (slash === -1) return hasRoot ? '/' : '.';
+    while (slash > 1 && p.charCodeAt(slash - 1) === 47) slash--;
+    if (hasRoot && slash === 0) return '/';
+    return p.slice(0, slash);
   }
 
   function basename(p, ext) {
+    var end = p.length;
+    while (end > 0 && p.charCodeAt(end - 1) === 47) end--;
+    if (end === 0) return '';
     var start = 0;
-    for (var i = p.length - 1; i >= 0; i--) {
+    for (var i = end - 1; i >= 0; i--) {
       if (p.charCodeAt(i) === 47) { start = i + 1; break; }
     }
-    var base = p.slice(start);
+    var base = p.slice(start, end);
     if (ext && base.endsWith(ext)) {
       base = base.slice(0, base.length - ext.length);
     }

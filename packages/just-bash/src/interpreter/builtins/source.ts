@@ -2,6 +2,7 @@
  * source/. - Execute commands from a file in current environment builtin
  */
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { type ParseException, parse } from "../../parser/parser.js";
 import { describeParseError } from "../../parser/types.js";
 import type { ExecResult } from "../../types.js";
@@ -33,7 +34,8 @@ export async function handleSource(
     try {
       content = await ctx.fs.readFile(directPath);
       _resolvedPath = directPath;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       // File not found
     }
   } else {
@@ -52,7 +54,8 @@ export async function handleSource(
         content = await ctx.fs.readFile(candidate);
         _resolvedPath = candidate;
         break;
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // File doesn't exist in this PATH directory, continue searching
       }
     }
@@ -63,7 +66,8 @@ export async function handleSource(
       try {
         content = await ctx.fs.readFile(directPath);
         _resolvedPath = directPath;
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // File not found
       }
     }

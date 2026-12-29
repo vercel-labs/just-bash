@@ -1,4 +1,5 @@
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { mergeToNullPrototype } from "../../helpers/env.js";
 import { BASH_VERSION } from "../../shell-metadata.js";
 import type {
@@ -229,24 +230,26 @@ async function runShell(
   const scriptPath = operands[0];
   const scriptArgs = operands.slice(1);
 
+  let scriptContent: string;
   try {
     const fullPath = ctx.fs.resolvePath(ctx.cwd, scriptPath);
-    const scriptContent = await ctx.fs.readFile(fullPath);
-    return executeScript(
-      scriptContent,
-      scriptPath,
-      scriptArgs,
-      ctx,
-      setup,
-      scriptPath,
-    );
-  } catch {
+    scriptContent = await ctx.fs.readFile(fullPath);
+  } catch (error) {
+    rethrowFatalExecutionError(error);
     return {
       stdout: "",
       stderr: `${shell}: ${scriptPath}: No such file or directory\n`,
       exitCode: 127,
     };
   }
+  return executeScript(
+    scriptContent,
+    scriptPath,
+    scriptArgs,
+    ctx,
+    setup,
+    scriptPath,
+  );
 }
 
 async function executeScript(

@@ -456,7 +456,8 @@ export const grepCommand: RuntimeCommand = {
       for (const p of patterns) {
         try {
           buildRegex(p, { mode: regexMode });
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           return {
             stdout: "",
             stderr: `grep: invalid regular expression: ${p}\n`,
@@ -484,7 +485,8 @@ export const grepCommand: RuntimeCommand = {
       regex = regexResult.regex;
       kResetGroup = regexResult.kResetGroup;
       preFilter = regexResult.preFilter;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `grep: invalid regular expression: ${patterns.join("\n")}\n`,
@@ -503,6 +505,7 @@ export const grepCommand: RuntimeCommand = {
         countOnly,
         filename: "",
         onlyMatching,
+        skipEmptyOnlyMatching: true,
         beforeContext,
         afterContext,
         maxCount,
@@ -732,6 +735,7 @@ export const grepCommand: RuntimeCommand = {
               countOnly,
               filename: showFilename ? file : "",
               onlyMatching,
+              skipEmptyOnlyMatching: true,
               beforeContext,
               afterContext,
               maxCount,

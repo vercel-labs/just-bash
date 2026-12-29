@@ -275,10 +275,6 @@ const SKIP_TESTS: Map<string, string> = new Map<string, string>([
     "@sh format with string interpolation not supported",
   ],
   [
-    'man.test:. == {"b": {"d": (4 + 1e-20), "c": 3}, "a":1}',
-    "floating point comparison with epsilon",
-  ],
-  [
     "man.test:.[] as {$a, $b, c: {$d, $e}} ?// {$a, $b, c: [{$d, $e}]} | {$a, $b, $d, $e}",
     "?// alternative with complex destructuring patterns",
   ],
@@ -417,7 +413,6 @@ const SKIP_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\.\[\d+\.\d+:\d+\.\d+\] =/, reason: "Float slice assignment" },
 
   // del/delpaths edge cases
-  { pattern: /try delpaths\(\d+\)/, reason: "delpaths type error" },
   { pattern: /del\(\.\),/, reason: "del(.) expression" },
   { pattern: /del\(empty\)/, reason: "del(empty) expression" },
   { pattern: /del\(\(\.[^)]+,\.[^)]+\)/, reason: "del with comma expressions" },

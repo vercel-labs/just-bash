@@ -10,7 +10,7 @@
     "command": "jq -n '$ARGS.positional' --jsonargs 1 notjson",
     "files": {},
     "stdout": "",
-    "stderr": "jq: invalid JSON text passed to --jsonargs\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq\n",
+    "stderr": "jq: invalid JSON text passed to --jsonargs\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.org\n",
     "exitCode": 2
   },
   "5b80bd165b8916e2": {

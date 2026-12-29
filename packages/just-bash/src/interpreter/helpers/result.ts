@@ -104,8 +104,10 @@ export function throwExecutionLimit(
  * Throws ExecutionLimitError if the limit would be exceeded.
  */
 export function checkFdLimit(ctx: InterpreterContext): void {
-  const fds = ctx.state.fileDescriptors;
-  if (fds && fds.size >= ctx.limits.maxFileDescriptors) {
+  const openFds =
+    (ctx.state.fileDescriptors?.size ?? 0) +
+    (ctx.state.processSubstitutions?.length ?? 0);
+  if (openFds >= ctx.limits.maxFileDescriptors) {
     throw new ExecutionLimitError(
       `too many open file descriptors (max ${ctx.limits.maxFileDescriptors})`,
       "file_descriptors",

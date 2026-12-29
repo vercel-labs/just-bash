@@ -2,7 +2,12 @@
  * Regex building utilities for search commands
  */
 
-import { createUserRegex, type UserRegex } from "../../regex/index.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+  type UserRegex,
+} from "../../regex/index.js";
 
 /** POSIX character class to JavaScript regex character range mapping (Map prevents prototype pollution) */
 const POSIX_CLASS_MAP = new Map<string, string>([
@@ -21,6 +26,11 @@ const POSIX_CLASS_MAP = new Map<string, string>([
   ["ascii", "\\x00-\\x7F"],
   ["word", "a-zA-Z0-9_"],
 ]);
+
+// @banned-pattern-ignore: static invariant derived from the longest key in POSIX_CLASS_MAP ("xdigit")
+const MAX_POSIX_CLASS_NAME_LENGTH = 6;
+const INLINE_MODIFIER_RE = /\(\?([imsx]*)(-[imsx]*)?(:|$|\))/y;
+const BRE_INTERVAL_RE = /\\{(\d+)(,(\d*)?)?\\}/y;
 
 export type RegexMode = "basic" | "extended" | "fixed" | "perl";
 
@@ -68,6 +78,8 @@ export interface PreFilter {
 function transformPosixCharacterClasses(pattern: string): string {
   let result = "";
   let i = 0;
+  // Monotonic cache for the next `:]` index (-2 = unknown, -1 = none left)
+  let nextClosePosix = -2;
 
   while (i < pattern.length) {
     // Check for word boundary extensions [[:<:]] and [[:>:]]
@@ -107,18 +119,24 @@ function transformPosixCharacterClasses(pattern: string): string {
       while (i < pattern.length && pattern[i] !== "]") {
         // Check for POSIX character class [[:name:]]
         if (
+          nextClosePosix !== -1 &&
           pattern[i] === "[" &&
           i + 1 < pattern.length &&
           pattern[i + 1] === ":"
         ) {
-          // Find the closing :]
-          const closeIdx = pattern.indexOf(":]", i + 2);
-          if (closeIdx !== -1) {
-            const className = pattern.slice(i + 2, closeIdx);
+          // Find the closing :] using the monotonic cursor
+          if (nextClosePosix < i + 2) {
+            nextClosePosix = pattern.indexOf(":]", i + 2);
+          }
+          if (
+            nextClosePosix !== -1 &&
+            nextClosePosix - (i + 2) <= MAX_POSIX_CLASS_NAME_LENGTH
+          ) {
+            const className = pattern.slice(i + 2, nextClosePosix);
             const replacement = POSIX_CLASS_MAP.get(className);
             if (replacement) {
               bracketExpr += replacement;
-              i = closeIdx + 2;
+              i = nextClosePosix + 2;
               continue;
             }
           }
@@ -168,6 +186,13 @@ export function buildRegex(
   pattern: string,
   options: RegexOptions,
 ): RegexResult {
+  if (pattern.length > DEFAULT_MAX_REGEX_PATTERN_LENGTH) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${DEFAULT_MAX_REGEX_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
+
   let regexPattern: string;
   let kResetGroup: number | undefined;
 
@@ -454,18 +479,48 @@ function handleUnicodeCodePoints(pattern: string): string {
 function handleInlineModifiers(pattern: string): string {
   let result = "";
   let i = 0;
+  let parenMatches: Map<number, number> | null = null;
 
   while (i < pattern.length) {
+    if (pattern[i] === "\\") {
+      if (i + 1 < pattern.length) {
+        result += pattern[i] + pattern[i + 1];
+        i += 2;
+      } else {
+        result += pattern[i];
+        i++;
+      }
+      continue;
+    }
+
+    if (pattern[i] === "[") {
+      result += pattern[i];
+      i++;
+      while (i < pattern.length && pattern[i] !== "]") {
+        if (pattern[i] === "\\" && i + 1 < pattern.length) {
+          result += pattern[i] + pattern[i + 1];
+          i += 2;
+        } else {
+          result += pattern[i];
+          i++;
+        }
+      }
+      if (i < pattern.length) {
+        result += pattern[i];
+        i++;
+      }
+      continue;
+    }
+
     // Look for (?
     if (
       pattern[i] === "(" &&
       i + 1 < pattern.length &&
       pattern[i + 1] === "?"
     ) {
-      // Check if this is a modifier group
-      const modifierMatch = pattern
-        .slice(i)
-        .match(/^\(\?([imsx]*)(-[imsx]*)?(:|$|\))/);
+      // Check if this is a modifier group using sticky regex (no substring slice)
+      INLINE_MODIFIER_RE.lastIndex = i;
+      const modifierMatch = INLINE_MODIFIER_RE.exec(pattern);
 
       if (modifierMatch) {
         const enableMods = modifierMatch[1] || "";
@@ -475,9 +530,12 @@ function handleInlineModifiers(pattern: string): string {
         if (delimiter === ":") {
           // (?i:pattern) form - apply modifiers to group content
           const groupStart = i + modifierMatch[0].length - 1; // position of :
-          const groupEnd = findMatchingParen(pattern, i);
+          if (parenMatches === null) {
+            parenMatches = buildParenMatchMap(pattern);
+          }
+          const groupEnd = parenMatches.get(i);
 
-          if (groupEnd !== -1) {
+          if (groupEnd !== undefined) {
             const groupContent = pattern.slice(groupStart + 1, groupEnd);
             const transformed = applyInlineModifiers(
               groupContent,
@@ -506,11 +564,13 @@ function handleInlineModifiers(pattern: string): string {
 }
 
 /**
- * Find the matching closing parenthesis for an opening one at position start.
+ * Build a single-pass map from opening parenthesis index to matching closing
+ * parenthesis index, skipping escaped characters and character classes.
  */
-function findMatchingParen(pattern: string, start: number): number {
-  let depth = 0;
-  let i = start;
+function buildParenMatchMap(pattern: string): Map<number, number> {
+  const matches = new Map<number, number>();
+  const stack: number[] = [];
+  let i = 0;
 
   while (i < pattern.length) {
     if (pattern[i] === "\\") {
@@ -531,17 +591,17 @@ function findMatchingParen(pattern: string, start: number): number {
     }
 
     if (pattern[i] === "(") {
-      depth++;
+      stack.push(i);
     } else if (pattern[i] === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
+      const open = stack.pop();
+      if (open !== undefined) {
+        matches.set(open, i);
       }
     }
     i++;
   }
 
-  return -1;
+  return matches;
 }
 
 /**
@@ -603,6 +663,7 @@ function makeCaseInsensitive(pattern: string): string {
 
       // Collect all characters and make them case-insensitive
       const classChars: string[] = [];
+      const seenChars = new Set<string>();
       while (i < pattern.length && pattern[i] !== "]") {
         if (pattern[i] === "\\") {
           // Keep escape sequences as-is
@@ -623,27 +684,38 @@ function makeCaseInsensitive(pattern: string): string {
           const rangeEnd = pattern[i + 1];
           classChars.push("-");
           classChars.push(rangeEnd);
+          seenChars.add(rangeEnd);
 
           // Add uppercase equivalents if both are letters
           if (/[a-z]/.test(rangeStart) && /[a-z]/.test(rangeEnd)) {
-            classChars.push(rangeStart.toUpperCase());
+            const upperStart = rangeStart.toUpperCase();
+            const upperEnd = rangeEnd.toUpperCase();
+            classChars.push(upperStart);
             classChars.push("-");
-            classChars.push(rangeEnd.toUpperCase());
+            classChars.push(upperEnd);
+            seenChars.add(upperStart);
+            seenChars.add(upperEnd);
           } else if (/[A-Z]/.test(rangeStart) && /[A-Z]/.test(rangeEnd)) {
-            classChars.push(rangeStart.toLowerCase());
+            const lowerStart = rangeStart.toLowerCase();
+            const lowerEnd = rangeEnd.toLowerCase();
+            classChars.push(lowerStart);
             classChars.push("-");
-            classChars.push(rangeEnd.toLowerCase());
+            classChars.push(lowerEnd);
+            seenChars.add(lowerStart);
+            seenChars.add(lowerEnd);
           }
           i += 2;
         } else {
           const c = pattern[i];
           classChars.push(c);
+          seenChars.add(c);
           // Add case variant for letters
           if (/[a-zA-Z]/.test(c)) {
             const variant =
               c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase();
-            if (!classChars.includes(variant)) {
+            if (!seenChars.has(variant)) {
               classChars.push(variant);
+              seenChars.add(variant);
             }
           }
           i++;
@@ -912,8 +984,8 @@ function escapeRegexForBasicGrep(str: string): string {
       if (nextChar === "{") {
         // Check for BRE interval expression: \{n\}, \{n,\}, \{n,m\}
         // Valid intervals start with a digit (not comma)
-        const remaining = str.slice(i);
-        const intervalMatch = remaining.match(/^\\{(\d+)(,(\d*)?)?\\}/);
+        BRE_INTERVAL_RE.lastIndex = i;
+        const intervalMatch = BRE_INTERVAL_RE.exec(str);
         if (intervalMatch) {
           const min = intervalMatch[1];
           const hasComma = intervalMatch[2] !== undefined;
