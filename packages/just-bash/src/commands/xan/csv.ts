@@ -144,10 +144,27 @@ export function parseCsv(
   }
   let cellCount = 0;
   let limitError: ExecutionLimitError | undefined;
+  // Deduplicate headers before PapaParse's internal rename check so untrusted
+  // CSVs with duplicate headers do not emit console.warn to host stderr.
+  const seenHeaders = new Map<string, number>();
   Papa.parse<Record<string, unknown>>(normalizedInput, {
     header: true,
     dynamicTyping: true,
     skipEmptyLines: true,
+    transformHeader: (header: string, index: number): string => {
+      if (index === 0) seenHeaders.clear();
+      const count = seenHeaders.get(header) ?? 0;
+      seenHeaders.set(header, count + 1);
+      if (count === 0) return header;
+      let suffix = count;
+      let candidate = `${header}_${suffix}`;
+      while (seenHeaders.has(candidate)) {
+        suffix++;
+        candidate = `${header}_${suffix}`;
+      }
+      seenHeaders.set(candidate, 1);
+      return candidate;
+    },
     step: (result, parser) => {
       const fields = Object.keys(result.data);
       if (safeData.length === 0 && result.meta.fields) {

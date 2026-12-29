@@ -1,4 +1,5 @@
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { mergeToNullPrototype } from "../../helpers/env.js";
 import type {
   ExecResult,
@@ -58,17 +59,19 @@ export const bashCommand: RuntimeCommand = {
     const scriptPath = args[0];
     const scriptArgs = args.slice(1);
 
+    let scriptContent: string;
     try {
       const fullPath = ctx.fs.resolvePath(ctx.cwd, scriptPath);
-      const scriptContent = await ctx.fs.readFile(fullPath);
-      return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
-    } catch {
+      scriptContent = await ctx.fs.readFile(fullPath);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `bash: ${scriptPath}: No such file or directory\n`,
         exitCode: 127,
       };
     }
+    return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
   },
 };
 
@@ -112,17 +115,19 @@ export const shCommand: RuntimeCommand = {
     const scriptPath = args[0];
     const scriptArgs = args.slice(1);
 
+    let scriptContent: string;
     try {
       const fullPath = ctx.fs.resolvePath(ctx.cwd, scriptPath);
-      const scriptContent = await ctx.fs.readFile(fullPath);
-      return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
-    } catch {
+      scriptContent = await ctx.fs.readFile(fullPath);
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `sh: ${scriptPath}: No such file or directory\n`,
         exitCode: 127,
       };
     }
+    return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
   },
 };
 
@@ -140,16 +145,20 @@ async function executeScript(
     };
   }
 
-  // Build environment for the exec call
-  // Include exported environment from parent (for prefix assignments like "FOO=bar exec sh -c '...'")
-  // plus positional parameters
+  // The nested shell is a new process: its environment is the parent's
+  // exported variables (including prefix assignments like
+  // "FOO=bar sh -c '...'"), plus the positional parameters. The exec entry
+  // initializes the shell's own variables (IFS, OPTIND, ...) on top.
   // Use null-prototype object to prevent prototype pollution
-  const positionalEnv = mergeToNullPrototype(ctx.exportedEnv || {}, {
-    "0": scriptName,
-    "#": String(scriptArgs.length),
-    "@": scriptArgs.join(" "),
-    "*": scriptArgs.join(" "),
-  }) as Record<string, string>;
+  const positionalEnv = mergeToNullPrototype(
+    ctx.exportedEnv ?? Object.create(null),
+    {
+      "0": scriptName,
+      "#": String(scriptArgs.length),
+      "@": scriptArgs.join(" "),
+      "*": scriptArgs.join(" "),
+    },
+  ) as Record<string, string>;
   scriptArgs.forEach((arg, i) => {
     positionalEnv[String(i + 1)] = arg;
   });
@@ -173,11 +182,13 @@ async function executeScript(
   const result = nestedExec
     ? await nestedExec(scriptToRun, {
         env: positionalEnv,
+        newShell: true,
         cwd: ctx.cwd,
         signal: ctx.signal,
       })
     : await ctx.exec(scriptToRun, {
         env: positionalEnv,
+        newShell: true,
         cwd: ctx.cwd,
         stdin: latin1FromBytes(ctx.stdin),
         stdinKind: "bytes",

@@ -961,12 +961,14 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("203.0.113.255")).toBe(true);
   });
 
-  it("rejects Reserved/broadcast range (RFC 1112)", () => {
+  it("rejects Multicast (RFC 5771) and Reserved/broadcast range (RFC 1112)", () => {
+    expect(isPrivateIp("224.0.0.1")).toBe(true);
+    expect(isPrivateIp("239.255.255.255")).toBe(true);
     expect(isPrivateIp("240.0.0.0")).toBe(true);
     expect(isPrivateIp("255.255.255.255")).toBe(true);
     expect(isPrivateIp("250.1.2.3")).toBe(true);
-    // Just below the range
-    expect(isPrivateIp("239.255.255.255")).toBe(false);
+    // Just below the multicast range
+    expect(isPrivateIp("223.255.255.255")).toBe(false);
   });
 
   it("allows public IPs", () => {
@@ -1030,10 +1032,11 @@ describe("isPrivateIp", () => {
     expect(isPrivateIp("2002:808:808::")).toBe(false);
   });
 
-  it("allows public IPv6", () => {
+  it("allows public IPv6 and rejects deprecated site-local", () => {
     expect(isPrivateIp("2001:470::1")).toBe(false);
-    // fec0 is outside fe80::/10 range
-    expect(isPrivateIp("fec0::1")).toBe(false);
+    expect(isPrivateIp("2606:4700:4700::1111")).toBe(false);
+    // fec0::/10 deprecated site-local (RFC 3879)
+    expect(isPrivateIp("fec0::1")).toBe(true);
   });
 
   it("blocks localhost hostnames", () => {

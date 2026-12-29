@@ -46,7 +46,27 @@ export const envCommand: RuntimeCommand = {
         unsetVars.push(arg.slice(2));
       } else if (arg.startsWith("--unset=")) {
         unsetVars.push(arg.slice(8));
-      } else if (arg.startsWith("--") && arg !== "--") {
+      } else if (arg === "--") {
+        // End of env options; remaining arguments are NAME=VALUE or COMMAND.
+        // In GNU env, after `--`, leading NAME=VALUE still sets vars unless
+        // a command starts; if next arg starts with `-`, it is the command name.
+        if (i + 1 < args.length) {
+          let j = i + 1;
+          while (
+            j < args.length &&
+            args[j].includes("=") &&
+            !args[j].startsWith("=")
+          ) {
+            const eqIdx = args[j].indexOf("=");
+            setVars.set(args[j].slice(0, eqIdx), args[j].slice(eqIdx + 1));
+            j++;
+          }
+          if (j < args.length) {
+            commandStart = j;
+          }
+        }
+        break;
+      } else if (arg.startsWith("--")) {
         return unknownOption("env", arg);
       } else if (arg.startsWith("-") && arg !== "-") {
         // Check for unknown single-char options
@@ -113,7 +133,9 @@ export const envCommand: RuntimeCommand = {
     const cmdArgs = args.slice(commandStart);
 
     // Execute with explicitly provided environment so untrusted values never
-    // get reparsed as shell source via assignment prefixes.
+    // get reparsed as shell source via assignment prefixes. Prefix `--` so
+    // command names starting with `-` (e.g. `-v`, `-p`) cannot be interpreted
+    // as flags to the `command` builtin.
     return ctx.exec("command", {
       cwd: ctx.cwd,
       env: mapToRecord(newEnv),
@@ -122,7 +144,7 @@ export const envCommand: RuntimeCommand = {
       // ctx.stdin is already byte-shaped — forward verbatim.
       stdinKind: "bytes",
       signal: ctx.signal,
-      args: cmdArgs,
+      args: ["--", ...cmdArgs],
     });
   },
 };

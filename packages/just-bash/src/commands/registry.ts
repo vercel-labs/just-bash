@@ -2,6 +2,11 @@
 // Each command has an explicit loader function for bundler compatibility (Next.js, etc.)
 
 import { raceCancellation } from "../abort-signals.js";
+import {
+  getHostRoots,
+  sanitizeLeakedHostDetails,
+} from "../fs/sanitize-error.js";
+import { ExecutionAbortedError } from "../interpreter/errors.js";
 import { DefenseInDepthBox } from "../security/defense-in-depth-box.js";
 import type {
   ExecResult,
@@ -588,15 +593,47 @@ function createLazyCommand(def: LazyCommandDef): RuntimeCommand {
         ctx.coverage &&
         (typeof __BROWSER__ === "undefined" || !__BROWSER__)
       ) {
-        const { emitFlagCoverage } = await raceCancellation(
-          import("./flag-coverage.js"),
-          ctx.signal,
-          `bash: ${def.name} was cancelled before it started\n`,
+        const { emitFlagCoverage } = await DefenseInDepthBox.runTrustedAsync(
+          () =>
+            raceCancellation(
+              import("./flag-coverage.js"),
+              ctx.signal,
+              `bash: ${def.name} was cancelled before it started\n`,
+            ),
         );
         emitFlagCoverage(ctx.coverage, def.name, args);
       }
 
-      return cmd.execute(args, ctx);
+      const result = await cmd.execute(args, ctx);
+
+      // Fail-closed security violation latch: a command or dependency that
+      // caught and swallowed a strict-mode SecurityViolationError must not
+      // return a normal ExecResult.
+      DefenseInDepthBox.throwIfStrictViolation();
+
+      // Post-command abort guard: a command that swallowed cancellation must
+      // not silently return a normal ExecResult.
+      ctx.executionScope?.throwIfAborted(def.name);
+      if (ctx.signal?.aborted) {
+        throw new ExecutionAbortedError(
+          `bash: ${def.name}: execution aborted\n`,
+        );
+      }
+
+      // Dispatch-boundary stderr scrubbing for unambiguous host leaks (JS stack
+      // frames, node:internal/, file://, macOS/Windows host roots) with zero
+      // allocations on normal virtual bash stderr.
+      if (result.stderr) {
+        const sanitizedStderr = sanitizeLeakedHostDetails(
+          result.stderr,
+          getHostRoots(ctx.fs),
+        );
+        if (sanitizedStderr !== result.stderr) {
+          return { ...result, stderr: sanitizedStderr };
+        }
+      }
+
+      return result;
     },
   };
 }
