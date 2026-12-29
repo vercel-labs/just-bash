@@ -11,7 +11,10 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   isPathWithinRoot,
+  nativeRealpathSync,
   normalizePath,
+  resolveCanonicalPath,
+  resolveCanonicalPathNoSymlinks,
   sanitizeSymlinkTarget,
   validatePath,
   validateRealPath,
@@ -399,3 +402,75 @@ describe("sanitizeSymlinkTarget", () => {
     expect(result.withinRoot).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// resolveCanonicalPath / resolveCanonicalPathNoSymlinks edge cases
+// ---------------------------------------------------------------------------
+describe.skipIf(process.platform === "win32")(
+  "resolveCanonicalPath component-by-component hardening",
+  () => {
+    let workDir: string;
+    let root: string;
+    let outside: string;
+    let canonicalRoot: string;
+
+    beforeEach(() => {
+      workDir = fs.mkdtempSync(path.join(os.tmpdir(), "rfu-canon-"));
+      root = path.join(workDir, "root");
+      outside = path.join(workDir, "outside");
+      fs.mkdirSync(root, { recursive: true });
+      fs.mkdirSync(outside, { recursive: true });
+      fs.writeFileSync(path.join(outside, "secret.txt"), "secret");
+      canonicalRoot = nativeRealpathSync(root);
+    });
+
+    afterEach(() => {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    });
+
+    it("rejects un-normalized missing/.. escape paths and symlinks pointing to them", () => {
+      const escapePath = `${canonicalRoot}/missing/../../outside/secret.txt`;
+      expect(resolveCanonicalPath(escapePath, canonicalRoot)).toBeNull();
+      expect(validateRealPath(escapePath, canonicalRoot)).toBe(false);
+
+      const linkPath = path.join(root, "escape-link");
+      fs.symlinkSync(escapePath, linkPath);
+      expect(resolveCanonicalPath(linkPath, canonicalRoot)).toBeNull();
+      expect(validateRealPath(linkPath, canonicalRoot)).toBe(false);
+    });
+
+    it("returns null without stack overflow on cyclic dangling symlinks", () => {
+      const loopPath = path.join(root, "loop");
+      fs.symlinkSync("missing/../loop", loopPath);
+
+      expect(resolveCanonicalPath(loopPath, canonicalRoot)).toBeNull();
+      expect(
+        resolveCanonicalPathNoSymlinks(loopPath, root, canonicalRoot),
+      ).toBeNull();
+      expect(validateRealPath(loopPath, canonicalRoot)).toBe(false);
+    });
+
+    it("rejects multi-hop symlink/.. chains for both existing and dangling targets", () => {
+      fs.mkdirSync(path.join(root, "d", "sub"), { recursive: true });
+      fs.symlinkSync("..", path.join(root, "d", "up"));
+      fs.symlinkSync("../up/..", path.join(root, "d", "sub", "existing-esc"));
+      fs.symlinkSync(
+        "../up/../outside/nonexistent",
+        path.join(root, "d", "sub", "dangling-esc"),
+      );
+
+      expect(
+        resolveCanonicalPath(
+          path.join(root, "d", "sub", "existing-esc"),
+          canonicalRoot,
+        ),
+      ).toBeNull();
+      expect(
+        resolveCanonicalPath(
+          path.join(root, "d", "sub", "dangling-esc"),
+          canonicalRoot,
+        ),
+      ).toBeNull();
+    });
+  },
+);

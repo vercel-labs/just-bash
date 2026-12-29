@@ -4,7 +4,15 @@
  * Used by grep, find, and other commands that need glob matching.
  */
 
-import { createUserRegex, type RegexLike } from "../regex/index.js";
+import { ExecutionLimitError } from "../interpreter/errors.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+  type RegexLike,
+} from "../regex/index.js";
+
+const MAX_GLOB_PATTERN_LENGTH = DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2;
+const MAX_POSIX_CLASS_NAME_LENGTH = 6; // longest POSIX class name ("xdigit")
 
 // Cache compiled regexes for glob patterns (key: pattern + flags).
 // Bounded to prevent unbounded memory growth from diverse patterns.
@@ -43,8 +51,8 @@ export function matchGlob(
 
   let cleanPattern = pattern;
 
-  // Strip surrounding quotes if requested
-  if (opts.stripQuotes) {
+  // Strip surrounding quotes if requested (require length >= 2 so `"` isn't stripped to "")
+  if (opts.stripQuotes && cleanPattern.length >= 2) {
     if (
       (cleanPattern.startsWith('"') && cleanPattern.endsWith('"')) ||
       (cleanPattern.startsWith("'") && cleanPattern.endsWith("'"))
@@ -53,8 +61,15 @@ export function matchGlob(
     }
   }
 
-  // Build cache key
-  const cacheKey = opts.ignoreCase ? `i:${cleanPattern}` : cleanPattern;
+  if (cleanPattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${MAX_GLOB_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
+
+  // Build unambiguous cache key (distinct prefixes prevent `i:foo` colliding with ignoreCase `foo`)
+  const cacheKey = opts.ignoreCase ? `1:${cleanPattern}` : `0:${cleanPattern}`;
   let re = globRegexCache.get(cacheKey);
 
   if (!re) {
@@ -70,11 +85,101 @@ export function matchGlob(
   return re.test(name);
 }
 
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+interface BracketScanState {
+  /** All `[` indices `< noBracketBefore` are known to have no closing `]`. */
+  noBracketBefore: number;
+  /** Monotonic cursor for the next `:]` terminator (`-1` = uninitialized, `pattern.length` = none left). */
+  nextClosePosix: number;
+  /** Index of the last `]` in the pattern (`-1` if none). */
+  lastCloseBracket: number;
+}
+
+/**
+ * Find the closing `]` of a glob bracket expression starting at `start` (`pattern[start] === "["`).
+ * Returns -1 if the bracket expression is unclosed.
+ * Updates `state` so repeated unmatched `[` / `[:` sequences stay strictly O(n).
+ */
+function findClosingBracket(
+  pattern: string,
+  start: number,
+  state: BracketScanState,
+): number {
+  if (
+    state.lastCloseBracket === -1 ||
+    start >= state.lastCloseBracket ||
+    start < state.noBracketBefore
+  ) {
+    return -1;
+  }
+
+  let j = start + 1;
+  if (j < pattern.length && (pattern[j] === "!" || pattern[j] === "^")) {
+    j++;
+  }
+  // A `]` immediately after `[` or `[!` / `[^` is treated as a literal member of the class.
+  if (j < pattern.length && pattern[j] === "]") {
+    j++;
+  }
+
+  let firstSkippedPosix = -1;
+  while (j < pattern.length) {
+    if (pattern[j] === "]") return j;
+    // Skip nested POSIX character classes like [:alpha:]
+    if (
+      pattern[j] === "[" &&
+      j + 1 < pattern.length &&
+      pattern[j + 1] === ":"
+    ) {
+      if (state.nextClosePosix < j + 2) {
+        const found = pattern.indexOf(":]", j + 2);
+        state.nextClosePosix = found === -1 ? pattern.length : found;
+      }
+      const closePosix = state.nextClosePosix;
+      if (
+        closePosix < pattern.length &&
+        closePosix - (j + 2) <= MAX_POSIX_CLASS_NAME_LENGTH
+      ) {
+        if (firstSkippedPosix === -1) {
+          firstSkippedPosix = j;
+        }
+        j = closePosix + 2;
+        continue;
+      }
+    }
+    j++;
+  }
+
+  // No unconsumed `]` exists after `start`; any `[` before `firstSkippedPosix`
+  // (or anywhere remaining if no POSIX class was skipped) cannot close either.
+  const watermark =
+    firstSkippedPosix === -1 ? pattern.length : firstSkippedPosix;
+  if (watermark > state.noBracketBefore) {
+    state.noBracketBefore = watermark;
+  }
+  return -1;
+}
+
 /**
  * Convert a glob pattern to a RegExp.
  */
 function globToRegex(pattern: string, ignoreCase?: boolean): RegexLike {
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    throw new ExecutionLimitError(
+      `regular expression pattern length limit exceeded (${MAX_GLOB_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
+
   let regex = "^";
+  const scanState: BracketScanState = {
+    noBracketBefore: 0,
+    nextClosePosix: -1,
+    lastCloseBracket: pattern.lastIndexOf("]"),
+  };
 
   for (let i = 0; i < pattern.length; i++) {
     const c = pattern[i];
@@ -83,11 +188,21 @@ function globToRegex(pattern: string, ignoreCase?: boolean): RegexLike {
     } else if (c === "?") {
       regex += ".";
     } else if (c === "[") {
-      // Character class - find closing bracket
-      let j = i + 1;
-      while (j < pattern.length && pattern[j] !== "]") j++;
-      regex += pattern.slice(i, j + 1);
-      i = j;
+      const closeIdx = findClosingBracket(pattern, i, scanState);
+      if (closeIdx === -1) {
+        // Unclosed `[` is matched literally in POSIX globs
+        regex += "\\[";
+      } else {
+        let inner = pattern.slice(i + 1, closeIdx);
+        // Translate POSIX glob negation `[!...]` to regex `[^...]`
+        if (inner.startsWith("!")) {
+          inner = `^${inner.slice(1)}`;
+        }
+        // Escape raw backslashes inside the class so `[\]` matches literal `\` instead of escaping `]`
+        inner = inner.replace(/\\/g, "\\\\");
+        regex += `[${inner}]`;
+        i = closeIdx;
+      }
     } else if (
       c === "." ||
       c === "+" ||
@@ -98,7 +213,8 @@ function globToRegex(pattern: string, ignoreCase?: boolean): RegexLike {
       c === "(" ||
       c === ")" ||
       c === "|" ||
-      c === "\\"
+      c === "\\" ||
+      c === "]"
     ) {
       regex += `\\${c}`;
     } else {
@@ -107,5 +223,15 @@ function globToRegex(pattern: string, ignoreCase?: boolean): RegexLike {
   }
 
   regex += "$";
-  return createUserRegex(regex, ignoreCase ? "i" : "");
+  const flags = ignoreCase ? "i" : "";
+  try {
+    return createUserRegex(regex, flags);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      // Malformed bracket expressions (e.g. reversed range `[z-a]` or unknown POSIX class)
+      // fall back to literal matching rather than crashing find/grep.
+      return createUserRegex(`^${escapeRegexLiteral(pattern)}$`, flags);
+    }
+    throw err;
+  }
 }

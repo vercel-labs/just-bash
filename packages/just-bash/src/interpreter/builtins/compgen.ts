@@ -25,6 +25,7 @@
 import { AST, type WordPart } from "../../ast/types.js";
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { utf8ByteLength } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { type ParseException, Parser, parse } from "../../parser/parser.js";
 import type { ExecResult } from "../../types.js";
 import { matchPattern } from "../conditionals.js";
@@ -504,7 +505,7 @@ export async function handleCompgen(
         appendCompletions([word]);
       }
     } catch (error) {
-      if (error instanceof ExecutionLimitError) throw error;
+      rethrowFatalExecutionError(error);
       // Expansion errors (e.g., arithmetic division by zero) return status 1
       return result("", "", 1);
     }
@@ -598,7 +599,7 @@ export async function handleCompgen(
         );
         appendCompletions(compreplyValues);
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         // If function execution fails, return exit code 1
         restoreEnv(ctx, savedEnv);
         restoreCompletionArray(ctx, "COMP_WORDS", savedCompWords);
@@ -870,12 +871,12 @@ async function getDirectoryCompletions(
           }
         }
       } catch (error) {
-        if (error instanceof ExecutionLimitError) throw error;
+        rethrowFatalExecutionError(error);
         // Ignore stat errors
       }
     }
   } catch (error) {
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // Ignore directory read errors
   }
 
@@ -930,7 +931,7 @@ async function getFileCompletions(
       }
     }
   } catch (error) {
-    if (error instanceof ExecutionLimitError) throw error;
+    rethrowFatalExecutionError(error);
     // Ignore directory read errors
   }
 
@@ -995,7 +996,7 @@ async function getCommandCompletions(
         candidates.add(entry);
       }
     } catch (error) {
-      if (error instanceof ExecutionLimitError) throw error;
+      rethrowFatalExecutionError(error);
       // Ignore errors
     }
   }

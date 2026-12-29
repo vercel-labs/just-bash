@@ -5,6 +5,7 @@
  * via SharedArrayBuffer + Atomics.
  */
 
+import { safeJsonParseArray, safeJsonParseObject } from "../../utils/json.js";
 import {
   Flags,
   OpCode,
@@ -44,13 +45,22 @@ export class SyncBackend {
     this.protocol.setStatus(Status.READY);
     this.protocol.notify();
 
-    // Wait for main thread to process (with timeout)
-    const waitResult = this.protocol.waitForResult(this.operationTimeoutMs);
-    if (waitResult === "timed-out") {
-      return { success: false, error: "Operation timed out" };
+    // Wait for main thread to process (with timeout). The main thread notifies
+    // after it stores a status, so the notify for the previous operation can
+    // land after this one is READY. Only a status change is an answer.
+    const deadline = Date.now() + this.operationTimeoutMs;
+    let status = this.protocol.getStatus();
+    while (status === Status.READY) {
+      const remainingMs = deadline - Date.now();
+      if (
+        remainingMs <= 0 ||
+        this.protocol.waitForResult(remainingMs) === "timed-out"
+      ) {
+        return { success: false, error: "Operation timed out" };
+      }
+      status = this.protocol.getStatus();
     }
 
-    const status = this.protocol.getStatus();
     if (status === Status.SUCCESS) {
       return { success: true, result: this.protocol.getResult() };
     }
@@ -112,7 +122,11 @@ export class SyncBackend {
     if (!result.success) {
       throw new Error(result.error || "Failed to readdir");
     }
-    return JSON.parse(this.protocol.getResultAsString());
+    const entries = safeJsonParseArray(this.protocol.getResultAsString());
+    if (!entries) {
+      throw new Error("Invalid readdir response");
+    }
+    return entries.map((entry) => String(entry));
   }
 
   mkdir(path: string, recursive = false): void {
@@ -242,7 +256,11 @@ export class SyncBackend {
       throw new Error(result.error || "HTTP request failed");
     }
     const responseJson = new TextDecoder().decode(result.result);
-    const parsed = JSON.parse(responseJson) as {
+    const parsedObj = safeJsonParseObject(responseJson);
+    if (!parsedObj) {
+      throw new Error("Invalid HTTP response payload");
+    }
+    const parsed = parsedObj as {
       status: number;
       statusText: string;
       headers: Record<string, string>;
@@ -281,7 +299,15 @@ export class SyncBackend {
       throw new Error(result.error || "Command execution failed");
     }
     const responseJson = new TextDecoder().decode(result.result);
-    return JSON.parse(responseJson);
+    const parsed = safeJsonParseObject(responseJson);
+    if (!parsed) {
+      throw new Error("Invalid command execution response");
+    }
+    return {
+      stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+      stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+      exitCode: typeof parsed.exitCode === "number" ? parsed.exitCode : 1,
+    };
   }
 
   /**
@@ -302,7 +328,15 @@ export class SyncBackend {
       throw new Error(result.error || "Command execution failed");
     }
     const responseJson = new TextDecoder().decode(result.result);
-    return JSON.parse(responseJson);
+    const parsed = safeJsonParseObject(responseJson);
+    if (!parsed) {
+      throw new Error("Invalid command execution response");
+    }
+    return {
+      stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+      stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+      exitCode: typeof parsed.exitCode === "number" ? parsed.exitCode : 1,
+    };
   }
 
   /**

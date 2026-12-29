@@ -16,7 +16,11 @@
  * @returns A null-prototype object with the same key-value pairs
  */
 export function mapToRecord(env: Map<string, string>): Record<string, string> {
-  return Object.assign(Object.create(null), Object.fromEntries(env));
+  const out: Record<string, string> = Object.create(null);
+  for (const [key, value] of env) {
+    out[key] = value;
+  }
+  return out;
 }
 
 /**
@@ -31,7 +35,11 @@ export function mapToRecordWithExtras(
   env: Map<string, string>,
   extra?: Record<string, string>,
 ): Record<string, string> {
-  return Object.assign(Object.create(null), Object.fromEntries(env), extra);
+  const out = mapToRecord(env);
+  if (extra) {
+    Object.assign(out, extra);
+  }
+  return out;
 }
 
 /**

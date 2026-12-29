@@ -21,23 +21,62 @@
  */
 
 import type { ArithExpr } from "../ast/types.js";
+import { utf8ByteLength } from "../encoding.js";
 import {
   parseArithExpr,
   parseArithNumber,
 } from "../parser/arithmetic-parser.js";
 import { Parser } from "../parser/parser.js";
-import { ArithmeticError, NounsetError } from "./errors.js";
+import {
+  ArithmeticError,
+  ExecutionLimitError,
+  ExitError,
+  NounsetError,
+} from "./errors.js";
 import { getArrayElements, getVariable } from "./expansion.js";
-import { getArrayElement, hasArray, setArrayElement } from "./helpers/array.js";
+import {
+  getArrayElement,
+  getMaxElementIndex,
+  hasArray,
+  setArrayElement,
+} from "./helpers/array.js";
+import { checkNamerefReadonlyError } from "./helpers/readonly.js";
 import type { InterpreterContext } from "./types.js";
+
+/**
+ * Cap on total dynamic arithmetic variable/expression resolutions within a
+ * single top-level arithmetic evaluation. Prevents exponential DAG expansion
+ * bombs like `a='b+b'; b='c+c'; ...; $((a))` where depth is small (~25) but
+ * total re-parses grow as 2^N.
+ */
+const MAX_ARITH_DYNAMIC_RESOLUTIONS = 10_000;
 
 interface ArithmeticResolutionContext {
   readonly visited: Set<string>;
   depth: number;
+  dynamicResolutions: number;
 }
 
 function createArithmeticResolutionContext(): ArithmeticResolutionContext {
-  return { visited: new Set(), depth: 0 };
+  return { visited: new Set(), depth: 0, dynamicResolutions: 0 };
+}
+
+function chargeDynamicArithResolution(
+  ctx: InterpreterContext,
+  resolution: ArithmeticResolutionContext,
+): void {
+  resolution.dynamicResolutions++;
+  const maxResolutions = Math.min(
+    MAX_ARITH_DYNAMIC_RESOLUTIONS,
+    ctx.limits.maxWorkUnits,
+  );
+  if (resolution.dynamicResolutions > maxResolutions) {
+    throw new ExecutionLimitError(
+      `arithmetic: dynamic variable resolution limit exceeded (${maxResolutions})`,
+      "iterations",
+    );
+  }
+  ctx.executionScope.consumeWork(1, "arithmetic");
 }
 
 /**
@@ -62,12 +101,35 @@ function applyBinaryOp(left: number, right: number, operator: string): number {
         throw new ArithmeticError("division by 0");
       }
       return left % right;
-    case "**":
+    case "**": {
       // Bash disallows negative exponents
       if (right < 0) {
         throw new ArithmeticError("exponent less than 0");
       }
-      return left ** right;
+      const res = left ** right;
+      if (Number.isSafeInteger(res)) {
+        return res;
+      }
+      // Fall back to modular 64-bit signed integer exponentiation so huge
+      // exponents never leak JS Infinity / floating-point scientific notation.
+      const baseInt = BigInt(Math.trunc(left));
+      let exp = BigInt(Math.trunc(right));
+      if (baseInt % 2n === 0n && exp >= 64n) {
+        return 0;
+      }
+      let acc = 1n;
+      let base = BigInt.asUintN(64, baseInt);
+      while (exp > 0n) {
+        if ((exp & 1n) === 1n) {
+          acc = BigInt.asUintN(64, acc * base);
+        }
+        exp >>= 1n;
+        if (exp > 0n) {
+          base = BigInt.asUintN(64, base * base);
+        }
+      }
+      return Number(BigInt.asIntN(64, acc));
+    }
     case "<<":
       return left << right;
     case ">>":
@@ -230,6 +292,7 @@ async function evaluateResolvedArithValue(
   if (resolution.visited.has(key)) {
     throw new ArithmeticError(`arithmetic variable cycle detected at ${key}`);
   }
+  chargeDynamicArithResolution(ctx, resolution);
 
   resolution.visited.add(key);
   resolution.depth++;
@@ -261,6 +324,7 @@ async function resolveArithVariable(
   if (resolution.visited.has(name)) {
     throw new ArithmeticError(`arithmetic variable cycle detected at ${name}`);
   }
+  chargeDynamicArithResolution(ctx, resolution);
   resolution.visited.add(name);
   resolution.depth++;
 
@@ -373,6 +437,13 @@ async function expandBracedContent(
     case "=": {
       const useDefault = isUnset || (checkEmpty && isEmpty);
       if (useDefault) {
+        checkNamerefReadonlyError(ctx, varName);
+        if (utf8ByteLength(defaultValue) > ctx.limits.maxStringLength) {
+          throw new ExecutionLimitError(
+            `arithmetic expansion: string length limit exceeded (${ctx.limits.maxStringLength} bytes)`,
+            "string_length",
+          );
+        }
         ctx.state.env.set(varName, defaultValue);
         return defaultValue;
       }
@@ -387,9 +458,8 @@ async function expandBracedContent(
     case "?": {
       const shouldError = isUnset || (checkEmpty && isEmpty);
       if (shouldError) {
-        throw new Error(
-          defaultValue || `${varName}: parameter null or not set`,
-        );
+        const message = defaultValue || `${varName}: parameter null or not set`;
+        throw new ExitError(1, "", `bash: ${message}\n`);
       }
       return value || "";
     }
@@ -417,6 +487,7 @@ async function evaluateArithmeticInternal(
   isExpansionContext: boolean,
   resolution: ArithmeticResolutionContext,
 ): Promise<number> {
+  ctx.executionScope.consumeWork(1, "arithmetic");
   const evaluate = (nestedExpr: ArithExpr, expansion = isExpansionContext) =>
     evaluateArithmeticInternal(ctx, nestedExpr, expansion, resolution);
 
@@ -440,10 +511,15 @@ async function evaluateArithmeticInternal(
       // Try to parse as a simple integer first (must be all digits, not "1 + 1")
       const num = Number.parseInt(trimmed, 10);
       if (!Number.isNaN(num) && /^-?\d+$/.test(trimmed)) return num;
-      // If not a simple number, evaluate as arithmetic expression
-      const parser = new Parser();
-      const { expr: parsed } = parseArithExpr(parser, trimmed, 0);
-      return await evaluate(parsed);
+      // Route dynamic expression evaluation through resolution tracking so
+      // self-referential positional/special vars (e.g. `set -- '$*'; $(($*))`)
+      // hit cycle detection instead of recursing infinitely.
+      return await evaluateResolvedArithValue(
+        ctx,
+        `$${expr.name}`,
+        trimmed,
+        resolution,
+      );
     }
 
     case "ArithNested":
@@ -544,9 +620,7 @@ async function evaluateArithmeticInternal(
               `bash: line ${lineNum}: ${expr.array}: bad array subscript\n`;
             return 0;
           }
-          const maxIndex = Math.max(
-            ...elements.map(([idx]) => (typeof idx === "number" ? idx : 0)),
-          );
+          const maxIndex = getMaxElementIndex(elements);
           const actualIdx = maxIndex + 1 + index;
           if (actualIdx < 0) {
             ctx.state.expansionStderr =
@@ -649,6 +723,7 @@ async function evaluateArithmeticInternal(
       if (expr.operator === "++" || expr.operator === "--") {
         if (expr.operand.type === "ArithVariable") {
           const name = expr.operand.name;
+          checkNamerefReadonlyError(ctx, name);
           const current =
             Number.parseInt(await getVariable(ctx, name), 10) || 0;
           const newValue = expr.operator === "++" ? current + 1 : current - 1;
@@ -658,6 +733,7 @@ async function evaluateArithmeticInternal(
         if (expr.operand.type === "ArithArrayElement") {
           // Handle array element increment/decrement: a[0]++, ++a[0], etc.
           const arrayName = expr.operand.array;
+          checkNamerefReadonlyError(ctx, arrayName);
           const isAssoc = ctx.state.associativeArrays?.has(arrayName);
           let elementKey: string;
 
@@ -679,7 +755,17 @@ async function evaluateArithmeticInternal(
             const expandedKey = await getVariable(ctx, expr.operand.index.name);
             elementKey = expandedKey;
           } else if (expr.operand.index) {
-            const index = await evaluate(expr.operand.index);
+            let index = await evaluate(expr.operand.index);
+            if (!isAssoc && index < 0) {
+              const elements = getArrayElements(ctx, arrayName);
+              if (elements.length > 0) {
+                const maxIndex = getMaxElementIndex(elements);
+                index = maxIndex + 1 + index;
+              }
+              if (index < 0) {
+                throw new ArithmeticError(`${arrayName}: bad array subscript`);
+              }
+            }
             elementKey = String(index);
           } else {
             return operand;
@@ -712,6 +798,7 @@ async function evaluateArithmeticInternal(
             );
           }
           if (varName && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
+            checkNamerefReadonlyError(ctx, varName);
             const current =
               Number.parseInt(ctx.state.env.get(varName) || "0", 10) || 0;
             const newValue = expr.operator === "++" ? current + 1 : current - 1;
@@ -737,14 +824,22 @@ async function evaluateArithmeticInternal(
               : expr.operand.nameExpr.name;
           }
           if (varName && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
+            checkNamerefReadonlyError(ctx, varName);
             const index = await evaluate(expr.operand.subscript);
+            const isAssoc = ctx.state.associativeArrays?.has(varName);
             const current =
               Number.parseInt(
                 getArrayElement(ctx, varName, index) || "0",
                 10,
               ) || 0;
             const newValue = expr.operator === "++" ? current + 1 : current - 1;
-            setArrayElement(ctx, varName, index, String(newValue));
+            setArrayElement(
+              ctx,
+              varName,
+              index,
+              String(newValue),
+              isAssoc ? "associative" : "indexed",
+            );
             return expr.prefix ? newValue : current;
           }
         }
@@ -801,16 +896,18 @@ async function evaluateArithmeticInternal(
           if (index < 0) {
             const elements = getArrayElements(ctx, name);
             if (elements.length > 0) {
-              const maxIndex = Math.max(
-                ...elements.map(([idx]) => (typeof idx === "number" ? idx : 0)),
-              );
+              const maxIndex = getMaxElementIndex(elements);
               index = maxIndex + 1 + index;
+            }
+            if (index < 0) {
+              throw new ArithmeticError(`${name}: bad array subscript`);
             }
           }
           arrayKey = String(index);
         }
       }
 
+      checkNamerefReadonlyError(ctx, name);
       const currentValue =
         arrayKey === undefined
           ? ctx.state.env.get(envKey)
@@ -875,17 +972,28 @@ async function evaluateArithmeticInternal(
       if (!varName || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
         return 0; // Invalid variable name
       }
-      // Build the env key - include subscript for array assignment
-      let envKey = varName;
+      checkNamerefReadonlyError(ctx, varName);
       if (expr.subscript) {
         const index = await evaluate(expr.subscript);
-        envKey = `${varName}_${index}`;
+        const isAssoc = ctx.state.associativeArrays?.has(varName);
+        const current =
+          Number.parseInt(getArrayElement(ctx, varName, index) || "0", 10) || 0;
+        const value = await evaluate(expr.value);
+        const newValue = applyAssignmentOp(current, value, expr.operator);
+        setArrayElement(
+          ctx,
+          varName,
+          index,
+          String(newValue),
+          isAssoc ? "associative" : "indexed",
+        );
+        return newValue;
       }
       const current =
-        Number.parseInt(ctx.state.env.get(envKey) || "0", 10) || 0;
+        Number.parseInt(ctx.state.env.get(varName) || "0", 10) || 0;
       const value = await evaluate(expr.value);
       const newValue = applyAssignmentOp(current, value, expr.operator);
-      ctx.state.env.set(envKey, String(newValue));
+      ctx.state.env.set(varName, String(newValue));
       return newValue;
     }
 
@@ -910,10 +1018,14 @@ async function evaluateArithmeticInternal(
         return 0; // Invalid variable name
       }
       const index = await evaluate(expr.subscript);
-      const envKey = `${varName}_${index}`;
-      const value = ctx.state.env.get(envKey);
+      const value = getArrayElement(ctx, varName, index);
       if (value !== undefined) {
-        return evaluateResolvedArithValue(ctx, envKey, value, resolution);
+        return evaluateResolvedArithValue(
+          ctx,
+          `${varName}[${index}]`,
+          value,
+          resolution,
+        );
       }
       return 0;
     }

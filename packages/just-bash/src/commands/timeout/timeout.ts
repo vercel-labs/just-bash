@@ -65,9 +65,12 @@ export const timeoutCommand: RuntimeCommand = {
         commandStart = i + 1;
       } else if (arg.startsWith("--signal=")) {
         commandStart = i + 1;
-      } else if (arg.startsWith("--") && arg !== "--") {
+      } else if (arg === "--") {
+        commandStart = i + 1;
+        break;
+      } else if (arg.startsWith("--")) {
         return unknownOption("timeout", arg);
-      } else if (arg.startsWith("-") && arg.length > 1 && arg !== "--") {
+      } else if (arg.startsWith("-") && arg.length > 1) {
         // Could be -k or -s with combined value
         if (arg.startsWith("-k")) {
           commandStart = i + 1;
@@ -127,14 +130,30 @@ export const timeoutCommand: RuntimeCommand = {
     // Use AbortController for cooperative cancellation.
     // When the timeout fires, the signal is aborted, causing the interpreter
     // to stop at the next statement boundary — no post-timeout side effects.
+    if (ctx.signal?.aborted) {
+      return {
+        stdout: "",
+        stderr: "",
+        exitCode: 124,
+      };
+    }
+
     const controller = new AbortController();
     const combinedAbort = combineAbortSignals(ctx.signal, controller.signal);
 
     let timerId: ReturnType<typeof _setTimeout> | undefined;
     let abortListener: (() => void) | undefined;
+    let execPromise:
+      | Promise<{ timedOut: false; result: ExecResult }>
+      | undefined;
+    let execSettled = false;
     try {
       const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
         abortListener = () => resolve({ timedOut: true });
+        if (combinedAbort.signal?.aborted) {
+          resolve({ timedOut: true });
+          return;
+        }
         combinedAbort.signal?.addEventListener("abort", abortListener, {
           once: true,
         });
@@ -143,7 +162,7 @@ export const timeoutCommand: RuntimeCommand = {
         }, durationMs);
       });
 
-      const execPromise = ctx
+      execPromise = ctx
         .exec(shellJoinArgs([commandArgs[0]]), {
           cwd: ctx.cwd,
           signal: combinedAbort.signal,
@@ -152,7 +171,16 @@ export const timeoutCommand: RuntimeCommand = {
           stdinKind: "bytes",
           args: commandArgs.slice(1),
         })
-        .then((result) => ({ timedOut: false as const, result }));
+        .then(
+          (result) => {
+            execSettled = true;
+            return { timedOut: false as const, result };
+          },
+          (error: unknown) => {
+            execSettled = true;
+            throw error;
+          },
+        );
 
       const outcome = await Promise.race([timeoutPromise, execPromise]);
 
@@ -177,6 +205,10 @@ export const timeoutCommand: RuntimeCommand = {
       }
       if (abortListener) {
         combinedAbort.signal?.removeEventListener("abort", abortListener);
+      }
+      if (execPromise && !execSettled) {
+        controller.abort();
+        await execPromise.catch(() => undefined);
       }
       combinedAbort.cleanup();
     }

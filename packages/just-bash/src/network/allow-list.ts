@@ -27,6 +27,33 @@ export function parseUrl(
 }
 
 /**
+ * Parses an HTTP(S) URL for allow-list matching. Rejects non-HTTP(S) schemes
+ * (such as `blob:https://allowed.example/...`, which inherits the inner origin,
+ * or opaque-origin schemes like `file:`, `data:`, `javascript:` whose origin is
+ * the literal string `"null"`).
+ */
+function parseHttpUrl(
+  urlString: string,
+): { origin: string; pathname: string; href: string } | null {
+  try {
+    const url = new URL(urlString);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return null;
+    }
+    if (url.origin === "null") {
+      return null;
+    }
+    return {
+      origin: url.origin,
+      pathname: url.pathname,
+      href: url.href,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Normalizes an allow-list entry for consistent matching.
  * - Removes trailing slashes from origins without paths
  * - Preserves path prefixes as-is
@@ -35,7 +62,7 @@ export function normalizeAllowListEntry(entry: string): {
   origin: string;
   pathPrefix: string;
 } | null {
-  const parsed = parseUrl(entry);
+  const parsed = parseHttpUrl(entry);
   if (!parsed) {
     return null;
   }
@@ -49,16 +76,43 @@ export function normalizeAllowListEntry(entry: string): {
 
 const MAX_PATH_DECODE_PASSES = 3;
 
+// C0/C1/DEL control characters and non-NFKC Unicode slash/dot lookalikes.
+const AMBIGUOUS_PATH_CHAR_RE =
+  /[\x00-\x1f\x7f-\x9f\u2044\u2215\u29f5\u29f8\u29f9\u3002\uff61]/;
+
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+
+const NFKC_AMBIGUOUS_ASCII_RE = /[./\\;%\x00-\x1f\x7f]/;
+
+function hasAmbiguousPathChars(s: string): boolean {
+  if (s.includes("\\") || s.includes(";") || AMBIGUOUS_PATH_CHAR_RE.test(s)) {
+    return true;
+  }
+  if (NON_ASCII_RE.test(s)) {
+    for (const ch of s) {
+      if (ch.charCodeAt(0) > 0x7f) {
+        if (NFKC_AMBIGUOUS_ASCII_RE.test(ch.normalize("NFKC"))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Reject path forms whose meaning can change after common proxy or
  * application-server canonicalization. Path-scoped entries are authority
- * boundaries, so invalid escapes and nested encodings fail closed.
+ * boundaries, so invalid escapes, control chars, NFKC dot/slash/semicolon
+ * homoglyphs, and nested encodings fail closed.
  */
 function hasAmbiguousPathSyntax(pathname: string): boolean {
   let candidate = pathname;
 
   for (let pass = 0; pass < MAX_PATH_DECODE_PASSES; pass++) {
-    if (candidate.includes("\\") || candidate.includes(";")) return true;
+    if (hasAmbiguousPathChars(candidate)) {
+      return true;
+    }
     if (/%(?![0-9a-f]{2})/i.test(candidate)) return true;
 
     const normalized = candidate.toLowerCase();
@@ -78,6 +132,9 @@ function hasAmbiguousPathSyntax(pathname: string): boolean {
       return true;
     }
     if (decoded === candidate) return false;
+    if (hasAmbiguousPathChars(decoded)) {
+      return true;
+    }
     candidate = decoded;
   }
 
@@ -114,7 +171,7 @@ export function matchesAllowListEntry(
   url: string,
   allowedEntry: string,
 ): boolean {
-  const parsedUrl = parseUrl(url);
+  const parsedUrl = parseHttpUrl(url);
   if (!parsedUrl) {
     return false;
   }
@@ -173,13 +230,27 @@ export function isUrlAllowed(
  */
 export function isPrivateIp(hostname: string): boolean {
   const normalized = normalizeHostname(hostname);
+  if (!normalized) {
+    return false;
+  }
+
+  // Strip trailing DNS root dots for localhost and IPv4 literal matching
+  // (e.g. `localhost.`, `sub.localhost.`, `127.0.0.1.`).
+  const withoutTrailingDots = normalized.replace(/\.+$/, "");
 
   // localhost and *.localhost are always local-only hostnames.
-  if (normalized === "localhost" || normalized.endsWith(".localhost")) {
+  if (
+    withoutTrailingDots === "localhost" ||
+    withoutTrailingDots.endsWith(".localhost")
+  ) {
     return true;
   }
 
-  const ipv4 = parseIpv4(normalized);
+  const ipv4Candidate =
+    normalized.endsWith(".") && !normalized.endsWith("..")
+      ? normalized.slice(0, -1)
+      : normalized;
+  const ipv4 = parseIpv4(ipv4Candidate);
   if (ipv4) {
     return isPrivateIpv4(ipv4);
   }
@@ -193,7 +264,11 @@ export function isPrivateIp(hostname: string): boolean {
 }
 
 function normalizeHostname(hostname: string): string {
-  const trimmed = hostname.trim().toLowerCase();
+  // Fold IDNA UTS#46 label dot equivalents (`。`, `．`, `｡`) to ASCII `.`.
+  const trimmed = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/[\u3002\uff0e\uff61]/g, ".");
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     return trimmed.slice(1, -1);
   }
@@ -262,6 +337,16 @@ function parseIpv4(hostname: string): [number, number, number, number] | null {
 
 function parseIpv6(hostname: string): number[] | null {
   let host = hostname;
+
+  // Strip RFC 6874 / RFC 4007 IPv6 zone ID (e.g. `fe80::1%eth0` or `fe80::1%25eth0`).
+  const zoneIndex = host.indexOf("%");
+  if (zoneIndex >= 0) {
+    if (!host.includes(":")) return null;
+    const zone = host.slice(zoneIndex + 1);
+    if (!zone) return null;
+    host = host.slice(0, zoneIndex);
+  }
+
   let ipv4Tail: [number, number, number, number] | null = null;
 
   if (host.includes(".")) {
@@ -271,8 +356,16 @@ function parseIpv6(hostname: string): number[] | null {
     const parsedV4 = parseIpv4(v4Part);
     if (!parsedV4) return null;
     ipv4Tail = parsedV4;
-    host = host.slice(0, lastColon);
+    // Preserve `::` when the IPv4 tail directly follows a zero-compression marker
+    // (e.g. `::127.0.0.1`, `64:ff9b::127.0.0.1`, `0::127.0.0.1`).
+    host =
+      lastColon > 0 && host[lastColon - 1] === ":"
+        ? host.slice(0, lastColon + 1)
+        : host.slice(0, lastColon);
   }
+
+  // Reject triple (or more) consecutive colons.
+  if (host.includes(":::")) return null;
 
   const doubleColonCount = host.includes("::")
     ? host.split("::").length - 1
@@ -280,8 +373,12 @@ function parseIpv6(hostname: string): number[] | null {
   if (doubleColonCount > 1) return null;
 
   const [leftRaw, rightRaw] = host.split("::");
-  const leftParts = leftRaw ? leftRaw.split(":").filter(Boolean) : [];
-  const rightParts = rightRaw ? rightRaw.split(":").filter(Boolean) : [];
+  const leftParts = leftRaw ? leftRaw.split(":") : [];
+  const rightParts = rightRaw ? rightRaw.split(":") : [];
+  // Reject stray leading/trailing single colons (which yield empty segments).
+  if (leftParts.some((p) => p === "") || rightParts.some((p) => p === "")) {
+    return null;
+  }
 
   const parseHextet = (part: string): number | null => {
     if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
@@ -300,7 +397,7 @@ function parseIpv6(hostname: string): number[] | null {
   let zerosToInsert = 0;
   if (doubleColonCount === 1) {
     zerosToInsert = 8 - explicitLength;
-    if (zerosToInsert < 0) return null;
+    if (zerosToInsert < 1) return null;
   } else if (explicitLength !== 8) {
     return null;
   }
@@ -339,8 +436,8 @@ function isPrivateIpv4(ip: [number, number, number, number]): boolean {
   if (a === 198 && b === 51 && ip[2] === 100) return true; // 198.51.100.0/24
   // TEST-NET-3 (RFC 5737)
   if (a === 203 && b === 0 && ip[2] === 113) return true; // 203.0.113.0/24
-  // Reserved + broadcast (RFC 1112)
-  if (a >= 240) return true; // 240.0.0.0/4
+  // Multicast (224.0.0.0/4, RFC 5771) + Reserved/broadcast (240.0.0.0/4, RFC 1112)
+  if (a >= 224) return true;
   return false;
 }
 
@@ -355,8 +452,42 @@ function isPrivateIpv6(hextets: number[]): boolean {
   // fe80::/10 link-local
   if ((hextets[0] & 0xffc0) === 0xfe80) return true;
 
+  // fec0::/10 deprecated site-local (RFC 3879)
+  if ((hextets[0] & 0xffc0) === 0xfec0) return true;
+
   // fc00::/7 unique local
   if ((hextets[0] & 0xfe00) === 0xfc00) return true;
+
+  // ff00::/8 multicast
+  if ((hextets[0] & 0xff00) === 0xff00) return true;
+
+  // 100::/64 discard-only prefix (RFC 6666)
+  if (
+    hextets[0] === 0x0100 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0
+  ) {
+    return true;
+  }
+
+  // IPv4-compatible ::/96 (deprecated RFC 4291) — check embedded IPv4
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0
+  ) {
+    const embedded: [number, number, number, number] = [
+      (hextets[6] >>> 8) & 0xff,
+      hextets[6] & 0xff,
+      (hextets[7] >>> 8) & 0xff,
+      hextets[7] & 0xff,
+    ];
+    return isPrivateIpv4(embedded);
+  }
 
   // IPv4-mapped ::ffff:x.x.x.x
   const isMapped =
@@ -374,6 +505,34 @@ function isPrivateIpv6(hextets: number[]): boolean {
       hextets[7] & 0xff,
     ];
     return isPrivateIpv4(mapped);
+  }
+
+  // IPv4-translated ::ffff:0:0/96 (RFC 2765 / SIIT)
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0xffff &&
+    hextets[5] === 0
+  ) {
+    return true;
+  }
+
+  // 2001:0000::/32 — Teredo tunneling (RFC 4380)
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0000) return true;
+
+  // 2001:0002::/48 — Benchmarking (RFC 5180)
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0002 && hextets[2] === 0x0000) {
+    return true;
+  }
+
+  // 2001:10::/28 (ORCHID, RFC 4843) and 2001:20::/28 (ORCHIDv2, RFC 7343)
+  if (
+    hextets[0] === 0x2001 &&
+    ((hextets[1] & 0xfff0) === 0x0010 || (hextets[1] & 0xfff0) === 0x0020)
+  ) {
+    return true;
   }
 
   // 2001:db8::/32 — Documentation prefix (RFC 3849)
@@ -463,16 +622,43 @@ export function validateAllowList(
       continue;
     }
 
-    // Must have a valid host (not empty)
-    if (!url.hostname) {
-      errors.push(`Allow-list entry must include a hostname: "${entry}"`);
+    // Must have a valid host (not empty, dot-only, or leading-dot)
+    if (
+      !url.hostname ||
+      url.hostname === "." ||
+      url.hostname === ".." ||
+      url.hostname.startsWith(".")
+    ) {
+      errors.push(`Allow-list entry must include a valid hostname: "${entry}"`);
       continue;
     }
 
+    // Disallow embedded credentials in allow-list entries (use transform headers instead)
+    if (url.username || url.password) {
+      errors.push(
+        `Allow-list entry must not contain embedded credentials: "${entry}"`,
+      );
+      continue;
+    }
+
+    const schemeEnd = entry.indexOf("://");
+    const pathStart = schemeEnd !== -1 ? entry.indexOf("/", schemeEnd + 3) : -1;
+    let rawPath: string | null = null;
+    if (pathStart !== -1) {
+      const qIdx = entry.indexOf("?", pathStart);
+      const hIdx = entry.indexOf("#", pathStart);
+      const end = Math.min(
+        qIdx === -1 ? entry.length : qIdx,
+        hIdx === -1 ? entry.length : hIdx,
+      );
+      rawPath = entry.slice(pathStart, end);
+    }
     if (
-      url.pathname !== "/" &&
-      url.pathname !== "" &&
-      hasAmbiguousPathSyntax(url.pathname)
+      rawPath?.split("/").some((seg) => seg === "." || seg === "..") ||
+      (url.pathname !== "/" &&
+        url.pathname !== "" &&
+        (hasAmbiguousPathSyntax(url.pathname) ||
+          (rawPath !== null && hasAmbiguousPathSyntax(rawPath))))
     ) {
       errors.push(
         `Allow-list entry contains ambiguous path separators: "${entry}"`,
