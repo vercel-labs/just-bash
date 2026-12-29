@@ -1,6 +1,7 @@
 import { utf8ByteLength } from "../../encoding.js";
 import { ExecutionOutputAccumulator } from "../../execution-output.js";
 import type { ExecutionScope } from "../../execution-scope.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { DirentEntry } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
@@ -8,6 +9,7 @@ import {
   ExecutionAbortedError,
   ExecutionLimitError,
 } from "../../interpreter/errors.js";
+import { getErrorCode } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -55,6 +57,7 @@ function settleBatch<T>(
       try {
         values[index] = await node;
       } catch (error) {
+        // leaf-catch: every error, fatal ones included, rejects the batch find awaits
         fail(error);
         return;
       }
@@ -362,7 +365,8 @@ export const findCommand: RuntimeCommand = {
       try {
         const refStat = await ctx.fs.stat(refFullPath);
         newerRefTimes.set(refPath, refStat.mtime?.getTime() ?? Date.now());
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // Reference file doesn't exist, -newer will always be false
       }
     }
@@ -407,7 +411,8 @@ export const findCommand: RuntimeCommand = {
       // Check if path exists
       try {
         await ctx.fs.stat(basePath);
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         appendStderr(`find: ${searchPath}: No such file or directory\n`);
         exitCode = 1;
         continue;
@@ -470,7 +475,8 @@ export const findCommand: RuntimeCommand = {
             stat = await ctx.fs.lstat(currentPath);
             traceCounters.statCalls++;
             traceCounters.statTime += Date.now() - statStart;
-          } catch {
+          } catch (error) {
+            rethrowFatalExecutionError(error);
             return null;
           }
           if (!stat) return null;
@@ -531,6 +537,7 @@ export const findCommand: RuntimeCommand = {
               entries = await ctx.fs.readdir(currentPath);
             }
           } catch (error) {
+            rethrowFatalExecutionError(error);
             // GNU find names the directory it could not read and carries on,
             // exiting 1 at the end. Throwing here instead turned one unreadable
             // directory into an empty result for the whole search, and on a
@@ -981,6 +988,7 @@ export const findCommand: RuntimeCommand = {
           try {
             await ctx.fs.rm(fullPath, { recursive: false });
           } catch (e) {
+            rethrowFatalExecutionError(e);
             const msg = e instanceof Error ? e.message : String(e);
             appendStderr(`find: cannot delete '${file}': ${msg}\n`);
             exitCode = 1;
@@ -1263,19 +1271,9 @@ const UNREADABLE_DIRECTORY_REASONS = new Map<string, string>([
 /**
  * The phrase for a directory that could not be read, from the errno alone,
  * or null when the failure is not one of those, in which case it propagates.
- * The errno is read off `code` when the error carries one and off the
- * `ECODE: ...` message prefix the virtual filesystems use otherwise.
  */
 function describeUnreadableDirectory(error: unknown): string | null {
-  const code =
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof error.code === "string"
-      ? error.code
-      : error instanceof Error
-        ? /^(E[A-Z]+)\b/.exec(error.message)?.[1]
-        : undefined;
+  const code = getErrorCode(error);
   if (code === undefined) return null;
   return UNREADABLE_DIRECTORY_REASONS.get(code) ?? null;
 }

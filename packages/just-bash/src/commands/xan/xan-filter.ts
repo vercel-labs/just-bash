@@ -4,8 +4,11 @@
 
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import { showHelp } from "../help.js";
-import { type EvaluateOptions, evaluate } from "../query-engine/index.js";
-import { parseMoonbladeExpr } from "./column-selection.js";
+import { evaluate } from "../query-engine/index.js";
+import {
+  createXanEvalOptions,
+  parseMoonbladeExpr,
+} from "./column-selection.js";
 import { type CsvData, formatCsv, readCsvInput } from "./csv.js";
 import { getMoonbladeLimits } from "./moonblade-parser.js";
 
@@ -56,14 +59,7 @@ export async function cmdFilter(
   const { headers, data, error } = await readCsvInput(fileArgs, ctx);
   if (error) return error;
 
-  const evalOptions: EvaluateOptions = {
-    limits: ctx.limits
-      ? {
-          maxIterations: ctx.limits.maxJqIterations,
-          maxStringLength: ctx.limits.maxStringLength,
-        }
-      : undefined,
-  };
+  const evalOptions = createXanEvalOptions(ctx);
 
   const ast = parseMoonbladeExpr(expr, getMoonbladeLimits(ctx));
   const filtered: CsvData = [];

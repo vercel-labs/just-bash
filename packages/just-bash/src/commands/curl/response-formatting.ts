@@ -30,14 +30,25 @@ export function extractFilename(url: string): string {
     const urlObj = new URL(url);
     const pathname = urlObj.pathname;
     const filename = pathname.split("/").pop();
-    return filename || "index.html";
+    if (
+      !filename ||
+      filename === "." ||
+      filename === ".." ||
+      filename.includes("/") ||
+      filename.includes("\\")
+    ) {
+      return "index.html";
+    }
+    return filename;
   } catch {
     return "index.html";
   }
 }
 
 /**
- * Apply write-out format string replacements
+ * Apply write-out format string replacements in a single pass so values from
+ * HTTP response headers or effective URLs cannot trigger nested placeholder
+ * expansion or JavaScript replacement-string (`$'`, `$&`) amplification.
  */
 export function applyWriteOut(
   format: string,
@@ -48,14 +59,24 @@ export function applyWriteOut(
     bodyLength: number;
   },
 ): string {
-  let output = format;
-  output = output.replace(/%\{http_code\}/g, String(result.status));
-  output = output.replace(
-    /%\{content_type\}/g,
-    result.headers["content-type"] || "",
+  return format.replace(
+    /%\{(http_code|content_type|url_effective|size_download)\}|\\n/g,
+    (match, key?: string) => {
+      if (match === "\\n") {
+        return "\n";
+      }
+      switch (key) {
+        case "http_code":
+          return String(result.status);
+        case "content_type":
+          return result.headers["content-type"] || "";
+        case "url_effective":
+          return result.url;
+        case "size_download":
+          return String(result.bodyLength);
+        default:
+          return match;
+      }
+    },
   );
-  output = output.replace(/%\{url_effective\}/g, result.url);
-  output = output.replace(/%\{size_download\}/g, String(result.bodyLength));
-  output = output.replace(/\\n/g, "\n");
-  return output;
 }

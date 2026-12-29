@@ -7,6 +7,7 @@
  */
 
 import { latin1FromBytes } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -32,7 +33,8 @@ async function tacExecute(
         stderr: "",
         exitCode: 0,
       };
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `tac: ${args[0]}: No such file or directory\n`,

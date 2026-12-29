@@ -26,13 +26,15 @@ export function combineAbortSignals(
   }
 
   const controller = new AbortController();
-  const listeners: Array<readonly [AbortSignal, () => void]> = [];
-
   for (const signal of uniqueSignals) {
     if (signal.aborted) {
       controller.abort(signal.reason);
-      break;
+      return { signal: controller.signal, cleanup() {} };
     }
+  }
+
+  const listeners: Array<readonly [AbortSignal, () => void]> = [];
+  for (const signal of uniqueSignals) {
     const onAbort = () => controller.abort(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
     listeners.push([signal, onAbort]);

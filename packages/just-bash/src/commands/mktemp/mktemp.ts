@@ -1,3 +1,4 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { createExclusiveOn } from "../../fs/create-exclusive.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
@@ -395,7 +396,8 @@ export const mktempCommand: RuntimeCommand = {
         if (!parentStat.isDirectory) {
           return creationFailure("Not a directory");
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return creationFailure("No such file or directory");
       }
     }
@@ -417,6 +419,7 @@ export const mktempCommand: RuntimeCommand = {
           });
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         // Match the errno, not the message body: diagnostics embed the
         // caller-supplied path, so a template containing "EEXIST" would make
         // unrelated failures look like collisions and be retried silently.

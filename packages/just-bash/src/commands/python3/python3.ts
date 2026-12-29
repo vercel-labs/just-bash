@@ -11,7 +11,7 @@
  */
 
 import { fileURLToPath } from "node:url";
-import { Worker } from "node:worker_threads";
+import type { Worker } from "node:worker_threads";
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
 import type { IFileSystem } from "../../fs/interface.js";
 import {
@@ -19,10 +19,17 @@ import {
   sanitizeHostErrorMessage,
 } from "../../fs/sanitize-error.js";
 import { mapToRecord } from "../../helpers/env.js";
+import {
+  ExecutionAbortedError,
+  ExecutionLimitError,
+} from "../../interpreter/errors.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 
 import { bindDefenseContextCallback } from "../../security/defense-context.js";
-import { DefenseInDepthBox } from "../../security/defense-in-depth-box.js";
+import {
+  DefenseInDepthBox,
+  SecurityViolationError,
+} from "../../security/defense-in-depth-box.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -30,6 +37,7 @@ import type {
 } from "../../types.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 import { BridgeHandler } from "../worker-bridge/bridge-handler.js";
+import { createIsolatedWorker } from "../worker-bridge/isolated-worker.js";
 import { createSharedBuffer } from "../worker-bridge/protocol.js";
 import { WorkerRequestController } from "../worker-request-controller.js";
 import type { WorkerInput, WorkerOutput } from "./worker.js";
@@ -295,9 +303,11 @@ function processNextExecution(queueState: QueueState): void {
   // per worker lifetime, not per execution).
   let worker: Worker;
   try {
-    worker = DefenseInDepthBox.runTrusted(
-      // @banned-pattern-ignore: constructor is immediately owned by next.controller lifecycle
-      () => new Worker(workerPath, { workerData: next.input }),
+    worker = DefenseInDepthBox.runTrusted(() =>
+      createIsolatedWorker(workerPath, {
+        workerData: next.input,
+        tz: next.input.env.TZ,
+      }),
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -512,8 +522,15 @@ async function executePython(
     stdin,
     cwd: ctx.cwd,
     // Convert Map to null-prototype object for worker transfer
-    // (Maps can't be postMessage'd, and null-prototype prevents prototype pollution)
-    env: mapToRecord(ctx.env),
+    // (Maps can't be postMessage'd, and null-prototype prevents prototype pollution).
+    // Default TZ to UTC when unset so Emscripten CPython does not leak the host timezone.
+    env: (() => {
+      const workerEnv = mapToRecord(ctx.env);
+      if (workerEnv.TZ === undefined) {
+        workerEnv.TZ = "UTC";
+      }
+      return workerEnv;
+    })(),
     args: scriptArgs,
     scriptPath,
     timeoutMs,
@@ -587,21 +604,40 @@ async function executePython(
     controller.arm(dispatchCancel);
 
     if (!controller.isCanceled) {
-      // Queue the execution (serialized — one at a time per filesystem).
-      queueState.executionQueue.push(queueEntry);
-      processNextExecution(queueState);
+      if (queueState.executionQueue.length >= 1024) {
+        bridgeHandler.stop();
+        queueEntry.state = "settled";
+        queueEntry.settle({
+          success: false,
+          error: "too many concurrent python3 executions",
+        });
+      } else {
+        // Queue the execution (serialized — one at a time per filesystem).
+        queueState.executionQueue.push(queueEntry);
+        processNextExecution(queueState);
+      }
     }
   });
 
+  let fatalBridgeError: unknown;
   const [bridgeOutput, workerResult] = await Promise.all([
-    bridgeHandler.run(timeoutMs).catch((e) => {
-      const bridgeError = sanitizeHostErrorMessage(getErrorMessage(e));
-      return {
-        stdout: "",
-        stderr: `python3: bridge error: ${bridgeError}\n`,
-        exitCode: 1,
-      };
-    }),
+    controller.isCanceled
+      ? Promise.resolve({ stdout: "", stderr: "", exitCode: 0 })
+      : bridgeHandler.run(timeoutMs).catch((e) => {
+          if (
+            e instanceof SecurityViolationError ||
+            e instanceof ExecutionLimitError ||
+            e instanceof ExecutionAbortedError
+          ) {
+            fatalBridgeError = e;
+          }
+          const bridgeError = sanitizeHostErrorMessage(getErrorMessage(e));
+          return {
+            stdout: "",
+            stderr: `python3: bridge error: ${bridgeError}\n`,
+            exitCode: 1,
+          };
+        }),
     workerPromise.catch((e) => {
       const workerError = sanitizeHostErrorMessage(getErrorMessage(e));
       return {
@@ -610,6 +646,9 @@ async function executePython(
       };
     }),
   ]);
+  if (fatalBridgeError !== undefined) {
+    throw fatalBridgeError;
+  }
 
   if (!workerResult.success && workerResult.error) {
     const workerError = sanitizeHostErrorMessage(workerResult.error);
@@ -679,20 +718,36 @@ export const python3Command: RuntimeCommand = {
       stdin = "";
       scriptPath = "-";
     } else if (parsed.scriptFile !== null) {
-      const filePath = ctx.fs.resolvePath(ctx.cwd, parsed.scriptFile);
-
-      if (!(await ctx.fs.exists(filePath))) {
-        return {
-          stdout: "",
-          stderr: `python3: can't open file '${parsed.scriptFile}': [Errno 2] No such file or directory\n`,
-          exitCode: 2,
-        };
-      }
-
       try {
+        const filePath = ctx.fs.resolvePath(ctx.cwd, parsed.scriptFile);
+
+        if (!(await ctx.fs.exists(filePath))) {
+          return {
+            stdout: "",
+            stderr: `python3: can't open file '${parsed.scriptFile}': [Errno 2] No such file or directory\n`,
+            exitCode: 2,
+          };
+        }
+
+        const fileStat = await ctx.fs.stat(filePath);
+        if (fileStat.size > ctx.limits.maxStringLength) {
+          return {
+            stdout: "",
+            stderr: `python3: can't open file '${parsed.scriptFile}': file exceeds ${ctx.limits.maxStringLength} byte limit\n`,
+            exitCode: 2,
+          };
+        }
+
         pythonCode = await ctx.fs.readFile(filePath);
         scriptPath = parsed.scriptFile;
       } catch (e) {
+        if (
+          e instanceof SecurityViolationError ||
+          e instanceof ExecutionLimitError ||
+          e instanceof ExecutionAbortedError
+        ) {
+          throw e;
+        }
         const message = sanitizeErrorMessage((e as Error).message);
         return {
           stdout: "",
