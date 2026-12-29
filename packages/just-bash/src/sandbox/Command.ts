@@ -64,8 +64,10 @@ export class Command {
       }
     }
 
-    if (this.timeoutMs !== undefined) {
-      const timeout = Math.max(0, this.timeoutMs);
+    if (this.timeoutMs !== undefined && Number.isFinite(this.timeoutMs)) {
+      // Clamp to Node's 32-bit signed timer max to avoid TimeoutOverflowWarning
+      // (which silently degrades >2^31-1 ms into a 1ms instant timeout).
+      const timeout = Math.min(Math.max(0, this.timeoutMs), 0x7fffffff);
       this.timeoutId = _setTimeout(() => {
         this.abortController.abort(
           new Error(`sandbox command timeout after ${timeout}ms`),

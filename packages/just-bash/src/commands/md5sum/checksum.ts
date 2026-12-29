@@ -8,6 +8,7 @@ import {
   latin1FromBytes,
   uint8ArrayFromLatin1,
 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -185,7 +186,8 @@ export function createChecksumCommand(
         }
         try {
           return await ctx.fs.readFileBuffer(ctx.fs.resolvePath(ctx.cwd, file));
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           return null;
         }
       };

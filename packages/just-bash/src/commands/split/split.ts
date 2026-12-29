@@ -665,7 +665,7 @@ export const split: RuntimeCommand = {
             output.backupPath = undefined;
           }
         }
-      } catch {
+      } catch (error) {
         for (const output of [...outputs].reverse()) {
           if (output.committed) {
             await ctx.fs
@@ -681,6 +681,7 @@ export const split: RuntimeCommand = {
               .catch(() => {});
           }
         }
+        rethrowFatalExecutionError(error);
         return {
           exitCode: 1,
           stdout: "",

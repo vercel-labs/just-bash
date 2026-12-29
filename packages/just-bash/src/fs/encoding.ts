@@ -27,14 +27,29 @@ export function toBuffer(
   }
 
   if (encoding === "base64") {
-    return uint8ArrayFromLatin1(atob(content));
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(content, "base64");
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    const cleaned = content.replace(/[^A-Za-z0-9+/=]/g, "");
+    return uint8ArrayFromLatin1(atob(cleaned));
   }
   if (encoding === "hex") {
-    const bytes = new Uint8Array(content.length / 2);
-    for (let i = 0; i < content.length; i += 2) {
-      bytes[i / 2] = parseInt(content.slice(i, i + 2), 16);
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(content, "hex");
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     }
-    return bytes;
+    const maxLen = Math.floor(content.length / 2);
+    const bytes = new Uint8Array(maxLen);
+    let written = 0;
+    for (let i = 0; i + 1 < content.length; i += 2) {
+      const pair = content.slice(i, i + 2);
+      if (!/^[0-9a-fA-F]{2}$/.test(pair)) {
+        break;
+      }
+      bytes[written++] = Number.parseInt(pair, 16);
+    }
+    return written === maxLen ? bytes : bytes.subarray(0, written);
   }
   if (encoding === "binary" || encoding === "latin1") {
     return uint8ArrayFromLatin1(content);
