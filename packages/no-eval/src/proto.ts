@@ -167,11 +167,13 @@ export function installProtoPollutionGuard(
     ): void {
       if (this !== nativeObjectProto) {
         const forwardedToTarget = assignOnNonTargetReceiver(
+          nativeObjectProto,
           this,
           key,
           value,
           propGet,
           propSet,
+          accessorDesc,
         );
         if (!forwardedToTarget) {
           return;
@@ -197,17 +199,14 @@ export function installProtoPollutionGuard(
       }
       currentValue = value;
     };
+    const accessorDesc = createNullProtoAccessorDescriptor(
+      propGet,
+      propSet,
+      false,
+      !ctx.hardLock,
+    );
     try {
-      nativeDefineProperty(
-        nativeObjectProto,
-        key,
-        createNullProtoAccessorDescriptor(
-          propGet,
-          propSet,
-          false,
-          !ctx.hardLock,
-        ),
-      );
+      nativeDefineProperty(nativeObjectProto, key, accessorDesc);
     } catch {
       ctx.recordFailure(propPath);
     }

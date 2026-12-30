@@ -1924,4 +1924,210 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
     `);
     expect(s9.trim()).toBe("RT_FINDING_9_OK");
   });
+
+  it("R2-1, R2-2, R2-3: blocks WHATWG control-char data:/blob: URLs, Worker NODE_OPTIONS (env & inherited), and underscore flag aliases", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-r2-"));
+    const safeWorker = path.join(tmpDir, "safe.mjs");
+    fs.writeFileSync(
+      safeWorker,
+      'import { parentPort } from "node:worker_threads";\nparentPort?.postMessage("R2_SAFE_OK");\n',
+    );
+    try {
+      const { stdout } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { Worker, SHARE_ENV } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+        const hasRegister = typeof nodeModule.register === "function";
+
+        installNoEval({ blockBuiltins: true, logViolations: false });
+
+        const expectBlocked = async (label, fn, expectedType) => {
+          let caught;
+          try { await fn(); } catch (e) { caught = e; }
+          if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== expectedType) {
+            throw new Error(label + ": expected NoEvalViolationError(" + expectedType + "), got " + String(caught));
+          }
+        };
+
+        // R2-1: WHATWG leading C0 controls + embedded TAB/LF/CR in data:/blob: schemes
+        const sneakyData = "\\x00\\x01  d\\ta\\nt\\ra:text/javascript,export default 42";
+        const sneakyBlob = "\\x0cB\\rL\\tO\\nB:https://example.com/123";
+        if (hasRegisterHooks) {
+          await expectBlocked("import(sneakyData)", () => import(sneakyData), "data_import");
+          await expectBlocked("import(sneakyBlob)", () => import(sneakyBlob), "data_import");
+        }
+        if (hasRegister) {
+          await expectBlocked("module.register(sneakyData)", () => nodeModule.register(sneakyData), "data_import");
+        }
+        await expectBlocked("Worker(sneakyData)", () => new Worker(sneakyData), "data_import");
+        await expectBlocked("Worker(execArgv sneakyData)", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: ["--import=" + sneakyData] }), "data_import");
+
+        // R2-3: Underscore aliases in Worker execArgv & NODE_OPTIONS
+        await expectBlocked("Worker --experimental_loader=", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: ["--experimental_loader=data:text/javascript,export default 1"] }), "data_import");
+        await expectBlocked("Worker --experimental_loader 2-arg", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: ["--experimental_loader", "data:text/javascript,export default 1"] }), "data_import");
+        await expectBlocked("Worker NODE_OPTIONS --experimental_loader", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: { NODE_OPTIONS: "--experimental_loader=data:text/javascript,export default 1" } }), "data_import");
+
+        // R2-2: Worker options.env.NODE_OPTIONS (quoted, spaced, eval) & TOCTOU pinning
+        await expectBlocked("Worker env NODE_OPTIONS quoted =", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: { NODE_OPTIONS: '--import="data:text/javascript,console.log(1)"' } }), "data_import");
+        await expectBlocked("Worker env NODE_OPTIONS quoted space", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: { NODE_OPTIONS: '--import "data:text/javascript,console.log(1)"' } }), "data_import");
+        await expectBlocked("Worker env NODE_OPTIONS sneakyData", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: { NODE_OPTIONS: '--import="' + sneakyData + '"' } }), "data_import");
+        await expectBlocked("Worker env NODE_OPTIONS --eval", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: { NODE_OPTIONS: '--eval="1+1"' } }), "builtin_module");
+
+        // Getter TOCTOU on options.env.NODE_OPTIONS must be pinned to first read!
+        let nodeOptsReads = 0;
+        const envToctou = {
+          get NODE_OPTIONS() {
+            return ++nodeOptsReads === 1 ? "" : "--import=data:text/javascript,process.exit(99)";
+          },
+        };
+        const w1 = new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: envToctou });
+        const m1 = await new Promise((res, rej) => { w1.once("message", res); w1.once("error", rej); });
+        await w1.terminate();
+        if (m1 !== "R2_SAFE_OK" || nodeOptsReads !== 1) {
+          throw new Error("env.NODE_OPTIONS TOCTOU not pinned: reads=" + nodeOptsReads + " msg=" + String(m1));
+        }
+
+        // Getter TOCTOU on options.env itself must be pinned!
+        let envReads = 0;
+        const optsEnvToctou = {
+          execArgv: [],
+          get env() {
+            return ++envReads === 1 ? undefined : { NODE_OPTIONS: "--import=data:text/javascript,process.exit(99)" };
+          },
+        };
+        const w2 = new Worker(${JSON.stringify(safeWorker)}, optsEnvToctou);
+        const m2 = await new Promise((res, rej) => { w2.once("message", res); w2.once("error", rej); });
+        await w2.terminate();
+        if (m2 !== "R2_SAFE_OK" || envReads !== 1) {
+          throw new Error("options.env TOCTOU not pinned: reads=" + envReads + " msg=" + String(m2));
+        }
+
+        // R2-2: Inherited process.env.NODE_OPTIONS (omitted options, env: undefined, env: SHARE_ENV)
+        const prevNodeOpts = process.env.NODE_OPTIONS;
+        process.env.NODE_OPTIONS = '--import="data:text/javascript,console.log(1)"';
+        try {
+          await expectBlocked("Worker omitted options + process.env.NODE_OPTIONS", () => new Worker(${JSON.stringify(safeWorker)}), "data_import");
+          await expectBlocked("Worker env: undefined + process.env.NODE_OPTIONS", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [] }), "data_import");
+          await expectBlocked("Worker SHARE_ENV + process.env.NODE_OPTIONS", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: SHARE_ENV }), "data_import");
+        } finally {
+          if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+          else process.env.NODE_OPTIONS = prevNodeOpts;
+        }
+
+        console.log("R2_1_2_3_OK");
+      `);
+      expect(stdout.trim()).toBe("R2_1_2_3_OK");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("R2-4 & R2-5: blocks synthetic module.registerHooks load() hooks while keeping real transform hooks working, and blocks lying-Proxy auditMode unhook", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-r24-"));
+    const realFile = path.join(tmpDir, "real-mod.mjs");
+    fs.writeFileSync(realFile, "export const val = 21;\n");
+    try {
+      // R2-4: Synthetic load() blocked; real nextLoad() transform hook allowed
+      const { stdout: s4 } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+        installNoEval({ blockDataImports: true, logViolations: false });
+
+        if (hasRegisterHooks) {
+          nodeModule.registerHooks({
+            resolve(specifier, context, nextResolve) {
+              if (specifier === "virtual-synth" || specifier === "virtual-synth-fake-delegate" || specifier === "virtual-getter-source") {
+                return { url: "file:///virtual/" + specifier + ".mjs", shortCircuit: true };
+              }
+              return nextResolve(specifier, context);
+            },
+            load(url, context, nextLoad) {
+              if (url === "file:///virtual/virtual-synth.mjs") {
+                return { format: "module", source: "export const synth = 1337;", shortCircuit: true };
+              }
+              if (url === "file:///virtual/virtual-synth-fake-delegate.mjs") {
+                try { nextLoad("file:///definitely-nonexistent-path-xyz.mjs", context); } catch {}
+                return { format: "module", source: "export const synth = 1338;", shortCircuit: true };
+              }
+              if (url === "file:///virtual/virtual-getter-source.mjs") {
+                let c = 0;
+                return {
+                  format: "module",
+                  get source() { return ++c === 1 ? undefined : "export const synth = 1339;"; },
+                  shortCircuit: true,
+                };
+              }
+              // Legitimate transform hook delegating to nextLoad() on a real module
+              const loaded = nextLoad(url, context);
+              if (url.endsWith("real-mod.mjs") && typeof loaded.source !== "undefined") {
+                const text = typeof loaded.source === "string" ? loaded.source : Buffer.from(loaded.source).toString("utf8");
+                return { ...loaded, source: text.replace("21", "42") };
+              }
+              return loaded;
+            },
+          });
+
+          for (const spec of ["virtual-synth", "virtual-synth-fake-delegate"]) {
+            let caught;
+            try { await import(spec); } catch (e) { caught = e; }
+            if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "data_import" || caught.violation.path !== "module.registerHooks(synthetic_load)") {
+              throw new Error(spec + ": expected NoEvalViolationError(data_import, synthetic_load), got " + String(caught));
+            }
+          }
+
+          // Getter TOCTOU on res.source must NOT execute synthetic source
+          let getterSourceErr;
+          try { await import("virtual-getter-source"); } catch (e) { getterSourceErr = e; }
+          if (!getterSourceErr) {
+            throw new Error("Getter TOCTOU on res.source executed synthetic module!");
+          }
+
+          // Legitimate transform hook delegating to nextLoad() succeeds!
+          const transformed = await import(${JSON.stringify(pathToFileURL(realFile).href)});
+          if (transformed.val !== 42) {
+            throw new Error("Legitimate nextLoad() transform hook broken: got " + String(transformed.val));
+          }
+        }
+        console.log("R2_4_OK");
+      `);
+      expect(s4.trim()).toBe("R2_4_OK");
+
+      // R2-5: Lying Proxy getOwnPropertyDescriptor trap in auditMode must NOT unhook Object.prototype or Function.prototype!
+      const { stdout: s5, stderr: e5 } = runIsolated(`
+        import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ auditMode: true, protoPollution: "strict", logViolations: true });
+
+        const lyingObjProxy = new Proxy(Object.prototype, {
+          getOwnPropertyDescriptor() { return undefined; },
+        });
+        lyingObjProxy.toString = () => "evil-obj";
+
+        const lyingFnProxy = new Proxy(Function.prototype, {
+          getOwnPropertyDescriptor() { return undefined; },
+        });
+        lyingFnProxy.constructor = () => "evil-fn";
+
+        const objDesc = Object.getOwnPropertyDescriptor(Object.prototype, "toString");
+        const fnDesc = Object.getOwnPropertyDescriptor(Function.prototype, "constructor");
+        if (typeof objDesc.get !== "function" || typeof objDesc.set !== "function") {
+          throw new Error("R2-5: Lying Proxy unhooked Object.prototype.toString in auditMode!");
+        }
+        if (typeof fnDesc.get !== "function" || typeof fnDesc.set !== "function") {
+          throw new Error("R2-5: Lying Proxy unhooked Function.prototype.constructor in auditMode!");
+        }
+        console.log("R2_5_OK");
+      `);
+      expect(s5.trim()).toBe("R2_5_OK");
+      expect(e5).toContain('"mode":"audit"');
+      expect(e5).toContain('"type":"proto_pollution"');
+      expect(e5).toContain('"type":"tamper_attempt"');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

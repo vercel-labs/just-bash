@@ -988,11 +988,13 @@ export function installNoEval(
     ): void {
       if (allowSubclassReceiver && this !== target) {
         const forwardedToTarget = assignOnNonTargetReceiver(
+          target,
           this,
           prop,
           value,
           guardedGet,
           guardedSet,
+          accessorDesc,
         );
         if (!forwardedToTarget) {
           return;
@@ -1017,17 +1019,14 @@ export function installNoEval(
       assignedValue = value;
       assignedWhenUnblocked = true;
     };
+    const accessorDesc = createNullProtoAccessorDescriptor(
+      guardedGet,
+      guardedSet,
+      origDesc?.enumerable ?? false,
+      !hardLock,
+    );
     try {
-      nativeDefineProperty(
-        target,
-        prop,
-        createNullProtoAccessorDescriptor(
-          guardedGet,
-          guardedSet,
-          origDesc?.enumerable ?? false,
-          !hardLock,
-        ),
-      );
+      nativeDefineProperty(target, prop, accessorDesc);
       return true;
     } catch {
       recordFailure(path);

@@ -128,6 +128,8 @@ export const nativePerformanceNow: (() => number) | undefined =
     : undefined;
 
 export const nativeString: StringConstructor = String;
+export const nativeStringCharCodeAt: typeof String.prototype.charCodeAt =
+  String.prototype.charCodeAt;
 export const nativeStringIndexOf: typeof String.prototype.indexOf =
   String.prototype.indexOf;
 export const nativeStringLastIndexOf: typeof String.prototype.lastIndexOf =
@@ -231,11 +233,13 @@ function createValueOnlyDescriptor(value: unknown): PropertyDescriptor {
  * the receiver.
  */
 export function assignOnNonTargetReceiver(
+  target: object,
   receiver: unknown,
   prop: PropertyKey,
   value: unknown,
   selfGet: () => unknown,
   selfSet: (this: unknown, value: unknown) => void,
+  origAccessorDesc: PropertyDescriptor,
 ): boolean {
   const propLabel = typeof prop === "symbol" ? "symbol" : nativeString(prop);
   if (!isObjectLike(receiver)) {
@@ -243,6 +247,22 @@ export function assignOnNonTargetReceiver(
       `Cannot create property '${propLabel}' on ${typeof receiver}`,
     );
   }
+  const verifyTargetIntact = (): boolean => {
+    const afterTargetDesc = nativeGetOwnPropertyDescriptor(target, prop);
+    if (
+      afterTargetDesc === undefined ||
+      afterTargetDesc.get !== selfGet ||
+      afterTargetDesc.set !== selfSet
+    ) {
+      try {
+        nativeDefineProperty(target, prop, origAccessorDesc);
+      } catch {
+        // Best-effort restore
+      }
+      return true;
+    }
+    return false;
+  };
   const ownDesc = nativeGetOwnPropertyDescriptor(receiver, prop);
   if (ownDesc !== undefined) {
     if (ownDesc.get === selfGet && ownDesc.set === selfSet) {
@@ -254,7 +274,7 @@ export function assignOnNonTargetReceiver(
     ) {
       if (typeof ownDesc.set === "function") {
         nativeReflectApply(ownDesc.set, receiver, [value]);
-        return false;
+        return verifyTargetIntact();
       }
       throw new nativeTypeError(
         `Cannot set property ${propLabel} of object which has only a getter`,
@@ -266,7 +286,7 @@ export function assignOnNonTargetReceiver(
       );
     }
     nativeDefineProperty(receiver, prop, createValueOnlyDescriptor(value));
-    return false;
+    return verifyTargetIntact();
   }
   if (!nativeObjectIsExtensible(receiver)) {
     throw new nativeTypeError(
@@ -278,7 +298,7 @@ export function assignOnNonTargetReceiver(
     prop,
     createNullProtoDataDescriptor(value, true, true, true),
   );
-  return false;
+  return verifyTargetIntact();
 }
 
 export function setOwnDataProperty(

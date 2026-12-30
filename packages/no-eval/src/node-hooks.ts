@@ -29,18 +29,20 @@ import {
   NativeURL,
   nativeArrayIsArray,
   nativeDefineProperty,
+  nativeGetOwnPropertyDescriptor,
   nativeObjectCreate,
   nativeObjectFreeze,
+  nativeObjectHasOwn,
   nativeProxy,
   nativeReflectApply,
   nativeReflectConstruct,
   nativeReflectGet,
   nativeString,
+  nativeStringCharCodeAt,
+  nativeStringFromCharCode,
   nativeStringIndexOf,
   nativeStringSlice,
   nativeStringStartsWith,
-  nativeStringToLowerCase,
-  nativeStringTrim,
   nativeUrlHrefGet,
   readOwnValue,
   type StackBoundaryFn,
@@ -281,16 +283,40 @@ function createHooksState(
   return nativeObjectFreeze(obj) as unknown as InstalledNodeHooksState;
 }
 
+/**
+ * WHATWG URL-compliant `data:` / `blob:` scheme detector:
+ * - Strips all leading C0 control/space characters (`code <= 0x20`)
+ * - Skips all embedded ASCII TAB (`0x09`), LF (`0x0A`), and CR (`0x0D`)
+ * - Fast-paths ordinary specifiers in a single char-code check (zero allocations)
+ */
 function detectDataOrBlobScheme(raw: string): "data:" | "blob:" | undefined {
-  const trimmed = nativeReflectApply(nativeStringTrim, raw, EMPTY_ARGS);
-  if (trimmed.length < 5) {
+  const len = raw.length;
+  let i = 0;
+  while (
+    i < len &&
+    nativeReflectApply(nativeStringCharCodeAt, raw, [i]) <= 0x20
+  ) {
+    i += 1;
+  }
+  if (i >= len) {
     return undefined;
   }
-  const prefix = nativeReflectApply(
-    nativeStringToLowerCase,
-    nativeReflectApply(nativeStringSlice, trimmed, [0, 5]),
-    EMPTY_ARGS,
-  );
+  const first = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+  const firstLower = first >= 0x41 && first <= 0x5a ? first + 0x20 : first;
+  if (firstLower !== 0x64 && firstLower !== 0x62) {
+    return undefined;
+  }
+  let prefix = nativeStringFromCharCode(firstLower);
+  i += 1;
+  while (i < len && prefix.length < 5) {
+    const code = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+    i += 1;
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      continue;
+    }
+    const lowerCode = code >= 0x41 && code <= 0x5a ? code + 0x20 : code;
+    prefix += nativeStringFromCharCode(lowerCode);
+  }
   if (prefix === "data:") return "data:";
   if (prefix === "blob:") return "blob:";
   return undefined;
@@ -435,6 +461,81 @@ function snapshotExecArgv(raw: unknown): {
   return { values: undefined, forwardValue: raw };
 }
 
+function normalizeLongFlagName(flag: string): string {
+  if (!nativeReflectApply(nativeStringStartsWith, flag, ["--"])) {
+    return flag;
+  }
+  if (nativeReflectApply(nativeStringIndexOf, flag, ["_"]) === -1) {
+    return flag;
+  }
+  let out = "--";
+  for (let i = 2; i < flag.length; i++) {
+    const ch = nativeReflectApply(nativeStringSlice, flag, [i, i + 1]);
+    out += ch === "_" ? "-" : ch;
+  }
+  return out;
+}
+
+/**
+ * Primordial-safe `NODE_OPTIONS` tokenizer matching Node.js's
+ * `ParseNodeOptionsEnvVar`: ASCII whitespace separation with `"..."` double
+ * quotes and `\"` escaping.
+ */
+function parseNodeOptionsEnvVar(raw: string): string[] {
+  const tokens = new NativeArray<string>();
+  let count = 0;
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len) {
+      const c = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+      if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+    if (i >= len) break;
+    let token = "";
+    let inQuotes = false;
+    while (i < len) {
+      const c = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+      if (inQuotes) {
+        if (c === 0x5c && i + 1 < len) {
+          const next = nativeReflectApply(nativeStringCharCodeAt, raw, [i + 1]);
+          if (next === 0x22) {
+            token += '"';
+            i += 2;
+            continue;
+          }
+        }
+        if (c === 0x22) {
+          inQuotes = false;
+          i += 1;
+          continue;
+        }
+        token += nativeReflectApply(nativeStringSlice, raw, [i, i + 1]);
+        i += 1;
+      } else {
+        if (c === 0x20 || (c >= 0x09 && c <= 0x0d)) {
+          break;
+        }
+        if (c === 0x22) {
+          inQuotes = true;
+          i += 1;
+          continue;
+        }
+        token += nativeReflectApply(nativeStringSlice, raw, [i, i + 1]);
+        i += 1;
+      }
+    }
+    if (token !== "") {
+      defineIndexProperty(tokens, count++, token);
+    }
+  }
+  return tokens;
+}
+
 function extractLoaderFlagTarget(
   args: readonly string[],
   index: number,
@@ -442,7 +543,9 @@ function extractLoaderFlagTarget(
   const arg = args[index];
   const eqIdx = nativeReflectApply(nativeStringIndexOf, arg, ["="]);
   if (eqIdx !== -1) {
-    const flag = nativeReflectApply(nativeStringSlice, arg, [0, eqIdx]);
+    const flag = normalizeLongFlagName(
+      nativeReflectApply(nativeStringSlice, arg, [0, eqIdx]),
+    );
     if (
       flag === "--import" ||
       flag === "--loader" ||
@@ -454,12 +557,13 @@ function extractLoaderFlagTarget(
     }
     return undefined;
   }
+  const normalizedArg = normalizeLongFlagName(arg);
   if (
-    (arg === "--import" ||
-      arg === "--loader" ||
-      arg === "--experimental-loader" ||
-      arg === "--require" ||
-      arg === "-r") &&
+    (normalizedArg === "--import" ||
+      normalizedArg === "--loader" ||
+      normalizedArg === "--experimental-loader" ||
+      normalizedArg === "--require" ||
+      normalizedArg === "-r") &&
     index + 1 < args.length
   ) {
     return args[index + 1];
@@ -468,14 +572,10 @@ function extractLoaderFlagTarget(
 }
 
 function isEvalExecArgvFlag(arg: string): boolean {
-  if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
-    return true;
-  }
   const eqIdx = nativeReflectApply(nativeStringIndexOf, arg, ["="]);
-  if (eqIdx === -1) {
-    return false;
-  }
-  const flag = nativeReflectApply(nativeStringSlice, arg, [0, eqIdx]);
+  const rawFlag =
+    eqIdx === -1 ? arg : nativeReflectApply(nativeStringSlice, arg, [0, eqIdx]);
+  const flag = normalizeLongFlagName(rawFlag);
   return (
     flag === "-e" || flag === "--eval" || flag === "-p" || flag === "--print"
   );
@@ -605,6 +705,7 @@ export function installNodeHooks(
     context: RegisterHooksResolveContext,
     boundaryFn: StackBoundaryFn,
     invokeResolve: () => RegisterHooksResolveResult,
+    pinResolvedUrl: boolean,
   ): RegisterHooksResolveResult => {
     let importerResolved = false;
     let cachedInfo: ImporterInfo = EMPTY_IMPORTER_INFO;
@@ -653,7 +754,16 @@ export function installNodeHooks(
     const res = invokeResolve();
 
     if (isObjectLike(res)) {
-      const resolvedUrl = nativeReflectGet(res, "url");
+      const urlDesc = pinResolvedUrl
+        ? undefined
+        : nativeGetOwnPropertyDescriptor(res, "url");
+      const hasPlainOwnUrl =
+        !pinResolvedUrl &&
+        urlDesc !== undefined &&
+        nativeObjectHasOwn(urlDesc, "value");
+      const resolvedUrl = hasPlainOwnUrl
+        ? urlDesc.value
+        : nativeReflectGet(res, "url");
       if (typeof resolvedUrl === "string") {
         if (checkDataImports && !checkedData) {
           const scheme = detectDataOrBlobScheme(resolvedUrl);
@@ -681,15 +791,17 @@ export function installNodeHooks(
             );
           }
         }
-        return new nativeProxy(
-          res,
-          createNullProtoProxyHandler({
-            get(t, prop, _receiver) {
-              if (prop === "url") return resolvedUrl;
-              return nativeReflectGet(t, prop, t);
-            },
-          }),
-        );
+        if (pinResolvedUrl || !hasPlainOwnUrl) {
+          return new nativeProxy(
+            res,
+            createNullProtoProxyHandler({
+              get(t, prop, _receiver) {
+                if (prop === "url") return resolvedUrl;
+                return nativeReflectGet(t, prop, t);
+              },
+            }),
+          );
+        }
       }
     }
 
@@ -709,6 +821,7 @@ export function installNodeHooks(
           context,
           resolveHook as StackBoundaryFn,
           () => nextResolve(specifier, context),
+          false,
         );
       };
 
@@ -798,12 +911,19 @@ export function installNodeHooks(
         specifier: unknown,
       ): unknown {
         const snap = snapshotSpecifierArg(specifier);
-        const info = resolveAuthenticImporter(
-          registerGuard as StackBoundaryFn,
-          undefined,
-          false,
-        );
+        let callerInfo: ImporterInfo | undefined;
+        const getCaller = (): ImporterInfo => {
+          if (callerInfo === undefined) {
+            callerInfo = resolveAuthenticImporter(
+              registerGuard as StackBoundaryFn,
+              undefined,
+              false,
+            );
+          }
+          return callerInfo;
+        };
         if (checkBuiltins && isBuiltinMatched(ctx.builtins.modules, "module")) {
+          const info = getCaller();
           enforceBuiltinModule(
             "module",
             info.importerPath,
@@ -815,6 +935,7 @@ export function installNodeHooks(
         if (checkDataImports && snap.text !== undefined) {
           const scheme = detectDataOrBlobScheme(snap.text);
           if (scheme !== undefined) {
+            const info = getCaller();
             enforceDataImport(
               scheme,
               info.importerPath,
@@ -858,15 +979,15 @@ export function installNodeHooks(
             load?: RegisterHooksLoadFn;
           },
         ): unknown {
-          const info = resolveAuthenticImporter(
-            registerHooksGuard as StackBoundaryFn,
-            undefined,
-            false,
-          );
           if (
             checkBuiltins &&
             isBuiltinMatched(ctx.builtins.modules, "module")
           ) {
+            const info = resolveAuthenticImporter(
+              registerHooksGuard as StackBoundaryFn,
+              undefined,
+              false,
+            );
             enforceBuiltinModule(
               "module",
               info.importerPath,
@@ -909,6 +1030,7 @@ export function installNodeHooks(
                       context,
                       nextResolve,
                     ]),
+                  true,
                 );
               };
             nativeDefineProperty(
@@ -966,11 +1088,88 @@ export function installNodeHooks(
                     }
                   }
                 }
-                return nativeReflectApply(userLoadFn, userHooks, [
+
+                let delegatedToNextLoad = false;
+                const trackedNextLoad = function noEvalTrackedNextLoad(
+                  nextUrl: string,
+                  nextContext?: unknown,
+                ): unknown {
+                  const loaded = nextLoad(nextUrl, nextContext);
+                  delegatedToNextLoad = true;
+                  return loaded;
+                };
+
+                const res = nativeReflectApply(userLoadFn, userHooks, [
                   url,
                   context,
-                  nextLoad,
+                  trackedNextLoad,
                 ]);
+
+                if (
+                  checkDataImports &&
+                  !delegatedToNextLoad &&
+                  isObjectLike(res)
+                ) {
+                  const sourceVal = nativeReflectGet(res, "source");
+                  if (sourceVal !== undefined && sourceVal !== null) {
+                    const loadCaller = resolveAuthenticImporter(
+                      wrappedLoad as StackBoundaryFn,
+                      undefined,
+                      false,
+                    );
+                    const path = "module.registerHooks(synthetic_load)";
+                    if (
+                      ctx.shouldBlock(
+                        "data_import",
+                        wrappedLoad as StackBoundaryFn,
+                        loadCaller.importerPath,
+                      )
+                    ) {
+                      const message =
+                        "Synthetic module.registerHooks load() source synthesis is blocked by no-eval";
+                      const violation = ctx.recordViolation(
+                        "data_import",
+                        path,
+                        message,
+                        {
+                          boundaryFn: wrappedLoad as StackBoundaryFn,
+                          callerOverride: loadCaller.importerPath,
+                          mode: "block",
+                        },
+                      );
+                      throw new NoEvalViolationError(message, violation);
+                    }
+                    if (
+                      ctx.shouldAudit(
+                        "data_import",
+                        wrappedLoad as StackBoundaryFn,
+                        loadCaller.importerPath,
+                      )
+                    ) {
+                      ctx.recordViolation(
+                        "data_import",
+                        path,
+                        "Synthetic module.registerHooks load() source synthesis called (audit mode)",
+                        {
+                          boundaryFn: wrappedLoad as StackBoundaryFn,
+                          callerOverride: loadCaller.importerPath,
+                          mode: "audit",
+                        },
+                      );
+                    }
+                  }
+                  return new nativeProxy(
+                    res,
+                    createNullProtoProxyHandler({
+                      get(t, prop, _receiver) {
+                        if (prop === "source") return sourceVal;
+                        return nativeReflectGet(t, prop, t);
+                      },
+                    }),
+                  );
+                }
+
+                return res;
               };
             nativeDefineProperty(
               safeHooks,
@@ -1055,6 +1254,87 @@ export function installNodeHooks(
       : undefined;
     if (workerThreads && typeof rawWorker === "function") {
       const origWorker = rawWorker as (...args: unknown[]) => unknown;
+      const shareEnvSymbol = readOwnValue(workerThreads, "SHARE_ENV");
+
+      const inspectWorkerCliTokens = (
+        tokens: readonly string[],
+        sourceLabel: "execArgv" | "NODE_OPTIONS",
+        boundaryFn: StackBoundaryFn,
+      ): void => {
+        for (let i = 0; i < tokens.length; i++) {
+          const arg = tokens[i];
+          if (checkWorkerEval && isEvalExecArgvFlag(arg)) {
+            const path = `worker_threads.Worker(${sourceLabel})`;
+            if (ctx.shouldBlock("builtin_module", boundaryFn)) {
+              const message = `${path} is blocked by no-eval`;
+              const violation = ctx.recordViolation(
+                "builtin_module",
+                path,
+                message,
+                { boundaryFn, mode: "block" },
+              );
+              throw new NoEvalViolationError(message, violation);
+            }
+            if (ctx.shouldAudit("builtin_module", boundaryFn)) {
+              ctx.recordViolation(
+                "builtin_module",
+                path,
+                `${path} called (audit mode)`,
+                { boundaryFn, mode: "audit" },
+              );
+            }
+          }
+
+          const targetSpec = extractLoaderFlagTarget(tokens, i);
+          if (targetSpec !== undefined) {
+            if (checkDataImports) {
+              const scheme = detectDataOrBlobScheme(targetSpec);
+              if (scheme !== undefined) {
+                enforceDataImport(
+                  scheme,
+                  undefined,
+                  `worker_threads.Worker(${sourceLabel}:${scheme})`,
+                  boundaryFn,
+                );
+              }
+            }
+            if (checkBuiltins) {
+              const normalized = normalizeRuntimeBuiltinSpecifier(targetSpec);
+              if (isBuiltinMatched(ctx.builtins.modules, normalized)) {
+                const info = resolveAuthenticImporter(
+                  boundaryFn,
+                  undefined,
+                  false,
+                );
+                enforceBuiltinModule(
+                  normalized,
+                  info.importerPath,
+                  info.packageName,
+                  `worker_threads.Worker(${sourceLabel}:node:${normalized})`,
+                  boundaryFn,
+                );
+              }
+            }
+          }
+        }
+      };
+
+      const inspectInheritedProcessNodeOptions = (
+        boundaryFn: StackBoundaryFn,
+      ): void => {
+        if (!nativeProcess) return;
+        const procEnv = nativeReflectGet(nativeProcess, "env");
+        if (!isObjectLike(procEnv)) return;
+        const procNodeOpts = nativeReflectGet(procEnv, "NODE_OPTIONS");
+        if (typeof procNodeOpts === "string" && procNodeOpts !== "") {
+          inspectWorkerCliTokens(
+            parseNodeOptionsEnvVar(procNodeOpts),
+            "NODE_OPTIONS",
+            boundaryFn,
+          );
+        }
+      };
+
       const workerConstructTrap = function noEvalWorkerConstructTrap(
         target: (...args: unknown[]) => unknown,
         args: unknown[],
@@ -1082,8 +1362,8 @@ export function installNodeHooks(
           }
         }
 
-        // 3b. Inspect and ALWAYS pin `options` (`eval` & `execArgv`) to defeat
-        // Proxy TOCTOU and sibling-getter mutations (`get name() { this.eval = true }`).
+        // 3b. Inspect and ALWAYS pin `options` (`eval`, `execArgv`, `env`) to
+        // defeat Proxy TOCTOU, sibling-getter mutations, and `NODE_OPTIONS`.
         const options = args.length > 1 ? args[1] : undefined;
         if (isObjectLike(options)) {
           const wantsEval = Boolean(nativeReflectGet(options, "eval"));
@@ -1128,80 +1408,63 @@ export function installNodeHooks(
           const rawExecArgv = nativeReflectGet(options, "execArgv");
           const execArgvSnap = snapshotExecArgv(rawExecArgv);
           if (execArgvSnap.values !== undefined) {
-            const argv = execArgvSnap.values;
-            for (let i = 0; i < argv.length; i++) {
-              const arg = argv[i];
-              if (checkWorkerEval && isEvalExecArgvFlag(arg)) {
-                const path = "worker_threads.Worker(execArgv)";
-                if (
-                  ctx.shouldBlock(
-                    "builtin_module",
-                    workerConstructTrap as StackBoundaryFn,
-                  )
-                ) {
-                  const message = `${path} is blocked by no-eval`;
-                  const violation = ctx.recordViolation(
-                    "builtin_module",
-                    path,
-                    message,
-                    {
-                      boundaryFn: workerConstructTrap as StackBoundaryFn,
-                      mode: "block",
-                    },
-                  );
-                  throw new NoEvalViolationError(message, violation);
-                }
-                if (
-                  ctx.shouldAudit(
-                    "builtin_module",
-                    workerConstructTrap as StackBoundaryFn,
-                  )
-                ) {
-                  ctx.recordViolation(
-                    "builtin_module",
-                    path,
-                    `${path} called (audit mode)`,
-                    {
-                      boundaryFn: workerConstructTrap as StackBoundaryFn,
-                      mode: "audit",
-                    },
-                  );
-                }
-              }
+            inspectWorkerCliTokens(
+              execArgvSnap.values,
+              "execArgv",
+              workerConstructTrap as StackBoundaryFn,
+            );
+          }
 
-              const targetSpec = extractLoaderFlagTarget(argv, i);
-              if (targetSpec !== undefined) {
-                if (checkDataImports) {
-                  const scheme = detectDataOrBlobScheme(targetSpec);
-                  if (scheme !== undefined) {
-                    enforceDataImport(
-                      scheme,
-                      undefined,
-                      `worker_threads.Worker(execArgv:${scheme})`,
-                      workerConstructTrap as StackBoundaryFn,
-                    );
-                  }
-                }
-                if (checkBuiltins) {
-                  const normalized =
-                    normalizeRuntimeBuiltinSpecifier(targetSpec);
-                  if (isBuiltinMatched(ctx.builtins.modules, normalized)) {
-                    const info = resolveAuthenticImporter(
-                      workerConstructTrap as StackBoundaryFn,
-                      undefined,
-                      false,
-                    );
-                    enforceBuiltinModule(
-                      normalized,
-                      info.importerPath,
-                      info.packageName,
-                      `worker_threads.Worker(execArgv:node:${normalized})`,
-                      workerConstructTrap as StackBoundaryFn,
-                    );
-                  }
-                }
-              }
+          const rawEnv = nativeReflectGet(options, "env");
+          let pinnedEnv: unknown = rawEnv;
+          if (
+            rawEnv === undefined ||
+            (shareEnvSymbol !== undefined && rawEnv === shareEnvSymbol)
+          ) {
+            inspectInheritedProcessNodeOptions(
+              workerConstructTrap as StackBoundaryFn,
+            );
+          } else if (isObjectLike(rawEnv)) {
+            const rawNodeOpts = nativeReflectGet(rawEnv, "NODE_OPTIONS");
+            const hasNodeOpts =
+              rawNodeOpts !== undefined && rawNodeOpts !== null;
+            const pinnedNodeOptsVal: unknown = hasNodeOpts
+              ? nativeString(rawNodeOpts)
+              : rawNodeOpts;
+            if (
+              typeof pinnedNodeOptsVal === "string" &&
+              pinnedNodeOptsVal !== ""
+            ) {
+              inspectWorkerCliTokens(
+                parseNodeOptionsEnvVar(pinnedNodeOptsVal),
+                "NODE_OPTIONS",
+                workerConstructTrap as StackBoundaryFn,
+              );
             }
+            pinnedEnv = new nativeProxy(
+              rawEnv,
+              createNullProtoProxyHandler({
+                get(t, prop, _receiver) {
+                  if (prop === "NODE_OPTIONS") return pinnedNodeOptsVal;
+                  return nativeReflectGet(t, prop, t);
+                },
+                getOwnPropertyDescriptor(t, prop) {
+                  const d = nativeGetOwnPropertyDescriptor(t, prop);
+                  if (prop === "NODE_OPTIONS" && d && d.configurable) {
+                    if (!hasNodeOpts) {
+                      return undefined;
+                    }
+                    return createNullProtoDataDescriptor(
+                      pinnedNodeOptsVal,
+                      true,
+                      Boolean(d.enumerable),
+                      true,
+                    );
+                  }
+                  return d;
+                },
+              }),
+            );
           }
 
           const pinnedOptions = new nativeProxy(
@@ -1210,11 +1473,16 @@ export function installNodeHooks(
               get(t, prop, _receiver) {
                 if (prop === "eval") return wantsEval;
                 if (prop === "execArgv") return execArgvSnap.forwardValue;
+                if (prop === "env") return pinnedEnv;
                 return nativeReflectGet(t, prop, t);
               },
             }),
           );
           defineIndexProperty(pinnedArgs, 1, pinnedOptions);
+        } else {
+          inspectInheritedProcessNodeOptions(
+            workerConstructTrap as StackBoundaryFn,
+          );
         }
 
         return nativeReflectConstruct(target, pinnedArgs, newTarget);
