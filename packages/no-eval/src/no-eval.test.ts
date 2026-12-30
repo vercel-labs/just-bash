@@ -2589,6 +2589,63 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           throw new Error("Expected ERR_INVALID_ARG_TYPE for plain { href } Worker arg, got " + String(badArgErr));
         }
 
+        // Duck-typed URL-like object ({ href, origin, protocol }) accepted by Node Worker MUST be blocked for data: scheme!
+        let duckDataErr = null;
+        try {
+          new Worker(
+            {
+              href: "data:text/javascript,export%20default%201",
+              origin: "null",
+              protocol: "data:",
+            },
+            { execArgv: [] },
+          );
+        } catch (e) {
+          duckDataErr = e;
+        }
+        if (!(duckDataErr instanceof NoEvalViolationError) || duckDataErr.violation.type !== "data_import") {
+          throw new Error("Expected duck-typed URL data: Worker to be blocked with data_import, got " + String(duckDataErr));
+        }
+
+        // Getter TOCTOU on a duck-typed URL object (both flipping file: -> data: and undefined -> data:) must fail closed
+        let duckFlip1 = 0;
+        const safeWorkerUrl = new URL("file://" + ${JSON.stringify(safeWorker)}).href;
+        const wDuck = new Worker(
+          {
+            get href() {
+              return ++duckFlip1 === 1 ? safeWorkerUrl : "data:text/javascript,export%20default%201";
+            },
+            origin: "null",
+            protocol: "file:",
+          },
+          { execArgv: [], workerData: "DUCK_OK" },
+        );
+        const mDuck = await new Promise((res, rej) => { wDuck.once("message", res); wDuck.once("error", rej); });
+        await wDuck.terminate();
+        if (duckFlip1 !== 1 || mDuck.wd !== "DUCK_OK") {
+          throw new Error("Expected duck-typed URL href getter snapshotted once, reads=" + duckFlip1 + " msg=" + JSON.stringify(mDuck));
+        }
+
+        let duckFlip2 = 0;
+        let duckFlip2Err = null;
+        try {
+          new Worker(
+            {
+              get href() {
+                return ++duckFlip2 === 1 ? undefined : "data:text/javascript,export%20default%201";
+              },
+              origin: "null",
+              protocol: "data:",
+            },
+            { execArgv: [] },
+          );
+        } catch (e) {
+          duckFlip2Err = e;
+        }
+        if (!duckFlip2Err || duckFlip2Err.code !== "ERR_INVALID_ARG_TYPE" || duckFlip2 !== 1) {
+          throw new Error("Expected undefined->data: TOCTOU rejected with ERR_INVALID_ARG_TYPE & 1 read, reads=" + duckFlip2 + " err=" + String(duckFlip2Err));
+        }
+
         console.log("AUTO_MAINTAIN_ROUND2_OK");
       `);
       expect(s7.trim()).toBe("AUTO_MAINTAIN_ROUND2_OK");

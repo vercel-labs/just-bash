@@ -431,8 +431,10 @@ function mapProcessBindingToBuiltin(name: string): string | undefined {
 
 /**
  * Snapshot a `worker_threads.Worker` `filename` argument WITHOUT coercing
- * non-string / non-`URL` plain objects (so `{ href: "/tmp/w.js" }` is passed
- * through untouched and Node natively throws `ERR_INVALID_ARG_TYPE`).
+ * arbitrary plain objects (so `{ href: "/tmp/w.js" }` is passed through
+ * untouched and Node natively throws `ERR_INVALID_ARG_TYPE`), while also
+ * catching duck-typed URL-like objects (`{ href, origin, protocol }`) that
+ * Node's `isURL()` / `Worker` accepts.
  */
 function snapshotWorkerFilenameArg(raw: unknown): {
   readonly text: string | undefined;
@@ -441,18 +443,47 @@ function snapshotWorkerFilenameArg(raw: unknown): {
   if (typeof raw === "string") {
     return { text: raw, forwardArg: raw };
   }
-  if (isObjectLike(raw) && nativeUrlHrefGet !== undefined) {
-    try {
-      const href = nativeReflectApply(nativeUrlHrefGet, raw, EMPTY_ARGS);
-      if (typeof href === "string") {
-        return {
-          text: href,
-          forwardArg: NativeURL !== undefined ? new NativeURL(href) : href,
-        };
+  if (isObjectLike(raw)) {
+    if (nativeUrlHrefGet !== undefined) {
+      try {
+        const href = nativeReflectApply(nativeUrlHrefGet, raw, EMPTY_ARGS);
+        if (typeof href === "string") {
+          return {
+            text: href,
+            forwardArg: NativeURL !== undefined ? new NativeURL(href) : href,
+          };
+        }
+      } catch {
+        // Not a genuine URL instance; fall through to duck-typed URL check.
       }
-    } catch {
-      // Not a genuine URL instance; forward untouched so Node rejects it.
     }
+    const rawHref = nativeReflectGet(raw, "href");
+    const rawOrigin = nativeReflectGet(raw, "origin");
+    const rawProtocol = nativeReflectGet(raw, "protocol");
+    if (
+      typeof rawHref === "string" &&
+      rawOrigin !== undefined &&
+      rawProtocol !== undefined
+    ) {
+      let forwardUrl: unknown;
+      if (NativeURL !== undefined) {
+        try {
+          forwardUrl = new NativeURL(rawHref);
+        } catch {
+          forwardUrl = nativeObjectFreeze(nativeObjectCreate(null));
+        }
+      } else {
+        forwardUrl = rawHref;
+      }
+      return { text: rawHref, forwardArg: forwardUrl };
+    }
+    // Non-URL object: forward a frozen null-prototype object so Node still
+    // throws `ERR_INVALID_ARG_TYPE` without re-reading attacker getters/Proxies
+    // (closing `{ get href() { return ++i === 1 ? undefined : "data:..."; } }`).
+    return {
+      text: undefined,
+      forwardArg: nativeObjectFreeze(nativeObjectCreate(null)),
+    };
   }
   return { text: undefined, forwardArg: raw };
 }
