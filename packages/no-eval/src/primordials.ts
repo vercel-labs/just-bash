@@ -7,6 +7,7 @@ export type StackBoundaryFn = (...args: never[]) => unknown;
 
 export const nativeObjectCreate: typeof Object.create = Object.create;
 export const nativeObjectFreeze: typeof Object.freeze = Object.freeze;
+export const nativeObjectSeal: typeof Object.seal = Object.seal;
 export const nativeDefineProperty: typeof Object.defineProperty =
   Object.defineProperty;
 export const nativeGetOwnPropertyDescriptor: typeof Object.getOwnPropertyDescriptor =
@@ -136,6 +137,12 @@ export const nativeStringStartsWith: typeof String.prototype.startsWith =
   String.prototype.startsWith;
 export const nativeStringEndsWith: typeof String.prototype.endsWith =
   String.prototype.endsWith;
+export const nativeStringToLowerCase: typeof String.prototype.toLowerCase =
+  String.prototype.toLowerCase;
+export const nativeStringFromCharCode: typeof String.fromCharCode =
+  String.fromCharCode;
+export const nativeDecodeURIComponent: typeof decodeURIComponent =
+  decodeURIComponent;
 
 export const EMPTY_ARGS: readonly unknown[] = nativeObjectFreeze([]);
 
@@ -333,6 +340,23 @@ export function cloneArray<T>(items: readonly T[]): T[] {
   const out = new NativeArray<T>(items.length);
   for (let i = 0; i < items.length; i++) {
     defineIndexProperty(out, i, items[i]);
+  }
+  return out;
+}
+
+/**
+ * Primordial-safe lexicographic string sort (never invokes `Array.prototype.sort`).
+ */
+export function sortStrings(items: readonly string[]): string[] {
+  const out = cloneArray(items);
+  for (let i = 1; i < out.length; i++) {
+    const key = out[i];
+    let j = i - 1;
+    while (j >= 0 && out[j] > key) {
+      defineIndexProperty(out, j + 1, out[j]);
+      j -= 1;
+    }
+    defineIndexProperty(out, j + 1, key);
   }
   return out;
 }

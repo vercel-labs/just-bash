@@ -20,6 +20,11 @@ import {
   createAsyncContextStorage,
 } from "./async-context.js";
 import {
+  fingerprintBuiltinPackageRules,
+  type ResolvedBuiltinsConfig,
+  resolveBuiltinsOptions,
+} from "./builtins-config.js";
+import {
   captureImmediateCaller,
   captureSafeStackString,
   DEFAULT_CODEGEN_VIOLATION_TYPES,
@@ -38,6 +43,7 @@ import {
   getSafeTimestamp,
   observeAsyncCallback,
 } from "./log.js";
+import { installNodeHooks } from "./node-hooks.js";
 import {
   cloneArray,
   createNullProtoAccessorDescriptor,
@@ -61,6 +67,8 @@ import {
   nativeProxy,
   nativeReflectApply,
   nativeReflectConstruct,
+  nativeStringLastIndexOf,
+  nativeStringSlice,
   nativeStringTrim,
   nativeTypeError,
   readOwnOption,
@@ -72,11 +80,13 @@ import {
   safeWeakSetHas,
   setOwnDataProperty,
 } from "./primordials.js";
+import { installProtoPollutionGuard } from "./proto.js";
 import {
   type InstallNoEvalOptions,
   type NoEvalAllowOptions,
   type NoEvalLockHandle,
   type NoEvalPrepareStackTraceMode,
+  type NoEvalProtoPollutionMode,
   type NoEvalViolation,
   type NoEvalViolationCallback,
   NoEvalViolationError,
@@ -100,6 +110,9 @@ interface ResolvedInstallOptions {
   readonly blockStringTimers: boolean;
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
+  readonly protoPollution: NoEvalProtoPollutionMode;
+  readonly blockDataImports: boolean;
+  readonly builtins: ResolvedBuiltinsConfig;
   readonly prepareStackTrace: NoEvalPrepareStackTraceMode;
   readonly allowOptOut: boolean;
   readonly allowCallers: readonly ResolvedCallerAllowRule[];
@@ -115,6 +128,12 @@ interface InstalledPermanentPolicy {
   readonly blockStringTimers: boolean;
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
+  readonly protoPollution: NoEvalProtoPollutionMode;
+  readonly blockDataImports: boolean;
+  readonly blockedBuiltins: readonly string[];
+  readonly blockNativeAddons: boolean;
+  readonly blockWorkerEval: boolean;
+  readonly allowBuiltinPackageFingerprints: readonly string[];
   readonly prepareStackTrace: NoEvalPrepareStackTraceMode;
   readonly allowOptOut: boolean;
   readonly allowCallerFingerprints: readonly string[];
@@ -172,6 +191,20 @@ function resolveInstallOptions(
       'no-eval: prepareStackTrace must be "sanitize", "block", or "allow"',
     );
   }
+  const rawProto = readOwnOption(options, "protoPollution");
+  if (
+    rawProto !== undefined &&
+    rawProto !== "allow" &&
+    rawProto !== "seal" &&
+    rawProto !== "strict"
+  ) {
+    throw new nativeTypeError(
+      'no-eval: protoPollution must be "allow", "seal", or "strict"',
+    );
+  }
+  const builtins = resolveBuiltinsOptions(
+    readOwnOption(options, "blockBuiltins"),
+  );
   const rawExcluded = readOwnOption(options, "excludeViolationTypes");
   const excludeSet: ReadonlySet<NoEvalViolationType> =
     rawExcluded !== undefined
@@ -187,6 +220,7 @@ function resolveInstallOptions(
       | "blockStringTimers"
       | "blockShadowRealm"
       | "blockWebAssembly"
+      | "blockDataImports"
       | "allowOptOut"
       | "logViolations"
       | "logEmptyProbes",
@@ -229,6 +263,13 @@ function resolveInstallOptions(
     "blockWebAssembly",
     readBooleanOption("blockWebAssembly", false),
   );
+  setOwnDataProperty(resolved, "protoPollution", rawProto ?? "seal");
+  setOwnDataProperty(
+    resolved,
+    "blockDataImports",
+    readBooleanOption("blockDataImports", true),
+  );
+  setOwnDataProperty(resolved, "builtins", builtins);
   setOwnDataProperty(resolved, "prepareStackTrace", rawPrepare ?? "allow");
   setOwnDataProperty(
     resolved,
@@ -294,6 +335,12 @@ function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
   return 0;
 }
 
+function protoPollutionRank(mode: NoEvalProtoPollutionMode): number {
+  if (mode === "strict") return 2;
+  if (mode === "seal") return 1;
+  return 0;
+}
+
 function describePolicyDowngrade(
   active: InstalledPermanentPolicy,
   requested: ResolvedInstallOptions,
@@ -318,6 +365,51 @@ function describePolicyDowngrade(
   }
   if (requested.blockWebAssembly && !active.blockWebAssembly) {
     return "blockWebAssembly is disabled by active policy";
+  }
+  const activeProto = active.protoPollution ?? "allow";
+  if (
+    protoPollutionRank(requested.protoPollution) >
+    protoPollutionRank(activeProto)
+  ) {
+    return `protoPollution is "${activeProto}" (requested "${requested.protoPollution}")`;
+  }
+  if (requested.blockDataImports && !active.blockDataImports) {
+    return "blockDataImports is disabled by active policy";
+  }
+  if (requested.builtins.moduleList.length > 0) {
+    const activeBlockedSet = createSetFromArray(active.blockedBuiltins ?? []);
+    for (let i = 0; i < requested.builtins.moduleList.length; i++) {
+      const modName = requested.builtins.moduleList[i];
+      if (!safeSetHas(activeBlockedSet, modName)) {
+        return `built-in module "${modName}" is not blocked by active policy`;
+      }
+    }
+  }
+  if (requested.builtins.blockNativeAddons && !active.blockNativeAddons) {
+    return "blockNativeAddons is disabled by active policy";
+  }
+  if (requested.builtins.blockWorkerEval && !active.blockWorkerEval) {
+    return "blockWorkerEval is disabled by active policy";
+  }
+  const activePkgFps = active.allowBuiltinPackageFingerprints ?? [];
+  if (requested.builtins.moduleList.length > 0 && activePkgFps.length > 0) {
+    const requestedPkgFps = createSetFromArray(
+      fingerprintBuiltinPackageRules(requested.builtins.allowPackages),
+    );
+    for (let i = 0; i < activePkgFps.length; i++) {
+      const fp = activePkgFps[i];
+      const barIdx = nativeReflectApply(nativeStringLastIndexOf, fp, ["|"]);
+      const builtinName =
+        barIdx !== -1
+          ? nativeReflectApply(nativeStringSlice, fp, [barIdx + 1])
+          : "";
+      if (
+        safeSetHas(requested.builtins.modules, builtinName) &&
+        !safeSetHas(requestedPkgFps, fp)
+      ) {
+        return "blockBuiltins.allowPackages has broader allowlist rules in active policy";
+      }
+    }
   }
   if (
     prepareStackTraceRank(requested.prepareStackTrace) >
@@ -359,6 +451,20 @@ function createPolicySnapshot(
   setOwnDataProperty(obj, "blockStringTimers", resolved.blockStringTimers);
   setOwnDataProperty(obj, "blockShadowRealm", resolved.blockShadowRealm);
   setOwnDataProperty(obj, "blockWebAssembly", resolved.blockWebAssembly);
+  setOwnDataProperty(obj, "protoPollution", resolved.protoPollution);
+  setOwnDataProperty(obj, "blockDataImports", resolved.blockDataImports);
+  setOwnDataProperty(obj, "blockedBuiltins", resolved.builtins.moduleList);
+  setOwnDataProperty(
+    obj,
+    "blockNativeAddons",
+    resolved.builtins.blockNativeAddons,
+  );
+  setOwnDataProperty(obj, "blockWorkerEval", resolved.builtins.blockWorkerEval);
+  setOwnDataProperty(
+    obj,
+    "allowBuiltinPackageFingerprints",
+    fingerprintBuiltinPackageRules(resolved.builtins.allowPackages),
+  );
   setOwnDataProperty(obj, "prepareStackTrace", resolved.prepareStackTrace);
   setOwnDataProperty(obj, "allowOptOut", resolved.allowOptOut);
   setOwnDataProperty(
@@ -665,11 +771,19 @@ export function installNoEval(
   const shouldBlock = (
     type: NoEvalViolationType,
     boundaryFn?: StackBoundaryFn,
+    explicitCallerLocation?: string,
   ): boolean => {
     if (resolved.auditMode) return false;
     if (safeSetHas(resolved.excludeViolationTypes, type)) return false;
     if (isOptedOut(type)) return false;
-    if (isAllowedByCaller(type, resolved.allowCallers, boundaryFn))
+    if (
+      isAllowedByCaller(
+        type,
+        resolved.allowCallers,
+        boundaryFn,
+        explicitCallerLocation,
+      )
+    )
       return false;
     return true;
   };
@@ -677,11 +791,19 @@ export function installNoEval(
   const shouldAudit = (
     type: NoEvalViolationType,
     boundaryFn?: StackBoundaryFn,
+    explicitCallerLocation?: string,
   ): boolean => {
     if (!resolved.auditMode) return false;
     if (safeSetHas(resolved.excludeViolationTypes, type)) return false;
     if (isOptedOut(type)) return false;
-    if (isAllowedByCaller(type, resolved.allowCallers, boundaryFn))
+    if (
+      isAllowedByCaller(
+        type,
+        resolved.allowCallers,
+        boundaryFn,
+        explicitCallerLocation,
+      )
+    )
       return false;
     return true;
   };
@@ -692,11 +814,13 @@ export function installNoEval(
     message: string,
     meta?: {
       readonly boundaryFn?: StackBoundaryFn;
+      readonly callerOverride?: string;
       readonly mode?: "block" | "audit";
       readonly emptyProbe?: boolean;
     },
   ): NoEvalViolation => {
-    const caller = captureImmediateCaller(meta?.boundaryFn);
+    const caller =
+      meta?.callerOverride ?? captureImmediateCaller(meta?.boundaryFn);
     const isEmptyProbe =
       meta !== undefined &&
       nativeObjectHasOwn(meta, "emptyProbe") &&
@@ -1129,6 +1253,32 @@ export function installNoEval(
       }
     }
   }
+
+  // 7. Node.js module hooks (`blockDataImports` + opt-in `blockBuiltins` / `dlopen` / `Worker({ eval: true })`)
+  installNodeHooks({
+    blockDataImports: resolved.blockDataImports,
+    builtins: resolved.builtins,
+    excludeViolationTypes: resolved.excludeViolationTypes,
+    shouldBlock,
+    shouldAudit,
+    recordViolation,
+    recordFailure,
+    createBlockingFunctionProxy,
+    installGuardedAccessor,
+    patchPrototypeConstructor,
+  });
+
+  // 8. Prototype-pollution hardening (`protoPollution`: "seal" | "strict" | "allow")
+  installProtoPollutionGuard({
+    mode: resolved.protoPollution,
+    hardLock,
+    excluded: safeSetHas(resolved.excludeViolationTypes, "proto_pollution"),
+    shouldBlock: (boundaryFn) => shouldBlock("proto_pollution", boundaryFn),
+    shouldAudit: (boundaryFn) => shouldAudit("proto_pollution", boundaryFn),
+    recordViolation: (path, message, boundaryFn, mode) =>
+      recordViolation("proto_pollution", path, message, { boundaryFn, mode }),
+    recordFailure,
+  });
 
   const patchFailuresSnapshot: readonly string[] = cloneArray(patchFailures);
   const criticalFailures = findCriticalPatchFailures(

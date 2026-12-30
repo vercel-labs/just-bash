@@ -36,6 +36,16 @@ describe("no-eval public API surface", () => {
     expect(typeof noEvalModule.NoEvalViolationError).toBe("function");
     expect(noEvalModule.NO_EVAL_LOG_PREFIX).toBe("[NO_EVAL_VIOLATION]");
     expect(typeof noEvalModule.formatNoEvalViolationLog).toBe("function");
+    expect(Array.isArray(noEvalModule.DEFAULT_BLOCKED_BUILTINS)).toBe(true);
+    expect(Object.isFrozen(noEvalModule.DEFAULT_BLOCKED_BUILTINS)).toBe(true);
+    expect(noEvalModule.DEFAULT_BLOCKED_BUILTINS).toEqual([
+      "vm",
+      "child_process",
+      "worker_threads",
+      "inspector",
+      "inspector/promises",
+      "repl",
+    ]);
 
     expect("NoEvalBox" in noEvalModule).toBe(false);
     expect("withNoEval" in noEvalModule).toBe(false);
@@ -72,12 +82,16 @@ describe("no-eval public API surface", () => {
 describe("no-eval permanent lockdown core protections", () => {
   it("blocks eval, all 4 Function constructors, .prototype.constructor chains, Reflect.construct, string timers, and preserves legitimate runtime features", () => {
     const { stdout } = runIsolated(`
+      import * as nodeModule from "node:module";
       import { installNoEval, isNoEvalLocked, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
 
       if (isNoEvalLocked() !== false) throw new Error("Expected unlocked initially");
       const guard = installNoEval({ logViolations: false });
       if (!guard.isLocked() || !isNoEvalLocked()) throw new Error("Expected locked");
-      if (guard.getPatchFailures().length !== 0) throw new Error("Unexpected patch failures");
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      if (JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
+        throw new Error("Unexpected patch failures: " + JSON.stringify(guard.getPatchFailures()));
+      }
 
       const expectBlocked = (label, fn, expectedType) => {
         let caught;
@@ -357,6 +371,7 @@ describe("no-eval permanent lockdown core protections", () => {
 
       installNoEval({
         logViolations: false,
+        protoPollution: "allow",
         allowCallers: [{ pattern: "allowlisted-caller.mjs" }],
       });
 
@@ -643,5 +658,659 @@ describe("no-eval permanent lockdown core protections", () => {
       console.log("AUDIT_LOCK_SPOOF_BLOCKED_OK");
     `);
     expect(s3.trim()).toBe("AUDIT_LOCK_SPOOF_BLOCKED_OK");
+  });
+});
+
+describe("no-eval prototype-pollution hardening (protoPollution)", () => {
+  it('enforces default protoPollution: "seal" without override mistake', () => {
+    const { stdout } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+
+      const guard = installNoEval({ logViolations: false });
+      if (!guard.isLocked()) throw new Error("Expected locked");
+      if (!Object.isSealed(Object.prototype)) {
+        throw new Error("Expected Object.prototype to be sealed by default");
+      }
+
+      const expectTypeError = (label, fn) => {
+        let caught;
+        try { fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof TypeError)) {
+          throw new Error(label + ": expected TypeError, got " + String(caught));
+        }
+      };
+
+      expectTypeError("({}).__proto__.polluted = 1", () => { ({}).__proto__.polluted = 1; });
+      expectTypeError("({}).constructor.prototype.shell", () => { ({}).constructor.prototype.shell = "/bin/sh"; });
+      expectTypeError("defineProperty(Object.prototype, env)", () => {
+        Object.defineProperty(Object.prototype, "env", { value: { NODE_OPTIONS: "--require=evil" } });
+      });
+      expectTypeError("delete Object.prototype.hasOwnProperty", () => {
+        delete Object.prototype.hasOwnProperty;
+      });
+
+      // Zero override mistake and full Express/prototype compatibility
+      const o = {};
+      o.toString = () => "ok";
+      if (o.toString() !== "ok") throw new Error("o.toString override failed");
+
+      function Foo() {}
+      Foo.prototype.constructor = Foo;
+      if (Foo.prototype.constructor !== Foo) throw new Error("Foo.prototype.constructor failed");
+
+      const nullProto = { __proto__: null, a: 1 };
+      if (Object.getPrototypeOf(nullProto) !== null || nullProto.a !== 1) {
+        throw new Error("{ __proto__: null } failed");
+      }
+
+      const req = {};
+      const customProto = { expressCompat: true };
+      req.__proto__ = customProto;
+      if (req.expressCompat !== true) throw new Error("req.__proto__ = proto failed");
+
+      console.log("PROTO_SEAL_OK");
+    `);
+    expect(stdout.trim()).toBe("PROTO_SEAL_OK");
+  });
+
+  it('enforces protoPollution: "strict" with violation alerts, opt-out scoping, and zero override mistake', () => {
+    const { stdout, stderr } = runIsolated(`
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+      const guard = installNoEval({ protoPollution: "strict", logViolations: true });
+      if (!guard.isLocked()) throw new Error("Expected locked");
+      if (!Object.isSealed(Object.prototype)) {
+        throw new Error("Expected Object.prototype sealed in strict mode");
+      }
+
+      const expectProtoBlocked = (label, fn, expectedPath) => {
+        let caught;
+        try { fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError)) {
+          throw new Error(label + ": expected NoEvalViolationError, got " + String(caught));
+        }
+        if (caught.violation.type !== "proto_pollution") {
+          throw new Error(label + ": expected proto_pollution, got " + caught.violation.type);
+        }
+        if (caught.violation.path !== expectedPath) {
+          throw new Error(label + ": expected path " + expectedPath + ", got " + caught.violation.path);
+        }
+      };
+
+      expectProtoBlocked("obj.__proto__ =", () => { const x = {}; x.__proto__ = {}; }, "Object.prototype.__proto__");
+      expectProtoBlocked("Object.prototype.toString =", () => { Object.prototype.toString = () => "evil"; }, "Object.prototype.toString");
+      expectProtoBlocked("Object.prototype.constructor =", () => { Object.prototype.constructor = () => {}; }, "Object.prototype.constructor");
+
+      // Default allowEval() (omitted types) must NOT permit proto_pollution
+      let defaultAllowCaught;
+      try {
+        guard.allowEval(() => { const x = {}; x.__proto__ = {}; });
+      } catch (e) {
+        defaultAllowCaught = e;
+      }
+      if (!(defaultAllowCaught instanceof NoEvalViolationError) || defaultAllowCaught.violation.type !== "proto_pollution") {
+        throw new Error("Default allowEval unexpectedly allowed proto_pollution!");
+      }
+
+      // Explicit opt-out with { types: ["proto_pollution"] } allows __proto__ setter
+      const opted = {};
+      const customProto = { allowed: 42 };
+      guard.allowEval(() => { opted.__proto__ = customProto; }, { types: ["proto_pollution"] });
+      if (opted.allowed !== 42) throw new Error("Explicit proto_pollution allowEval failed");
+
+      // Zero override mistake on ordinary objects and null-proto literals
+      const o = {};
+      o.toString = () => "ok";
+      o.valueOf = () => 7;
+      if (o.toString() !== "ok" || o.valueOf() !== 7) {
+        throw new Error("Override mistake occurred in strict mode!");
+      }
+      const nullObj = { __proto__: null, ok: true };
+      if (Object.getPrototypeOf(nullObj) !== null || !nullObj.ok) {
+        throw new Error("{ __proto__: null } failed in strict mode");
+      }
+
+      console.log("PROTO_STRICT_OK");
+    `);
+    expect(stdout.trim()).toBe("PROTO_STRICT_OK");
+    expect(stderr).toContain("[NO_EVAL_VIOLATION]");
+    expect(stderr).toContain('"type":"proto_pollution"');
+    expect(stderr).toContain('"path":"Object.prototype.__proto__"');
+    expect(stderr).toContain('"path":"Object.prototype.toString"');
+  });
+
+  it('supports protoPollution: "allow", auditMode observation, and fail-closed TypeError validation', () => {
+    const { stdout: allowOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      installNoEval({ protoPollution: "allow", logViolations: false });
+      if (!Object.isExtensible(Object.prototype)) {
+        throw new Error("Expected Object.prototype extensible in allow mode");
+      }
+      console.log("PROTO_ALLOW_OK");
+    `);
+    expect(allowOut.trim()).toBe("PROTO_ALLOW_OK");
+
+    const { stdout: auditOut, stderr: auditErr } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      installNoEval({ auditMode: true, protoPollution: "strict", logViolations: true });
+      if (Object.isSealed(Object.prototype)) {
+        throw new Error("auditMode must not seal Object.prototype");
+      }
+      const x = {};
+      const p = { audited: true };
+      x.__proto__ = p;
+      if (!x.audited) throw new Error("auditMode should allow __proto__ mutation observationally");
+      console.log("PROTO_AUDIT_OK");
+    `);
+    expect(auditOut.trim()).toBe("PROTO_AUDIT_OK");
+    expect(auditErr).toContain('"mode":"audit"');
+    expect(auditErr).toContain('"type":"proto_pollution"');
+
+    const { stdout: valOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      for (const bad of ["freeze", "", 123, true, null]) {
+        let caught;
+        try { installNoEval({ protoPollution: bad }); } catch (e) { caught = e; }
+        if (!(caught instanceof TypeError) || !/protoPollution/.test(caught.message)) {
+          throw new Error("Expected TypeError for protoPollution=" + JSON.stringify(bad) + ", got " + String(caught));
+        }
+      }
+      console.log("PROTO_VALIDATION_OK");
+    `);
+    expect(valOut.trim()).toBe("PROTO_VALIDATION_OK");
+  });
+});
+
+describe("no-eval ESM data:/blob: import blocking (blockDataImports)", () => {
+  it("blocks data:, DATA:, and blob: imports by default on Node >= 22.15, supports auditMode and explicit allowEvalAsync", () => {
+    const { stdout, stderr } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+      const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+      const guard = installNoEval({ logViolations: true });
+
+      if (!hasRegisterHooks) {
+        if (!guard.isLocked()) throw new Error("Expected locked even without registerHooks");
+        if (!guard.getPatchFailures().includes("module.registerHooks(data_import)")) {
+          throw new Error("Expected module.registerHooks(data_import) in patchFailures on Node < 22.15");
+        }
+        console.log("DATA_IMPORT_NODE20_FALLBACK_OK");
+      } else {
+        for (const spec of [
+          "data:text/javascript,export default 42",
+          "DATA:text/javascript,export default 43",
+          "  data:text/javascript,export default 44",
+          "blob:https://example.com/12345",
+        ]) {
+          let caught;
+          try { await import(spec); } catch (e) { caught = e; }
+          if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "data_import") {
+            throw new Error("Expected NoEvalViolationError(data_import) for " + spec + ", got " + String(caught));
+          }
+        }
+
+        // Default allowEvalAsync (omitted types) must NOT permit data_import
+        let defaultOptOutErr;
+        try {
+          await guard.allowEvalAsync(() => import("data:text/javascript,export default 99"));
+        } catch (e) {
+          defaultOptOutErr = e;
+        }
+        if (!(defaultOptOutErr instanceof NoEvalViolationError) || defaultOptOutErr.violation.type !== "data_import") {
+          throw new Error("Default allowEvalAsync unexpectedly allowed data_import!");
+        }
+
+        // Explicit allowEvalAsync({ types: ["data_import"] }) permits data: import
+        const allowedMod = await guard.allowEvalAsync(
+          () => import("data:text/javascript,export default 42"),
+          { types: ["data_import"] },
+        );
+        if (allowedMod.default !== 42) {
+          throw new Error("Explicit data_import allowEvalAsync failed");
+        }
+        console.log("DATA_IMPORT_ENFORCE_OK");
+      }
+    `);
+
+    if (stdout.trim() === "DATA_IMPORT_ENFORCE_OK") {
+      expect(stderr).toContain("[NO_EVAL_VIOLATION]");
+      expect(stderr).toContain('"type":"data_import"');
+      expect(stderr).toContain('"path":"import(data:)"');
+      expect(stderr).toContain('"path":"import(blob:)"');
+    } else {
+      expect(stdout.trim()).toBe("DATA_IMPORT_NODE20_FALLBACK_OK");
+    }
+
+    // auditMode and blockDataImports: false
+    const { stdout: auditOut, stderr: auditErr } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      installNoEval({ auditMode: true, logViolations: true });
+      const mod = await import("data:text/javascript,export default 77");
+      if (mod.default !== 77) throw new Error("auditMode data import failed");
+      console.log(typeof nodeModule.registerHooks === "function" ? "DATA_AUDIT_OK" : "DATA_AUDIT_NODE20_OK");
+    `);
+    if (auditOut.trim() === "DATA_AUDIT_OK") {
+      expect(auditErr).toContain('"mode":"audit"');
+      expect(auditErr).toContain('"type":"data_import"');
+    } else {
+      expect(auditOut.trim()).toBe("DATA_AUDIT_NODE20_OK");
+    }
+
+    const { stdout: offOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      const guard = installNoEval({ blockDataImports: false, logViolations: false });
+      const mod = await import("data:text/javascript,export default 88");
+      if (mod.default !== 88) throw new Error("blockDataImports: false failed");
+      if (guard.getViolations().length !== 0) throw new Error("Unexpected violations when blockDataImports: false");
+      console.log("DATA_OFF_OK");
+    `);
+    expect(offOut.trim()).toBe("DATA_OFF_OK");
+  });
+});
+
+describe("no-eval Node built-in module & native addon gating (blockBuiltins)", () => {
+  it("blocks ESM/CJS built-ins, process.getBuiltinModule, Worker({ eval: true }), and process.dlopen while allowing normal file Workers", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-worker-"));
+    const workerFile = path.join(tmpDir, "safe-worker.mjs");
+    fs.writeFileSync(
+      workerFile,
+      'import { parentPort } from "node:worker_threads";\nparentPort?.postMessage("WORKER_FILE_OK");\n',
+    );
+    try {
+      const { stdout, stderr } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+        const hasGetBuiltin = typeof process.getBuiltinModule === "function";
+        const req = nodeModule.createRequire(import.meta.url);
+
+        // Pre-grab Worker class before lockdown to test Worker({ eval: true }) guard even when worker_threads is blocked
+        const preWt = req("node:worker_threads");
+
+        const guard = installNoEval({
+          blockBuiltins: {
+            blockNativeAddons: true,
+            blockWorkerEval: true,
+          },
+          logViolations: true,
+        });
+
+        const expectBlocked = async (label, fn, expectedType, expectedPath) => {
+          let caught;
+          try { await fn(); } catch (e) { caught = e; }
+          if (!(caught instanceof NoEvalViolationError)) {
+            throw new Error(label + ": expected NoEvalViolationError, got " + String(caught));
+          }
+          if (caught.violation.type !== expectedType) {
+            throw new Error(label + ": expected type " + expectedType + ", got " + caught.violation.type);
+          }
+          if (expectedPath && caught.violation.path !== expectedPath) {
+            throw new Error(label + ": expected path " + expectedPath + ", got " + caught.violation.path);
+          }
+        };
+
+        // CJS require() blocked across Node 20, 22, and 24
+        await expectBlocked("require(node:child_process)", () => req("node:child_process"), "builtin_module", "node:child_process");
+        await expectBlocked("require(child_process)", () => req("child_process"), "builtin_module", "node:child_process");
+        await expectBlocked("require(node:vm)", () => req("node:vm"), "builtin_module", "node:vm");
+        await expectBlocked("require(vm)", () => req("vm"), "builtin_module", "node:vm");
+
+        // Non-blocked built-in continues working
+        if (typeof req("node:path").join !== "function") {
+          throw new Error("Non-blocked node:path should remain usable");
+        }
+
+        // ESM import() blocked on Node >= 22.15 (registerHooks)
+        if (hasRegisterHooks) {
+          await expectBlocked("import(node:vm)", () => import("node:vm"), "builtin_module", "node:vm");
+          await expectBlocked("import(vm)", () => import("vm"), "builtin_module", "node:vm");
+          await expectBlocked("import(node:vm?bust=1)", () => import("node:vm?bust=1"), "builtin_module", "node:vm");
+          await expectBlocked("import(node:inspector/promises)", () => import("node:inspector/promises"), "builtin_module", "node:inspector/promises");
+        } else {
+          if (!guard.getPatchFailures().includes("module.registerHooks(builtin_module)")) {
+            throw new Error("Expected module.registerHooks(builtin_module) in patchFailures on Node < 22.15");
+          }
+        }
+
+        // process.getBuiltinModule() blocked on runtimes that expose it
+        if (hasGetBuiltin) {
+          await expectBlocked("getBuiltinModule(node:vm)", () => process.getBuiltinModule("node:vm"), "builtin_module", "process.getBuiltinModule(vm)");
+          await expectBlocked("getBuiltinModule(inspector/promises)", () => process.getBuiltinModule("inspector/promises"), "builtin_module", "process.getBuiltinModule(inspector/promises)");
+          if (!process.getBuiltinModule("node:path")) {
+            throw new Error("Non-blocked getBuiltinModule(node:path) should work");
+          }
+        }
+
+        // worker_threads.Worker({ eval: true }) blocked (including TOCTOU getter!)
+        await expectBlocked("new Worker(eval: true)", () => new preWt.Worker("1+1", { eval: true }), "builtin_module", "worker_threads.Worker(eval)");
+
+        let flipCount = 0;
+        const toctouOpts = { execArgv: [], get eval() { flipCount += 1; return flipCount > 1; } };
+        let toctouErr;
+        try {
+          const w = new preWt.Worker(${JSON.stringify(workerFile)}, toctouOpts);
+          const msg = await new Promise((resolve, reject) => {
+            w.once("message", resolve);
+            w.once("error", reject);
+          });
+          await w.terminate();
+          if (msg !== "WORKER_FILE_OK") throw new Error("Unexpected TOCTOU worker message: " + msg);
+        } catch (e) {
+          toctouErr = e;
+        }
+        if (toctouErr) {
+          throw new Error("Expected pinned eval: false file worker to succeed safely, got " + String(toctouErr));
+        }
+
+        // Normal file-path Worker passes straight through
+        const fileWorker = new preWt.Worker(${JSON.stringify(workerFile)}, { execArgv: [] });
+        const fileMsg = await new Promise((resolve, reject) => {
+          fileWorker.once("message", resolve);
+          fileWorker.once("error", reject);
+        });
+        await fileWorker.terminate();
+        if (fileMsg !== "WORKER_FILE_OK") {
+          throw new Error("Normal file Worker failed: " + String(fileMsg));
+        }
+
+        // process.dlopen blocked when blockNativeAddons: true
+        await expectBlocked("process.dlopen", () => process.dlopen({ exports: {} }, "/nonexistent.node"), "native_addon", "process.dlopen");
+
+        // Default allowEval() (omitted types) MUST NOT allow builtin_module or native_addon
+        await expectBlocked("default allowEval -> require(vm)", () => guard.allowEval(() => req("node:vm")), "builtin_module");
+        await expectBlocked("default allowEval -> dlopen", () => guard.allowEval(() => process.dlopen({ exports: {} }, "/x.node")), "native_addon");
+
+        // Explicit allowEval({ types: ["builtin_module"] }) allows require(node:vm) and getBuiltinModule
+        const vmMod = guard.allowEval(() => req("node:vm"), { types: ["builtin_module"] });
+        if (typeof vmMod.runInNewContext !== "function") {
+          throw new Error("Explicit builtin_module allowEval failed");
+        }
+        if (hasGetBuiltin) {
+          const vmBuiltin = guard.allowEval(() => process.getBuiltinModule("node:vm"), { types: ["builtin_module"] });
+          if (typeof vmBuiltin.runInNewContext !== "function") {
+            throw new Error("Explicit builtin_module allowEval failed for getBuiltinModule");
+          }
+        }
+
+        console.log("BUILTINS_CORE_OK");
+      `);
+      expect(stdout.trim()).toBe("BUILTINS_CORE_OK");
+      expect(stderr).toContain("[NO_EVAL_VIOLATION]");
+      expect(stderr).toContain('"type":"builtin_module"');
+      expect(stderr).toContain('"type":"native_addon"');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces per-package allowPackages across plain, scoped, and pnpm-style node_modules paths", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-pkgs-"));
+    const writeFile = (rel: string, content: string): string => {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+      return full;
+    };
+
+    const trustedMjs = writeFile(
+      "node_modules/trusted-pkg/index.mjs",
+      [
+        'import { createRequire } from "node:module";',
+        "const req = createRequire(import.meta.url);",
+        'export const loadVmEsm = () => import("node:vm");',
+        'export const loadVmCjs = () => req("node:vm");',
+        'export const loadVmBuiltin = () => process.getBuiltinModule("node:vm");',
+        'export const loadCpCjs = () => req("node:child_process");',
+        'export const loadCpEsm = () => import("node:child_process");',
+      ].join("\n"),
+    );
+    const scopedMjs = writeFile(
+      "node_modules/@scope/worker-pkg/index.mjs",
+      [
+        'import { createRequire } from "node:module";',
+        "const req = createRequire(import.meta.url);",
+        'export const loadWtCjs = () => req("node:worker_threads");',
+        'export const loadWtEsm = () => import("node:worker_threads");',
+        'export const loadVmCjs = () => req("node:vm");',
+      ].join("\n"),
+    );
+    const pnpmMjs = writeFile(
+      "node_modules/.pnpm/pino@9.0.0/node_modules/pino/index.mjs",
+      [
+        'import { createRequire } from "node:module";',
+        "const req = createRequire(import.meta.url);",
+        'export const loadWtCjs = () => req("node:worker_threads");',
+        'export const loadWtEsm = () => import("node:worker_threads");',
+      ].join("\n"),
+    );
+    const untrustedMjs = writeFile(
+      "node_modules/untrusted-pkg/index.mjs",
+      [
+        'import { createRequire } from "node:module";',
+        "const req = createRequire(import.meta.url);",
+        'export const loadVmCjs = () => req("node:vm");',
+        'export const loadVmEsm = () => import("node:vm");',
+        'export const loadVmBuiltin = () => process.getBuiltinModule("node:vm");',
+      ].join("\n"),
+    );
+
+    try {
+      const { stdout } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+        import * as trusted from ${JSON.stringify(pathToFileURL(trustedMjs).href)};
+        import * as scoped from ${JSON.stringify(pathToFileURL(scopedMjs).href)};
+        import * as pinoPkg from ${JSON.stringify(pathToFileURL(pnpmMjs).href)};
+        import * as untrusted from ${JSON.stringify(pathToFileURL(untrustedMjs).href)};
+
+        const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+        const hasGetBuiltin = typeof process.getBuiltinModule === "function";
+        const frozenScopedRe = Object.freeze(/^@scope\\/worker-pkg$/g);
+
+        const guard = installNoEval({
+          blockBuiltins: {
+            allowPackages: [
+              { package: "trusted-pkg", builtins: ["node:vm"] },
+              { package: frozenScopedRe, builtins: ["worker_threads"] },
+              { package: "pino", builtins: ["worker_threads"] },
+            ],
+          },
+          logViolations: false,
+        });
+
+        // Allowed package + allowed built-in succeeds with zero violations!
+        if (typeof trusted.loadVmCjs().runInNewContext !== "function") throw new Error("trusted CJS vm failed");
+        if (hasRegisterHooks) {
+          if (typeof (await trusted.loadVmEsm()).runInNewContext !== "function") throw new Error("trusted ESM vm failed");
+        }
+        if (hasGetBuiltin) {
+          if (typeof trusted.loadVmBuiltin().runInNewContext !== "function") throw new Error("trusted getBuiltinModule(vm) failed");
+        }
+        if (typeof scoped.loadWtCjs().Worker !== "function") throw new Error("scoped CJS worker_threads failed");
+        if (hasRegisterHooks) {
+          if (typeof (await scoped.loadWtEsm()).Worker !== "function") throw new Error("scoped ESM worker_threads failed");
+        }
+        if (typeof pinoPkg.loadWtCjs().Worker !== "function") throw new Error("pnpm pino CJS worker_threads failed");
+        if (hasRegisterHooks) {
+          if (typeof (await pinoPkg.loadWtEsm()).Worker !== "function") throw new Error("pnpm pino ESM worker_threads failed");
+        }
+        if (guard.getViolations().length !== 0) {
+          throw new Error("Allowlisted packages should not record violations: " + JSON.stringify(guard.getViolations()));
+        }
+
+        // Allowed package + UNLISTED built-in MUST be blocked!
+        const expectBlocked = async (label, fn) => {
+          let caught;
+          try { await fn(); } catch (e) { caught = e; }
+          if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+            throw new Error(label + ": expected NoEvalViolationError(builtin_module), got " + String(caught));
+          }
+        };
+        await expectBlocked("trusted -> child_process CJS", () => trusted.loadCpCjs());
+        if (hasRegisterHooks) {
+          await expectBlocked("trusted -> child_process ESM", () => trusted.loadCpEsm());
+        }
+        await expectBlocked("scoped -> vm CJS", () => scoped.loadVmCjs());
+
+        // Untrusted package MUST be blocked for every blocked built-in!
+        await expectBlocked("untrusted -> vm CJS", () => untrusted.loadVmCjs());
+        if (hasRegisterHooks) {
+          await expectBlocked("untrusted -> vm ESM", () => untrusted.loadVmEsm());
+        }
+        if (hasGetBuiltin) {
+          await expectBlocked("untrusted -> vm getBuiltinModule", () => untrusted.loadVmBuiltin());
+        }
+
+        console.log("ALLOW_PACKAGES_OK");
+      `);
+      expect(stdout.trim()).toBe("ALLOW_PACKAGES_OK");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports auditMode for blockBuiltins and fail-closed validation of blockBuiltins / blockDataImports", () => {
+    const { stdout: auditOut, stderr: auditErr } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      const req = nodeModule.createRequire(import.meta.url);
+      installNoEval({ auditMode: true, blockBuiltins: true, logViolations: true });
+      const vm = req("node:vm");
+      if (typeof vm.runInNewContext !== "function") throw new Error("auditMode vm require failed");
+      console.log("BUILTINS_AUDIT_OK");
+    `);
+    expect(auditOut.trim()).toBe("BUILTINS_AUDIT_OK");
+    expect(auditErr).toContain('"mode":"audit"');
+    expect(auditErr).toContain('"type":"builtin_module"');
+
+    const { stdout: valOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      const badCases = [
+        { blockDataImports: "yes" },
+        { blockBuiltins: [] },
+        { blockBuiltins: [""] },
+        { blockBuiltins: ["  "] },
+        { blockBuiltins: ["node:"] },
+        { blockBuiltins: ["child process"] },
+        { blockBuiltins: "vm" },
+        { blockBuiltins: null },
+        { blockBuiltins: { modules: [""] } },
+        { blockBuiltins: { allowPackages: "pino" } },
+        { blockBuiltins: { allowPackages: [null] } },
+        { blockBuiltins: { allowPackages: [{ package: "", builtins: ["vm"] }] } },
+        { blockBuiltins: { allowPackages: [{ package: "pino", builtins: [] }] } },
+        { blockBuiltins: { allowPackages: [{ package: /(?:)/, builtins: ["vm"] }] } },
+        { blockBuiltins: { blockNativeAddons: "yes" } },
+        { blockBuiltins: { blockWorkerEval: 1 } },
+      ];
+      for (const bad of badCases) {
+        let caught;
+        try { installNoEval(bad); } catch (e) { caught = e; }
+        if (!(caught instanceof Error)) {
+          throw new Error("Expected validation error for " + JSON.stringify(bad));
+        }
+      }
+      console.log("BUILTINS_VALIDATION_OK");
+    `);
+    expect(valOut.trim()).toBe("BUILTINS_VALIDATION_OK");
+  });
+
+  it("enforces policy-downgrade checks for protoPollution, blockDataImports, and blockBuiltins", () => {
+    const expectDowngrade = (
+      firstOpts: string,
+      secondOpts: string,
+      expectedMsgPattern: string,
+    ): void => {
+      const { stdout } = runIsolated(`
+        import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+        installNoEval(${firstOpts});
+        let caught;
+        try { installNoEval(${secondOpts}); } catch (e) { caught = e; }
+        if (!(caught instanceof Error) || !new RegExp(${JSON.stringify(expectedMsgPattern)}).test(caught.message)) {
+          throw new Error("Expected downgrade error matching " + ${JSON.stringify(expectedMsgPattern)} + ", got " + String(caught));
+        }
+        console.log("DOWNGRADE_CAUGHT_OK");
+      `);
+      expect(stdout.trim()).toBe("DOWNGRADE_CAUGHT_OK");
+    };
+
+    expectDowngrade(
+      '{ protoPollution: "allow", logViolations: false }',
+      '{ protoPollution: "seal", logViolations: false }',
+      "protoPollution",
+    );
+    expectDowngrade(
+      '{ protoPollution: "seal", logViolations: false }',
+      '{ protoPollution: "strict", logViolations: false }',
+      "protoPollution",
+    );
+    expectDowngrade(
+      "{ blockDataImports: false, logViolations: false }",
+      "{ blockDataImports: true, logViolations: false }",
+      "blockDataImports",
+    );
+    expectDowngrade(
+      "{ blockBuiltins: false, logViolations: false }",
+      "{ blockBuiltins: true, logViolations: false }",
+      "built-in module",
+    );
+    expectDowngrade(
+      '{ blockBuiltins: ["vm"], logViolations: false }',
+      '{ blockBuiltins: ["vm", "child_process"], logViolations: false }',
+      "child_process",
+    );
+    expectDowngrade(
+      "{ blockBuiltins: { blockNativeAddons: false }, logViolations: false }",
+      "{ blockBuiltins: { blockNativeAddons: true }, logViolations: false }",
+      "blockNativeAddons",
+    );
+    expectDowngrade(
+      "{ blockBuiltins: { blockWorkerEval: false }, logViolations: false }",
+      "{ blockBuiltins: { blockWorkerEval: true }, logViolations: false }",
+      "blockWorkerEval",
+    );
+    expectDowngrade(
+      '{ blockBuiltins: { allowPackages: [{ package: "pino", builtins: ["worker_threads"] }] }, logViolations: false }',
+      "{ blockBuiltins: true, logViolations: false }",
+      "allowPackages",
+    );
+
+    // Stronger active policies MUST satisfy weaker/equivalent requests without Array.prototype.sort
+    const { stdout: okOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      Object.defineProperty(Array.prototype, "sort", {
+        value() { throw new Error("Array.prototype.sort must not be called"); },
+        configurable: true,
+        writable: true,
+      });
+      installNoEval({
+        protoPollution: "strict",
+        blockDataImports: true,
+        blockBuiltins: {
+          modules: ["vm", "child_process", "worker_threads"],
+          allowPackages: [{ package: "pino", builtins: ["worker_threads", "vm"] }],
+          blockNativeAddons: true,
+          blockWorkerEval: true,
+        },
+        logViolations: false,
+      });
+      // Weaker request (default installNoEval with blockBuiltins: false, protoPollution: "seal") succeeds
+      const h1 = installNoEval({ logViolations: false });
+      // Reordered allowPackages builtins succeeds
+      const h2 = installNoEval({
+        protoPollution: "seal",
+        blockBuiltins: {
+          modules: ["vm"],
+          allowPackages: [{ package: "pino", builtins: ["vm", "worker_threads"] }],
+        },
+        logViolations: false,
+      });
+      if (!h1.isLocked() || !h2.isLocked()) throw new Error("Expected locked handles");
+      console.log("STRONGER_POLICY_OK");
+    `);
+    expect(okOut.trim()).toBe("STRONGER_POLICY_OK");
   });
 });

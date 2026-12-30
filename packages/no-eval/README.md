@@ -15,10 +15,11 @@ Zero-dependency runtime defense-in-depth for JavaScript that breaks the classic 
 
 ## Known Limitations
 
-1. **Not a sandbox once an attacker already has arbitrary JS execution**: Inside Node.js, arbitrary JS already has ambient access to `process.getBuiltinModule("node:vm")` (`runInThisContext`, `compileFunction`, `runInNewContext`), `Module._compile`, `worker_threads` (`{ eval: true }`), `child_process`, and `node:fs` (including silencing stderr via `process.stderr.write = () => true` or `fs.closeSync(2)`). Use OS/container/microVM isolation for untrusted code execution.
-2. **Language syntax outside userland JS**: Lexical direct `eval("...")` (unaliased identifier in call position) and dynamic `import("data:...")` are handled by the JS engine without reading `globalThis.eval`. Pair `no-eval` with Node.js `--disallow-code-generation-from-strings` and strict CSP without `'unsafe-eval'`.
-3. **Code running before `no-eval` installs**: Any module evaluated before `no-eval` can cache raw intrinsics. Always load `no-eval` first (line 1 of `instrumentation.ts` or `node --import no-eval/lock`).
+1. **Not a sandbox once an attacker already has arbitrary JS execution**: Inside Node.js, arbitrary JS may still have ambient access to other Node built-ins (such as `node:fs`, including silencing stderr via `process.stderr.write = () => true` or `fs.closeSync(2)`), or to built-ins when `blockBuiltins` is not enabled. Use OS/container/microVM isolation for untrusted code execution.
+2. **Language syntax outside userland JS**: Lexical direct `eval("...")` (unaliased identifier in call position) is handled by the JS engine without reading `globalThis.eval`. Dynamic `import("data:...")` and `import("blob:...")` are blocked by default on Node.js `>= 22.15` / `24` via synchronous `module.registerHooks`, while older Node.js versions (`20.x`) and browsers without synchronous loader hooks require pairing `no-eval` with `--disallow-code-generation-from-strings` and strict CSP without `'unsafe-eval'`.
+3. **Code running before `no-eval` installs**: Any module evaluated before `no-eval` can cache raw intrinsics or pre-load Node built-in modules. Always load `no-eval` first (line 1 of `instrumentation.ts` or `node --import no-eval/lock`).
 4. **Dynamic-scope `allowEval` / `allowEvalAsync`**: Opt-outs grant ambient permission for the dynamic extent of the callback; if attacker JS has already mutated built-in prototypes invoked inside that callback (such as `Promise.prototype.then` or `Array.prototype.join`), those hooks execute with the callback's opt-out. Keep opt-outs narrow and prefer `no-eval/lock` (`allowOptOut: false`) whenever possible.
+5. **Prototype-pollution sealing scope**: Default `protoPollution: "seal"` calls `Object.seal(Object.prototype)`, blocking all new properties and deletions on `Object.prototype` (native V8 speed, zero override mistake), while leaving existing `Object.prototype` methods writable for compatibility (`req.__proto__ = ...`, `o.toString = fn`). Enable `protoPollution: "strict"` if you also want to block `Object.prototype.__proto__` setter mutations and overwrites of core `Object.prototype` methods.
 
 ---
 
@@ -137,11 +138,48 @@ Every violation writes a single grep-friendly, JSON-parseable line to **captured
 | `AsyncGeneratorFunction` (`(async function*(){}).constructor`) | Yes | `"async_generator_function_constructor"` |
 | `setTimeout("code", ms)` / `setInterval("code", ms)` | Yes (`blockStringTimers`) | `"timer_string_eval"` |
 | `ShadowRealm` & `ShadowRealm.prototype.{evaluate,importValue}` | Yes (`blockShadowRealm`) | `"shadow_realm"` |
+| `Object.prototype` new properties / deletions (`({}).__proto__.x = ...`, `Object.defineProperty(Object.prototype, ...)`) | Yes (`protoPollution: "seal"`) | Native `TypeError` (or `"proto_pollution"` in `"strict"` mode) |
+| `obj.__proto__ = ...` & overwriting core `Object.prototype` methods (`toString`, `constructor`, ...) | Opt-in (`protoPollution: "strict"`) | `"proto_pollution"` |
+| Dynamic `import("data:...")` / `import("blob:...")` (Node.js `>= 22.15` / `24`) | Yes (`blockDataImports`) | `"data_import"` |
+| Node.js built-ins (`vm`, `child_process`, `worker_threads`, `inspector`, `inspector/promises`, `repl`) via ESM `import()`, CJS `require()`, `process.getBuiltinModule()`, & `Worker({ eval: true })` | Opt-in (`blockBuiltins`) | `"builtin_module"` |
+| Native `.node` addons via `process.dlopen` | Opt-in (`blockBuiltins: { blockNativeAddons: true }`) | `"native_addon"` |
 | V8 `Error.prepareStackTrace` `CallSite.getFunction()` / `getThis()` | Opt-in (`prepareStackTrace: "sanitize"` or `"block"`) | `"error_prepare_stack_trace"` |
 | `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` | Opt-in (`blockWebAssembly: true`) | `"webassembly"` |
 | Overwriting or deleting locked globals/accessors (`configurable: false`) | Yes | `"tamper_attempt"` (or native `TypeError`) |
 
-Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty(myObj, ...)`, `Object.freeze(myObj)`, `new Error().stack`, `async/await`, generators, and classes continue working with zero runtime overhead on ordinary objects.
+Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty(myObj, ...)`, `Object.freeze(myObj)`, `o.toString = fn`, `Foo.prototype.constructor = Foo`, `new Error().stack`, `async/await`, generators, and classes continue working with zero hot-path overhead on ordinary objects.
+
+### Prototype-Pollution Hardening (`protoPollution`)
+
+- **`"seal"` (default)**: Calls captured `Object.seal(Object.prototype)` in enforcing mode. Blocks all new properties (`({}).__proto__.shell = ...`, `({}).constructor.prototype.env = ...`, `Object.defineProperty(Object.prototype, ...)`) and deletions in V8 C++ at `1.00x` native speed with zero override mistake (`const o = {}; o.toString = fn`, `Foo.prototype.constructor = Foo`, and `req.__proto__ = proto` keep working natively).
+- **`"strict"` (opt-in)**: Wraps `Object.prototype.__proto__` setter and installs override-mistake-safe accessors on core `Object.prototype` methods (`constructor`, `toString`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`) before sealing `Object.prototype`. Emits `[NO_EVAL_VIOLATION]` with `type: "proto_pollution"`. Because JS setters on `Object.prototype` add overhead when assigning properties like `o.toString = fn`, `"strict"` is opt-in.
+- **`"allow"`**: Leaves `Object.prototype` untouched.
+
+### Node.js Built-in Module & Native Addon Gating (`blockBuiltins`)
+
+Opt-in gating for high-risk Node.js built-ins across ESM `import()`, CJS `require()`, `process.getBuiltinModule()`, `worker_threads.Worker({ eval: true })`, and `process.dlopen`:
+
+```ts
+import { installNoEval } from "no-eval";
+
+installNoEval({
+  blockBuiltins: {
+    // Defaults to DEFAULT_BLOCKED_BUILTINS:
+    // ["vm", "child_process", "worker_threads", "inspector", "inspector/promises", "repl"]
+    allowPackages: [
+      { package: "pino", builtins: ["worker_threads"] },
+      { package: /^@my-org\//, builtins: ["child_process"] },
+    ],
+    blockNativeAddons: true,
+    blockWorkerEval: true,
+  },
+});
+```
+
+- Uses synchronous `module.registerHooks({ resolve })` on Node.js `>= 22.15` / `24` (intercepting both ESM and CJS) with a CJS `Module._load` fallback on Node.js `20.x`.
+- `allowPackages` extracts the package name from the last `/node_modules/` segment (supporting standard, scoped `@scope/pkg`, and pnpm `.pnpm/.../node_modules/<pkg>/` layouts). Prefer exact package strings or anchored `RegExp` patterns.
+- `blockWorkerEval` (default `true` when `blockBuiltins` is enabled) blocks `new Worker(code, { eval: true })` while letting ordinary file-path `new Worker("./worker.js")` pass through.
+- `proto_pollution`, `data_import`, `builtin_module`, and `native_addon` are excluded from default `allowEval()` / `allowCallers` permissions unless explicitly listed in `{ types: [...] }`.
 
 ---
 
@@ -152,6 +190,7 @@ Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty
 - `installNoEval(options?: InstallNoEvalOptions): NoEvalLockHandle`
 - `isNoEvalLocked(): boolean`
 - `NoEvalViolationError` (`error.violation: NoEvalViolation`)
+- `DEFAULT_BLOCKED_BUILTINS` (`readonly ["vm", "child_process", "worker_threads", "inspector", "inspector/promises", "repl"]`)
 - `NO_EVAL_LOG_PREFIX` (`"[NO_EVAL_VIOLATION]"`)
 - `formatNoEvalViolationLog(violation: NoEvalViolation, mode?: "block" | "audit"): string`
 
@@ -176,6 +215,9 @@ Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty
 | `blockStringTimers` | `boolean` | `true` | Block non-function `setTimeout` / `setInterval` callbacks |
 | `blockShadowRealm` | `boolean` | `true` | Block `ShadowRealm` and `ShadowRealm.prototype.{evaluate,importValue}` |
 | `blockWebAssembly` | `boolean` | `false` | Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` |
+| `protoPollution` | `"allow" \| "seal" \| "strict"` | `"seal"` | `Object.prototype` hardening (`"seal"` calls `Object.seal(Object.prototype)` at `1.00x` native V8 speed; `"strict"` adds `__proto__` setter and core method guards; `"allow"` disables) |
+| `blockDataImports` | `boolean` | `true` | Block dynamic `import("data:...")` and `import("blob:...")` via synchronous `module.registerHooks` on Node.js `>= 22.15` / `24` |
+| `blockBuiltins` | `boolean \| NoEvalBuiltinName[] \| NoEvalBuiltinsOptions` | `false` | Opt-in Node.js built-in module gating (`modules`, `allowPackages`, `blockNativeAddons`, `blockWorkerEval`) |
 | `excludeViolationTypes` | `NoEvalViolationType[]` | `[]` | Violation types to skip |
 | `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses; prefer anchored `RegExp` patterns like `/\/node_modules\/ajv\/dist\/compile\/index\.js(?::\d+:\d+)?$/`) |
 

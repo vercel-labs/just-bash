@@ -97,8 +97,11 @@ describe("no-eval dist and package release verification", () => {
   it("keeps browser bundles 100% free of node:* imports", () => {
     const browserEntries = [
       "browser.js",
+      "browser.cjs",
       "lock.browser.js",
+      "lock.browser.cjs",
       "audit.browser.js",
+      "audit.browser.cjs",
     ];
     for (const file of browserEntries) {
       const content = fs.readFileSync(path.join(distDir, file), "utf8");
@@ -111,6 +114,66 @@ describe("no-eval dist and package release verification", () => {
       const content = fs.readFileSync(path.join(chunksDir, file), "utf8");
       expect(content).not.toContain("node:");
     }
+  });
+
+  it("enforces protoPollution seal and strict modes cleanly in browser bundles", () => {
+    const browserUrl = path.join(distDir, "browser.js");
+    const sealOut = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { installNoEval, DEFAULT_BLOCKED_BUILTINS } from ${JSON.stringify(`file://${browserUrl}`)};
+if (!Array.isArray(DEFAULT_BLOCKED_BUILTINS) || !DEFAULT_BLOCKED_BUILTINS.includes("vm")) {
+  throw new Error("Missing DEFAULT_BLOCKED_BUILTINS in browser bundle");
+}
+const h = installNoEval({ logViolations: false });
+if (!h.isLocked() || h.getPatchFailures().length !== 0) {
+  throw new Error("Browser installNoEval failed: " + JSON.stringify(h.getPatchFailures()));
+}
+if (!Object.isSealed(Object.prototype)) {
+  throw new Error("Expected Object.prototype sealed by default in browser bundle");
+}
+let err;
+try { ({}).__proto__.polluted = 1; } catch (e) { err = e; }
+if (!(err instanceof TypeError)) throw new Error("Expected TypeError on proto pollution in seal mode");
+const o = {};
+o.toString = () => "ok";
+if (o.toString() !== "ok") throw new Error("Override mistake on o.toString in seal mode");
+console.log("BROWSER_SEAL_OK");`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(sealOut.trim()).toBe("BROWSER_SEAL_OK");
+
+    const strictOut = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { installNoEval, NoEvalViolationError } from ${JSON.stringify(`file://${browserUrl}`)};
+const h = installNoEval({ protoPollution: "strict", logViolations: false });
+if (!h.isLocked() || h.getPatchFailures().length !== 0) {
+  throw new Error("Browser strict installNoEval failed: " + JSON.stringify(h.getPatchFailures()));
+}
+let protoErr;
+try { const x = {}; x.__proto__ = {}; } catch (e) { protoErr = e; }
+if (!(protoErr instanceof NoEvalViolationError) || protoErr.violation.type !== "proto_pollution") {
+  throw new Error("Expected NoEvalViolationError(proto_pollution) on __proto__ setter, got " + String(protoErr));
+}
+let toStrErr;
+try { Object.prototype.toString = () => "evil"; } catch (e) { toStrErr = e; }
+if (!(toStrErr instanceof NoEvalViolationError) || toStrErr.violation.type !== "proto_pollution") {
+  throw new Error("Expected NoEvalViolationError(proto_pollution) on Object.prototype.toString, got " + String(toStrErr));
+}
+const o = {};
+o.toString = () => "ok";
+if (o.toString() !== "ok") throw new Error("Override mistake on o.toString in strict mode");
+console.log("BROWSER_STRICT_OK");`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(strictOut.trim()).toBe("BROWSER_STRICT_OK");
   });
 
   it("emits valid CJS .d.cts declaration graphs with .cjs relative specifiers", () => {

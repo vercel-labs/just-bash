@@ -15,9 +15,61 @@ export type NoEvalViolationType =
   | "shadow_realm"
   | "webassembly"
   | "error_prepare_stack_trace"
-  | "tamper_attempt";
+  | "tamper_attempt"
+  | "proto_pollution"
+  | "data_import"
+  | "builtin_module"
+  | "native_addon";
 
 export type NoEvalPrepareStackTraceMode = "sanitize" | "block" | "allow";
+
+export type NoEvalProtoPollutionMode = "allow" | "seal" | "strict";
+
+export type NoEvalBuiltinName =
+  | "vm"
+  | "child_process"
+  | "worker_threads"
+  | "inspector"
+  | "inspector/promises"
+  | "repl"
+  | "module"
+  | (string & {});
+
+export interface NoEvalBuiltinPackageAllowRule {
+  /**
+   * Exact package name (e.g. `"pino"` or `"@scope/pkg"`) or RegExp matched
+   * against the package name or normalized importer path.
+   */
+  // biome-ignore lint/style/noRestrictedGlobals: standalone zero-dependency package accepts caller RegExp patterns
+  readonly package: string | RegExp;
+  /** Built-in module names permitted for this package. */
+  readonly builtins: readonly NoEvalBuiltinName[];
+}
+
+export interface NoEvalBuiltinsOptions {
+  /** Built-in modules to block (defaults to `DEFAULT_BLOCKED_BUILTINS`). */
+  readonly modules?: readonly NoEvalBuiltinName[];
+  /** Per-package allowlist rules permitting specific built-ins. */
+  readonly allowPackages?: readonly NoEvalBuiltinPackageAllowRule[];
+  /** Block native `.node` addon loading via `process.dlopen` (default: `false`). */
+  readonly blockNativeAddons?: boolean;
+  /** Block `new worker_threads.Worker(code, { eval: true })` (default: `true` when `blockBuiltins` is enabled). */
+  readonly blockWorkerEval?: boolean;
+}
+
+/**
+ * Default dangerous Node.js built-in modules blocked when `blockBuiltins: true`
+ * or `blockBuiltins: { ... }` (without explicit `modules`) is configured.
+ */
+export const DEFAULT_BLOCKED_BUILTINS: readonly NoEvalBuiltinName[] =
+  Object.freeze([
+    "vm",
+    "child_process",
+    "worker_threads",
+    "inspector",
+    "inspector/promises",
+    "repl",
+  ]);
 
 export interface NoEvalViolation {
   readonly timestamp: number;
@@ -94,6 +146,27 @@ export interface InstallNoEvalOptions {
   blockShadowRealm?: boolean;
   /** Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` (default: `false`). */
   blockWebAssembly?: boolean;
+  /**
+   * Prototype-pollution hardening mode for `Object.prototype` (default: `"seal"`):
+   * - `"allow"`: leaves `Object.prototype` untouched.
+   * - `"seal"`: calls `Object.seal(Object.prototype)` in enforcing mode (native V8 speed, zero override mistake, blocks all new properties and deletions).
+   * - `"strict"`: additionally guards `Object.prototype.__proto__` setter and core `Object.prototype` methods with override-mistake-safe accessors before sealing.
+   */
+  protoPollution?: NoEvalProtoPollutionMode;
+  /**
+   * Block dynamic ESM `import("data:...")` and `import("blob:...")` via
+   * synchronous `module.registerHooks` on Node.js >= 22.15 / 24 (default: `true`).
+   */
+  blockDataImports?: boolean;
+  /**
+   * Opt-in Node.js built-in module and native addon gating (default: `false`).
+   * Pass `true` to block `DEFAULT_BLOCKED_BUILTINS`, an explicit array of
+   * built-in module names, or a `NoEvalBuiltinsOptions` configuration object.
+   */
+  blockBuiltins?:
+    | boolean
+    | readonly NoEvalBuiltinName[]
+    | NoEvalBuiltinsOptions;
   /**
    * How to handle V8 `Error.prepareStackTrace` (default: `"allow"`):
    * - `"allow"`: leaves `Error.prepareStackTrace` untouched for zero overhead on `new Error().stack`.
