@@ -605,10 +605,11 @@ function snapshotExecArgv(raw: unknown): {
     return { values: undefined, forwardValue: undefined };
   }
   if (nativeArrayIsArray(raw)) {
-    const out = new NativeArray<unknown>(raw.length);
+    const out = new NativeArray<unknown>();
     const strValues = new NativeArray<string>();
     let strIdx = 0;
-    for (let i = 0; i < raw.length; i++) {
+    const len = raw.length;
+    for (let i = 0; i < len; i++) {
       const el = raw[i];
       if (typeof el === "symbol") {
         // Preserve symbols so Node natively throws `TypeError: Cannot convert a Symbol value to a string`.
