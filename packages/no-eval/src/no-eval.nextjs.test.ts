@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(pkgDir, "..", "..");
 const fixtureDir = path.join(pkgDir, "test", "fixtures", "nextjs-app");
 
 function createSanitizedNextEnv(): NodeJS.ProcessEnv {
@@ -138,12 +139,31 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
     }
   });
 
-  function buildNextApp(instrumentationSource?: string): string {
-    const appDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), "no-eval-nextjs-test-"),
-    );
+  function buildNextApp(
+    instrumentationSource?: string,
+    bundler: "webpack" | "turbopack" = "webpack",
+  ): string {
+    // Turbopack enforces hermetic resolution inside `turbopack.root` and treats
+    // paths containing `node_modules/` as external dependencies, so place its
+    // temporary app directory directly under `pkgDir` (cleaned up in `afterAll`).
+    const tmpBase = bundler === "turbopack" ? pkgDir : os.tmpdir();
+    const appDir = fs.mkdtempSync(path.join(tmpBase, ".tmp-nextjs-test-"));
     tmpDirs.push(appDir);
     fs.cpSync(fixtureDir, appDir, { recursive: true });
+    if (bundler === "turbopack") {
+      fs.writeFileSync(
+        path.join(appDir, "next.config.mjs"),
+        [
+          "/** @type {import('next').NextConfig} */",
+          "const nextConfig = {",
+          "  poweredByHeader: false,",
+          `  turbopack: { root: ${JSON.stringify(repoRoot)} },`,
+          "};",
+          "export default nextConfig;",
+          "",
+        ].join("\n"),
+      );
+    }
     if (instrumentationSource !== undefined) {
       fs.writeFileSync(
         path.join(appDir, "instrumentation.ts"),
@@ -152,11 +172,15 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
     }
     linkNodeModules(appDir);
 
-    execFileSync(nextBin, ["build", "--webpack"], {
-      cwd: appDir,
-      env: createSanitizedNextEnv(),
-      stdio: "pipe",
-    });
+    execFileSync(
+      nextBin,
+      ["build", bundler === "turbopack" ? "--turbopack" : "--webpack"],
+      {
+        cwd: appDir,
+        env: createSanitizedNextEnv(),
+        stdio: "pipe",
+      },
+    );
 
     return appDir;
   }
@@ -291,8 +315,13 @@ describe("Next.js integration with no-eval in instrumentation.ts", () => {
     }
   }
 
-  it('boots Next.js with line-1 `import "no-eval/lock"` in instrumentation.ts, renders SSR, and blocks all attacks', async () => {
-    const appDir = buildNextApp();
+  it('boots Next.js (webpack) with line-1 `import "no-eval/lock"` in instrumentation.ts, renders SSR, and blocks all attacks', async () => {
+    const appDir = buildNextApp(undefined, "webpack");
+    await verifyNextServer(appDir);
+  }, 60_000);
+
+  it('boots Next.js (Turbopack) with line-1 `import "no-eval/lock"` in instrumentation.ts, renders SSR, and blocks all attacks', async () => {
+    const appDir = buildNextApp(undefined, "turbopack");
     await verifyNextServer(appDir);
   }, 60_000);
 

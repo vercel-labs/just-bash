@@ -153,8 +153,8 @@ Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty
 
 ### Prototype-Pollution Hardening (`protoPollution`)
 
-- **`"seal"` (default)**: Calls captured `Object.seal(Object.prototype)` in enforcing mode. Blocks all new properties (`({}).__proto__.shell = ...`, `({}).constructor.prototype.env = ...`, `Object.defineProperty(Object.prototype, ...)`) and deletions in V8 C++ at `1.00x` native speed with zero override mistake (`const o = {}; o.toString = fn`, `Foo.prototype.constructor = Foo`, and `req.__proto__ = proto` keep working natively).
-- **`"strict"` (opt-in)**: Wraps `Object.prototype.__proto__` setter and installs override-mistake-safe accessors on core `Object.prototype` methods (`constructor`, `toString`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`) before sealing `Object.prototype`. Emits `[NO_EVAL_VIOLATION]` with `type: "proto_pollution"`. Because JS setters on `Object.prototype` add overhead when assigning properties like `o.toString = fn`, `"strict"` is opt-in.
+- **`"seal"` (default)**: Calls captured `Object.seal(Object.prototype)` in enforcing mode. Blocks all new properties (`({}).__proto__.shell = ...`, `({}).constructor.prototype.env = ...`, `Object.defineProperty(Object.prototype, ...)`) and deletions in V8 C++ at `1.00x` native speed with zero override mistake (`const o = {}; o.toString = fn`, `Foo.prototype.constructor = Foo`, and `req.__proto__ = proto` keep working natively). Note that `"seal"` is skipped in `auditMode: true` (staying observational without sealing `Object.prototype`), so audit runs will not log `Object.prototype` extension attempts prior to enabling enforcing `"seal"` mode.
+- **`"strict"` (opt-in)**: Wraps `Object.prototype.__proto__` setter and installs override-mistake-safe accessors on core `Object.prototype` methods (`constructor`, `toString`, `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`, `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__`) before sealing `Object.prototype`. Emits `[NO_EVAL_VIOLATION]` with `type: "proto_pollution"`. Because JS setters on `Object.prototype` add overhead when assigning properties like `o.toString = fn`, `"strict"` is opt-in.
 - **`"allow"`**: Leaves `Object.prototype` untouched.
 
 ### Node.js Built-in Module & Native Addon Gating (`blockBuiltins`)
@@ -172,6 +172,7 @@ installNoEval({
     // ["vm", "child_process", "worker_threads", "inspector", "inspector/promises", "repl"]
     allowPackages: [
       { package: "pino", builtins: ["worker_threads"] },
+      { package: "thread-stream", builtins: ["worker_threads"] },
       { package: /^@my-org\//, builtins: ["child_process"] },
     ],
     blockNativeAddons: true,
@@ -184,8 +185,8 @@ installNoEval({
 > `installNoEval()` and `no-eval/lock` now enable `protoPollution: "seal"`, `blockDataImports: true` (including `module.register()` async loader thread gating), and `blockWorkerEval: true` by default, while `blockBuiltins` remains opt-in (`false` by default) for drop-in compatibility with frameworks and telemetry SDKs. Pass `protoPollution: "allow"`, `blockDataImports: false`, or `blockWorkerEval: false` to opt out.
 
 - Uses synchronous `module.registerHooks({ resolve })` on Node.js `>= 22.15` / `24` (intercepting both ESM and CJS) with a CJS `Module._load` fallback on Node.js `20.x`.
-- `allowPackages` extracts the package name from the last `/node_modules/` segment (supporting standard, scoped `@scope/pkg`, and pnpm `.pnpm/.../node_modules/<pkg>/` layouts). Prefer exact package strings or anchored `RegExp` patterns.
-- `blockWorkerEval` (default `true` when `blockBuiltins` is enabled) blocks `new Worker(code, { eval: true })` while letting ordinary file-path `new Worker("./worker.js")` pass through.
+- `allowPackages` attributes each import to the **direct importing package** extracted from the last `/node_modules/` segment (supporting standard, scoped `@scope/pkg`, and pnpm `.pnpm/.../node_modules/<pkg>/` layouts). Because this is often a transitive dependency (for example `thread-stream` for `pino`, or `detect-libc` for `sharp`), run with `auditMode: true` first to observe exact package names before enforcing. Prefer exact package strings or anchored `RegExp` patterns.
+- `blockWorkerEval` (top-level option, default `true`) blocks `new Worker(code, { eval: true })` and eval flags in `Worker` `execArgv` / `NODE_OPTIONS` while letting ordinary file-path `new Worker("./worker.js")` pass through.
 - `proto_pollution`, `data_import`, `builtin_module`, and `native_addon` are excluded from default `allowEval()` / `allowCallers` permissions unless explicitly listed in `{ types: [...] }`.
 
 ---
