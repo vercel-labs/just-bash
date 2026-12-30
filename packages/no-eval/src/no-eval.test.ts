@@ -2665,6 +2665,48 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
         console.log("AUTO_MAINTAIN_ROUND3_REGHOOKS_OK");
       `);
       expect(s8f.trim()).toBe("AUTO_MAINTAIN_ROUND3_REGHOOKS_OK");
+
+      // 8g. vercel[bot] fixes: object-valued process.binding name & shadowed ancestor Worker getter
+      const { stdout: s8g } = runIsolated(`
+        import { Worker } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ blockBuiltins: true, logViolations: false });
+
+        // Object-valued process.binding name must be coerced once & blocked
+        let objBindErr;
+        try {
+          process.binding({ toString() { return "contextify"; } });
+        } catch (e) {
+          objBindErr = e;
+        }
+        if (!(objBindErr instanceof NoEvalViolationError) || objBindErr.violation.type !== "builtin_module") {
+          throw new Error("Expected object-valued process.binding(contextify) to be blocked, got " + String(objBindErr));
+        }
+
+        // Shadowed ancestor getter on Worker options prototype chain must NOT override closer data property
+        class AncestorOpts {
+          get workerData() { return "WRONG_ANCESTOR_GETTER"; }
+        }
+        class MidOpts extends AncestorOpts {}
+        Object.defineProperty(MidOpts.prototype, "workerData", {
+          value: "RIGHT_MID_DATA",
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        const shadowInstance = new MidOpts();
+        shadowInstance.execArgv = [];
+        const wShadow = new Worker(${JSON.stringify(safeWorker)}, shadowInstance);
+        const mShadow = await new Promise((res, rej) => { wShadow.once("message", res); wShadow.once("error", rej); });
+        await wShadow.terminate();
+        if (mShadow.wd !== "RIGHT_MID_DATA") {
+          throw new Error("Expected shadowed MidOpts.prototype.workerData data prop, got " + JSON.stringify(mShadow));
+        }
+
+        console.log("VERCEL_BOT_ROUND4_OK");
+      `);
+      expect(s8g.trim()).toBe("VERCEL_BOT_ROUND4_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -27,6 +27,7 @@ import {
   EMPTY_ARGS,
   isObjectLike,
   NativeArray,
+  NativeSet,
   NativeURL,
   nativeArrayIsArray,
   nativeDefineProperty,
@@ -50,6 +51,7 @@ import {
   nativeUrlHrefGet,
   readOwnValue,
   type StackBoundaryFn,
+  safeSetAdd,
   safeSetHas,
 } from "./primordials.js";
 import {
@@ -1408,8 +1410,14 @@ export function installNodeHooks(
         this: unknown,
         name: unknown,
       ): unknown {
-        if (typeof name === "string") {
-          const mapped = mapProcessBindingToBuiltin(name);
+        const coercedName =
+          typeof name === "string"
+            ? name
+            : name !== undefined && name !== null
+              ? nativeString(name)
+              : undefined;
+        if (coercedName !== undefined) {
+          const mapped = mapProcessBindingToBuiltin(coercedName);
           if (
             mapped !== undefined &&
             isBuiltinMatched(ctx.builtins.modules, mapped)
@@ -1423,12 +1431,14 @@ export function installNodeHooks(
               mapped,
               info.importerPath,
               info.packageName,
-              `process.${propName}(${name})`,
+              `process.${propName}(${coercedName})`,
               bindingGuard as StackBoundaryFn,
             );
           }
         }
-        return nativeReflectApply(origFn, this ?? nativeProcess, [name]);
+        return nativeReflectApply(origFn, this ?? nativeProcess, [
+          coercedName !== undefined ? coercedName : name,
+        ]);
       };
       ctx.installGuardedAccessor(
         nativeProcess,
@@ -1807,6 +1817,7 @@ export function installNodeHooks(
           // Also bind inherited prototype accessors (e.g. class getters reading
           // `#private` fields or mutating `process.env.NODE_OPTIONS`) to
           // `options` while stopping at `Object.prototype` / `null`.
+          const seenProtoKeys = new NativeSet<PropertyKey>();
           let curProto: object | null = optionsProto;
           for (
             let depth = 0;
@@ -1821,10 +1832,12 @@ export function installNodeHooks(
                 key === "execArgv" ||
                 key === "env" ||
                 key === "constructor" ||
-                nativeObjectHasOwn(clonedOptions, key)
+                nativeObjectHasOwn(clonedOptions, key) ||
+                safeSetHas(seenProtoKeys, key)
               ) {
                 continue;
               }
+              safeSetAdd(seenProtoKeys, key);
               const pDesc = nativeGetOwnPropertyDescriptor(curProto, key);
               if (
                 pDesc &&
