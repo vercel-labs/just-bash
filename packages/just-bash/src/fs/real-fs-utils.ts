@@ -351,6 +351,9 @@ export function resolveCanonicalPathNoSymlinks(
     }
   }
 
+  // The root itself was chosen by the host, so it may be a symlink.
+  if (relFromRoot === "") return canonical;
+
   // Defense-in-depth: detect broken symlinks at the leaf component.
   // resolveCanonicalPath's ENOENT fallback resolves dangling symlinks; if a
   // dangling symlink's target happens to share the same path spelling, an

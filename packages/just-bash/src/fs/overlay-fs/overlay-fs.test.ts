@@ -40,6 +40,17 @@ describe("OverlayFs", () => {
       }).toThrow("not a directory");
     });
 
+    it("lists / when the root is a symlink", async () => {
+      const target = path.join(tempDir, "sandbox");
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, "file.txt"), "x");
+      const link = path.join(tempDir, "sandbox-link");
+      fs.symlinkSync(target, link, "dir");
+      const overlay = new OverlayFs({ root: link, mountPoint: "/" });
+
+      expect(await overlay.readdir("/")).toContain("file.txt");
+    });
+
     it("reads a child when the root is a symlink to /", async () => {
       const link = path.join(tempDir, "host-root");
       fs.symlinkSync("/", link, "dir");

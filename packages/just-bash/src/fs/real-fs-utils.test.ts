@@ -230,6 +230,18 @@ describe("resolveCanonicalPathNoSymlinks", () => {
     ).toBe(path.join(fs.realpathSync(root), child?.name ?? ""));
   });
 
+  it("accepts the root itself when the root is a symlink", () => {
+    const target = path.join(tempDir, "sandbox");
+    fs.mkdirSync(target);
+    const link = path.join(tempDir, "sandbox-link");
+    fs.symlinkSync(target, link, "dir");
+
+    const canonicalRoot = fs.realpathSync(link);
+    expect(resolveCanonicalPathNoSymlinks(link, link, canonicalRoot)).toBe(
+      canonicalRoot,
+    );
+  });
+
   it("still rejects a path through a symlinked directory when the root is a symlink to /", () => {
     // The symlink is a parent component, so only the relative path
     // comparison can catch it (the leaf check only sees file.txt).

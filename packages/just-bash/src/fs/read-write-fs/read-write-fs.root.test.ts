@@ -54,6 +54,18 @@ describe("ReadWriteFs root directory", () => {
     );
   });
 
+  it("reads / when the root is a symlink", async () => {
+    const target = path.join(root, "sandbox");
+    fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, "file.txt"), "x");
+    const link = path.join(root, "sandbox-link");
+    fs.symlinkSync(target, link, "dir");
+    const rwfs = new ReadWriteFs({ root: link });
+
+    await expect(rwfs.readdir("/")).resolves.toEqual(["file.txt"]);
+    await expect(rwfs.realpath("/")).resolves.toBe("/");
+  });
+
   it("reads a child when the root is a symlink to /", async () => {
     const link = path.join(root, "host-root");
     fs.symlinkSync("/", link, "dir");
