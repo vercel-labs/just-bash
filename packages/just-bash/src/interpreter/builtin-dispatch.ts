@@ -1028,7 +1028,7 @@ export async function executeExternalCommand(
     const commandResult = cmd.trusted
       ? // Trusted host-extension commands may opt in to unrestricted globals.
         await DefenseInDepthBox.runTrustedAsync(runBoundedCommand)
-      : await runBoundedCommand();
+      : await DefenseInDepthBox.runUntrustedAsync(runBoundedCommand);
     if (!cmd.trusted) {
       // Fail-closed security violation latch: ensure swallowed strict-mode
       // SecurityViolationErrors still abort the command.
