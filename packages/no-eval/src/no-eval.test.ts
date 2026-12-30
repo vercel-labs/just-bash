@@ -2515,6 +2515,31 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           else process.env.NODE_OPTIONS = prevNodeOpts;
         }
 
+        // 4c. Finding #73: lazy getter cannot mutate pinned eval/execArgv/env on clonedOptions
+        let getterMutateErr = null;
+        try {
+          new Worker("throw new Error('EVAL_MUTATED')", {
+            eval: false,
+            execArgv: [],
+            get argv() {
+              try {
+                this.eval = true;
+              } catch (e) {
+                getterMutateErr = e;
+              }
+              try {
+                this.env.NODE_OPTIONS = "--import=data:text/javascript,export%20default%201";
+              } catch {}
+              return [];
+            },
+          });
+        } catch {
+          // Expected ENOENT / ERR_WORKER_PATH since eval stayed false
+        }
+        if (!(getterMutateErr instanceof TypeError)) {
+          throw new Error("Expected pinned clonedOptions.eval to be non-writable (Finding #73)");
+        }
+
         console.log("AUTO_MAINTAIN_ROUND2_OK");
       `);
       expect(s7.trim()).toBe("AUTO_MAINTAIN_ROUND2_OK");

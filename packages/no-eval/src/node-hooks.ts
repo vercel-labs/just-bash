@@ -1409,10 +1409,15 @@ export function installNodeHooks(
           nativeDefineProperty(
             clonedEnv,
             "NODE_OPTIONS",
-            createNullProtoDataDescriptor(pinnedNodeOptsVal, true, true, true),
+            createNullProtoDataDescriptor(
+              pinnedNodeOptsVal,
+              false,
+              true,
+              false,
+            ),
           );
         }
-        return clonedEnv;
+        return nativeObjectFreeze(clonedEnv);
       };
 
       const snapshotInheritedProcessEnv = (
@@ -1588,17 +1593,17 @@ export function installNodeHooks(
           nativeDefineProperty(
             clonedOptions,
             "eval",
-            createNullProtoDataDescriptor(wantsEval, true, true, true),
+            createNullProtoDataDescriptor(wantsEval, false, true, false),
           );
           nativeDefineProperty(
             clonedOptions,
             "execArgv",
-            createNullProtoDataDescriptor(finalExecArgv, true, true, true),
+            createNullProtoDataDescriptor(finalExecArgv, false, true, false),
           );
           nativeDefineProperty(
             clonedOptions,
             "env",
-            createNullProtoDataDescriptor(finalEnv, true, true, true),
+            createNullProtoDataDescriptor(finalEnv, false, true, false),
           );
           defineIndexProperty(pinnedArgs, 1, clonedOptions);
         } else {
