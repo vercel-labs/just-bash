@@ -1783,13 +1783,15 @@ export function installNodeHooks(
             );
           };
 
-          // Copy own descriptors verbatim (binding accessors to original
-          // `options` so `#private` fields / `WeakMap`s work and post-getter
-          // `SHARE_ENV` / inherited `execArgv` re-validation closes TOCTOU,
-          // without eagerly invoking unknown getters) and ALWAYS shadow `eval`,
-          // `execArgv`, and `env` with frozen own data properties.
+          // Snapshot into a null-prototype object copying own and inherited
+          // descriptors (binding accessors to original `options` so `#private`
+          // fields / `WeakMap`s work and post-getter `SHARE_ENV` / inherited
+          // `execArgv` re-validation closes TOCTOU, without eagerly invoking
+          // unknown getters). Using a `null` prototype ensures no getter can
+          // delete a shadowing prototype data property to expose an unwrapped
+          // ancestor getter during native construction.
           const optionsProto = nativeGetPrototypeOf(options);
-          const clonedOptions = nativeObjectCreate(optionsProto) as Record<
+          const clonedOptions = nativeObjectCreate(null) as Record<
             PropertyKey,
             unknown
           >;
@@ -1814,9 +1816,8 @@ export function installNodeHooks(
             nativeDefineProperty(clonedOptions, key, safeDesc);
           }
 
-          // Also bind inherited prototype accessors (e.g. class getters reading
-          // `#private` fields or mutating `process.env.NODE_OPTIONS`) to
-          // `options` while stopping at `Object.prototype` / `null`.
+          // Copy inherited prototype data properties and bound accessors onto
+          // the null-prototype snapshot (stopping at `Object.prototype` / `null`).
           const seenProtoKeys = new NativeSet<PropertyKey>();
           let curProto: object | null = optionsProto;
           for (
@@ -1839,18 +1840,18 @@ export function installNodeHooks(
               }
               safeSetAdd(seenProtoKeys, key);
               const pDesc = nativeGetOwnPropertyDescriptor(curProto, key);
-              if (
-                pDesc &&
-                !nativeObjectHasOwn(pDesc, "value") &&
-                (typeof pDesc.get === "function" ||
-                  typeof pDesc.set === "function")
-              ) {
-                nativeDefineProperty(
-                  clonedOptions,
-                  key,
-                  wrapOptionAccessor(pDesc),
-                );
+              if (!pDesc) {
+                continue;
               }
+              const safeProtoDesc = nativeObjectHasOwn(pDesc, "value")
+                ? createNullProtoDataDescriptor(
+                    pDesc.value,
+                    Boolean(pDesc.writable),
+                    Boolean(pDesc.enumerable),
+                    Boolean(pDesc.configurable),
+                  )
+                : wrapOptionAccessor(pDesc);
+              nativeDefineProperty(clonedOptions, key, safeProtoDesc);
             }
             curProto = nativeGetPrototypeOf(curProto);
           }
@@ -1870,6 +1871,16 @@ export function installNodeHooks(
             "env",
             createNullProtoDataDescriptor(finalEnv, false, true, false),
           );
+          // Re-validate inherited `process.execArgv` and `SHARE_ENV`
+          // `process.env.NODE_OPTIONS` immediately before `Reflect.construct`
+          // so any `env` getter or Proxy `ownKeys`/`getOwnPropertyDescriptor`
+          // trap invoked during cloning cannot inject flags after validation.
+          if (isInheritedExecArgv) {
+            inspectInheritedProcessExecArgv(boundary);
+          }
+          if (isShareEnv) {
+            inspectInheritedProcessNodeOptions(boundary);
+          }
           defineIndexProperty(pinnedArgs, 1, clonedOptions);
         } else {
           // Validate inherited `process.execArgv` and `process.env.NODE_OPTIONS`

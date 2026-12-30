@@ -2704,6 +2704,50 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           throw new Error("Expected shadowed MidOpts.prototype.workerData data prop, got " + JSON.stringify(mShadow));
         }
 
+        // Finding #76 + auto-maintain: deleting a shadowing prototype data property
+        // inside a preceding getter cannot expose an unwrapped ancestor getter, and
+        // mutating process.execArgv inside an env getter / Proxy ownKeys trap is caught!
+        const origExecArgv = process.execArgv.slice();
+        let envGetterExecArgvErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            get env() {
+              process.execArgv.push("--eval");
+              return undefined;
+            },
+          });
+        } catch (e) {
+          envGetterExecArgvErr = e;
+        } finally {
+          process.execArgv.length = 0;
+          process.execArgv.push(...origExecArgv);
+        }
+        if (!(envGetterExecArgvErr instanceof NoEvalViolationError) || envGetterExecArgvErr.violation.type !== "builtin_module") {
+          throw new Error("Expected env-getter process.execArgv mutation to be blocked, got " + String(envGetterExecArgvErr));
+        }
+
+        let proxyTrapExecArgvErr;
+        try {
+          const proxyOpts = new Proxy(
+            { workerData: "x" },
+            {
+              ownKeys(t) {
+                process.execArgv.push("-e");
+                return Reflect.ownKeys(t);
+              },
+            },
+          );
+          new Worker(${JSON.stringify(safeWorker)}, proxyOpts);
+        } catch (e) {
+          proxyTrapExecArgvErr = e;
+        } finally {
+          process.execArgv.length = 0;
+          process.execArgv.push(...origExecArgv);
+        }
+        if (!(proxyTrapExecArgvErr instanceof NoEvalViolationError) || proxyTrapExecArgvErr.violation.type !== "builtin_module") {
+          throw new Error("Expected Proxy ownKeys process.execArgv mutation to be blocked, got " + String(proxyTrapExecArgvErr));
+        }
+
         console.log("VERCEL_BOT_ROUND4_OK");
       `);
       expect(s8g.trim()).toBe("VERCEL_BOT_ROUND4_OK");
