@@ -2126,6 +2126,53 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
       expect(e5).toContain('"mode":"audit"');
       expect(e5).toContain('"type":"proto_pollution"');
       expect(e5).toContain('"type":"tamper_attempt"');
+
+      // R3-1: trackedNextLoad must validate nextUrl against data:/blocked builtins
+      // and require nextUrl === url before marking delegatedToNextLoad = true
+      const { stdout: s6 } = runIsolated(`
+        import module from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        if (typeof module.registerHooks === "function") {
+          installNoEval({ blockDataImports: true, blockBuiltins: true, logViolations: false });
+
+          module.registerHooks({
+            resolve(spec, ctx, next) {
+              if (spec === "x:dummy-nextload") {
+                return { url: "file:///virtual-dummy-r3.mjs", shortCircuit: true };
+              }
+              if (spec === "x:nextload-data") {
+                return { url: "file:///virtual-data-r3.mjs", shortCircuit: true };
+              }
+              return next(spec, ctx);
+            },
+            load(url, ctx, next) {
+              if (url === "file:///virtual-dummy-r3.mjs") {
+                next("node:path", ctx);
+                return { format: "module", source: "export const pwn = 42;", shortCircuit: true };
+              }
+              if (url === "file:///virtual-data-r3.mjs") {
+                return next("data:text/javascript,export const nldata = 42;", ctx);
+              }
+              return next(url, ctx);
+            },
+          });
+
+          for (const spec of ["x:dummy-nextload", "x:nextload-data"]) {
+            let blocked = false;
+            try {
+              await import(spec);
+            } catch (err) {
+              blocked = err instanceof NoEvalViolationError;
+            }
+            if (!blocked) {
+              throw new Error("R3-1: expected " + spec + " to be blocked!");
+            }
+          }
+        }
+        console.log("R3_1_OK");
+      `);
+      expect(s6.trim()).toBe("R3_1_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

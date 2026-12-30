@@ -1050,9 +1050,12 @@ export function installNodeHooks(
             const userLoadFn = rawUserLoad as RegisterHooksLoadFn;
             const wrappedLoad: RegisterHooksLoadFn =
               function noEvalWrappedUserLoad(url, context, nextLoad) {
-                if (typeof url === "string") {
+                const validateLoadUrl = (targetUrl: unknown): void => {
+                  if (typeof targetUrl !== "string") {
+                    return;
+                  }
                   if (checkDataImports) {
-                    const scheme = detectDataOrBlobScheme(url);
+                    const scheme = detectDataOrBlobScheme(targetUrl);
                     if (scheme !== undefined) {
                       const loadCaller = resolveAuthenticImporter(
                         wrappedLoad as StackBoundaryFn,
@@ -1069,9 +1072,12 @@ export function installNodeHooks(
                   }
                   if (
                     checkBuiltins &&
-                    nativeReflectApply(nativeStringStartsWith, url, ["node:"])
+                    nativeReflectApply(nativeStringStartsWith, targetUrl, [
+                      "node:",
+                    ])
                   ) {
-                    const normalized = normalizeRuntimeBuiltinSpecifier(url);
+                    const normalized =
+                      normalizeRuntimeBuiltinSpecifier(targetUrl);
                     if (isBuiltinMatched(ctx.builtins.modules, normalized)) {
                       const loadCaller = resolveAuthenticImporter(
                         wrappedLoad as StackBoundaryFn,
@@ -1087,15 +1093,20 @@ export function installNodeHooks(
                       );
                     }
                   }
-                }
+                };
+
+                validateLoadUrl(url);
 
                 let delegatedToNextLoad = false;
                 const trackedNextLoad = function noEvalTrackedNextLoad(
                   nextUrl: string,
                   nextContext?: unknown,
                 ): unknown {
+                  validateLoadUrl(nextUrl);
                   const loaded = nextLoad(nextUrl, nextContext);
-                  delegatedToNextLoad = true;
+                  if (nextUrl === url) {
+                    delegatedToNextLoad = true;
+                  }
                   return loaded;
                 };
 
