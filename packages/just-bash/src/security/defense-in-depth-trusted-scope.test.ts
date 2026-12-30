@@ -184,13 +184,17 @@ describe("DefenseInDepthBox trusted scope isolation", () => {
   it("loads lazy-loaded built-in commands through real Node ESM import hooks while blocking untrusted dynamic imports", () => {
     const script = (entryUrl: string) => `
       import assert from "node:assert/strict";
+      import * as nodeModule from "node:module";
       import { Bash, defineCommand, SecurityViolationError } from ${JSON.stringify(entryUrl)};
 
+      const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
       let releaseTrusted;
       let trustedEnteredResolve;
       const trustedEntered = new Promise((resolve) => {
         trustedEnteredResolve = resolve;
       });
+      let fetchBlocked = false;
+      let fnBlocked = false;
       let importBlocked = false;
 
       const untrustedImportProbe = defineCommand(
@@ -198,10 +202,26 @@ describe("DefenseInDepthBox trusted scope isolation", () => {
         async () => {
           await trustedEntered;
           try {
-            await import("node:os");
+            await globalThis.fetch("data:text/plain,leak");
           } catch (err) {
             if (err instanceof SecurityViolationError) {
-              importBlocked = true;
+              fetchBlocked = true;
+            }
+          }
+          try {
+            new Function("return 1")();
+          } catch (err) {
+            if (err instanceof SecurityViolationError) {
+              fnBlocked = true;
+            }
+          }
+          if (hasRegisterHooks) {
+            try {
+              await import("node:os");
+            } catch (err) {
+              if (err instanceof SecurityViolationError) {
+                importBlocked = true;
+              }
             }
           }
           releaseTrusted?.();
@@ -245,10 +265,15 @@ describe("DefenseInDepthBox trusted scope isolation", () => {
       assert.equal(lazyResult.exitCode, 0, lazyResult.stderr);
       assert.equal(lazyResult.stdout, "1\\nbar\\n");
 
-      // Concurrent untrusted dynamic import("node:os") must stay blocked while trusted work is suspended.
+      // Concurrent untrusted globals (and dynamic import("node:os") on Node >= 22.15 with
+      // module.registerHooks) must stay blocked while trusted work is suspended.
       const probeResult = await bash.exec("slow_trusted");
       assert.equal(probeResult.exitCode, 1);
-      assert.equal(importBlocked, true);
+      assert.equal(fetchBlocked, true);
+      assert.equal(fnBlocked, true);
+      if (hasRegisterHooks) {
+        assert.equal(importBlocked, true);
+      }
 
       console.log("node-esm-ok");
     `;
