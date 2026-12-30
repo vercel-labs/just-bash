@@ -110,6 +110,35 @@ export function normalizeRuntimeBuiltinSpecifier(specifier: string): string {
   return name;
 }
 
+/**
+ * Returns `true` if `normalized` is directly in `set` OR any slash-delimited
+ * parent prefix (for example `"fs"` for `"fs/promises"`, or `"inspector"` for
+ * `"inspector/promises"`) is in `set`.
+ */
+export function isBuiltinMatched(
+  set: ReadonlySet<string>,
+  normalized: string,
+): boolean {
+  if (safeSetHas(set, normalized)) {
+    return true;
+  }
+  let slashIdx = nativeReflectApply(nativeStringIndexOf, normalized, ["/"]);
+  while (slashIdx !== -1) {
+    const prefix = nativeReflectApply(nativeStringSlice, normalized, [
+      0,
+      slashIdx,
+    ]);
+    if (safeSetHas(set, prefix)) {
+      return true;
+    }
+    slashIdx = nativeReflectApply(nativeStringIndexOf, normalized, [
+      "/",
+      slashIdx + 1,
+    ]);
+  }
+  return false;
+}
+
 function validateAndNormalizeBuiltinName(raw: unknown, label: string): string {
   if (typeof raw !== "string") {
     throw new nativeTypeError(`no-eval: ${label} must be a non-empty string`);
@@ -559,7 +588,70 @@ function extractPackageNameFromPath(
   return firstSeg;
 }
 
-const EMPTY_IMPORTER_INFO: ImporterInfo = nativeObjectFreeze(
+function isDriveSegment(seg: string): boolean {
+  if (seg.length !== 2) return false;
+  const first = nativeReflectApply(nativeStringSlice, seg, [0, 1]);
+  const second = nativeReflectApply(nativeStringSlice, seg, [1, 2]);
+  return (
+    second === ":" &&
+    ((first >= "A" && first <= "Z") || (first >= "a" && first <= "z"))
+  );
+}
+
+/**
+ * Resolve `.` and `..` path segments using pure primordial-safe string slicing
+ * (never relies on `Array.prototype.join` or `node:path`) so traversal paths
+ * like `/node_modules/allowed/../../evil.js` cannot spoof a package boundary.
+ */
+function normalizePosixPath(pathStr: string): string {
+  const isAbsolute = nativeReflectApply(nativeStringStartsWith, pathStr, ["/"]);
+  const stack = new NativeArray<string>();
+  let depth = 0;
+  let start = 0;
+  const len = pathStr.length;
+
+  while (start <= len) {
+    let slashIdx = nativeReflectApply(nativeStringIndexOf, pathStr, [
+      "/",
+      start,
+    ]);
+    if (slashIdx === -1) {
+      slashIdx = len;
+    }
+    const seg = nativeReflectApply(nativeStringSlice, pathStr, [
+      start,
+      slashIdx,
+    ]);
+    if (seg !== "" && seg !== ".") {
+      if (seg === "..") {
+        if (
+          depth > 0 &&
+          stack[depth - 1] !== ".." &&
+          !(depth === 1 && isDriveSegment(stack[0]))
+        ) {
+          depth -= 1;
+        } else if (!isAbsolute && !(depth === 1 && isDriveSegment(stack[0]))) {
+          defineIndexProperty(stack, depth++, "..");
+        }
+      } else {
+        defineIndexProperty(stack, depth++, seg);
+      }
+    }
+    if (slashIdx === len) {
+      break;
+    }
+    start = slashIdx + 1;
+  }
+
+  let out = isAbsolute ? "/" : "";
+  for (let i = 0; i < depth; i++) {
+    if (i > 0) out += "/";
+    out += stack[i];
+  }
+  return out;
+}
+
+export const EMPTY_IMPORTER_INFO: ImporterInfo = nativeObjectFreeze(
   ((): ImporterInfo => {
     const obj = nativeObjectCreate(null) as Record<string, unknown>;
     nativeDefineProperty(
@@ -587,6 +679,7 @@ export function extractImporterInfo(
     trimmed === "" ||
     trimmed === "eval" ||
     trimmed === "<anonymous>" ||
+    nativeReflectApply(nativeStringIndexOf, trimmed, ["\0"]) !== -1 ||
     nativeReflectApply(nativeStringIndexOf, trimmed, ["\n"]) !== -1 ||
     nativeReflectApply(nativeStringIndexOf, trimmed, ["\r"]) !== -1
   ) {
@@ -632,11 +725,15 @@ export function extractImporterInfo(
     } catch {
       // Malformed percent-encoding; retain undecoded path
     }
-  } else {
-    pathStr = stripTrailingLineCol(pathStr);
+    if (nativeReflectApply(nativeStringIndexOf, pathStr, ["\0"]) !== -1) {
+      return EMPTY_IMPORTER_INFO;
+    }
   }
 
-  const normalizedPath = replaceBackslashes(pathStr);
+  // Always strip trailing :line:col for both file:// URLs (e.g. ESM CallSites)
+  // and plain filesystem paths before normalizing traversal segments.
+  pathStr = stripTrailingLineCol(pathStr);
+  const normalizedPath = normalizePosixPath(replaceBackslashes(pathStr));
   const packageName = extractPackageNameFromPath(normalizedPath);
   const info = nativeObjectCreate(null) as Record<string, unknown>;
   nativeDefineProperty(
@@ -663,7 +760,7 @@ export function isAllowedByBuiltinPackage(
   }
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
-    if (!safeSetHas(rule.builtins, normalizedBuiltin)) {
+    if (!isBuiltinMatched(rule.builtins, normalizedBuiltin)) {
       continue;
     }
     if (typeof rule.packagePattern === "string") {

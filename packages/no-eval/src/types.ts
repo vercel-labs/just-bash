@@ -359,6 +359,7 @@ function hasNoEvalViolationErrorInstance(
   );
   if (
     brandDesc === undefined ||
+    !nativeObjectHasOwn(brandDesc, "value") ||
     brandDesc.value !== true ||
     brandDesc.writable !== false ||
     brandDesc.configurable !== false

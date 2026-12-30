@@ -14,10 +14,9 @@
  */
 
 import {
+  assignOnNonTargetReceiver,
   createNullProtoAccessorDescriptor,
-  createNullProtoDataDescriptor,
   EMPTY_ARGS,
-  isObjectLike,
   nativeDefineProperty,
   nativeGetOwnPropertyDescriptor,
   nativeObjectFreeze,
@@ -41,6 +40,10 @@ const STRICT_CORE_METHODS: readonly string[] = nativeObjectFreeze([
   "isPrototypeOf",
   "propertyIsEnumerable",
   "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
 ]);
 
 export interface ProtoPollutionGuardContext {
@@ -162,37 +165,37 @@ export function installProtoPollutionGuard(
       this: unknown,
       value: unknown,
     ): void {
-      if (this === nativeObjectProto) {
-        if (ctx.shouldBlock(propSet as StackBoundaryFn)) {
-          const message = `${propPath} modification is blocked by no-eval`;
-          const violation = ctx.recordViolation(
-            propPath,
-            message,
-            propSet as StackBoundaryFn,
-            "block",
-          );
-          throw new NoEvalViolationError(message, violation);
-        }
-        if (ctx.shouldAudit(propSet as StackBoundaryFn)) {
-          ctx.recordViolation(
-            propPath,
-            `${propPath} modification attempted (audit mode)`,
-            propSet as StackBoundaryFn,
-            "audit",
-          );
-        }
-        currentValue = value;
-        return;
-      }
-      // Subclass / ordinary instance assignment: define own data property to
-      // avoid the ECMAScript override mistake.
-      if (isObjectLike(this)) {
-        nativeDefineProperty(
+      if (this !== nativeObjectProto) {
+        const forwardedToTarget = assignOnNonTargetReceiver(
           this,
           key,
-          createNullProtoDataDescriptor(value, true, true, true),
+          value,
+          propGet,
+          propSet,
+        );
+        if (!forwardedToTarget) {
+          return;
+        }
+      }
+      if (ctx.shouldBlock(propSet as StackBoundaryFn)) {
+        const message = `${propPath} modification is blocked by no-eval`;
+        const violation = ctx.recordViolation(
+          propPath,
+          message,
+          propSet as StackBoundaryFn,
+          "block",
+        );
+        throw new NoEvalViolationError(message, violation);
+      }
+      if (ctx.shouldAudit(propSet as StackBoundaryFn)) {
+        ctx.recordViolation(
+          propPath,
+          `${propPath} modification attempted (audit mode)`,
+          propSet as StackBoundaryFn,
+          "audit",
         );
       }
+      currentValue = value;
     };
     try {
       nativeDefineProperty(

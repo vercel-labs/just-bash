@@ -21,6 +21,7 @@ import {
 } from "./async-context.js";
 import {
   fingerprintBuiltinPackageRules,
+  isBuiltinMatched,
   type ResolvedBuiltinsConfig,
   resolveBuiltinsOptions,
 } from "./builtins-config.js";
@@ -43,8 +44,13 @@ import {
   getSafeTimestamp,
   observeAsyncCallback,
 } from "./log.js";
-import { installNodeHooks } from "./node-hooks.js";
 import {
+  canEnforceNodeDataImports,
+  type InstalledNodeHooksState,
+  installNodeHooks,
+} from "./node-hooks.js";
+import {
+  assignOnNonTargetReceiver,
   cloneArray,
   createNullProtoAccessorDescriptor,
   createNullProtoDataDescriptor,
@@ -69,6 +75,7 @@ import {
   nativeReflectConstruct,
   nativeStringLastIndexOf,
   nativeStringSlice,
+  nativeStringStartsWith,
   nativeStringTrim,
   nativeTypeError,
   readOwnOption,
@@ -130,6 +137,7 @@ interface InstalledPermanentPolicy {
   readonly blockWebAssembly: boolean;
   readonly protoPollution: NoEvalProtoPollutionMode;
   readonly blockDataImports: boolean;
+  readonly blockDataImportsRequested?: boolean;
   readonly blockedBuiltins: readonly string[];
   readonly blockNativeAddons: boolean;
   readonly blockWorkerEval: boolean;
@@ -373,14 +381,18 @@ function describePolicyDowngrade(
   ) {
     return `protoPollution is "${activeProto}" (requested "${requested.protoPollution}")`;
   }
-  if (requested.blockDataImports && !active.blockDataImports) {
+  if (
+    requested.blockDataImports &&
+    !active.blockDataImports &&
+    (canEnforceNodeDataImports() || active.blockDataImportsRequested === false)
+  ) {
     return "blockDataImports is disabled by active policy";
   }
   if (requested.builtins.moduleList.length > 0) {
     const activeBlockedSet = createSetFromArray(active.blockedBuiltins ?? []);
     for (let i = 0; i < requested.builtins.moduleList.length; i++) {
       const modName = requested.builtins.moduleList[i];
-      if (!safeSetHas(activeBlockedSet, modName)) {
+      if (!isBuiltinMatched(activeBlockedSet, modName)) {
         return `built-in module "${modName}" is not blocked by active policy`;
       }
     }
@@ -403,10 +415,26 @@ function describePolicyDowngrade(
         barIdx !== -1
           ? nativeReflectApply(nativeStringSlice, fp, [barIdx + 1])
           : "";
-      if (
-        safeSetHas(requested.builtins.modules, builtinName) &&
-        !safeSetHas(requestedPkgFps, fp)
-      ) {
+      let weakensRequested = isBuiltinMatched(
+        requested.builtins.modules,
+        builtinName,
+      );
+      if (!weakensRequested && builtinName !== "") {
+        const prefix = `${builtinName}/`;
+        for (let j = 0; j < requested.builtins.moduleList.length; j++) {
+          if (
+            nativeReflectApply(
+              nativeStringStartsWith,
+              requested.builtins.moduleList[j],
+              [prefix],
+            )
+          ) {
+            weakensRequested = true;
+            break;
+          }
+        }
+      }
+      if (weakensRequested && !safeSetHas(requestedPkgFps, fp)) {
         return "blockBuiltins.allowPackages has broader allowlist rules in active policy";
       }
     }
@@ -439,6 +467,7 @@ function describePolicyDowngrade(
 function createPolicySnapshot(
   resolved: ResolvedInstallOptions,
   locked: boolean,
+  hookState: InstalledNodeHooksState,
 ): InstalledPermanentPolicy {
   const obj = nativeObjectCreate(null) as Record<string, unknown>;
   setOwnDataProperty(obj, "auditMode", resolved.auditMode);
@@ -452,18 +481,27 @@ function createPolicySnapshot(
   setOwnDataProperty(obj, "blockShadowRealm", resolved.blockShadowRealm);
   setOwnDataProperty(obj, "blockWebAssembly", resolved.blockWebAssembly);
   setOwnDataProperty(obj, "protoPollution", resolved.protoPollution);
-  setOwnDataProperty(obj, "blockDataImports", resolved.blockDataImports);
-  setOwnDataProperty(obj, "blockedBuiltins", resolved.builtins.moduleList);
+  setOwnDataProperty(obj, "blockDataImports", hookState.dataImportsActive);
   setOwnDataProperty(
     obj,
-    "blockNativeAddons",
-    resolved.builtins.blockNativeAddons,
+    "blockDataImportsRequested",
+    resolved.blockDataImports,
   );
-  setOwnDataProperty(obj, "blockWorkerEval", resolved.builtins.blockWorkerEval);
+  setOwnDataProperty(
+    obj,
+    "blockedBuiltins",
+    hookState.builtinsActive
+      ? resolved.builtins.moduleList
+      : nativeObjectFreeze([]),
+  );
+  setOwnDataProperty(obj, "blockNativeAddons", hookState.nativeAddonsActive);
+  setOwnDataProperty(obj, "blockWorkerEval", hookState.workerEvalActive);
   setOwnDataProperty(
     obj,
     "allowBuiltinPackageFingerprints",
-    fingerprintBuiltinPackageRules(resolved.builtins.allowPackages),
+    hookState.builtinsActive
+      ? fingerprintBuiltinPackageRules(resolved.builtins.allowPackages)
+      : nativeObjectFreeze([]),
   );
   setOwnDataProperty(obj, "prepareStackTrace", resolved.prepareStackTrace);
   setOwnDataProperty(obj, "allowOptOut", resolved.allowOptOut);
@@ -949,14 +987,16 @@ export function installNoEval(
       value: unknown,
     ): void {
       if (allowSubclassReceiver && this !== target) {
-        if (isObjectLike(this)) {
-          nativeDefineProperty(
-            this,
-            prop,
-            createNullProtoDataDescriptor(value, true, true, true),
-          );
+        const forwardedToTarget = assignOnNonTargetReceiver(
+          this,
+          prop,
+          value,
+          guardedGet,
+          guardedSet,
+        );
+        if (!forwardedToTarget) {
+          return;
         }
-        return;
       }
       if (shouldBlock("tamper_attempt", guardedSet as StackBoundaryFn)) {
         const message = `${path} modification is blocked by no-eval`;
@@ -1255,7 +1295,7 @@ export function installNoEval(
   }
 
   // 7. Node.js module hooks (`blockDataImports` + opt-in `blockBuiltins` / `dlopen` / `Worker({ eval: true })`)
-  installNodeHooks({
+  const installedHookState = installNodeHooks({
     blockDataImports: resolved.blockDataImports,
     builtins: resolved.builtins,
     excludeViolationTypes: resolved.excludeViolationTypes,
@@ -1305,7 +1345,11 @@ export function installNoEval(
     );
   }
 
-  const installedPolicy = createPolicySnapshot(resolved, isEffectivelyLocked);
+  const installedPolicy = createPolicySnapshot(
+    resolved,
+    isEffectivelyLocked,
+    installedHookState,
+  );
   permanentInstalledPolicy = installedPolicy;
   permanentLocked = isEffectivelyLocked;
 

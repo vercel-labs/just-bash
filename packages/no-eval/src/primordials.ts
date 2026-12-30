@@ -8,6 +8,8 @@ export type StackBoundaryFn = (...args: never[]) => unknown;
 export const nativeObjectCreate: typeof Object.create = Object.create;
 export const nativeObjectFreeze: typeof Object.freeze = Object.freeze;
 export const nativeObjectSeal: typeof Object.seal = Object.seal;
+export const nativeObjectIsExtensible: typeof Object.isExtensible =
+  Object.isExtensible;
 export const nativeDefineProperty: typeof Object.defineProperty =
   Object.defineProperty;
 export const nativeGetOwnPropertyDescriptor: typeof Object.getOwnPropertyDescriptor =
@@ -125,6 +127,7 @@ export const nativePerformanceNow: (() => number) | undefined =
     ? nativePerformance.now.bind(nativePerformance)
     : undefined;
 
+export const nativeString: StringConstructor = String;
 export const nativeStringIndexOf: typeof String.prototype.indexOf =
   String.prototype.indexOf;
 export const nativeStringLastIndexOf: typeof String.prototype.lastIndexOf =
@@ -143,6 +146,14 @@ export const nativeStringFromCharCode: typeof String.fromCharCode =
   String.fromCharCode;
 export const nativeDecodeURIComponent: typeof decodeURIComponent =
   decodeURIComponent;
+export const NativeURL: typeof URL | undefined =
+  typeof URL === "function" ? URL : undefined;
+export const nativeUrlHrefGet: ((this: URL) => string) | undefined =
+  NativeURL !== undefined
+    ? (nativeGetOwnPropertyDescriptor(NativeURL.prototype, "href")?.get as
+        | ((this: URL) => string)
+        | undefined)
+    : undefined;
 
 export const EMPTY_ARGS: readonly unknown[] = nativeObjectFreeze([]);
 
@@ -202,6 +213,72 @@ export function createNullProtoAccessorDescriptor(
   desc.enumerable = enumerable;
   desc.configurable = configurable;
   return desc;
+}
+
+function createValueOnlyDescriptor(value: unknown): PropertyDescriptor {
+  const desc = nativeObjectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  return desc;
+}
+
+/**
+ * Spec-compliant override-safe assignment for inherited accessors when
+ * `receiver !== target`.
+ *
+ * Returns `true` when `receiver` is a forwarding `Proxy` to `target` (sharing
+ * identical own `get`/`set` functions), signaling the caller to execute the
+ * direct target violation/block/audit path instead of defining a property on
+ * the receiver.
+ */
+export function assignOnNonTargetReceiver(
+  receiver: unknown,
+  prop: PropertyKey,
+  value: unknown,
+  selfGet: () => unknown,
+  selfSet: (this: unknown, value: unknown) => void,
+): boolean {
+  const propLabel = typeof prop === "symbol" ? "symbol" : nativeString(prop);
+  if (!isObjectLike(receiver)) {
+    throw new nativeTypeError(
+      `Cannot create property '${propLabel}' on ${typeof receiver}`,
+    );
+  }
+  const ownDesc = nativeGetOwnPropertyDescriptor(receiver, prop);
+  if (ownDesc !== undefined) {
+    if (ownDesc.get === selfGet && ownDesc.set === selfSet) {
+      return true;
+    }
+    if (
+      nativeObjectHasOwn(ownDesc, "get") ||
+      nativeObjectHasOwn(ownDesc, "set")
+    ) {
+      if (typeof ownDesc.set === "function") {
+        nativeReflectApply(ownDesc.set, receiver, [value]);
+        return false;
+      }
+      throw new nativeTypeError(
+        `Cannot set property ${propLabel} of object which has only a getter`,
+      );
+    }
+    if (ownDesc.writable === false) {
+      throw new nativeTypeError(
+        `Cannot assign to read only property '${propLabel}' of object`,
+      );
+    }
+    nativeDefineProperty(receiver, prop, createValueOnlyDescriptor(value));
+    return false;
+  }
+  if (!nativeObjectIsExtensible(receiver)) {
+    throw new nativeTypeError(
+      `Cannot add property ${propLabel}, object is not extensible`,
+    );
+  }
+  nativeDefineProperty(
+    receiver,
+    prop,
+    createNullProtoDataDescriptor(value, true, true, true),
+  );
+  return false;
 }
 
 export function setOwnDataProperty(

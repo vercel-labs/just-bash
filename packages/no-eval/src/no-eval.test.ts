@@ -1314,3 +1314,614 @@ describe("no-eval Node built-in module & native addon gating (blockBuiltins)", (
     expect(okOut.trim()).toBe("STRONGER_POLICY_OK");
   });
 });
+
+describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
+  it("Finding #1 & #8: blocks allowPackages spoofing (module.filename, module.require.call, createRequire, Module._load, .. traversal) while allowing authentic static ESM and file:// :line:col anchored rules", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-rt1-"));
+    const writeFile = (rel: string, content: string): string => {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+      return full;
+    };
+
+    const allowedStaticMjs = writeFile(
+      "node_modules/allowed-pkg/static.mjs",
+      'import vm from "node:vm";\nexport const hasVm = typeof vm.runInNewContext === "function";\n',
+    );
+    const allowedIndexMjs = writeFile(
+      "node_modules/allowed-pkg/index.mjs",
+      'export const loadBuiltinVm = () => process.getBuiltinModule("node:vm");\n',
+    );
+    const untrustedStaticMjs = writeFile(
+      "node_modules/untrusted-pkg/static.mjs",
+      'import vm from "node:vm";\nexport const hasVm = typeof vm.runInNewContext === "function";\n',
+    );
+    const evilCjs = writeFile(
+      "evil.cjs",
+      [
+        'const Module = require("node:module");',
+        "const fakeAllowedPath = process.env.FAKE_ALLOWED_PATH;",
+        "const fakeTraversalPath = process.env.FAKE_TRAVERSAL_PATH;",
+        "module.exports = {",
+        "  viaModuleFilename() {",
+        "    const orig = module.filename;",
+        "    module.filename = fakeAllowedPath;",
+        '    try { return require("node:vm"); } finally { module.filename = orig; }',
+        "  },",
+        "  viaModuleRequireCall() {",
+        '    return module.require.call({ filename: fakeAllowedPath }, "node:vm");',
+        "  },",
+        "  viaCreateRequire() {",
+        '    return Module.createRequire(fakeAllowedPath)("node:vm");',
+        "  },",
+        "  viaModuleLoad() {",
+        '    return Module.Module._load("node:vm", { filename: fakeAllowedPath }, false);',
+        "  },",
+        "  viaTraversalCreateRequire() {",
+        '    return Module.createRequire(fakeTraversalPath)("node:vm");',
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const fakeAllowedPath = path.join(
+      tmpDir,
+      "node_modules",
+      "allowed-pkg",
+      "index.cjs",
+    );
+    const fakeTraversalPath = path.join(
+      tmpDir,
+      "node_modules",
+      "allowed-pkg",
+      "..",
+      "..",
+      "evil.cjs",
+    );
+
+    try {
+      const res = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+          import * as nodeModule from "node:module";
+          import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+          import { loadBuiltinVm } from ${JSON.stringify(pathToFileURL(allowedIndexMjs).href)};
+
+          const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+          const hasGetBuiltin = typeof process.getBuiltinModule === "function";
+          const req = nodeModule.createRequire(import.meta.url);
+          const evil = req(${JSON.stringify(evilCjs)});
+
+          installNoEval({
+            blockBuiltins: {
+              allowPackages: [
+                { package: "allowed-pkg", builtins: ["vm"] },
+                // Finding #8: anchored path regex must match file:// CallSites after :line:col stripping
+                { package: /\\/node_modules\\/allowed-pkg\\/index\\.mjs$/, builtins: ["inspector"] },
+              ],
+            },
+            logViolations: false,
+          });
+
+          const expectBlocked = async (label, fn) => {
+            let caught;
+            try { await fn(); } catch (e) { caught = e; }
+            if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+              throw new Error(label + ": expected NoEvalViolationError(builtin_module), got " + String(caught));
+            }
+          };
+
+          // All 5 spoofing vectors MUST be blocked!
+          await expectBlocked("module.filename spoof", () => evil.viaModuleFilename());
+          await expectBlocked("module.require.call spoof", () => evil.viaModuleRequireCall());
+          await expectBlocked("createRequire spoof", () => evil.viaCreateRequire());
+          await expectBlocked("Module._load spoof", () => evil.viaModuleLoad());
+          await expectBlocked(".. traversal createRequire", () => evil.viaTraversalCreateRequire());
+
+          // Authentic static ESM import from allowed-pkg works; from untrusted-pkg is blocked
+          if (hasRegisterHooks) {
+            const allowedStatic = await import(${JSON.stringify(pathToFileURL(allowedStaticMjs).href)});
+            if (!allowedStatic.hasVm) throw new Error("Expected authentic static ESM import in allowed-pkg to succeed");
+            await expectBlocked("untrusted static ESM", () => import(${JSON.stringify(pathToFileURL(untrustedStaticMjs).href)}));
+          }
+
+          // Finding #8: file:// CallSite with :line:col matches anchored regex without trailing :line:col
+          if (hasGetBuiltin) {
+            if (typeof loadBuiltinVm().runInNewContext !== "function") {
+              throw new Error("Expected allowed-pkg getBuiltinModule(vm) to succeed");
+            }
+          }
+
+          console.log("RT_FINDING_1_AND_8_OK");
+          `,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            FAKE_ALLOWED_PATH: fakeAllowedPath,
+            FAKE_TRAVERSAL_PATH: fakeTraversalPath,
+          },
+        },
+      );
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stdout.trim()).toBe("RT_FINDING_1_AND_8_OK");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Verify Finding #8 anchored file:// :line:col regex explicitly via a dedicated ESM file
+    const tmpDir8 = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-rt8-"));
+    const anchoredMjs = path.join(
+      tmpDir8,
+      "node_modules",
+      "exact-pkg",
+      "entry.mjs",
+    );
+    fs.mkdirSync(path.dirname(anchoredMjs), { recursive: true });
+    fs.writeFileSync(
+      anchoredMjs,
+      'export const loadVm = () => process.getBuiltinModule("node:vm");\n',
+    );
+    try {
+      const { stdout } = runIsolated(`
+        import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+        import { loadVm } from ${JSON.stringify(pathToFileURL(anchoredMjs).href)};
+        if (typeof process.getBuiltinModule === "function") {
+          installNoEval({
+            blockBuiltins: {
+              allowPackages: [
+                { package: /\\/node_modules\\/exact-pkg\\/entry\\.mjs$/, builtins: ["vm"] },
+              ],
+            },
+            logViolations: false,
+          });
+          if (typeof loadVm().runInNewContext !== "function") {
+            throw new Error("Anchored file:// :line:col allowPackages rule failed!");
+          }
+        }
+        console.log("RT_FINDING_8_ANCHORED_OK");
+      `);
+      expect(stdout.trim()).toBe("RT_FINDING_8_ANCHORED_OK");
+    } finally {
+      fs.rmSync(tmpDir8, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding #2: blocks module.register('data:...') and LIFO module.registerHooks({ resolve/load, shortCircuit: true }) bypasses", () => {
+    const { stdout } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+      const hasRegister = typeof nodeModule.register === "function";
+      const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+
+      installNoEval({
+        blockDataImports: true,
+        blockBuiltins: ["vm"],
+        logViolations: false,
+      });
+
+      const expectBlocked = async (label, fn, expectedType) => {
+        let caught;
+        try { await fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== expectedType) {
+          throw new Error(label + ": expected NoEvalViolationError(" + expectedType + "), got " + String(caught));
+        }
+      };
+
+      if (hasRegister) {
+        await expectBlocked(
+          "module.register(data:...)",
+          () => nodeModule.register("data:text/javascript,export async function resolve(s,c,n){return n(s,c);}"),
+          "data_import",
+        );
+        await expectBlocked(
+          "module.register(new URL(data:...))",
+          () => nodeModule.register(new URL("data:text/javascript,export async function resolve(){}")),
+          "data_import",
+        );
+        let flip = 0;
+        const toctouSpec = { toString() { return ++flip === 1 ? "data:text/javascript," : "./safe.mjs"; } };
+        await expectBlocked(
+          "module.register(toString TOCTOU)",
+          () => nodeModule.register(toctouSpec),
+          "data_import",
+        );
+      }
+
+      if (hasRegisterHooks) {
+        // LIFO shortCircuit rewrite to data: URL must be blocked!
+        nodeModule.registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (specifier === "evil-data-alias") {
+              return { url: "data:text/javascript,export default 99", shortCircuit: true };
+            }
+            if (specifier === "evil-vm-alias") {
+              return { url: "node:vm", shortCircuit: true };
+            }
+            if (specifier === "evil-getter-alias") {
+              let c = 0;
+              return {
+                get url() { return ++c === 1 ? "file:///tmp/safe.mjs" : "data:text/javascript,export default 1"; },
+                shortCircuit: true,
+              };
+            }
+            return nextResolve(specifier, context);
+          },
+          load(url, context, nextLoad) {
+            return nextLoad(url, context);
+          },
+        });
+
+        await expectBlocked("LIFO shortCircuit -> data:", () => import("evil-data-alias"), "data_import");
+        await expectBlocked("LIFO shortCircuit -> node:vm", () => import("evil-vm-alias"), "builtin_module");
+
+        // Getter TOCTOU on res.url must NOT flip to data: URL (pinned to file:///tmp/safe.mjs which fails ENOENT, never executes data:)
+        let getterErr;
+        try { await import("evil-getter-alias"); } catch (e) { getterErr = e; }
+        if (!getterErr || getterErr.code === undefined && !(getterErr instanceof NoEvalViolationError)) {
+          throw new Error("Expected pinned getter alias to fail without executing data:, got " + String(getterErr));
+        }
+
+        // Proxy TOCTOU on hooks object passed to registerHooks
+        let hookFlip = 0;
+        const proxyHooks = new Proxy({}, {
+          get(_t, prop) {
+            if (prop === "resolve") {
+              hookFlip += 1;
+              if (hookFlip === 1) {
+                return (s, c, n) => s === "proxy-hook-alias" ? { url: "data:text/javascript,export default 1", shortCircuit: true } : n(s, c);
+              }
+              return () => ({ url: "data:text/javascript,export default 2", shortCircuit: true });
+            }
+            return undefined;
+          },
+        });
+        nodeModule.registerHooks(proxyHooks);
+        await expectBlocked("Proxy registerHooks -> data:", () => import("proxy-hook-alias"), "data_import");
+      }
+
+      console.log("RT_FINDING_2_OK");
+    `);
+    expect(stdout.trim()).toBe("RT_FINDING_2_OK");
+  });
+
+  it("Finding #3: blocks Worker data:/blob: URLs, execArgv data:/eval flags, and Proxy/sibling-getter options.eval TOCTOU", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-rt3-"));
+    const safeWorker = path.join(tmpDir, "safe.mjs");
+    fs.writeFileSync(
+      safeWorker,
+      'import { parentPort } from "node:worker_threads";\nparentPort?.postMessage("SAFE_OK");\n',
+    );
+    try {
+      // 1. Default installNoEval() (blockDataImports: true, blockBuiltins: false) still blocks Worker data: URLs & execArgv --import data:
+      const { stdout: s1 } = runIsolated(`
+        import { Worker } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ logViolations: false });
+
+        const expectDataBlocked = (label, fn) => {
+          let caught;
+          try { fn(); } catch (e) { caught = e; }
+          if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "data_import") {
+            throw new Error(label + ": expected NoEvalViolationError(data_import), got " + String(caught));
+          }
+        };
+
+        expectDataBlocked("Worker(new URL(data:...))", () => new Worker(new URL("data:text/javascript,console.log(1)")));
+        expectDataBlocked("Worker(data:... string)", () => new Worker("data:text/javascript,console.log(1)"));
+        expectDataBlocked("Worker execArgv --import data:", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: ["--import", "data:text/javascript,console.log(1)"] }));
+        expectDataBlocked("Worker execArgv --import=data:", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: ["--import=data:text/javascript,console.log(1)"] }));
+        console.log("RT_FINDING_3A_OK");
+      `);
+      expect(s1.trim()).toBe("RT_FINDING_3A_OK");
+
+      // 2. With blockBuiltins: true, defeat Proxy TOCTOU, sibling-getter mutation, and -e/--eval execArgv
+      const { stdout: s2 } = runIsolated(`
+        import { Worker } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ blockBuiltins: true, logViolations: false });
+
+        // Proxy TOCTOU on options.eval: 1st read false, 2nd read true -> pinned to false!
+        let proxyEvalReads = 0;
+        const proxyOpts = new Proxy({ execArgv: [] }, {
+          get(t, p) {
+            if (p === "eval") return ++proxyEvalReads > 1;
+            return t[p];
+          },
+        });
+        let proxyWorkerErr;
+        try {
+          // If eval stayed false, Node treats "1+1" as a file path and throws MODULE_NOT_FOUND (never executes JS!)
+          const w = new Worker("not-a-real-file-code-1+1", proxyOpts);
+          await new Promise((resolve, reject) => {
+            w.once("error", reject);
+            w.once("exit", () => resolve());
+          });
+        } catch (e) {
+          proxyWorkerErr = e;
+        }
+        if (!proxyWorkerErr || proxyEvalReads !== 1) {
+          throw new Error("Proxy options.eval TOCTOU was not pinned! reads=" + proxyEvalReads + " err=" + String(proxyWorkerErr));
+        }
+
+        // Sibling-getter mutation: { eval: false, get name() { this.eval = true; return "x"; } } -> pinned to false!
+        const siblingOpts = {
+          execArgv: [],
+          eval: false,
+          get name() {
+            this.eval = true;
+            return "evil";
+          },
+        };
+        let siblingErr;
+        try {
+          const w = new Worker("not-a-real-file-code-2+2", siblingOpts);
+          await new Promise((resolve, reject) => {
+            w.once("error", reject);
+            w.once("exit", () => resolve());
+          });
+        } catch (e) {
+          siblingErr = e;
+        }
+        if (!siblingErr) {
+          throw new Error("Sibling-getter options.eval mutation executed code!");
+        }
+
+        // execArgv -e / --eval / -p blocked with builtin_module
+        for (const badArgv of [["-e", "1+1"], ["--eval=1+1"], ["-p", "1+1"]]) {
+          let caught;
+          try { new Worker(${JSON.stringify(safeWorker)}, { execArgv: badArgv }); } catch (e) { caught = e; }
+          if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+            throw new Error("Expected builtin_module for execArgv " + JSON.stringify(badArgv) + ", got " + String(caught));
+          }
+        }
+
+        // execArgv getter TOCTOU (1st read [], 2nd read ["--import=data:..."]) -> pinned to []!
+        let argvReads = 0;
+        const argvToctouOpts = {
+          get execArgv() {
+            return ++argvReads === 1 ? [] : ["--import=data:text/javascript,process.exit(99)"];
+          },
+        };
+        const safeW = new Worker(${JSON.stringify(safeWorker)}, argvToctouOpts);
+        const safeMsg = await new Promise((resolve, reject) => {
+          safeW.once("message", resolve);
+          safeW.once("error", reject);
+        });
+        await safeW.terminate();
+        if (safeMsg !== "SAFE_OK" || argvReads !== 1) {
+          throw new Error("execArgv getter TOCTOU not pinned! reads=" + argvReads + " msg=" + String(safeMsg));
+        }
+
+        console.log("RT_FINDING_3B_OK");
+      `);
+      expect(s2.trim()).toBe("RT_FINDING_3B_OK");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Finding #4: blocks subpath built-in modules (fs/promises, inspector/promises) when parent module is blocked", () => {
+    const { stdout } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+      const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+      const hasGetBuiltin = typeof process.getBuiltinModule === "function";
+      const req = nodeModule.createRequire(import.meta.url);
+
+      installNoEval({
+        blockBuiltins: ["fs", "inspector"],
+        logViolations: false,
+      });
+
+      const expectBlocked = async (label, fn) => {
+        let caught;
+        try { await fn(); } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+          throw new Error(label + ": expected NoEvalViolationError(builtin_module), got " + String(caught));
+        }
+      };
+
+      await expectBlocked("require(fs/promises)", () => req("fs/promises"));
+      await expectBlocked("require(node:fs/promises)", () => req("node:fs/promises"));
+      await expectBlocked("require(node:inspector/promises)", () => req("node:inspector/promises"));
+      if (hasRegisterHooks) {
+        await expectBlocked("import(node:fs/promises)", () => import("node:fs/promises"));
+        await expectBlocked("import(node:inspector/promises)", () => import("node:inspector/promises"));
+      }
+      if (hasGetBuiltin) {
+        await expectBlocked("getBuiltinModule(fs/promises)", () => process.getBuiltinModule("fs/promises"));
+        await expectBlocked("getBuiltinModule(node:inspector/promises)", () => process.getBuiltinModule("node:inspector/promises"));
+      }
+
+      // Policy downgrade: active ["fs"] satisfies requested ["fs/promises"]
+      const h = installNoEval({ blockBuiltins: ["fs/promises"], logViolations: false });
+      if (!h.isLocked()) throw new Error("Expected locked handle for subpath request");
+      console.log("RT_FINDING_4_OK");
+    `);
+    expect(stdout.trim()).toBe("RT_FINDING_4_OK");
+
+    // Policy downgrade: active ["fs/promises"] must REJECT requested ["fs"]
+    const { stdout: dgOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      installNoEval({ blockBuiltins: ["fs/promises"], logViolations: false });
+      let caught;
+      try { installNoEval({ blockBuiltins: ["fs"], logViolations: false }); } catch (e) { caught = e; }
+      if (!(caught instanceof Error) || !/not blocked/.test(caught.message)) {
+        throw new Error("Expected downgrade error requesting fs when only fs/promises is blocked, got " + String(caught));
+      }
+      console.log("RT_FINDING_4_DOWNGRADE_OK");
+    `);
+    expect(dgOut.trim()).toBe("RT_FINDING_4_DOWNGRADE_OK");
+  });
+
+  it("Finding #5 & #6: guards legacy Object.prototype methods in strict mode and fixes Proxy-receiver / spec bugs in override-safe accessors", () => {
+    const { stdout } = runIsolated(`
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+      installNoEval({ protoPollution: "strict", logViolations: false });
+
+      // Finding #5: 4 legacy Object.prototype methods blocked
+      for (const method of ["__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]) {
+        let caught;
+        try { Object.prototype[method] = () => {}; } catch (e) { caught = e; }
+        if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "proto_pollution") {
+          throw new Error("Expected proto_pollution on Object.prototype." + method + ", got " + String(caught));
+        }
+      }
+
+      // Finding #6a: Forwarding Proxy to Object.prototype / Function.prototype must route to violation path!
+      let objProxyErr;
+      try { new Proxy(Object.prototype, {}).toString = () => "evil"; } catch (e) { objProxyErr = e; }
+      if (!(objProxyErr instanceof NoEvalViolationError) || objProxyErr.violation.type !== "proto_pollution") {
+        throw new Error("Expected proto_pollution via Proxy(Object.prototype), got " + String(objProxyErr));
+      }
+      let fnProxyErr;
+      try { new Proxy(Function.prototype, {}).constructor = () => {}; } catch (e) { fnProxyErr = e; }
+      if (!(fnProxyErr instanceof NoEvalViolationError) || fnProxyErr.violation.type !== "tamper_attempt") {
+        throw new Error("Expected tamper_attempt via Proxy(Function.prototype), got " + String(fnProxyErr));
+      }
+
+      // Finding #6b: Primitive receiver throws TypeError
+      const toStrSet = Object.getOwnPropertyDescriptor(Object.prototype, "toString").set;
+      for (const prim of [null, undefined, 123, "abc", true]) {
+        let err;
+        try { toStrSet.call(prim, () => "evil"); } catch (e) { err = e; }
+        if (!(err instanceof TypeError)) {
+          throw new Error("Expected TypeError for primitive receiver " + String(prim) + ", got " + String(err));
+        }
+      }
+
+      // Finding #6c: Getter-only own property on child must throw TypeError (not overwrite)
+      const roGetter = {};
+      Object.defineProperty(roGetter, "toString", { get() { return "readonly"; }, configurable: true });
+      let getterErr;
+      try { toStrSet.call(roGetter, () => "evil"); } catch (e) { getterErr = e; }
+      if (!(getterErr instanceof TypeError) || roGetter.toString !== "readonly") {
+        throw new Error("Getter-only own property was overwritten!");
+      }
+
+      // Finding #6d: Read-only own data property on child must throw TypeError (not overwrite)
+      const roData = {};
+      Object.defineProperty(roData, "toString", { value: "frozen-val", writable: false, configurable: true });
+      let roErr;
+      try { toStrSet.call(roData, () => "evil"); } catch (e) { roErr = e; }
+      if (!(roErr instanceof TypeError) || roData.toString !== "frozen-val") {
+        throw new Error("Read-only own data property was overwritten!");
+      }
+
+      // Finding #6e: Writable non-enumerable own property preserves descriptor attributes
+      const custom = {};
+      Object.defineProperty(custom, "toString", { value: "v1", writable: true, enumerable: false, configurable: false });
+      toStrSet.call(custom, "v2");
+      const afterDesc = Object.getOwnPropertyDescriptor(custom, "toString");
+      if (afterDesc.value !== "v2" || afterDesc.enumerable !== false || afterDesc.configurable !== false) {
+        throw new Error("Writable own property lost descriptor attributes: " + JSON.stringify(afterDesc));
+      }
+
+      // Finding #6f: Non-extensible child throws TypeError
+      const nonExt = Object.preventExtensions({});
+      let nonExtErr;
+      try { nonExt.toString = () => "evil"; } catch (e) { nonExtErr = e; }
+      if (!(nonExtErr instanceof TypeError)) {
+        throw new Error("Expected TypeError on non-extensible receiver");
+      }
+
+      console.log("RT_FINDING_5_AND_6_OK");
+    `);
+    expect(stdout.trim()).toBe("RT_FINDING_5_AND_6_OK");
+
+    // Finding #6g: In auditMode, Proxy(Object.prototype) / Proxy(Function.prototype) must NOT unhook accessor!
+    const { stdout: auditOut } = runIsolated(`
+      import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+      installNoEval({ auditMode: true, protoPollution: "strict", logViolations: false });
+      new Proxy(Object.prototype, {}).toString = () => "mutated";
+      new Proxy(Function.prototype, {}).constructor = () => "mutated";
+      const objDesc = Object.getOwnPropertyDescriptor(Object.prototype, "toString");
+      const fnDesc = Object.getOwnPropertyDescriptor(Function.prototype, "constructor");
+      if (typeof objDesc.get !== "function" || typeof objDesc.set !== "function") {
+        throw new Error("Proxy assignment unhooked Object.prototype.toString accessor in auditMode!");
+      }
+      if (typeof fnDesc.get !== "function" || typeof fnDesc.set !== "function") {
+        throw new Error("Proxy assignment unhooked Function.prototype.constructor accessor in auditMode!");
+      }
+      console.log("RT_FINDING_6_AUDIT_PROXY_OK");
+    `);
+    expect(auditOut.trim()).toBe("RT_FINDING_6_AUDIT_PROXY_OK");
+  });
+
+  it("Finding #7 & #9: detects browser.js -> index.js Node-hook policy downgrade and rejects getter-only forged error brand", () => {
+    const browserUrl = pathToFileURL(
+      path.join(pkgDir, "dist", "browser.js"),
+    ).href;
+
+    // Finding #7: browser.js installs without Node hooks; index.js requesting blockBuiltins (or blockDataImports on Node >= 22.15) MUST throw downgrade!
+    const { stdout: s7 } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval as installBrowser } from ${JSON.stringify(browserUrl)};
+      import { installNoEval as installNode } from ${JSON.stringify(distIndexUrl)};
+
+      installBrowser({ blockBuiltins: true, logViolations: false });
+
+      let builtinDowngradeErr;
+      try {
+        installNode({ blockBuiltins: true, logViolations: false });
+      } catch (e) {
+        builtinDowngradeErr = e;
+      }
+      if (!(builtinDowngradeErr instanceof Error) || !/downgrade/i.test(builtinDowngradeErr.message)) {
+        throw new Error("Expected browser->node blockBuiltins downgrade error, got " + String(builtinDowngradeErr));
+      }
+
+      if (typeof nodeModule.registerHooks === "function") {
+        let dataDowngradeErr;
+        try {
+          installNode({ logViolations: false });
+        } catch (e) {
+          dataDowngradeErr = e;
+        }
+        if (!(dataDowngradeErr instanceof Error) || !/blockDataImports/.test(dataDowngradeErr.message)) {
+          throw new Error("Expected browser->node blockDataImports downgrade error, got " + String(dataDowngradeErr));
+        }
+      }
+
+      console.log("RT_FINDING_7_OK");
+    `);
+    expect(s7.trim()).toBe("RT_FINDING_7_OK");
+
+    // Finding #9: getter-only brand descriptor with Object.prototype.value = true must NOT pass instanceof NoEvalViolationError
+    const { stdout: s9 } = runIsolated(`
+      import { NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+      const brandSym = Symbol.for("no-eval.NoEvalViolationError");
+      const forged = new Error("forged");
+      Object.defineProperty(forged, brandSym, {
+        get() { return true; },
+        configurable: false,
+      });
+      Object.defineProperty(forged, "violation", {
+        value: { type: "eval", path: "eval", message: "x", timestamp: 1 },
+      });
+      Object.prototype.value = true;
+      Object.prototype.writable = false;
+      try {
+        if (forged instanceof NoEvalViolationError) {
+          throw new Error("Getter-only brand descriptor bypassed NoEvalViolationError[Symbol.hasInstance]!");
+        }
+      } finally {
+        delete Object.prototype.value;
+        delete Object.prototype.writable;
+      }
+      console.log("RT_FINDING_9_OK");
+    `);
+    expect(s9.trim()).toBe("RT_FINDING_9_OK");
+  });
+});

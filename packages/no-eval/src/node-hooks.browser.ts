@@ -3,8 +3,21 @@
  */
 
 import type { ResolvedBuiltinsConfig } from "./builtins-config.js";
-import type { StackBoundaryFn } from "./primordials.js";
+import {
+  createNullProtoDataDescriptor,
+  nativeDefineProperty,
+  nativeObjectCreate,
+  nativeObjectFreeze,
+  type StackBoundaryFn,
+} from "./primordials.js";
 import type { NoEvalViolation, NoEvalViolationType } from "./types.js";
+
+export interface InstalledNodeHooksState {
+  readonly dataImportsActive: boolean;
+  readonly builtinsActive: boolean;
+  readonly nativeAddonsActive: boolean;
+  readonly workerEvalActive: boolean;
+}
 
 export interface InstallNodeHooksContext {
   readonly blockDataImports: boolean;
@@ -53,6 +66,40 @@ export interface InstallNodeHooksContext {
   ) => boolean;
 }
 
-export function installNodeHooks(_ctx: InstallNodeHooksContext): void {
+const INACTIVE_NODE_HOOKS_STATE: InstalledNodeHooksState = nativeObjectFreeze(
+  ((): InstalledNodeHooksState => {
+    const obj = nativeObjectCreate(null) as Record<string, unknown>;
+    nativeDefineProperty(
+      obj,
+      "dataImportsActive",
+      createNullProtoDataDescriptor(false, false, true, false),
+    );
+    nativeDefineProperty(
+      obj,
+      "builtinsActive",
+      createNullProtoDataDescriptor(false, false, true, false),
+    );
+    nativeDefineProperty(
+      obj,
+      "nativeAddonsActive",
+      createNullProtoDataDescriptor(false, false, true, false),
+    );
+    nativeDefineProperty(
+      obj,
+      "workerEvalActive",
+      createNullProtoDataDescriptor(false, false, true, false),
+    );
+    return obj as unknown as InstalledNodeHooksState;
+  })(),
+);
+
+export function canEnforceNodeDataImports(): boolean {
+  return false;
+}
+
+export function installNodeHooks(
+  _ctx: InstallNodeHooksContext,
+): InstalledNodeHooksState {
   // No-op in browsers
+  return INACTIVE_NODE_HOOKS_STATE;
 }
