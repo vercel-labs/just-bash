@@ -575,6 +575,28 @@ function resolveAuthenticImporter(
   return EMPTY_IMPORTER_INFO;
 }
 
+/**
+ * ASCII case-insensitive check for `"NODE_OPTIONS"` (Windows environment
+ * variable names are case-insensitive, so `node_options` / `Node_Options`
+ * are also consumed by Node's `Worker` on Windows).
+ */
+function isNodeOptionsEnvKey(key: PropertyKey): boolean {
+  if (typeof key !== "string" || key.length !== 12) {
+    return false;
+  }
+  const target = "node_options";
+  for (let i = 0; i < 12; i++) {
+    let code = nativeReflectApply(nativeStringCharCodeAt, key, [i]);
+    if (code >= 0x41 && code <= 0x5a) {
+      code += 0x20;
+    }
+    if (code !== nativeReflectApply(nativeStringCharCodeAt, target, [i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function snapshotExecArgv(raw: unknown): {
   readonly values: readonly string[] | undefined;
   readonly forwardValue: unknown;
@@ -583,48 +605,38 @@ function snapshotExecArgv(raw: unknown): {
     return { values: undefined, forwardValue: undefined };
   }
   if (nativeArrayIsArray(raw)) {
-    const out = new NativeArray<string>(raw.length);
+    const out = new NativeArray<unknown>(raw.length);
+    const strValues = new NativeArray<string>();
+    let strIdx = 0;
     for (let i = 0; i < raw.length; i++) {
-      defineIndexProperty(out, i, nativeString(raw[i]));
-    }
-    const frozen = nativeObjectFreeze(out);
-    return { values: frozen, forwardValue: frozen };
-  }
-  if (isObjectLike(raw)) {
-    const iterFn = nativeReflectGet(raw, Symbol.iterator);
-    if (typeof iterFn === "function") {
-      const iter = nativeReflectApply(
-        iterFn as (this: unknown) => unknown,
-        raw,
-        EMPTY_ARGS,
-      );
-      if (isObjectLike(iter)) {
-        const nextFn = nativeReflectGet(iter, "next");
-        if (typeof nextFn === "function") {
-          const out = new NativeArray<string>();
-          let idx = 0;
-          while (true) {
-            const step: unknown = nativeReflectApply(
-              nextFn as (this: unknown) => unknown,
-              iter,
-              EMPTY_ARGS,
-            );
-            if (!isObjectLike(step) || nativeReflectGet(step, "done")) {
-              break;
-            }
-            defineIndexProperty(
-              out,
-              idx++,
-              nativeString(nativeReflectGet(step, "value")),
-            );
-          }
-          const frozen = nativeObjectFreeze(out);
-          return { values: frozen, forwardValue: frozen };
-        }
+      const el = raw[i];
+      if (typeof el === "symbol") {
+        // Preserve symbols so Node natively throws `TypeError: Cannot convert a Symbol value to a string`.
+        defineIndexProperty(out, i, el);
+      } else {
+        // Node's Worker coerces array elements via ToString; snapshot once so
+        // `{ toString() { return "--import=data:..."; } }` is validated and
+        // cannot TOCTOU-flip on Node's second read.
+        const coerced = typeof el === "string" ? el : nativeString(el);
+        defineIndexProperty(out, i, coerced);
+        defineIndexProperty(strValues, strIdx++, coerced);
       }
     }
+    const frozenOut = nativeObjectFreeze(out);
+    return {
+      values: nativeObjectFreeze(strValues),
+      forwardValue: frozenOut,
+    };
   }
-  return { values: undefined, forwardValue: raw };
+  // Non-array values (such as `new Set()` or plain objects) are NOT converted
+  // to arrays; forward a frozen non-array sentinel for objects so Node throws
+  // `ERR_INVALID_ARG_TYPE` without invoking attacker iterators/getters.
+  return {
+    values: undefined,
+    forwardValue: isObjectLike(raw)
+      ? nativeObjectFreeze(nativeObjectCreate(null))
+      : raw,
+  };
 }
 
 function normalizeLongFlagName(flag: string): string {
@@ -954,17 +966,20 @@ export function installNodeHooks(
             );
           }
         }
-        if (pinResolvedUrl || !hasPlainOwnUrl) {
-          return new nativeProxy(
-            res,
-            createNullProtoProxyHandler({
-              get(t, prop, _receiver) {
-                if (prop === "url") return resolvedUrl;
-                return nativeReflectGet(t, prop, t);
-              },
-            }),
-          );
-        }
+      }
+      // Always pin `url` when it is not a plain own data property (even if the
+      // first read returned a non-string such as `undefined`), closing TOCTOU
+      // getters `{ get url() { return c++ ? "data:..." : undefined } }`.
+      if (pinResolvedUrl || !hasPlainOwnUrl) {
+        return new nativeProxy(
+          res,
+          createNullProtoProxyHandler({
+            get(t, prop, _receiver) {
+              if (prop === "url") return resolvedUrl;
+              return nativeReflectGet(t, prop, t);
+            },
+          }),
+        );
       }
     }
 
@@ -1573,6 +1588,24 @@ export function installNodeHooks(
             boundaryFn,
           );
         }
+        const keys = nativeReflectOwnKeys(procEnv);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (k === "NODE_OPTIONS" || !isNodeOptionsEnvKey(k)) {
+            continue;
+          }
+          const v = nativeReflectGet(procEnv, k);
+          if (v !== undefined && v !== null) {
+            const s = nativeString(v);
+            if (s !== "") {
+              inspectWorkerCliTokens(
+                parseNodeOptionsEnvVar(s),
+                "NODE_OPTIONS",
+                boundaryFn,
+              );
+            }
+          }
+        }
       };
 
       const inspectInheritedProcessExecArgv = (
@@ -1592,44 +1625,70 @@ export function installNodeHooks(
         return snap;
       };
 
-      const cloneWorkerEnvWithPinnedNodeOptions = (
+      const inspectAndCloneWorkerEnv = (
         rawEnv: object,
-        hasNodeOpts: boolean,
-        pinnedNodeOptsVal: unknown,
+        boundaryFn: StackBoundaryFn,
       ): Record<PropertyKey, unknown> => {
         const clonedEnv = {} as Record<PropertyKey, unknown>;
         const envKeys = nativeReflectOwnKeys(rawEnv);
+        let sawExactNodeOptions = false;
         for (let i = 0; i < envKeys.length; i++) {
           const key = envKeys[i];
-          if (key === "NODE_OPTIONS") {
-            continue;
-          }
+          const isNodeOptsKey = isNodeOptionsEnvKey(key);
           const desc = nativeGetOwnPropertyDescriptor(rawEnv, key);
           if (!desc || !desc.enumerable) {
             continue;
           }
-          const val = nativeObjectHasOwn(desc, "value")
+          const rawVal = nativeObjectHasOwn(desc, "value")
             ? desc.value
             : typeof desc.get === "function"
               ? nativeReflectApply(desc.get, rawEnv, EMPTY_ARGS)
               : undefined;
-          nativeDefineProperty(
-            clonedEnv,
-            key,
-            createNullProtoDataDescriptor(val, true, true, true),
-          );
+          if (isNodeOptsKey) {
+            if (key === "NODE_OPTIONS") {
+              sawExactNodeOptions = true;
+            }
+            const hasVal = rawVal !== undefined && rawVal !== null;
+            const pinnedVal: unknown = hasVal ? nativeString(rawVal) : rawVal;
+            if (typeof pinnedVal === "string" && pinnedVal !== "") {
+              inspectWorkerCliTokens(
+                parseNodeOptionsEnvVar(pinnedVal),
+                "NODE_OPTIONS",
+                boundaryFn,
+              );
+            }
+            if (hasVal) {
+              nativeDefineProperty(
+                clonedEnv,
+                key,
+                createNullProtoDataDescriptor(pinnedVal, false, true, false),
+              );
+            }
+          } else {
+            nativeDefineProperty(
+              clonedEnv,
+              key,
+              createNullProtoDataDescriptor(rawVal, true, true, true),
+            );
+          }
         }
-        if (hasNodeOpts) {
-          nativeDefineProperty(
-            clonedEnv,
-            "NODE_OPTIONS",
-            createNullProtoDataDescriptor(
-              pinnedNodeOptsVal,
-              false,
-              true,
-              false,
-            ),
-          );
+        if (!sawExactNodeOptions) {
+          const inheritedNodeOpts = nativeReflectGet(rawEnv, "NODE_OPTIONS");
+          if (inheritedNodeOpts !== undefined && inheritedNodeOpts !== null) {
+            const pinnedVal = nativeString(inheritedNodeOpts);
+            if (pinnedVal !== "") {
+              inspectWorkerCliTokens(
+                parseNodeOptionsEnvVar(pinnedVal),
+                "NODE_OPTIONS",
+                boundaryFn,
+              );
+            }
+            nativeDefineProperty(
+              clonedEnv,
+              "NODE_OPTIONS",
+              createNullProtoDataDescriptor(pinnedVal, false, true, false),
+            );
+          }
         }
         return nativeObjectFreeze(clonedEnv);
       };
@@ -1644,23 +1703,7 @@ export function installNodeHooks(
         if (!isObjectLike(procEnv)) {
           return undefined;
         }
-        const rawNodeOpts = nativeReflectGet(procEnv, "NODE_OPTIONS");
-        const hasNodeOpts = rawNodeOpts !== undefined && rawNodeOpts !== null;
-        const pinnedNodeOptsVal: unknown = hasNodeOpts
-          ? nativeString(rawNodeOpts)
-          : rawNodeOpts;
-        if (typeof pinnedNodeOptsVal === "string" && pinnedNodeOptsVal !== "") {
-          inspectWorkerCliTokens(
-            parseNodeOptionsEnvVar(pinnedNodeOptsVal),
-            "NODE_OPTIONS",
-            boundaryFn,
-          );
-        }
-        return cloneWorkerEnvWithPinnedNodeOptions(
-          procEnv,
-          hasNodeOpts,
-          pinnedNodeOptsVal,
-        );
+        return inspectAndCloneWorkerEnv(procEnv, boundaryFn);
       };
 
       const workerConstructTrap = function noEvalWorkerConstructTrap(
@@ -1751,27 +1794,7 @@ export function installNodeHooks(
             // after our check.
             finalEnv = snapshotInheritedProcessEnv(boundary);
           } else if (isObjectLike(rawEnv)) {
-            const rawNodeOpts = nativeReflectGet(rawEnv, "NODE_OPTIONS");
-            const hasNodeOpts =
-              rawNodeOpts !== undefined && rawNodeOpts !== null;
-            const pinnedNodeOptsVal: unknown = hasNodeOpts
-              ? nativeString(rawNodeOpts)
-              : rawNodeOpts;
-            if (
-              typeof pinnedNodeOptsVal === "string" &&
-              pinnedNodeOptsVal !== ""
-            ) {
-              inspectWorkerCliTokens(
-                parseNodeOptionsEnvVar(pinnedNodeOptsVal),
-                "NODE_OPTIONS",
-                boundary,
-              );
-            }
-            finalEnv = cloneWorkerEnvWithPinnedNodeOptions(
-              rawEnv,
-              hasNodeOpts,
-              pinnedNodeOptsVal,
-            );
+            finalEnv = inspectAndCloneWorkerEnv(rawEnv, boundary);
           }
 
           const isInheritedExecArgv = rawExecArgv === undefined;

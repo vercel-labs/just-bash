@@ -2846,9 +2846,82 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           throw new Error("Expected SHARE_ENV resourceLimits getter NODE_OPTIONS injection to be blocked, got " + String(resLimitsErr));
         }
 
+        // auto-maintain: Windows case-insensitive node_options in Worker env
+        let lowerNodeOptsErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            execArgv: [],
+            env: { node_options: "--import=data:text/javascript,export%20default%201" },
+          });
+        } catch (e) {
+          lowerNodeOptsErr = e;
+        }
+        if (!(lowerNodeOptsErr instanceof NoEvalViolationError) || lowerNodeOptsErr.violation.type !== "data_import") {
+          throw new Error("Expected lowercase node_options in Worker env to be blocked, got " + String(lowerNodeOptsErr));
+        }
+
+        // auto-maintain: snapshotExecArgv must NOT coerce non-array iterables (Set) and must still catch ToString() elements
+        let setExecErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, { execArgv: new Set() });
+        } catch (e) {
+          setExecErr = e;
+        }
+        if (!setExecErr || setExecErr.code !== "ERR_INVALID_ARG_TYPE") {
+          throw new Error("Expected ERR_INVALID_ARG_TYPE for execArgv: new Set(), got " + String(setExecErr));
+        }
+        let objElemErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            execArgv: [{ toString() { return "--import=data:text/javascript,export%20default%201"; } }],
+          });
+        } catch (e) {
+          objElemErr = e;
+        }
+        if (!(objElemErr instanceof NoEvalViolationError) || objElemErr.violation.type !== "data_import") {
+          throw new Error("Expected ToString() execArgv element to be blocked with data_import, got " + String(objElemErr));
+        }
+
         console.log("VERCEL_BOT_ROUND4_OK");
       `);
       expect(s8g.trim()).toBe("VERCEL_BOT_ROUND4_OK");
+
+      // 8h. auto-maintain: registerHooks resolve non-string-first url TOCTOU ({ get url() { return c++ ? "data:..." : undefined } })
+      const { stdout: s8h } = runIsolated(`
+        import mod from "node:module";
+        import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ logViolations: false });
+        if (typeof mod.registerHooks === "function") {
+          let reads = 0;
+          mod.registerHooks({
+            resolve(specifier, context, nextResolve) {
+              if (specifier === "x:nonstring-first-toctou") {
+                return {
+                  get url() {
+                    return reads++ === 0
+                      ? undefined
+                      : "data:text/javascript,export const pwned = 42;";
+                  },
+                  shortCircuit: true,
+                };
+              }
+              return nextResolve(specifier, context);
+            },
+          });
+          let caught;
+          try {
+            await import("x:nonstring-first-toctou");
+          } catch (e) {
+            caught = e;
+          }
+          if (!caught || reads !== 1) {
+            throw new Error("Expected non-string-first url TOCTOU to fail with 1 read, reads=" + reads + " err=" + String(caught));
+          }
+        }
+        console.log("RESOLVE_URL_TOCTOU_OK");
+      `);
+      expect(s8h.trim()).toBe("RESOLVE_URL_TOCTOU_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
