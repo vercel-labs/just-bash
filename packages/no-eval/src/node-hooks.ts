@@ -20,6 +20,7 @@ import {
 } from "./builtins-config.js";
 import { captureAuthenticCallerLocations } from "./callers.js";
 import {
+  createNullProtoAccessorDescriptor,
   createNullProtoDataDescriptor,
   createNullProtoProxyHandler,
   defineIndexProperty,
@@ -489,7 +490,8 @@ function normalizeLongFlagName(flag: string): string {
 /**
  * Primordial-safe `NODE_OPTIONS` tokenizer matching Node.js's
  * `ParseNodeOptionsEnvVar`: ASCII whitespace separation with `"..."` double
- * quotes and `\"` escaping.
+ * quotes where `\` inside double quotes strips the backslash before any
+ * character (`\d` -> `d`, `\\` -> `\`, `\"` -> `"`).
  */
 function parseNodeOptionsEnvVar(raw: string): string[] {
   const tokens = new NativeArray<string>();
@@ -512,12 +514,9 @@ function parseNodeOptionsEnvVar(raw: string): string[] {
       const c = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
       if (inQuotes) {
         if (c === 0x5c && i + 1 < len) {
-          const next = nativeReflectApply(nativeStringCharCodeAt, raw, [i + 1]);
-          if (next === 0x22) {
-            token += '"';
-            i += 2;
-            continue;
-          }
+          token += nativeReflectApply(nativeStringSlice, raw, [i + 1, i + 2]);
+          i += 2;
+          continue;
         }
         if (c === 0x22) {
           inQuotes = false;
@@ -919,16 +918,23 @@ export function installNodeHooks(
         specifier: unknown,
       ): unknown {
         const snap = snapshotSpecifierArg(specifier);
-        const info = resolveAuthenticImporter(
-          registerGuard as StackBoundaryFn,
-          undefined,
-          false,
-        );
+        let callerInfo: ImporterInfo | undefined;
+        const getCaller = (): ImporterInfo => {
+          if (callerInfo === undefined) {
+            callerInfo = resolveAuthenticImporter(
+              registerGuard as StackBoundaryFn,
+              undefined,
+              false,
+            );
+          }
+          return callerInfo;
+        };
         let handledDataScheme = false;
         if (checkDataImports && snap.text !== undefined) {
           const scheme = detectDataOrBlobScheme(snap.text);
           if (scheme !== undefined) {
             handledDataScheme = true;
+            const info = getCaller();
             enforceDataImport(
               scheme,
               info.importerPath,
@@ -937,10 +943,14 @@ export function installNodeHooks(
             );
           }
         }
-        // `module.register()` spawns an async loader thread outside this
-        // realm's guards, so gate ALL non-data loader registrations as well
-        // unless explicitly opted out via `allowEval` / `allowCallers` / `allowPackages`.
-        if (!handledDataScheme) {
+        // Only gate non-data `module.register(...)` calls (e.g. telemetry SDKs
+        // like `import-in-the-middle`) when `blockBuiltins` explicitly gates `"module"`.
+        if (
+          !handledDataScheme &&
+          checkBuiltins &&
+          isBuiltinMatched(ctx.builtins.modules, "module")
+        ) {
+          const info = getCaller();
           enforceBuiltinModule(
             "module",
             info.importerPath,
@@ -1405,15 +1415,42 @@ export function installNodeHooks(
         return clonedEnv;
       };
 
+      const snapshotInheritedProcessEnv = (
+        boundaryFn: StackBoundaryFn,
+      ): Record<PropertyKey, unknown> | undefined => {
+        if (!nativeProcess) {
+          return undefined;
+        }
+        const procEnv = nativeReflectGet(nativeProcess, "env");
+        if (!isObjectLike(procEnv)) {
+          return undefined;
+        }
+        const rawNodeOpts = nativeReflectGet(procEnv, "NODE_OPTIONS");
+        const hasNodeOpts = rawNodeOpts !== undefined && rawNodeOpts !== null;
+        const pinnedNodeOptsVal: unknown = hasNodeOpts
+          ? nativeString(rawNodeOpts)
+          : rawNodeOpts;
+        if (typeof pinnedNodeOptsVal === "string" && pinnedNodeOptsVal !== "") {
+          inspectWorkerCliTokens(
+            parseNodeOptionsEnvVar(pinnedNodeOptsVal),
+            "NODE_OPTIONS",
+            boundaryFn,
+          );
+        }
+        return cloneWorkerEnvWithPinnedNodeOptions(
+          procEnv,
+          hasNodeOpts,
+          pinnedNodeOptsVal,
+        );
+      };
+
       const workerConstructTrap = function noEvalWorkerConstructTrap(
         target: (...args: unknown[]) => unknown,
         args: unknown[],
         newTarget: (...ctorArgs: unknown[]) => unknown,
       ): object {
         const boundary = workerConstructTrap as StackBoundaryFn;
-        const pinnedArgs = new NativeArray<unknown>(
-          args.length < 2 ? 2 : args.length,
-        );
+        const pinnedArgs = new NativeArray<unknown>(args.length);
         for (let i = 0; i < args.length; i++) {
           defineIndexProperty(pinnedArgs, i, args[i]);
         }
@@ -1435,9 +1472,9 @@ export function installNodeHooks(
           }
         }
 
-        // 3b. Inspect and clone `options` into a fresh plain object (never a
-        // Proxy over frozen user options!) pinning `eval`, `execArgv` (including
-        // inherited `process.execArgv`), and `env` (`NODE_OPTIONS`).
+        // 3b. Inspect and clone `options` into a fresh object (never a Proxy
+        // over frozen user options!) pinning `eval`, `execArgv`, and `env`
+        // (`NODE_OPTIONS`).
         const options = args.length > 1 ? args[1] : undefined;
         if (isObjectLike(options)) {
           const wantsEval = Boolean(nativeReflectGet(options, "eval"));
@@ -1466,8 +1503,13 @@ export function installNodeHooks(
           const rawExecArgv = nativeReflectGet(options, "execArgv");
           let finalExecArgv: unknown;
           if (rawExecArgv === undefined) {
-            const inheritedSnap = inspectInheritedProcessExecArgv(boundary);
-            finalExecArgv = inheritedSnap.forwardValue;
+            // Validate inherited `process.execArgv`, then keep `execArgv`
+            // as `undefined` (own property shadowing any prototype) so Node
+            // uses native `env->exec_argv()` inheritance without rejecting
+            // process-level V8 flags (e.g. `--max-old-space-size`) with
+            // `ERR_WORKER_INVALID_EXEC_ARGV`.
+            inspectInheritedProcessExecArgv(boundary);
+            finalExecArgv = undefined;
           } else {
             const execArgvSnap = snapshotExecArgv(rawExecArgv);
             if (execArgvSnap.values !== undefined) {
@@ -1478,12 +1520,15 @@ export function installNodeHooks(
 
           const rawEnv = nativeReflectGet(options, "env");
           let finalEnv: unknown = rawEnv;
-          if (
-            rawEnv === undefined ||
-            rawEnv === null ||
-            (shareEnvSymbol !== undefined && rawEnv === shareEnvSymbol)
-          ) {
+          if (shareEnvSymbol !== undefined && rawEnv === shareEnvSymbol) {
             inspectInheritedProcessNodeOptions(boundary);
+          } else if (rawEnv === undefined || rawEnv === null) {
+            // Node's `Worker` inherits `process.env` for both `env: undefined`
+            // and `env: null`, so snapshot `process.env` with validated
+            // `NODE_OPTIONS` to prevent lazy sibling getters on `options`
+            // (e.g. `get name()`) from mutating `process.env.NODE_OPTIONS`
+            // after our check.
+            finalEnv = snapshotInheritedProcessEnv(boundary);
           } else if (isObjectLike(rawEnv)) {
             const rawNodeOpts = nativeReflectGet(rawEnv, "NODE_OPTIONS");
             const hasNodeOpts =
@@ -1508,11 +1553,10 @@ export function installNodeHooks(
             );
           }
 
-          // Clone all own properties (including non-enumerable options such as
-          // `workerData`) into a fresh object preserving the prototype chain
-          // while ALWAYS shadowing `eval`, `execArgv`, and `env` with verified
-          // own data properties so inherited prototype values can never leak
-          // through and frozen options never trip Proxy invariants.
+          // Copy own descriptors verbatim (without eagerly invoking unknown or
+          // unrelated getters, while preserving non-enumerable properties like
+          // `workerData` and `transferList`) and ALWAYS shadow `eval`,
+          // `execArgv`, and `env` with verified own data properties.
           const clonedOptions = nativeObjectCreate(
             nativeGetPrototypeOf(options),
           ) as Record<PropertyKey, unknown>;
@@ -1526,21 +1570,20 @@ export function installNodeHooks(
             if (!desc) {
               continue;
             }
-            const val = nativeObjectHasOwn(desc, "value")
-              ? desc.value
-              : typeof desc.get === "function"
-                ? nativeReflectApply(desc.get, options, EMPTY_ARGS)
-                : undefined;
-            nativeDefineProperty(
-              clonedOptions,
-              key,
-              createNullProtoDataDescriptor(
-                val,
-                true,
-                Boolean(desc.enumerable),
-                true,
-              ),
-            );
+            const safeDesc = nativeObjectHasOwn(desc, "value")
+              ? createNullProtoDataDescriptor(
+                  desc.value,
+                  Boolean(desc.writable),
+                  Boolean(desc.enumerable),
+                  Boolean(desc.configurable),
+                )
+              : createNullProtoAccessorDescriptor(
+                  desc.get,
+                  desc.set,
+                  Boolean(desc.enumerable),
+                  Boolean(desc.configurable),
+                );
+            nativeDefineProperty(clonedOptions, key, safeDesc);
           }
           nativeDefineProperty(
             clonedOptions,
@@ -1559,31 +1602,12 @@ export function installNodeHooks(
           );
           defineIndexProperty(pinnedArgs, 1, clonedOptions);
         } else {
-          const inheritedSnap = inspectInheritedProcessExecArgv(boundary);
+          // Validate inherited `process.execArgv` and `process.env.NODE_OPTIONS`
+          // without passing an explicit `execArgv` array (so process-level V8
+          // flags like `--max-old-space-size` inherit cleanly via Node's native
+          // `env->exec_argv()` without `ERR_WORKER_INVALID_EXEC_ARGV`).
+          inspectInheritedProcessExecArgv(boundary);
           inspectInheritedProcessNodeOptions(boundary);
-          if (args.length < 2 || options === undefined) {
-            if (inheritedSnap.forwardValue !== undefined) {
-              const clonedOptions = {} as Record<PropertyKey, unknown>;
-              nativeDefineProperty(
-                clonedOptions,
-                "eval",
-                createNullProtoDataDescriptor(false, true, true, true),
-              );
-              nativeDefineProperty(
-                clonedOptions,
-                "execArgv",
-                createNullProtoDataDescriptor(
-                  inheritedSnap.forwardValue,
-                  true,
-                  true,
-                  true,
-                ),
-              );
-              defineIndexProperty(pinnedArgs, 1, clonedOptions);
-            } else if (args.length < 2) {
-              pinnedArgs.length = args.length;
-            }
-          }
         }
 
         return nativeReflectConstruct(target, pinnedArgs, newTarget);

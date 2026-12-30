@@ -2218,6 +2218,10 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
       safeWorker,
       'import { parentPort, workerData } from "node:worker_threads";\nparentPort?.postMessage({ ok: true, foo: process.env.FOO ?? null, wd: workerData ?? null });\n',
     );
+    fs.writeFileSync(
+      path.join(tmpDir, "noop-loader.mjs"),
+      "export async function resolve(s, c, n) { return n(s, c); }\n",
+    );
     try {
       const { stdout } = runIsolated(`
         import * as nodeModule from "node:module";
@@ -2272,18 +2276,50 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           process.execArgv = origExecArgv;
         }
 
-        // 3. module.register("file:///...") async loader thread must be blocked under default installNoEval()!
+        // 3. Under default installNoEval() (blockBuiltins: false), module.register()
+        // blocks data:/blob: specifiers (incl. WHATWG TAB-obfuscated) while allowing
+        // legitimate file/package telemetry loaders (e.g. import-in-the-middle).
         if (typeof nodeModule.register === "function") {
+          for (const badSpec of [
+            "data:text/javascript,export async function resolve(s,c,n){return n(s,c);}",
+            "da\\tta:text/javascript,export async function resolve(s,c,n){return n(s,c);}",
+          ]) {
+            let regDataErr;
+            try { nodeModule.register(badSpec); } catch (e) { regDataErr = e; }
+            if (!(regDataErr instanceof NoEvalViolationError) || regDataErr.violation.type !== "data_import") {
+              throw new Error("Expected module.register(" + JSON.stringify(badSpec) + ") blocked with data_import, got " + String(regDataErr));
+            }
+          }
           let regFileErr;
-          try { nodeModule.register("file:///tmp/x.mjs"); } catch (e) { regFileErr = e; }
-          if (!(regFileErr instanceof NoEvalViolationError) || regFileErr.violation.type !== "builtin_module" || regFileErr.violation.path !== "module.register") {
-            throw new Error("Expected module.register(file://...) blocked with builtin_module, got " + String(regFileErr));
+          try {
+            nodeModule.register(${JSON.stringify(pathToFileURL(path.join(tmpDir, "noop-loader.mjs")).href)});
+          } catch (e) {
+            regFileErr = e;
+          }
+          if (regFileErr instanceof NoEvalViolationError) {
+            throw new Error("Expected module.register(file://...) to be allowed under default blockBuiltins: false, got " + String(regFileErr));
           }
         }
 
         console.log("AUTO_MAINTAIN_1_2_3_OK");
       `);
       expect(stdout.trim()).toBe("AUTO_MAINTAIN_1_2_3_OK");
+
+      // 3b. When blockBuiltins explicitly includes "module", non-data module.register() IS blocked!
+      const { stdout: s3b } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+        installNoEval({ blockBuiltins: ["module"], logViolations: false });
+        if (typeof nodeModule.register === "function") {
+          let regFileErr;
+          try { nodeModule.register("file:///tmp/x.mjs"); } catch (e) { regFileErr = e; }
+          if (!(regFileErr instanceof NoEvalViolationError) || regFileErr.violation.type !== "builtin_module" || regFileErr.violation.path !== "module.register") {
+            throw new Error("Expected module.register(file://...) blocked when blockBuiltins includes module, got " + String(regFileErr));
+          }
+        }
+        console.log("AUTO_MAINTAIN_3B_OK");
+      `);
+      expect(s3b.trim()).toBe("AUTO_MAINTAIN_3B_OK");
 
       // 4. Node 20 builtinsActive honesty + idempotency
       const { stdout: s4 } = runIsolated(`
@@ -2370,6 +2406,118 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
         console.log("WORKER_CLONE_HARDENING_OK");
       `);
       expect(s5.trim()).toBe("WORKER_CLONE_HARDENING_OK");
+
+      // 6. Process-level V8 execArgv (--max-old-space-size=4096) must NOT trigger
+      // ERR_WORKER_INVALID_EXEC_ARGV when options or options.execArgv is omitted!
+      const v8FlagDriver = path.join(tmpDir, "v8-flag-driver.mjs");
+      fs.writeFileSync(
+        v8FlagDriver,
+        `
+          import { Worker } from "node:worker_threads";
+          import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+          installNoEval({ logViolations: false });
+          const w1 = new Worker(${JSON.stringify(safeWorker)});
+          const m1 = await new Promise((res, rej) => { w1.once("message", res); w1.once("error", rej); });
+          await w1.terminate();
+          const w2 = new Worker(${JSON.stringify(safeWorker)}, {});
+          const m2 = await new Promise((res, rej) => { w2.once("message", res); w2.once("error", rej); });
+          await w2.terminate();
+          if (!m1.ok || !m2.ok) throw new Error("Expected workers to succeed");
+          console.log("V8_EXEC_ARGV_INHERIT_OK");
+        `,
+      );
+      const v8FlagRes = spawnSync(
+        process.execPath,
+        ["--max-old-space-size=4096", v8FlagDriver],
+        { encoding: "utf8" },
+      );
+      expect(
+        v8FlagRes.status,
+        `V8 flag subprocess failed:\n${v8FlagRes.stderr}\n${v8FlagRes.stdout}`,
+      ).toBe(0);
+      expect(v8FlagRes.stdout.trim()).toBe("V8_EXEC_ARGV_INHERIT_OK");
+
+      // 7. parseNodeOptionsEnvVar backslash unescaping inside double quotes +
+      // Worker options lazy-getter preservation & process.env sibling-getter TOCTOU
+      const { stdout: s7 } = runIsolated(`
+        import { Worker } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ logViolations: false });
+
+        // 7a. Backslash before ANY char inside double quotes in NODE_OPTIONS (d -> d, - -> -)
+        let bsDataErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            execArgv: [],
+            env: { NODE_OPTIONS: '--import="\\\\data:text/javascript,export%20default%201"' },
+          });
+        } catch (e) {
+          bsDataErr = e;
+        }
+        if (!(bsDataErr instanceof NoEvalViolationError) || bsDataErr.violation.type !== "data_import") {
+          throw new Error("Expected backslash-escaped \\\\data: in NODE_OPTIONS to be blocked, got " + String(bsDataErr));
+        }
+
+        let bsEvalErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            execArgv: [],
+            env: { NODE_OPTIONS: '"\\\\--eval"' },
+          });
+        } catch (e) {
+          bsEvalErr = e;
+        }
+        if (!(bsEvalErr instanceof NoEvalViolationError) || bsEvalErr.violation.type !== "builtin_module") {
+          throw new Error("Expected backslash-escaped \\\\--eval in NODE_OPTIONS to be blocked, got " + String(bsEvalErr));
+        }
+
+        // 7b. Unknown/unrelated getter on options must NOT be eagerly invoked during cloning
+        let unusedRan = false;
+        const optsWithUnusedGetter = {
+          execArgv: [],
+          get unusedProp() {
+            unusedRan = true;
+            throw new Error("SHOULD_NOT_RUN");
+          },
+        };
+        const wUnused = new Worker(${JSON.stringify(safeWorker)}, optsWithUnusedGetter);
+        const mUnused = await new Promise((res, rej) => { wUnused.once("message", res); wUnused.once("error", rej); });
+        await wUnused.terminate();
+        if (unusedRan || !mUnused.ok) {
+          throw new Error("Expected unusedProp getter not to run, unusedRan=" + String(unusedRan));
+        }
+
+        // 7c. Sibling getter mutating process.env.NODE_OPTIONS must NOT inject into spawned Worker
+        // (tested for both omitted env and env: null)
+        const prevNodeOpts = process.env.NODE_OPTIONS;
+        delete process.env.NODE_OPTIONS;
+        try {
+          for (const extraEnv of [{}, { env: null }]) {
+            delete process.env.NODE_OPTIONS;
+            const optsToctou = {
+              execArgv: [],
+              ...extraEnv,
+              get name() {
+                process.env.NODE_OPTIONS = "--import=data:text/javascript,throw%20new%20Error('TOCTOU_INJECTED')";
+                return "w";
+              },
+            };
+            const wT = new Worker(${JSON.stringify(safeWorker)}, optsToctou);
+            const mT = await new Promise((res, rej) => { wT.once("message", res); wT.once("error", rej); });
+            await wT.terminate();
+            if (!mT.ok) {
+              throw new Error("Expected TOCTOU worker to complete cleanly without executing injected NODE_OPTIONS");
+            }
+          }
+        } finally {
+          if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+          else process.env.NODE_OPTIONS = prevNodeOpts;
+        }
+
+        console.log("AUTO_MAINTAIN_ROUND2_OK");
+      `);
+      expect(s7.trim()).toBe("AUTO_MAINTAIN_ROUND2_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

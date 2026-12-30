@@ -141,7 +141,7 @@ Every violation writes a single grep-friendly, JSON-parseable line to **captured
 | `ShadowRealm` & `ShadowRealm.prototype.{evaluate,importValue}` | Yes (`blockShadowRealm`) | `"shadow_realm"` |
 | `Object.prototype` new properties / deletions (`({}).__proto__.x = ...`, `Object.defineProperty(Object.prototype, ...)`) | Yes (`protoPollution: "seal"`) | Native `TypeError` (or `"proto_pollution"` in `"strict"` mode) |
 | `obj.__proto__ = ...` & overwriting core `Object.prototype` methods (`toString`, `constructor`, ...) | Opt-in (`protoPollution: "strict"`) | `"proto_pollution"` |
-| Dynamic `import("data:...")` / `import("blob:...")`, `module.register(...)`, synthetic `registerHooks` `load()`, & `Worker` `data:`/`execArgv`/`NODE_OPTIONS` (Node.js `>= 22.15` / `24`) | Yes (`blockDataImports`) | `"data_import"` (or `"builtin_module"` for `module.register`) |
+| Dynamic `import("data:...")` / `import("blob:...")`, `module.register("data:...")`, synthetic `registerHooks` `load()`, & `Worker` `data:`/`execArgv`/`NODE_OPTIONS` (Node.js `>= 22.15` / `24`) | Yes (`blockDataImports`) | `"data_import"` |
 | `worker_threads.Worker(code, { eval: true })` & eval flags (`-e`/`--eval`/`-p`/`--print`) in `Worker` `execArgv`/`NODE_OPTIONS` | Yes (`blockWorkerEval`) | `"builtin_module"` |
 | Node.js built-ins (`vm`, `child_process`, `worker_threads`, `inspector`, `inspector/promises`, `repl` + subpaths) via ESM `import()`, CJS `require()`, & `process.getBuiltinModule()` | Opt-in (`blockBuiltins`) | `"builtin_module"` |
 | Native `.node` addons via `process.dlopen` | Opt-in (`blockBuiltins: { blockNativeAddons: true }`) | `"native_addon"` |
@@ -182,7 +182,7 @@ installNoEval({
 ```
 
 > **Upgrading from `0.1.0` to `1.0.0` (breaking safe-by-default changes)**:
-> `installNoEval()` and `no-eval/lock` now enable `protoPollution: "seal"`, `blockDataImports: true` (including `module.register()` async loader thread gating), and `blockWorkerEval: true` by default, while `blockBuiltins` remains opt-in (`false` by default) for drop-in compatibility with frameworks and telemetry SDKs. Pass `protoPollution: "allow"`, `blockDataImports: false`, or `blockWorkerEval: false` to opt out.
+> `installNoEval()` and `no-eval/lock` now enable `protoPollution: "seal"`, `blockDataImports: true`, and `blockWorkerEval: true` by default, while `blockBuiltins` remains opt-in (`false` by default) for drop-in compatibility with frameworks and telemetry SDKs. Pass `protoPollution: "allow"`, `blockDataImports: false`, or `blockWorkerEval: false` to opt out.
 
 - Uses synchronous `module.registerHooks({ resolve })` on Node.js `>= 22.15` / `24` (intercepting both ESM and CJS) with a CJS `Module._load` fallback on Node.js `20.x`.
 - `allowPackages` attributes each import to the **direct importing package** extracted from the last `/node_modules/` segment (supporting standard, scoped `@scope/pkg`, and pnpm `.pnpm/.../node_modules/<pkg>/` layouts). Because this is often a transitive dependency (for example `thread-stream` for `pino`, or `detect-libc` for `sharp`), run with `auditMode: true` first to observe exact package names before enforcing. Prefer exact package strings or anchored `RegExp` patterns.
@@ -224,7 +224,7 @@ installNoEval({
 | `blockShadowRealm` | `boolean` | `true` | Block `ShadowRealm` and `ShadowRealm.prototype.{evaluate,importValue}` |
 | `blockWebAssembly` | `boolean` | `false` | Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` |
 | `protoPollution` | `"allow" \| "seal" \| "strict"` | `"seal"` | `Object.prototype` hardening (`"seal"` calls `Object.seal(Object.prototype)` at `1.00x` native V8 speed; `"strict"` adds `__proto__` setter and core method guards; `"allow"` disables) |
-| `blockDataImports` | `boolean` | `true` | Block dynamic `import("data:...")` / `import("blob:...")`, `module.register(...)`, synthetic `registerHooks` `load()`, and `Worker` `data:`/`NODE_OPTIONS` on Node.js `>= 22.15` / `24` |
+| `blockDataImports` | `boolean` | `true` | Block dynamic `import("data:...")` / `import("blob:...")`, `module.register("data:...")`, synthetic `registerHooks` `load()`, and `Worker` `data:`/`NODE_OPTIONS` on Node.js `>= 22.15` / `24` |
 | `blockWorkerEval` | `boolean` | `true` | Block `new worker_threads.Worker(code, { eval: true })` and eval flags (`-e`/`--eval`/`-p`/`--print`) in `Worker` `execArgv` / `NODE_OPTIONS` without blocking file-based `worker_threads` |
 | `blockBuiltins` | `boolean \| NoEvalBuiltinName[] \| NoEvalBuiltinsOptions` | `false` | Opt-in Node.js built-in module gating (`true` for `DEFAULT_BLOCKED_BUILTINS` + subpaths, an array to narrow, or `{ modules, allowPackages, blockNativeAddons, blockWorkerEval }`) |
 | `excludeViolationTypes` | `NoEvalViolationType[]` | `[]` | Violation types to skip |
