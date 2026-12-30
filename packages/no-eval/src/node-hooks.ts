@@ -1850,10 +1850,18 @@ export function installNodeHooks(
             PropertyKey,
             unknown
           >;
+          const snapshotNestedForLiveInherit =
+            isInheritedExecArgv || isShareEnv;
           const optKeys = nativeReflectOwnKeys(options);
           for (let i = 0; i < optKeys.length; i++) {
             const key = optKeys[i];
-            if (key === "eval" || key === "execArgv" || key === "env") {
+            if (
+              key === "eval" ||
+              key === "execArgv" ||
+              key === "env" ||
+              (snapshotNestedForLiveInherit &&
+                (key === "argv" || key === "name" || key === "resourceLimits"))
+            ) {
               continue;
             }
             const desc = nativeGetOwnPropertyDescriptor(options, key);
@@ -1888,6 +1896,10 @@ export function installNodeHooks(
                 key === "execArgv" ||
                 key === "env" ||
                 key === "constructor" ||
+                (snapshotNestedForLiveInherit &&
+                  (key === "argv" ||
+                    key === "name" ||
+                    key === "resourceLimits")) ||
                 nativeObjectHasOwn(clonedOptions, key) ||
                 safeSetHas(seenProtoKeys, key)
               ) {
@@ -1927,50 +1939,52 @@ export function installNodeHooks(
             createNullProtoDataDescriptor(finalEnv, false, true, false),
           );
           // When inheriting live `process.execArgv` or `SHARE_ENV`
-          // `process.env.NODE_OPTIONS`, eagerly snapshot `argv`, `name`, and
-          // `resourceLimits` into primitive values BEFORE final re-validation
-          // so nested `toString()` / getter coercion inside native `Worker`
-          // cannot inject `--import=data:...` or `--eval` after validation.
-          if (isInheritedExecArgv || isShareEnv) {
-            if (nativeObjectHasOwn(clonedOptions, "argv")) {
-              const rawArgv = nativeReflectGet(clonedOptions, "argv");
+          // `process.env.NODE_OPTIONS`, read `argv`, `name`, and
+          // `resourceLimits` once directly from `options` and define frozen
+          // primitive snapshots BEFORE final re-validation (working cleanly
+          // even when `options` is `Object.freeze(...)` or has non-configurable
+          // accessors).
+          if (snapshotNestedForLiveInherit) {
+            const rawArgv = nativeReflectGet(options, "argv");
+            if (rawArgv !== undefined) {
+              let pinnedArgvVal: unknown = rawArgv;
               if (nativeArrayIsArray(rawArgv)) {
                 const pinnedArgv = new NativeArray<string>();
-                for (let i = 0; i < rawArgv.length; i++) {
+                const argvLen = rawArgv.length;
+                for (let i = 0; i < argvLen; i++) {
                   defineIndexProperty(pinnedArgv, i, nativeString(rawArgv[i]));
                 }
-                nativeDefineProperty(
-                  clonedOptions,
-                  "argv",
-                  createNullProtoDataDescriptor(
-                    nativeObjectFreeze(pinnedArgv),
-                    false,
-                    true,
-                    false,
-                  ),
-                );
+                pinnedArgvVal = nativeObjectFreeze(pinnedArgv);
+              } else if (isObjectLike(rawArgv)) {
+                pinnedArgvVal = nativeObjectFreeze(nativeObjectCreate(null));
               }
-            }
-            if (nativeObjectHasOwn(clonedOptions, "name")) {
-              const rawName = nativeReflectGet(clonedOptions, "name");
-              if (rawName !== undefined && rawName !== null) {
-                nativeDefineProperty(
-                  clonedOptions,
-                  "name",
-                  createNullProtoDataDescriptor(
-                    nativeString(rawName),
-                    false,
-                    true,
-                    false,
-                  ),
-                );
-              }
-            }
-            if (nativeObjectHasOwn(clonedOptions, "resourceLimits")) {
-              const rawLimits = nativeReflectGet(
+              nativeDefineProperty(
                 clonedOptions,
-                "resourceLimits",
+                "argv",
+                createNullProtoDataDescriptor(
+                  pinnedArgvVal,
+                  false,
+                  true,
+                  false,
+                ),
               );
+            }
+            const rawName = nativeReflectGet(options, "name");
+            if (rawName !== undefined) {
+              nativeDefineProperty(
+                clonedOptions,
+                "name",
+                createNullProtoDataDescriptor(
+                  rawName !== null ? nativeString(rawName) : rawName,
+                  false,
+                  true,
+                  false,
+                ),
+              );
+            }
+            const rawLimits = nativeReflectGet(options, "resourceLimits");
+            if (rawLimits !== undefined) {
+              let pinnedLimitsVal: unknown = rawLimits;
               if (isObjectLike(rawLimits)) {
                 const pinnedLimits = nativeObjectCreate(null) as Record<
                   string,
@@ -1997,17 +2011,18 @@ export function installNodeHooks(
                     );
                   }
                 }
-                nativeDefineProperty(
-                  clonedOptions,
-                  "resourceLimits",
-                  createNullProtoDataDescriptor(
-                    nativeObjectFreeze(pinnedLimits),
-                    false,
-                    true,
-                    false,
-                  ),
-                );
+                pinnedLimitsVal = nativeObjectFreeze(pinnedLimits);
               }
+              nativeDefineProperty(
+                clonedOptions,
+                "resourceLimits",
+                createNullProtoDataDescriptor(
+                  pinnedLimitsVal,
+                  false,
+                  true,
+                  false,
+                ),
+              );
             }
           }
           // Re-validate inherited `process.execArgv` and `SHARE_ENV`

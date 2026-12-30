@@ -2882,6 +2882,22 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           throw new Error("Expected ToString() execArgv element to be blocked with data_import, got " + String(objElemErr));
         }
 
+        // Frozen options with argv, name, and resourceLimits + SHARE_ENV must NOT throw TypeError!
+        const frozenShareOpts = Object.freeze({
+          env: SHARE_ENV,
+          execArgv: Object.freeze([]),
+          argv: Object.freeze(["arg1"]),
+          name: "frozen-worker",
+          resourceLimits: Object.freeze({ maxOldGenerationSizeMb: 256 }),
+          workerData: "FROZEN_SHARE_OK",
+        });
+        const wFrozenShare = new Worker(${JSON.stringify(safeWorker)}, frozenShareOpts);
+        const mFrozenShare = await new Promise((res, rej) => { wFrozenShare.once("message", res); wFrozenShare.once("error", rej); });
+        await wFrozenShare.terminate();
+        if (mFrozenShare.wd !== "FROZEN_SHARE_OK") {
+          throw new Error("Expected frozen SHARE_ENV options with argv/resourceLimits/name to work, got " + JSON.stringify(mFrozenShare));
+        }
+
         console.log("VERCEL_BOT_ROUND4_OK");
       `);
       expect(s8g.trim()).toBe("VERCEL_BOT_ROUND4_OK");
