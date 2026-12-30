@@ -27,6 +27,10 @@ export type {
   LazyCommand,
 } from "./custom-commands.js";
 export { createCommandContext, defineCommand } from "./custom-commands.js";
+export {
+  isFatalExecutionError,
+  rethrowFatalExecutionError,
+} from "./fatal-execution-error.js";
 export { InMemoryFs } from "./fs/in-memory-fs/index.js";
 export type {
   BufferEncoding,
@@ -54,6 +58,17 @@ export {
   type MountableFsOptions,
   type MountConfig,
 } from "./fs/mountable-fs/index.js";
+export {
+  DEFAULT_DIR_MODE,
+  DEFAULT_FILE_MODE,
+  dirname,
+  isSameOrDescendantPath,
+  joinPath,
+  MAX_SYMLINK_DEPTH,
+  normalizePath,
+  resolvePath,
+  validatePath,
+} from "./fs/path-utils.js";
 export type { NetworkConfig } from "./network/index.js";
 export {
   NetworkAccessDeniedError,

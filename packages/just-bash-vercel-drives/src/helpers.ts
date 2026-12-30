@@ -46,7 +46,21 @@ export interface PlannedWriteOp {
   encodedBytes: number;
 }
 
-export type PlannedBatchOp = PlannedRmOp | PlannedMkdirOp | PlannedWriteOp;
+export interface PlannedRenameOp {
+  kind: "rename";
+  virtualPath: string;
+  oldVirtualPath: string;
+  entryType: "file" | "dir";
+  op: { op: "rename"; oldPath: string; newPath: string };
+  rawBytes: 0;
+  encodedBytes: number;
+}
+
+export type PlannedBatchOp =
+  | PlannedRmOp
+  | PlannedMkdirOp
+  | PlannedWriteOp
+  | PlannedRenameOp;
 
 export interface PlannedLargeFile {
   virtualPath: string;

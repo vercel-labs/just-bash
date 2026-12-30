@@ -51,6 +51,10 @@ export {
   textOutput,
   unsafeBytesFromLatin1,
 } from "./encoding.js";
+export {
+  isFatalExecutionError,
+  rethrowFatalExecutionError,
+} from "./fatal-execution-error.js";
 export { InMemoryFs } from "./fs/in-memory-fs/index.js";
 export type {
   BufferEncoding,
@@ -79,6 +83,17 @@ export {
   type MountConfig,
 } from "./fs/mountable-fs/index.js";
 export { OverlayFs, type OverlayFsOptions } from "./fs/overlay-fs/index.js";
+export {
+  DEFAULT_DIR_MODE,
+  DEFAULT_FILE_MODE,
+  dirname,
+  isSameOrDescendantPath,
+  joinPath,
+  MAX_SYMLINK_DEPTH,
+  normalizePath,
+  resolvePath,
+  validatePath,
+} from "./fs/path-utils.js";
 export {
   ReadWriteFs,
   type ReadWriteFsOptions,

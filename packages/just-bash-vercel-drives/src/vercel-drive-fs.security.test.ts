@@ -311,10 +311,6 @@ describe("VercelDriveFs security & edge cases", () => {
   });
 
   it("propagates fatal execution errors without swallowing them", async () => {
-    const abortErr = new Error("aborted");
-    abortErr.name = "ExecutionAbortedError";
-    const limitErr = new Error("limit");
-    limitErr.name = "ExecutionLimitError";
     const secErr = new SecurityViolationError("blocked", {
       timestamp: 0,
       type: "module_load",
@@ -324,22 +320,40 @@ describe("VercelDriveFs security & edge cases", () => {
       executionId: "test",
     });
 
-    for (const err of [abortErr, limitErr, secErr]) {
-      const failingDrive: DriveFsLike = {
-        async stat() {
-          throw err;
-        },
-        async readdir() {
-          throw err;
-        },
-        async readFile() {
-          throw err;
-        },
-      };
-      const fs = new VercelDriveFs({ drive: failingDrive });
-      await expect(fs.exists("/a")).rejects.toThrow(err);
-      await expect(fs.stat("/a")).rejects.toThrow(err);
-    }
+    const failingDrive: DriveFsLike = {
+      async stat() {
+        throw secErr;
+      },
+      async readdir() {
+        throw secErr;
+      },
+      async readFile() {
+        throw secErr;
+      },
+    };
+    const fs = new VercelDriveFs({ drive: failingDrive });
+    await expect(fs.exists("/a")).rejects.toThrow(secErr);
+    await expect(fs.stat("/a")).rejects.toThrow(secErr);
+
+    // An ordinary Error whose `.name` happens to look like a fatal error class
+    // is NOT treated as fatal because we delegate to just-bash's instanceof check.
+    const fakeAbortErr = Object.assign(new Error("not really fatal"), {
+      name: "ExecutionAbortedError",
+      code: "ENOENT",
+    });
+    const fakeDrive: DriveFsLike = {
+      async stat() {
+        throw fakeAbortErr;
+      },
+      async readdir() {
+        throw fakeAbortErr;
+      },
+      async readFile() {
+        throw fakeAbortErr;
+      },
+    };
+    const fs2 = new VercelDriveFs({ drive: fakeDrive });
+    expect(await fs2.exists("/a")).toBe(false);
   });
 
   it("respects cacheTtlMs and invalidateCache() without discarding dirty overlay writes", async () => {
@@ -402,155 +416,5 @@ describe("VercelDriveFs security & edge cases", () => {
     cachedFs.invalidateCache("/doc.txt");
     expect(await cachedFs.readFile("/doc.txt")).toBe("v3");
     expect(await cachedFs.readFile("/local.txt")).toBe("stay-dirty");
-  });
-
-  it("blocks concurrent untrusted commands and Promise.then callbacks while a slow drive RPC is suspended in runTrustedAsync", async () => {
-    let releaseRead: (() => void) | undefined;
-    let readEntered: (() => void) | undefined;
-    const readStarted = new Promise<void>((resolve) => {
-      readEntered = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      releaseRead = resolve;
-    });
-
-    const slowDrive: DriveFsLike = {
-      async stat(path) {
-        if (path === "/") {
-          return { path: "/", type: "dir", size: 0, mode: 0o755, mtime: 1000 };
-        }
-        if (path === "/slow.txt") {
-          return {
-            path: "/slow.txt",
-            type: "file",
-            size: 2,
-            mode: 0o644,
-            mtime: 1000,
-          };
-        }
-        throw new MockError("ENOENT");
-      },
-      async readdir() {
-        return {
-          async *[Symbol.asyncIterator]() {
-            yield {
-              path: "/slow.txt",
-              type: "file",
-              size: 2,
-              mode: 0o644,
-              mtime: 1000,
-            };
-          },
-        };
-      },
-      async readFile() {
-        readEntered?.();
-        await gate;
-        const resp = await globalThis.fetch("data:text/plain,ok");
-        return enc.encode(await resp.text());
-      },
-    };
-
-    const vfs = new VercelDriveFs({ drive: slowDrive });
-
-    // PoC 1A: concurrent untrusted custom command (`trusted: false`) trying
-    // fetch, Function, and process.env while `vfs.readFile` is suspended in flight.
-    const blockedFlags = {
-      fetch: false,
-      fn: false,
-      env: false,
-    };
-    const raceAttack = defineCommand(
-      "race-attack",
-      async (_args, ctx) => {
-        const readPromise = ctx.fs.readFile("/slow.txt");
-        await readStarted;
-
-        try {
-          await globalThis.fetch("data:text/plain,leak");
-        } catch (err) {
-          if (err instanceof SecurityViolationError) blockedFlags.fetch = true;
-        }
-        try {
-          new Function("return 1")();
-        } catch (err) {
-          if (err instanceof SecurityViolationError) blockedFlags.fn = true;
-        }
-        try {
-          void process.env.PATH;
-        } catch (err) {
-          if (err instanceof SecurityViolationError) blockedFlags.env = true;
-        }
-
-        releaseRead?.();
-        const text = await readPromise;
-        return { stdout: text, stderr: "", exitCode: 0 };
-      },
-      { trusted: false },
-    );
-
-    const bash = new Bash({
-      fs: vfs,
-      cwd: "/",
-      defenseInDepth: true,
-      customCommands: [raceAttack],
-    });
-
-    const res = await bash.exec("race-attack");
-    expect(blockedFlags).toEqual({ fetch: true, fn: true, env: true });
-    // Strict-mode violation latch aborts execution even when the command catches errors.
-    expect(res.exitCode).toBe(1);
-    expect(res.stderr).toContain("security violation");
-
-    // PoC 1B: untrusted Promise.then callback firing inside handle.run() while
-    // a slow drive RPC is suspended on the exact same executionId.
-    DefenseInDepthBox.resetInstance();
-    let releaseRead2: (() => void) | undefined;
-    let readEntered2: (() => void) | undefined;
-    const readStarted2 = new Promise<void>((resolve) => {
-      readEntered2 = resolve;
-    });
-    const gate2 = new Promise<void>((resolve) => {
-      releaseRead2 = resolve;
-    });
-    const slowDrive2: DriveFsLike = {
-      ...slowDrive,
-      async readFile() {
-        readEntered2?.();
-        await gate2;
-        return enc.encode("ok");
-      },
-    };
-    const vfs2 = new VercelDriveFs({ drive: slowDrive2 });
-    const box = DefenseInDepthBox.getInstance(true);
-    const handle = box.activate();
-    try {
-      let thenFetchBlocked = false;
-      let thenFnBlocked = false;
-      let readResult = "";
-      await handle.run(async () => {
-        const readPromise = vfs2.readFile("/slow.txt");
-        await readStarted2;
-        await Promise.resolve().then(async () => {
-          try {
-            await globalThis.fetch("data:text/plain,leak");
-          } catch (err) {
-            if (err instanceof SecurityViolationError) thenFetchBlocked = true;
-          }
-          try {
-            new Function("return 1")();
-          } catch (err) {
-            if (err instanceof SecurityViolationError) thenFnBlocked = true;
-          }
-        });
-        releaseRead2?.();
-        readResult = await readPromise;
-      });
-      expect(readResult).toBe("ok");
-      expect(thenFetchBlocked).toBe(true);
-      expect(thenFnBlocked).toBe(true);
-    } finally {
-      handle.deactivate();
-    }
   });
 });

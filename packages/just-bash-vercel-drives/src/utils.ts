@@ -4,98 +4,30 @@ import type {
   ReadFileOptions,
   WriteFileOptions,
 } from "just-bash";
-import { SecurityViolationError } from "just-bash";
+import { normalizePath } from "just-bash";
 
-/** Maximum depth for symlink resolution loops. */
-export const MAX_SYMLINK_DEPTH: number = 40;
-
-/** Default directory permissions. */
-export const DEFAULT_DIR_MODE: number = 0o755;
-
-/** Default file permissions. */
-export const DEFAULT_FILE_MODE: number = 0o644;
+export {
+  DEFAULT_DIR_MODE,
+  DEFAULT_FILE_MODE,
+  dirname,
+  isFatalExecutionError,
+  isSameOrDescendantPath,
+  joinPath,
+  MAX_SYMLINK_DEPTH,
+  normalizePath,
+  resolvePath,
+  rethrowFatalExecutionError,
+  validatePath,
+} from "just-bash";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
-
-/**
- * Normalize a virtual path: resolve `.` and `..`, ensure it starts with `/`,
- * strip trailing slashes. Pure function, no I/O.
- */
-export function normalizePath(path: string): string {
-  if (!path || path === "/") return "/";
-
-  let normalized =
-    path.endsWith("/") && path !== "/" ? path.slice(0, -1) : path;
-
-  if (!normalized.startsWith("/")) {
-    normalized = `/${normalized}`;
-  }
-
-  const parts = normalized.split("/").filter((p) => p && p !== ".");
-  const resolved: string[] = [];
-
-  for (const part of parts) {
-    if (part === "..") {
-      resolved.pop();
-    } else {
-      resolved.push(part);
-    }
-  }
-
-  return `/${resolved.join("/")}` || "/";
-}
-
-/** True when `candidate` is the same virtual path as `parent` or below it. */
-export function isSameOrDescendantPath(
-  parent: string,
-  candidate: string,
-): boolean {
-  const normalizedParent = normalizePath(parent);
-  const normalizedCandidate = normalizePath(candidate);
-  return (
-    normalizedCandidate === normalizedParent ||
-    normalizedParent === "/" ||
-    normalizedCandidate.startsWith(`${normalizedParent}/`)
-  );
-}
-
-/**
- * Reject null bytes in paths (preventing filename truncation / filter bypasses).
- */
-export function validatePath(path: string, operation: string): void {
-  if (path.includes("\0")) {
-    throw new Error(`ENOENT: path contains null byte, ${operation} '${path}'`);
-  }
-}
-
-/** Get the directory name of a normalized virtual path. */
-export function dirname(path: string): string {
-  const normalized = normalizePath(path);
-  if (normalized === "/") return "/";
-  const lastSlash = normalized.lastIndexOf("/");
-  return lastSlash === 0 ? "/" : normalized.slice(0, lastSlash);
-}
 
 /** Extract the final basename segment of a normalized virtual path. */
 export function basename(normalizedPath: string): string {
   if (normalizedPath === "/") return "";
   const idx = normalizedPath.lastIndexOf("/");
   return normalizedPath.slice(idx + 1);
-}
-
-/** Resolve a relative path against a base directory. */
-export function resolvePath(base: string, path: string): string {
-  if (path.startsWith("/")) {
-    return normalizePath(path);
-  }
-  const combined = base === "/" ? `/${path}` : `${base}/${path}`;
-  return normalizePath(combined);
-}
-
-/** Join a parent path with a child name. */
-export function joinPath(parent: string, child: string): string {
-  return parent === "/" ? `/${child}` : `${parent}/${child}`;
 }
 
 /**
@@ -299,22 +231,4 @@ export function combineAbortSignals(
       }
     },
   };
-}
-
-/**
- * Rethrow fatal just-bash execution errors (aborts, execution limits, and
- * defense-in-depth security violations) so broad catch blocks never swallow them.
- */
-export function rethrowFatalExecutionError(error: unknown): void {
-  if (error instanceof SecurityViolationError) {
-    throw error;
-  }
-  if (
-    error instanceof Error &&
-    (error.name === "ExecutionAbortedError" ||
-      error.name === "ExecutionLimitError" ||
-      error.name === "SecurityViolationError")
-  ) {
-    throw error;
-  }
 }

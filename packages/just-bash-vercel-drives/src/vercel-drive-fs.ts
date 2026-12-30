@@ -37,6 +37,7 @@ import {
   type PlannedBatchOp,
   type PlannedLargeFile,
   type PlannedMkdirOp,
+  type PlannedRenameOp,
   type PlannedRmOp,
   type PlannedWriteOp,
   packLargeFilesTar,
@@ -105,6 +106,12 @@ interface PendingRemoteDelete {
   recursive: boolean;
 }
 
+interface PendingRename {
+  oldPath: string;
+  newPath: string;
+  type: "file" | "dir";
+}
+
 interface CachedStatEntry {
   /** A null stat records a confirmed deletion. */
   stat: DriveFsStatLike | null;
@@ -161,6 +168,16 @@ export class VercelDriveFs implements IFileSystem {
    */
   private readonly pendingRemoteDeletes: Map<string, PendingRemoteDelete> =
     new Map();
+  /**
+   * Staged server-side renames of clean remote files/directories (zero memory
+   * copy when `driveFs.rename` is available and no local edits exist under src).
+   */
+  private readonly pendingRenames: PendingRename[] = [];
+  /**
+   * Renames acknowledged by the server but not yet committed; kept so
+   * `markCommitted()` can promote their cached metadata to the new paths.
+   */
+  private readonly appliedRenames: PendingRename[] = [];
 
   /** Clean remote metadata cache (`stat: null` = negative ENOENT cache). */
   private readonly statCache: Map<string, CachedStatEntry> = new Map();
@@ -246,10 +263,15 @@ export class VercelDriveFs implements IFileSystem {
     return this.readOnly;
   }
 
-  /** True when there are unflushed local writes, mkdirs, or deletes. */
+  /** True when there are unflushed local writes, mkdirs, deletes, or renames. */
   hasPendingChanges(): boolean {
-    if (this.applied.size > 0 || this.pendingRemoteDeletes.size > 0)
+    if (
+      this.applied.size > 0 ||
+      this.pendingRemoteDeletes.size > 0 ||
+      this.pendingRenames.length > 0
+    ) {
       return true;
+    }
     for (const entry of this.overlay.values()) {
       if (entry.dirty) return true;
     }
@@ -260,9 +282,11 @@ export class VercelDriveFs implements IFileSystem {
   getPendingChanges(): VercelDriveFsPendingSummary {
     const writes: string[] = [];
     const mkdirs: string[] = [];
-    const deletes: string[] = Array.from(this.pendingRemoteDeletes.keys()).sort(
-      compareCodeUnits,
-    );
+    const deleteSet = new Set<string>(this.pendingRemoteDeletes.keys());
+    for (const r of this.pendingRenames) {
+      deleteSet.add(r.oldPath);
+    }
+    const deletes: string[] = Array.from(deleteSet).sort(compareCodeUnits);
 
     for (const [vPath, entry] of this.overlay) {
       if (!entry.dirty) continue;
@@ -580,6 +604,51 @@ export class VercelDriveFs implements IFileSystem {
     return false;
   }
 
+  /**
+   * Map a current virtual path back through staged server-side renames to its
+   * pre-flush remote virtual path, or `null` if a rename vacated that path.
+   */
+  private resolveRemoteVirtualPath(virtualPath: string): string | null {
+    if (this.pendingRenames.length === 0) return virtualPath;
+    let current = virtualPath;
+    for (let i = this.pendingRenames.length - 1; i >= 0; i--) {
+      const r = this.pendingRenames[i];
+      if (isSameOrDescendantPath(r.newPath, current)) {
+        current = r.oldPath + current.slice(r.newPath.length);
+      } else if (isSameOrDescendantPath(r.oldPath, current)) {
+        return null;
+      }
+    }
+    return current;
+  }
+
+  /**
+   * True if any local overlay entry, whiteout, opaque dir, pending delete, or
+   * move dependency exists at or below `prefix`.
+   */
+  private hasLocalMutationsUnder(prefix: string): boolean {
+    for (const [key, entry] of this.overlay) {
+      if (entry.type === "directory" && entry.ephemeral) continue;
+      if (isSameOrDescendantPath(prefix, key)) return true;
+    }
+    for (const key of this.whiteouts) {
+      if (isSameOrDescendantPath(prefix, key)) return true;
+    }
+    for (const key of this.opaqueDirs) {
+      if (isSameOrDescendantPath(prefix, key)) return true;
+    }
+    for (const key of this.pendingRemoteDeletes.keys()) {
+      if (isSameOrDescendantPath(prefix, key)) return true;
+    }
+    for (const [source, destinations] of this.moves) {
+      if (isSameOrDescendantPath(prefix, source)) return true;
+      for (const dest of destinations) {
+        if (isSameOrDescendantPath(prefix, dest)) return true;
+      }
+    }
+    return false;
+  }
+
   private hasWhiteoutAncestor(normalizedPath: string): boolean {
     if (this.whiteouts.has(normalizedPath)) return true;
     let cur = dirname(normalizedPath);
@@ -770,22 +839,34 @@ export class VercelDriveFs implements IFileSystem {
   private async getRemoteStat(
     virtualNormalized: string,
   ): Promise<DriveFsStatLike | null> {
-    const drivePath = this.toDrivePath(virtualNormalized);
+    const remoteVirtual = this.resolveRemoteVirtualPath(virtualNormalized);
+    if (remoteVirtual === null) return null;
+    const drivePath = this.toDrivePath(remoteVirtual);
     if (drivePath === null) return null;
 
-    const cached = this.statCache.get(virtualNormalized);
+    const remapStat = (
+      stat: DriveFsStatLike | null,
+    ): DriveFsStatLike | null => {
+      if (!stat || remoteVirtual === virtualNormalized) return stat;
+      const virtualDrivePath = this.toDrivePath(virtualNormalized);
+      return virtualDrivePath !== null
+        ? { ...stat, path: virtualDrivePath }
+        : stat;
+    };
+
+    const cached = this.statCache.get(remoteVirtual);
     if (cached && this.isCacheFresh(cached.fetchedAt)) {
-      return cached.stat;
+      return remapStat(cached.stat);
     }
-    if (this.belowReplacedDir(virtualNormalized)) return null;
+    if (this.belowReplacedDir(remoteVirtual)) return null;
 
     // Never trust a stale parent dirCache negative shortcut for a path that had
     // a committed mutation (whose statCache TTL may have expired before dirCache).
-    if (virtualNormalized !== this.mountPoint && !cached?.committed) {
-      const parent = dirname(virtualNormalized);
+    if (remoteVirtual !== this.mountPoint && !cached?.committed) {
+      const parent = dirname(remoteVirtual);
       const cachedParentDir = this.dirCache.get(parent);
       if (cachedParentDir && this.isCacheFresh(cachedParentDir.fetchedAt)) {
-        const name = basename(virtualNormalized);
+        const name = basename(remoteVirtual);
         if (!cachedParentDir.children.includes(name)) return null;
       }
     }
@@ -798,29 +879,29 @@ export class VercelDriveFs implements IFileSystem {
         }),
       );
       const stat = this.normalizeRemoteStat(rawStat);
-      const committed = this.committedStat(virtualNormalized);
-      if (committed) return committed.stat;
-      if (this.belowReplacedDir(virtualNormalized)) return null;
-      this.statCache.set(virtualNormalized, {
+      const committed = this.committedStat(remoteVirtual);
+      if (committed) return remapStat(committed.stat);
+      if (this.belowReplacedDir(remoteVirtual)) return null;
+      this.statCache.set(remoteVirtual, {
         stat,
         fetchedAt: Date.now(),
       });
-      if (virtualNormalized !== this.mountPoint) {
-        const parent = dirname(virtualNormalized);
+      if (remoteVirtual !== this.mountPoint) {
+        const parent = dirname(remoteVirtual);
         const cachedParentDir = this.dirCache.get(parent);
-        const name = basename(virtualNormalized);
+        const name = basename(remoteVirtual);
         if (cachedParentDir && !cachedParentDir.children.includes(name)) {
           cachedParentDir.children = [...cachedParentDir.children, name].sort(
             compareCodeUnits,
           );
         }
       }
-      return stat;
+      return remapStat(stat);
     } catch (error) {
       rethrowFatalExecutionError(error);
       const { code } = getDriveErrorDetails(error);
       if (code === "ENOENT" || code === "ENOTDIR") {
-        return this.committedStat(virtualNormalized)?.stat ?? null;
+        return remapStat(this.committedStat(remoteVirtual)?.stat ?? null);
       }
       throw error;
     }
@@ -835,7 +916,15 @@ export class VercelDriveFs implements IFileSystem {
     freshStats: Map<string, DriveFsStatLike>;
     inferredDirs: Set<string>;
   }> {
-    const drivePath = this.toDrivePath(virtualDir);
+    const remoteDir = this.resolveRemoteVirtualPath(virtualDir);
+    if (remoteDir === null) {
+      return {
+        children: [],
+        freshStats: new Map(),
+        inferredDirs: new Set(),
+      };
+    }
+    const drivePath = this.toDrivePath(remoteDir);
     if (drivePath === null) {
       return {
         children: [],
@@ -844,7 +933,7 @@ export class VercelDriveFs implements IFileSystem {
       };
     }
 
-    const cached = this.dirCache.get(virtualDir);
+    const cached = this.dirCache.get(remoteDir);
     if (cached && this.isCacheFresh(cached.fetchedAt)) {
       return {
         children: cached.children,
@@ -880,20 +969,20 @@ export class VercelDriveFs implements IFileSystem {
     const childNames = new Set<string>();
     const freshStats = new Map<string, DriveFsStatLike>();
     const inferredDirs = new Set<string>();
-    const prefix = virtualDir === "/" ? "/" : `${virtualDir}/`;
+    const prefix = remoteDir === "/" ? "/" : `${remoteDir}/`;
 
     for (const rawEntry of entries) {
       const entry = this.normalizeRemoteStat(rawEntry);
       const vPath = this.fromDrivePath(entry.path);
       if (vPath === null) continue;
       if (!this.cacheListingStat(vPath, entry, now)) continue;
-      if (vPath === virtualDir) continue;
+      if (vPath === remoteDir) continue;
       if (vPath.startsWith(prefix)) {
         const rest = vPath.slice(prefix.length);
         const slashIdx = rest.indexOf("/");
         if (slashIdx === -1 && rest.length > 0) {
           childNames.add(rest);
-          freshStats.set(vPath, entry);
+          freshStats.set(joinPath(virtualDir, rest), entry);
         } else if (slashIdx > 0) {
           const subDir = rest.slice(0, slashIdx);
           childNames.add(subDir);
@@ -903,7 +992,7 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     const sorted = Array.from(childNames).sort(compareCodeUnits);
-    this.dirCache.set(virtualDir, {
+    this.dirCache.set(remoteDir, {
       children: sorted,
       fetchedAt: now,
       inferredDirs: inferredDirs.size > 0 ? inferredDirs : undefined,
@@ -1384,8 +1473,10 @@ export class VercelDriveFs implements IFileSystem {
       throw new Error(`ENOENT: no such file or directory, open '${path}'`);
     }
 
-    const drivePath = this.toDrivePath(resolved);
-    if (drivePath === null) {
+    const remoteVirtual = this.resolveRemoteVirtualPath(resolved);
+    const drivePath =
+      remoteVirtual !== null ? this.toDrivePath(remoteVirtual) : null;
+    if (remoteVirtual === null || drivePath === null) {
       if (resolved === "/") {
         throw new Error(
           `EISDIR: illegal operation on a directory, read '${path}'`,
@@ -1412,12 +1503,12 @@ export class VercelDriveFs implements IFileSystem {
       throw new Error(`EACCES: cannot read special file '${path}'`);
     }
 
-    const cached = this.getCachedFileContent(resolved);
+    const cached = this.getCachedFileContent(remoteVirtual);
     if (cached) {
       return new Uint8Array(cached);
     }
 
-    const expectedHash = this.committedStat(resolved)?.contentHash;
+    const expectedHash = this.committedStat(remoteVirtual)?.contentHash;
     let rawData: string | Uint8Array;
     try {
       rawData = await this.runDriveCall(() =>
@@ -1449,8 +1540,8 @@ export class VercelDriveFs implements IFileSystem {
       );
     }
 
-    if (this.statCache.get(resolved)?.stat === remoteStat) {
-      this.cacheFileContent(resolved, bytes, Date.now());
+    if (this.statCache.get(remoteVirtual)?.stat) {
+      this.cacheFileContent(remoteVirtual, bytes, Date.now());
     }
     return new Uint8Array(bytes);
   }
@@ -1690,11 +1781,13 @@ export class VercelDriveFs implements IFileSystem {
 
     const entries = new Map<string, DirentEntry>();
 
+    const remoteResolved = this.resolveRemoteVirtualPath(resolved);
     if (
       !this.isBlockedFromRemote(resolved) &&
-      this.toDrivePath(resolved) !== null
+      remoteResolved !== null &&
+      this.toDrivePath(remoteResolved) !== null
     ) {
-      const committed = this.committedStat(resolved);
+      const committed = this.committedStat(remoteResolved);
       const allowMissing =
         raw.source === "overlay" ||
         raw.source === "synthetic-root" ||
@@ -1707,15 +1800,15 @@ export class VercelDriveFs implements IFileSystem {
       // Keep the listing as a remote snapshot. Overlay confirmed direct
       // children at read time so each mutation expires on its own TTL.
       const names = new Set(
-        committed?.replaced || this.belowReplacedDir(resolved)
+        committed?.replaced || this.belowReplacedDir(remoteResolved)
           ? []
           : remoteChildren,
       );
       for (const [child, cached] of this.statCache) {
         if (
           !cached.committed ||
-          child === resolved ||
-          dirname(child) !== resolved ||
+          child === remoteResolved ||
+          dirname(child) !== remoteResolved ||
           !this.isCacheFresh(cached.fetchedAt)
         )
           continue;
@@ -1725,15 +1818,17 @@ export class VercelDriveFs implements IFileSystem {
       for (const name of names) {
         const childPath = joinPath(resolved, name);
         if (this.whiteouts.has(childPath)) continue;
+        const childRemote = this.resolveRemoteVirtualPath(childPath);
+        if (childRemote === null) continue;
 
-        const committedChild = this.committedStat(childPath);
+        const committedChild = this.committedStat(childRemote);
         let resolvedStat: DriveFsStatLike | null | undefined =
           committedChild !== undefined
             ? committedChild.stat
             : freshStats.get(childPath);
 
         if (resolvedStat === undefined) {
-          const cached = this.statCache.get(childPath);
+          const cached = this.statCache.get(childRemote);
           if (cached && this.isCacheFresh(cached.fetchedAt)) {
             resolvedStat = cached.stat;
           } else if (inferredDirs.has(name)) {
@@ -1769,6 +1864,21 @@ export class VercelDriveFs implements IFileSystem {
             isSymbolicLink: false,
           });
         }
+      }
+    }
+
+    for (const r of this.pendingRenames) {
+      if (dirname(r.newPath) !== resolved) continue;
+      if (this.whiteouts.has(r.newPath)) continue;
+      if (this.resolveRemoteVirtualPath(r.newPath) === null) continue;
+      const name = basename(r.newPath);
+      if (name) {
+        entries.set(name, {
+          name,
+          isFile: r.type === "file",
+          isDirectory: r.type === "dir",
+          isSymbolicLink: false,
+        });
       }
     }
 
@@ -1905,21 +2015,65 @@ export class VercelDriveFs implements IFileSystem {
         this.opaqueDirs.delete(key);
       }
     }
-    const recursiveDelete = remoteType === "dir" && Boolean(options?.recursive);
+    // If `target` is the destination of a pending server-side rename (and no
+    // later rename reads from `target`), cancel the rename and delete its
+    // original remote source instead.
+    let deleteTarget = target;
+    let cancelledRename: PendingRename | undefined;
+    for (let i = this.pendingRenames.length - 1; i >= 0; i--) {
+      const r = this.pendingRenames[i];
+      if (r.newPath === target) {
+        const dependedOnByLater = this.pendingRenames
+          .slice(i + 1)
+          .some((later) => isSameOrDescendantPath(target, later.oldPath));
+        if (!dependedOnByLater) {
+          this.pendingRenames.splice(i, 1);
+          cancelledRename = r;
+          deleteTarget = r.oldPath;
+        }
+        break;
+      }
+    }
+
+    // Cancel any pending renames whose destination is strictly below `target`
+    // (when no later rename moves out of them) and stage deletes of their
+    // remote sources so removing `target` removes them too.
+    for (let i = this.pendingRenames.length - 1; i >= 0; i--) {
+      const r = this.pendingRenames[i];
+      if (r.newPath !== target && isSameOrDescendantPath(target, r.newPath)) {
+        const dependedOnByLater = this.pendingRenames
+          .slice(i + 1)
+          .some((later) => isSameOrDescendantPath(r.newPath, later.oldPath));
+        if (!dependedOnByLater) {
+          this.pendingRenames.splice(i, 1);
+          this.whiteouts.add(r.oldPath);
+          this.pendingRemoteDeletes.set(r.oldPath, {
+            type: r.type,
+            recursive: r.type === "dir",
+          });
+        }
+      }
+    }
+
+    const effectiveRemoteType = cancelledRename
+      ? cancelledRename.type
+      : remoteType;
+    const recursiveDelete =
+      effectiveRemoteType === "dir" && Boolean(options?.recursive);
     if (recursiveDelete) {
       for (const key of Array.from(this.pendingRemoteDeletes.keys())) {
-        if (isSameOrDescendantPath(target, key)) {
+        if (isSameOrDescendantPath(deleteTarget, key)) {
           this.pendingRemoteDeletes.delete(key);
         }
       }
     } else {
-      this.pendingRemoteDeletes.delete(target);
+      this.pendingRemoteDeletes.delete(deleteTarget);
     }
 
-    if (remoteType !== undefined) this.whiteouts.add(target);
-    if (remoteType) {
-      this.pendingRemoteDeletes.set(target, {
-        type: remoteType,
+    if (effectiveRemoteType !== undefined) this.whiteouts.add(deleteTarget);
+    if (effectiveRemoteType) {
+      this.pendingRemoteDeletes.set(deleteTarget, {
+        type: effectiveRemoteType,
         recursive: recursiveDelete,
       });
     }
@@ -1946,11 +2100,11 @@ export class VercelDriveFs implements IFileSystem {
       }
       if (destinations.size === 0) this.moves.delete(source);
     }
-    if (movingTo !== undefined && this.pendingRemoteDeletes.has(target)) {
-      if (movingTo !== target) {
-        const destinations = this.moves.get(target) ?? new Set<string>();
+    if (movingTo !== undefined && this.pendingRemoteDeletes.has(deleteTarget)) {
+      if (movingTo !== deleteTarget) {
+        const destinations = this.moves.get(deleteTarget) ?? new Set<string>();
         destinations.add(movingTo);
-        this.moves.set(target, destinations);
+        this.moves.set(deleteTarget, destinations);
       }
     }
   }
@@ -2051,6 +2205,7 @@ export class VercelDriveFs implements IFileSystem {
     whiteouts: Set<string>;
     opaqueDirs: Set<string>;
     pendingRemoteDeletes: Map<string, PendingRemoteDelete>;
+    pendingRenames: PendingRename[];
     moves: Map<string, Set<string>>;
   } {
     const overlay = new Map<string, OverlayEntry>();
@@ -2080,6 +2235,7 @@ export class VercelDriveFs implements IFileSystem {
       whiteouts: new Set(this.whiteouts),
       opaqueDirs: new Set(this.opaqueDirs),
       pendingRemoteDeletes,
+      pendingRenames: this.pendingRenames.map((r) => ({ ...r })),
       moves,
     };
   }
@@ -2090,6 +2246,7 @@ export class VercelDriveFs implements IFileSystem {
     whiteouts: Set<string>;
     opaqueDirs: Set<string>;
     pendingRemoteDeletes: Map<string, PendingRemoteDelete>;
+    pendingRenames: PendingRename[];
     moves: Map<string, Set<string>>;
   }): void {
     this.overlay.clear();
@@ -2102,6 +2259,10 @@ export class VercelDriveFs implements IFileSystem {
     this.pendingRemoteDeletes.clear();
     for (const [k, v] of snapshot.pendingRemoteDeletes) {
       this.pendingRemoteDeletes.set(k, { ...v });
+    }
+    this.pendingRenames.length = 0;
+    for (const r of snapshot.pendingRenames) {
+      this.pendingRenames.push({ ...r });
     }
     this.moves.clear();
     for (const [k, v] of snapshot.moves) this.moves.set(k, v);
@@ -2183,6 +2344,67 @@ export class VercelDriveFs implements IFileSystem {
 
       const destIsSymlink =
         destRaw?.source === "remote" && destRaw.stat.type === "symlink";
+      const canUseServerRename =
+        typeof this.driveFs.rename === "function" &&
+        srcRaw.source === "remote" &&
+        (srcRaw.stat.type === "file" || srcRaw.stat.type === "dir") &&
+        destRaw === null &&
+        this.isUnderMount(srcResolved) &&
+        this.isUnderMount(destResolved) &&
+        !this.hasBlockedAncestor(srcResolved) &&
+        !this.hasLocalMutationsUnder(srcResolved) &&
+        !this.hasLocalMutationsUnder(destResolved);
+
+      if (canUseServerRename) {
+        const entryType = srcRaw.stat.type as "file" | "dir";
+        // Check if `srcResolved` is already the destination of a pending rename
+        // that no later rename depends on; collapse or cancel round-trip moves.
+        let collapsed = false;
+        let canAppend = true;
+        for (let i = this.pendingRenames.length - 1; i >= 0; i--) {
+          const r = this.pendingRenames[i];
+          if (r.newPath === srcResolved) {
+            const dependedOnByLater = this.pendingRenames
+              .slice(i + 1)
+              .some((later) =>
+                isSameOrDescendantPath(srcResolved, later.oldPath),
+              );
+            if (!dependedOnByLater) {
+              if (destResolved === r.oldPath) {
+                const oldPathReused = this.pendingRenames
+                  .slice(i + 1)
+                  .some((later) =>
+                    isSameOrDescendantPath(r.oldPath, later.newPath),
+                  );
+                if (!oldPathReused) {
+                  this.pendingRenames.splice(i, 1);
+                  collapsed = true;
+                }
+              } else if (!isSameOrDescendantPath(r.oldPath, destResolved)) {
+                r.newPath = destResolved;
+                collapsed = true;
+              } else {
+                // Moving back into an ancestor of the original remote source
+                // (e.g. `mv /a /b && mv /b /a/child`): fall back to copy+delete.
+                canAppend = false;
+              }
+            }
+            break;
+          }
+        }
+        if (collapsed) {
+          return;
+        }
+        if (canAppend) {
+          this.pendingRenames.push({
+            oldPath: srcResolved,
+            newPath: destResolved,
+            type: entryType,
+          });
+          return;
+        }
+      }
+
       if (srcStat.isFile && destIsSymlink) {
         // POSIX rename(2): moving onto an existing symlink replaces the link
         // entry itself without following it (under both allowSymlinks modes).
@@ -2226,8 +2448,28 @@ export class VercelDriveFs implements IFileSystem {
     for (const [key, cached] of this.statCache) {
       if (!cached.stat) continue;
       if (!this.isCacheFresh(cached.fetchedAt)) continue;
-      if (this.isBlockedFromRemote(key)) continue;
-      paths.add(key);
+      // Map remote cached path forward through pending renames.
+      let mapped: string | null = key;
+      for (const r of this.pendingRenames) {
+        if (mapped === null) break;
+        if (isSameOrDescendantPath(r.oldPath, mapped)) {
+          mapped = r.newPath + mapped.slice(r.oldPath.length);
+        } else if (isSameOrDescendantPath(r.newPath, mapped)) {
+          mapped = null;
+        }
+      }
+      if (mapped === null) continue;
+      if (this.isBlockedFromRemote(mapped)) continue;
+      paths.add(mapped);
+    }
+
+    for (const r of this.pendingRenames) {
+      if (
+        !this.isBlockedFromRemote(r.newPath) &&
+        this.resolveRemoteVirtualPath(r.newPath) !== null
+      ) {
+        paths.add(r.newPath);
+      }
     }
 
     return Array.from(paths).sort(compareCodeUnits);
@@ -2449,6 +2691,15 @@ export class VercelDriveFs implements IFileSystem {
       return { revision: null, opsApplied: 0, importedFiles: 0 };
     }
 
+    if (this.applied.size > 0 && options?.ifRevision !== undefined) {
+      throw Object.assign(
+        new Error(
+          "revision_conflict: cannot use ifRevision while recovering unflushed writes from an earlier partial flush; retry flush() without ifRevision to commit pending changes",
+        ),
+        { code: "revision_conflict", pending: true },
+      );
+    }
+
     const dirtyFiles: Array<{ virtualPath: string; entry: OverlayFileEntry }> =
       [];
     const dirtyDirs: Array<{ virtualPath: string; entry: OverlayDirEntry }> =
@@ -2552,11 +2803,58 @@ export class VercelDriveFs implements IFileSystem {
       });
     }
 
+    const renameOps: PlannedRenameOp[] = [];
+    for (const r of this.pendingRenames) {
+      const oldDrivePath = this.toDrivePath(r.oldPath);
+      const newDrivePath = this.toDrivePath(r.newPath);
+      if (oldDrivePath === null || newDrivePath === null) continue;
+      renameOps.push({
+        kind: "rename",
+        virtualPath: r.newPath,
+        oldVirtualPath: r.oldPath,
+        entryType: r.type,
+        op: { op: "rename", oldPath: oldDrivePath, newPath: newDrivePath },
+        rawBytes: 0,
+        encodedBytes: estimateBatchOpEncodedBytes(
+          `${oldDrivePath}${newDrivePath}`,
+          0,
+        ),
+      });
+    }
+
     const allFilePaths = dirtyFiles.map((item) => item.virtualPath);
+    const prereqMkdirOps: PlannedMkdirOp[] = [];
     const mkdirOps: PlannedMkdirOp[] = [];
 
     for (const item of dirtyDirs) {
       const { virtualPath, entry } = item;
+      const isRenameDestAncestor = this.pendingRenames.some(
+        (r) =>
+          r.newPath !== virtualPath &&
+          isSameOrDescendantPath(virtualPath, r.newPath),
+      );
+      const isUnderRenameOld = this.pendingRenames.some((r) =>
+        isSameOrDescendantPath(r.oldPath, virtualPath),
+      );
+
+      if (isRenameDestAncestor && !isUnderRenameOld) {
+        const drivePath = this.toDrivePath(virtualPath);
+        if (drivePath === null) continue;
+        prereqMkdirOps.push({
+          kind: "mkdir",
+          virtualPath,
+          op: {
+            op: "mkdir",
+            path: drivePath,
+            recursive: true,
+            mode: normalizePermissionMode(entry.mode, DEFAULT_DIR_MODE),
+          },
+          rawBytes: 0,
+          encodedBytes: estimateBatchOpEncodedBytes(drivePath, 0),
+        });
+        continue;
+      }
+
       const hasChildFile = allFilePaths.some(
         (fp) => fp !== virtualPath && isSameOrDescendantPath(virtualPath, fp),
       );
@@ -2590,6 +2888,8 @@ export class VercelDriveFs implements IFileSystem {
     }
 
     const plannedOps: PlannedBatchOp[] = [
+      ...prereqMkdirOps,
+      ...renameOps,
       ...rmOps,
       ...mkdirOps,
       ...smallWrites,
@@ -2622,6 +2922,14 @@ export class VercelDriveFs implements IFileSystem {
         ) {
           throw new Error(
             "EROFS: remote drive does not support writeFile() or batch(), flush",
+          );
+        }
+        if (
+          item.kind === "rename" &&
+          typeof this.driveFs.rename !== "function"
+        ) {
+          throw new Error(
+            "EROFS: remote drive does not support rename() or batch(), flush",
           );
         }
       }
@@ -2657,56 +2965,108 @@ export class VercelDriveFs implements IFileSystem {
         if (hasBatch) {
           const chunks = chunkBatchOps(batchOps);
           for (let i = 0; i < chunks.length; i++) {
-            const chunk = chunks[i];
+            let remaining = chunks[i];
             const isFinalChunk =
               i === chunks.length - 1 && imports.length === 0;
-            const ifRevision = nextIfRevision();
-            const rawOps = toRawBatchOps(chunk);
+            while (remaining.length > 0) {
+              const ifRevision = nextIfRevision();
+              const rawOps = toRawBatchOps(remaining);
 
-            try {
-              const res = await this.runDriveCall(async () =>
-                this.driveFs.batch?.(rawOps, {
-                  ifRevision,
-                  flush: isFinalChunk,
-                  signal,
-                }),
-              );
-              for (const item of chunk) {
-                this.markBatchOpApplied(item);
+              try {
+                const res = await this.runDriveCall(async () =>
+                  this.driveFs.batch?.(rawOps, {
+                    ifRevision,
+                    flush: isFinalChunk,
+                    signal,
+                  }),
+                );
+                for (const item of remaining) {
+                  this.markBatchOpApplied(item);
+                }
+                if (isFinalChunk) this.markCommitted();
+                opsApplied += remaining.length;
+                if (res && typeof res.revision === "string") {
+                  lastRevision = res.revision;
+                }
+                remaining = [];
+              } catch (error) {
+                rethrowFatalExecutionError(error);
+                const { code, appliedOps, opIndex, revision } =
+                  getDriveErrorDetails(error);
+                const confirmedCount = Math.min(
+                  Math.max(0, Math.floor(appliedOps ?? opIndex ?? 0)),
+                  remaining.length,
+                );
+                for (let k = 0; k < confirmedCount; k++) {
+                  this.markBatchOpApplied(remaining[k]);
+                }
+                opsApplied += confirmedCount;
+                if (confirmedCount > 0 && typeof revision === "string") {
+                  this.markCommitted();
+                }
+                const failedIdx =
+                  opIndex !== undefined
+                    ? Math.floor(opIndex)
+                    : appliedOps !== undefined
+                      ? Math.floor(appliedOps)
+                      : remaining.length === 1
+                        ? 0
+                        : -1;
+                if (
+                  code === "ENOENT" &&
+                  failedIdx >= 0 &&
+                  failedIdx < remaining.length &&
+                  remaining[failedIdx].kind === "rm"
+                ) {
+                  // Target was already deleted (retry resend or concurrent rm).
+                  this.markBatchOpApplied(remaining[failedIdx], {
+                    alreadyGone: true,
+                  });
+                  opsApplied++;
+                  if (
+                    ifRevision !== undefined &&
+                    failedIdx === 0 &&
+                    this.applied.size === 0
+                  ) {
+                    guard = ifRevision;
+                  }
+                  remaining = remaining.slice(failedIdx + 1);
+                  continue;
+                }
+                throw error;
               }
-              if (isFinalChunk) this.markCommitted();
-              opsApplied += chunk.length;
-              if (res && typeof res.revision === "string") {
-                lastRevision = res.revision;
-              }
-            } catch (error) {
-              rethrowFatalExecutionError(error);
-              const { appliedOps, opIndex, revision } =
-                getDriveErrorDetails(error);
-              const confirmedCount = Math.min(
-                Math.floor(appliedOps ?? opIndex ?? 0),
-                chunk.length,
-              );
-              for (let k = 0; k < confirmedCount; k++) {
-                this.markBatchOpApplied(chunk[k]);
-              }
-              if (confirmedCount > 0 && typeof revision === "string") {
-                this.markCommitted();
-              }
-              throw error;
             }
           }
         } else {
           for (const item of batchOps) {
             const ifRevision = nextIfRevision();
+            let alreadyGone = false;
             if (item.kind === "rm") {
+              try {
+                await this.runDriveCall(async () => {
+                  await this.driveFs.rm?.(
+                    item.op.path,
+                    item.op.recursive
+                      ? { recursive: true, ifRevision, signal }
+                      : { ifRevision, signal },
+                  );
+                });
+              } catch (error) {
+                rethrowFatalExecutionError(error);
+                if (getDriveErrorDetails(error).code !== "ENOENT") {
+                  throw error;
+                }
+                alreadyGone = true;
+                if (ifRevision !== undefined && this.applied.size === 0) {
+                  guard = ifRevision;
+                }
+              }
+            } else if (item.kind === "rename") {
               await this.runDriveCall(async () => {
-                await this.driveFs.rm?.(
-                  item.op.path,
-                  item.op.recursive
-                    ? { recursive: true, ifRevision, signal }
-                    : { ifRevision, signal },
-                );
+                await this.driveFs.rename?.(item.op.oldPath, item.op.newPath, {
+                  ifRevision,
+                  signal,
+                });
               });
             } else if (item.kind === "mkdir") {
               await this.runDriveCall(async () => {
@@ -2726,7 +3086,7 @@ export class VercelDriveFs implements IFileSystem {
                 });
               });
             }
-            this.markBatchOpApplied(item);
+            this.markBatchOpApplied(item, { alreadyGone });
             if (!this.driveFs.flush) this.markCommitted();
             opsApplied++;
           }
@@ -2734,39 +3094,37 @@ export class VercelDriveFs implements IFileSystem {
       }
 
       if (imports.length > 0) {
-        const tarBytes = await packLargeFilesTar(imports);
-        const ifRevision = nextIfRevision();
-        try {
-          const importRes = await this.runDriveCall(async () =>
-            this.driveFs.import?.(tarBytes, {
-              path: this.root,
-              ifRevision,
-              signal,
-            }),
-          );
-          for (const largeFile of imports) {
+        // Import large files one tar archive at a time to keep peak archive
+        // memory bounded to a single file rather than all large files combined.
+        for (const largeFile of imports) {
+          const tarBytes = await packLargeFilesTar([largeFile]);
+          const ifRevision = nextIfRevision();
+          try {
+            const importRes = await this.runDriveCall(async () =>
+              this.driveFs.import?.(tarBytes, {
+                path: this.root,
+                ifRevision,
+                signal,
+              }),
+            );
             this.markOverlayApplied(largeFile.virtualPath);
-          }
-          this.markCommitted();
-          opsApplied += imports.length;
-          importedFiles += imports.length;
-          if (importRes && typeof importRes.revision === "string") {
-            lastRevision = importRes.revision;
-          }
-        } catch (error) {
-          rethrowFatalExecutionError(error);
-          const { entriesApplied, revision } = getDriveErrorDetails(error);
-          const confirmedCount = Math.min(
-            Math.max(0, Math.floor(entriesApplied ?? 0)),
-            imports.length,
-          );
-          for (let k = 0; k < confirmedCount; k++) {
-            this.markOverlayApplied(imports[k].virtualPath);
-          }
-          if (confirmedCount > 0 && typeof revision === "string") {
             this.markCommitted();
+            opsApplied++;
+            importedFiles++;
+            if (importRes && typeof importRes.revision === "string") {
+              lastRevision = importRes.revision;
+            }
+          } catch (error) {
+            rethrowFatalExecutionError(error);
+            const { entriesApplied, revision } = getDriveErrorDetails(error);
+            if ((entriesApplied ?? 0) >= 1) {
+              this.markOverlayApplied(largeFile.virtualPath);
+              if (typeof revision === "string") {
+                this.markCommitted();
+              }
+            }
+            throw error;
           }
-          throw error;
         }
       } else if (this.applied.size > 0) {
         await commit();
@@ -2853,8 +3211,23 @@ export class VercelDriveFs implements IFileSystem {
     };
   }
 
-  private markBatchOpApplied(item: PlannedBatchOp): void {
+  private markBatchOpApplied(
+    item: PlannedBatchOp,
+    options?: { alreadyGone?: boolean },
+  ): void {
     const target = item.virtualPath;
+    if (item.kind === "rename") {
+      const idx = this.pendingRenames.findIndex(
+        (r) => r.oldPath === item.oldVirtualPath && r.newPath === target,
+      );
+      if (idx !== -1) {
+        const [appliedRename] = this.pendingRenames.splice(idx, 1);
+        this.appliedRenames.push(appliedRename);
+      }
+      this.applied.set(item.oldVirtualPath, null);
+      this.applied.set(target, item.entryType);
+      return;
+    }
     if (item.kind !== "rm") {
       this.markOverlayApplied(target);
       return;
@@ -2873,6 +3246,15 @@ export class VercelDriveFs implements IFileSystem {
       this.applied.delete(target);
     }
     this.invalidateCache(target);
+    if (options?.alreadyGone) {
+      this.whiteouts.delete(target);
+      this.statCache.set(target, {
+        stat: null,
+        fetchedAt: Date.now(),
+        committed: true,
+      });
+      return;
+    }
     this.applied.set(target, null);
   }
 
@@ -2896,6 +3278,54 @@ export class VercelDriveFs implements IFileSystem {
 
   private markCommitted(): void {
     const now = Date.now();
+    // Promote cached metadata & content for committed server-side renames
+    // so reads remain immediately consistent even if remote `head` lags.
+    for (const r of this.appliedRenames) {
+      const oldStatEntry = this.statCache.get(r.oldPath);
+      const newDrivePath = this.toDrivePath(r.newPath);
+      if (oldStatEntry?.stat && newDrivePath !== null) {
+        this.statCache.set(r.newPath, {
+          committed: true,
+          contentHash: oldStatEntry.contentHash,
+          stat: { ...oldStatEntry.stat, path: newDrivePath },
+          fetchedAt: now,
+        });
+      }
+      const oldContent = this.contentCache.get(r.oldPath);
+      if (oldContent) {
+        this.cacheFileContent(r.newPath, oldContent.data, now);
+      }
+      if (r.type === "dir") {
+        // Transfer any cached descendants from oldPath -> newPath and drop stale dir caches.
+        const oldPrefix = `${r.oldPath}/`;
+        for (const [key, cached] of Array.from(this.statCache.entries())) {
+          if (!key.startsWith(oldPrefix)) continue;
+          const mappedKey = r.newPath + key.slice(r.oldPath.length);
+          const mappedDrive = this.toDrivePath(mappedKey);
+          if (cached.stat && mappedDrive !== null) {
+            this.statCache.set(mappedKey, {
+              committed: true,
+              contentHash: cached.contentHash,
+              stat: { ...cached.stat, path: mappedDrive },
+              fetchedAt: now,
+            });
+          }
+          this.statCache.delete(key);
+        }
+        for (const [key, cached] of Array.from(this.contentCache.entries())) {
+          if (!key.startsWith(oldPrefix)) continue;
+          const mappedKey = r.newPath + key.slice(r.oldPath.length);
+          this.cacheFileContent(mappedKey, cached.data, now);
+          this.cachedContentBytes -= cached.data.byteLength;
+          this.contentCache.delete(key);
+        }
+      }
+      this.invalidateCache(r.oldPath);
+      const newParent = dirname(r.newPath);
+      this.dirCache.delete(newParent);
+    }
+    this.appliedRenames.length = 0;
+
     for (const [path, type] of this.applied) {
       if (type === null) {
         this.whiteouts.delete(path);
