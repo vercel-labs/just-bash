@@ -47,6 +47,7 @@ import {
 import {
   canEnforceNodeBuiltins,
   canEnforceNodeDataImports,
+  canEnforceNodeWorkerGuard,
   type InstalledNodeHooksState,
   installNodeHooks,
 } from "./node-hooks.js";
@@ -140,6 +141,7 @@ interface InstalledPermanentPolicy {
   readonly blockDataImports: boolean;
   readonly blockDataImportsRequested?: boolean;
   readonly blockedBuiltins: readonly string[];
+  readonly blockedBuiltinsRequested?: readonly string[];
   readonly blockNativeAddons: boolean;
   readonly blockWorkerEval: boolean;
   readonly allowBuiltinPackageFingerprints: readonly string[];
@@ -211,18 +213,6 @@ function resolveInstallOptions(
       'no-eval: protoPollution must be "allow", "seal", or "strict"',
     );
   }
-  const builtins = resolveBuiltinsOptions(
-    readOwnOption(options, "blockBuiltins"),
-  );
-  const rawExcluded = readOwnOption(options, "excludeViolationTypes");
-  const excludeSet: ReadonlySet<NoEvalViolationType> =
-    rawExcluded !== undefined
-      ? createSetFromArray(rawExcluded)
-      : createSetFromArray<NoEvalViolationType>([]);
-  const allowCallers = resolveCallerAllowRules(
-    readOwnOption(options, "allowCallers"),
-  );
-
   const readBooleanOption = (
     key:
       | "auditMode"
@@ -230,6 +220,7 @@ function resolveInstallOptions(
       | "blockShadowRealm"
       | "blockWebAssembly"
       | "blockDataImports"
+      | "blockWorkerEval"
       | "allowOptOut"
       | "logViolations"
       | "logEmptyProbes",
@@ -244,6 +235,20 @@ function resolveInstallOptions(
     }
     return val;
   };
+
+  const topLevelBlockWorkerEval = readBooleanOption("blockWorkerEval", true);
+  const builtins = resolveBuiltinsOptions(
+    readOwnOption(options, "blockBuiltins"),
+    topLevelBlockWorkerEval,
+  );
+  const rawExcluded = readOwnOption(options, "excludeViolationTypes");
+  const excludeSet: ReadonlySet<NoEvalViolationType> =
+    rawExcluded !== undefined
+      ? createSetFromArray(rawExcluded)
+      : createSetFromArray<NoEvalViolationType>([]);
+  const allowCallers = resolveCallerAllowRules(
+    readOwnOption(options, "allowCallers"),
+  );
 
   const resolved = nativeObjectCreate(null) as Record<string, unknown>;
   setOwnDataProperty(
@@ -389,9 +394,12 @@ function describePolicyDowngrade(
   ) {
     return "blockDataImports is disabled by active policy";
   }
-  if (canEnforceNodeBuiltins()) {
+  if (canEnforceNodeWorkerGuard()) {
     if (requested.builtins.moduleList.length > 0) {
-      const activeBlockedSet = createSetFromArray(active.blockedBuiltins ?? []);
+      const effectiveActiveBuiltins = canEnforceNodeBuiltins()
+        ? (active.blockedBuiltins ?? [])
+        : (active.blockedBuiltinsRequested ?? active.blockedBuiltins ?? []);
+      const activeBlockedSet = createSetFromArray(effectiveActiveBuiltins);
       for (let i = 0; i < requested.builtins.moduleList.length; i++) {
         const modName = requested.builtins.moduleList[i];
         if (!isBuiltinMatched(activeBlockedSet, modName)) {
@@ -497,12 +505,20 @@ function createPolicySnapshot(
       ? resolved.builtins.moduleList
       : nativeObjectFreeze([]),
   );
+  setOwnDataProperty(
+    obj,
+    "blockedBuiltinsRequested",
+    canEnforceNodeWorkerGuard()
+      ? resolved.builtins.moduleList
+      : nativeObjectFreeze([]),
+  );
   setOwnDataProperty(obj, "blockNativeAddons", hookState.nativeAddonsActive);
   setOwnDataProperty(obj, "blockWorkerEval", hookState.workerEvalActive);
   setOwnDataProperty(
     obj,
     "allowBuiltinPackageFingerprints",
-    hookState.builtinsActive
+    hookState.builtinsActive ||
+      (canEnforceNodeWorkerGuard() && resolved.builtins.enabled)
       ? fingerprintBuiltinPackageRules(resolved.builtins.allowPackages)
       : nativeObjectFreeze([]),
   );

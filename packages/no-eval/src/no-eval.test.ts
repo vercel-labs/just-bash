@@ -88,7 +88,7 @@ describe("no-eval permanent lockdown core protections", () => {
       if (isNoEvalLocked() !== false) throw new Error("Expected unlocked initially");
       const guard = installNoEval({ logViolations: false });
       if (!guard.isLocked() || !isNoEvalLocked()) throw new Error("Expected locked");
-      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)", "module.registerHooks(builtin_module)"];
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
       if (JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("Unexpected patch failures: " + JSON.stringify(guard.getPatchFailures()));
       }
@@ -1268,6 +1268,11 @@ describe("no-eval Node built-in module & native addon gating (blockBuiltins)", (
       "blockNativeAddons",
     );
     expectDowngrade(
+      "{ blockWorkerEval: false, logViolations: false }",
+      "{ logViolations: false }",
+      "blockWorkerEval",
+    );
+    expectDowngrade(
       "{ blockBuiltins: { blockWorkerEval: false }, logViolations: false }",
       "{ blockBuiltins: { blockWorkerEval: true }, logViolations: false }",
       "blockWorkerEval",
@@ -1313,20 +1318,30 @@ describe("no-eval Node built-in module & native addon gating (blockBuiltins)", (
     `);
     expect(okOut.trim()).toBe("STRONGER_POLICY_OK");
 
-    // Verify blockBuiltins defaults to true in installNoEval()
-    const { stdout: defaultBuiltinsOut } = runIsolated(`
+    // Verify Option A defaults: blockBuiltins defaults to false (worker_threads
+    // remains importable) while blockWorkerEval defaults to true!
+    const { stdout: optionADefaultsOut } = runIsolated(`
       import * as nodeModule from "node:module";
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
       const req = nodeModule.createRequire(import.meta.url);
       installNoEval({ logViolations: false });
-      let caught;
-      try { req("node:child_process"); } catch (e) { caught = e; }
-      if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
-        throw new Error("Expected installNoEval() to block node:child_process by default, got " + String(caught));
+      const wt = req("node:worker_threads");
+      if (typeof wt.Worker !== "function") {
+        throw new Error("Expected node:worker_threads to remain importable under Option A default blockBuiltins: false");
       }
-      console.log("DEFAULT_BLOCK_BUILTINS_OK");
+      let evalWorkerErr;
+      try { new wt.Worker("1+1", { eval: true }); } catch (e) { evalWorkerErr = e; }
+      if (!(evalWorkerErr instanceof NoEvalViolationError) || evalWorkerErr.violation.type !== "builtin_module") {
+        throw new Error("Expected default blockWorkerEval: true to block Worker({ eval: true }), got " + String(evalWorkerErr));
+      }
+      let execArgvErr;
+      try { new wt.Worker("/nonexistent.mjs", { execArgv: ["-e", "1+1"] }); } catch (e) { execArgvErr = e; }
+      if (!(execArgvErr instanceof NoEvalViolationError) || execArgvErr.violation.type !== "builtin_module") {
+        throw new Error("Expected default blockWorkerEval: true to block Worker execArgv -e, got " + String(execArgvErr));
+      }
+      console.log("OPTION_A_DEFAULTS_OK");
     `);
-    expect(defaultBuiltinsOut.trim()).toBe("DEFAULT_BLOCK_BUILTINS_OK");
+    expect(optionADefaultsOut.trim()).toBe("OPTION_A_DEFAULTS_OK");
   });
 });
 
@@ -2021,12 +2036,15 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
 
         // R2-2: Inherited process.env.NODE_OPTIONS (omitted options, env: undefined, env: SHARE_ENV)
         const prevNodeOpts = process.env.NODE_OPTIONS;
+        const prevExecArgv = process.execArgv;
+        process.execArgv = [];
         process.env.NODE_OPTIONS = '--import="data:text/javascript,console.log(1)"';
         try {
           await expectBlocked("Worker omitted options + process.env.NODE_OPTIONS", () => new Worker(${JSON.stringify(safeWorker)}), "data_import");
           await expectBlocked("Worker env: undefined + process.env.NODE_OPTIONS", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [] }), "data_import");
           await expectBlocked("Worker SHARE_ENV + process.env.NODE_OPTIONS", () => new Worker(${JSON.stringify(safeWorker)}, { execArgv: [], env: SHARE_ENV }), "data_import");
         } finally {
+          process.execArgv = prevExecArgv;
           if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS;
           else process.env.NODE_OPTIONS = prevNodeOpts;
         }
@@ -2188,6 +2206,113 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
         console.log("R3_1_OK");
       `);
       expect(s6.trim()).toBe("R3_1_OK");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-maintain fixes: frozen Worker options, inherited process.execArgv, module.register(file://...) blocking, and Node 20 builtinsActive honesty", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "no-eval-am-"));
+    const safeWorker = path.join(tmpDir, "safe.mjs");
+    fs.writeFileSync(
+      safeWorker,
+      'import { parentPort, workerData } from "node:worker_threads";\nparentPort?.postMessage({ ok: true, foo: process.env.FOO ?? null, wd: workerData ?? null });\n',
+    );
+    try {
+      const { stdout } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { Worker } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ logViolations: false });
+
+        // 1. Frozen Worker options & frozen nested env must NOT throw Proxy invariant TypeError!
+        const frozenOpts1 = Object.freeze({ execArgv: Object.freeze([]), workerData: "hello" });
+        const w1 = new Worker(${JSON.stringify(safeWorker)}, frozenOpts1);
+        const m1 = await new Promise((res, rej) => { w1.once("message", res); w1.once("error", rej); });
+        await w1.terminate();
+        if (!m1.ok || m1.wd !== "hello") {
+          throw new Error("Frozen Worker options failed: " + JSON.stringify(m1));
+        }
+
+        const frozenOpts2 = Object.freeze({
+          execArgv: Object.freeze([]),
+          env: Object.freeze({ FOO: "frozen-val" }),
+        });
+        const w2 = new Worker(${JSON.stringify(safeWorker)}, frozenOpts2);
+        const m2 = await new Promise((res, rej) => { w2.once("message", res); w2.once("error", rej); });
+        await w2.terminate();
+        if (!m2.ok || m2.foo !== "frozen-val") {
+          throw new Error("Frozen Worker env failed: " + JSON.stringify(m2));
+        }
+
+        // 2. Inherited process.execArgv must be validated when options or options.execArgv is omitted!
+        const origExecArgv = process.execArgv;
+        try {
+          process.execArgv = ["--import=data:text/javascript,console.log(1)"];
+          let inheritedDataErr;
+          try { new Worker(${JSON.stringify(safeWorker)}); } catch (e) { inheritedDataErr = e; }
+          if (!(inheritedDataErr instanceof NoEvalViolationError) || inheritedDataErr.violation.type !== "data_import") {
+            throw new Error("Expected inherited process.execArgv data: to be blocked (no opts), got " + String(inheritedDataErr));
+          }
+
+          let inheritedDataErr2;
+          try { new Worker(${JSON.stringify(safeWorker)}, {}); } catch (e) { inheritedDataErr2 = e; }
+          if (!(inheritedDataErr2 instanceof NoEvalViolationError) || inheritedDataErr2.violation.type !== "data_import") {
+            throw new Error("Expected inherited process.execArgv data: to be blocked (empty opts), got " + String(inheritedDataErr2));
+          }
+
+          process.execArgv = ["-e", "1+1"];
+          let inheritedEvalErr;
+          try { new Worker(${JSON.stringify(safeWorker)}); } catch (e) { inheritedEvalErr = e; }
+          if (!(inheritedEvalErr instanceof NoEvalViolationError) || inheritedEvalErr.violation.type !== "builtin_module") {
+            throw new Error("Expected inherited process.execArgv -e to be blocked, got " + String(inheritedEvalErr));
+          }
+        } finally {
+          process.execArgv = origExecArgv;
+        }
+
+        // 3. module.register("file:///...") async loader thread must be blocked under default installNoEval()!
+        if (typeof nodeModule.register === "function") {
+          let regFileErr;
+          try { nodeModule.register("file:///tmp/x.mjs"); } catch (e) { regFileErr = e; }
+          if (!(regFileErr instanceof NoEvalViolationError) || regFileErr.violation.type !== "builtin_module" || regFileErr.violation.path !== "module.register") {
+            throw new Error("Expected module.register(file://...) blocked with builtin_module, got " + String(regFileErr));
+          }
+        }
+
+        console.log("AUTO_MAINTAIN_1_2_3_OK");
+      `);
+      expect(stdout.trim()).toBe("AUTO_MAINTAIN_1_2_3_OK");
+
+      // 4. Node 20 builtinsActive honesty + idempotency
+      const { stdout: s4 } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+        const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+        const h1 = installNoEval({ blockBuiltins: true, logViolations: false });
+        const policy = globalThis[Symbol.for("no-eval.permanentPolicy")];
+        if (!hasRegisterHooks) {
+          if (policy.blockedBuiltins.length !== 0) {
+            throw new Error("Node 20 policy.blockedBuiltins must be [] when registerHooks is unavailable, got " + JSON.stringify(policy.blockedBuiltins));
+          }
+          const h2 = installNoEval({ blockBuiltins: true, logViolations: false });
+          if (!h2.isLocked()) throw new Error("Expected idempotent locked handle on Node 20");
+          const req = nodeModule.createRequire(import.meta.url);
+          let cjsErr;
+          try { req("node:vm"); } catch (e) { cjsErr = e; }
+          if (!(cjsErr instanceof NoEvalViolationError) || cjsErr.violation.type !== "builtin_module") {
+            throw new Error("Expected Node 20 CJS fallback to block require(node:vm)");
+          }
+        } else {
+          if (!policy.blockedBuiltins.includes("vm")) {
+            throw new Error("Expected vm in policy.blockedBuiltins when registerHooks is active");
+          }
+        }
+        if (!h1.isLocked()) throw new Error("Expected locked handle");
+        console.log("AUTO_MAINTAIN_4_OK");
+      `);
+      expect(s4.trim()).toBe("AUTO_MAINTAIN_4_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

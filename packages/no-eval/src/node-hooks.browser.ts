@@ -101,6 +101,10 @@ export function canEnforceNodeBuiltins(): boolean {
   return false;
 }
 
+export function canEnforceNodeWorkerGuard(): boolean {
+  return false;
+}
+
 export function installNodeHooks(
   _ctx: InstallNodeHooksContext,
 ): InstalledNodeHooksState {

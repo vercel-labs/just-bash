@@ -30,6 +30,7 @@ import {
   nativeArrayIsArray,
   nativeDefineProperty,
   nativeGetOwnPropertyDescriptor,
+  nativeGetPrototypeOf,
   nativeObjectCreate,
   nativeObjectFreeze,
   nativeObjectHasOwn,
@@ -37,6 +38,7 @@ import {
   nativeReflectApply,
   nativeReflectConstruct,
   nativeReflectGet,
+  nativeReflectOwnKeys,
   nativeString,
   nativeStringCharCodeAt,
   nativeStringFromCharCode,
@@ -254,6 +256,10 @@ export function canEnforceNodeDataImports(): boolean {
 }
 
 export function canEnforceNodeBuiltins(): boolean {
+  return nativeRegisterHooks !== undefined;
+}
+
+export function canEnforceNodeWorkerGuard(): boolean {
   return true;
 }
 
@@ -626,7 +632,6 @@ export function installNodeHooks(
     ctx.builtins.moduleList.length > 0 &&
     !safeSetHas(ctx.excludeViolationTypes, "builtin_module");
   const checkWorkerEval =
-    ctx.builtins.enabled &&
     ctx.builtins.blockWorkerEval &&
     !safeSetHas(ctx.excludeViolationTypes, "builtin_module");
   const checkNativeAddons =
@@ -892,16 +897,15 @@ export function installNodeHooks(
               isMain,
             ]);
           };
-          if (
-            ctx.installGuardedAccessor(
-              nativeModuleClass,
-              "_load",
-              moduleLoadGuard,
-              "Module._load",
-            )
-          ) {
-            builtinsActive = true;
-          }
+          // Keep CJS Module._load fallback as best-effort defense-in-depth on
+          // Node 20, while keeping `builtinsActive = false` honestly because
+          // ESM `import()` cannot be intercepted without `module.registerHooks`.
+          ctx.installGuardedAccessor(
+            nativeModuleClass,
+            "_load",
+            moduleLoadGuard,
+            "Module._load",
+          );
         }
       }
     }
@@ -915,31 +919,16 @@ export function installNodeHooks(
         specifier: unknown,
       ): unknown {
         const snap = snapshotSpecifierArg(specifier);
-        let callerInfo: ImporterInfo | undefined;
-        const getCaller = (): ImporterInfo => {
-          if (callerInfo === undefined) {
-            callerInfo = resolveAuthenticImporter(
-              registerGuard as StackBoundaryFn,
-              undefined,
-              false,
-            );
-          }
-          return callerInfo;
-        };
-        if (checkBuiltins && isBuiltinMatched(ctx.builtins.modules, "module")) {
-          const info = getCaller();
-          enforceBuiltinModule(
-            "module",
-            info.importerPath,
-            info.packageName,
-            "module.register",
-            registerGuard as StackBoundaryFn,
-          );
-        }
+        const info = resolveAuthenticImporter(
+          registerGuard as StackBoundaryFn,
+          undefined,
+          false,
+        );
+        let handledDataScheme = false;
         if (checkDataImports && snap.text !== undefined) {
           const scheme = detectDataOrBlobScheme(snap.text);
           if (scheme !== undefined) {
-            const info = getCaller();
+            handledDataScheme = true;
             enforceDataImport(
               scheme,
               info.importerPath,
@@ -947,6 +936,18 @@ export function installNodeHooks(
               registerGuard as StackBoundaryFn,
             );
           }
+        }
+        // `module.register()` spawns an async loader thread outside this
+        // realm's guards, so gate ALL non-data loader registrations as well
+        // unless explicitly opted out via `allowEval` / `allowCallers` / `allowPackages`.
+        if (!handledDataScheme) {
+          enforceBuiltinModule(
+            "module",
+            info.importerPath,
+            info.packageName,
+            "module.register",
+            registerGuard as StackBoundaryFn,
+          );
         }
         // biome-ignore lint/complexity/noArguments: preserve exact arity forwarded to node:module register()
         const len = arguments.length;
@@ -1350,12 +1351,69 @@ export function installNodeHooks(
         }
       };
 
+      const inspectInheritedProcessExecArgv = (
+        boundaryFn: StackBoundaryFn,
+      ): {
+        readonly values: readonly string[] | undefined;
+        readonly forwardValue: unknown;
+      } => {
+        if (!nativeProcess) {
+          return { values: undefined, forwardValue: undefined };
+        }
+        const procExecArgv = nativeReflectGet(nativeProcess, "execArgv");
+        const snap = snapshotExecArgv(procExecArgv);
+        if (snap.values !== undefined) {
+          inspectWorkerCliTokens(snap.values, "execArgv", boundaryFn);
+        }
+        return snap;
+      };
+
+      const cloneWorkerEnvWithPinnedNodeOptions = (
+        rawEnv: object,
+        hasNodeOpts: boolean,
+        pinnedNodeOptsVal: unknown,
+      ): Record<PropertyKey, unknown> => {
+        const clonedEnv = {} as Record<PropertyKey, unknown>;
+        const envKeys = nativeReflectOwnKeys(rawEnv);
+        for (let i = 0; i < envKeys.length; i++) {
+          const key = envKeys[i];
+          if (key === "NODE_OPTIONS") {
+            continue;
+          }
+          const desc = nativeGetOwnPropertyDescriptor(rawEnv, key);
+          if (!desc || !desc.enumerable) {
+            continue;
+          }
+          const val = nativeObjectHasOwn(desc, "value")
+            ? desc.value
+            : typeof desc.get === "function"
+              ? nativeReflectApply(desc.get, rawEnv, EMPTY_ARGS)
+              : undefined;
+          nativeDefineProperty(
+            clonedEnv,
+            key,
+            createNullProtoDataDescriptor(val, true, true, true),
+          );
+        }
+        if (hasNodeOpts) {
+          nativeDefineProperty(
+            clonedEnv,
+            "NODE_OPTIONS",
+            createNullProtoDataDescriptor(pinnedNodeOptsVal, true, true, true),
+          );
+        }
+        return clonedEnv;
+      };
+
       const workerConstructTrap = function noEvalWorkerConstructTrap(
         target: (...args: unknown[]) => unknown,
         args: unknown[],
         newTarget: (...ctorArgs: unknown[]) => unknown,
       ): object {
-        const pinnedArgs = new NativeArray<unknown>(args.length);
+        const boundary = workerConstructTrap as StackBoundaryFn;
+        const pinnedArgs = new NativeArray<unknown>(
+          args.length < 2 ? 2 : args.length,
+        );
         for (let i = 0; i < args.length; i++) {
           defineIndexProperty(pinnedArgs, i, args[i]);
         }
@@ -1371,74 +1429,60 @@ export function installNodeHooks(
                 scheme,
                 undefined,
                 `worker_threads.Worker(${scheme})`,
-                workerConstructTrap as StackBoundaryFn,
+                boundary,
               );
             }
           }
         }
 
-        // 3b. Inspect and ALWAYS pin `options` (`eval`, `execArgv`, `env`) to
-        // defeat Proxy TOCTOU, sibling-getter mutations, and `NODE_OPTIONS`.
+        // 3b. Inspect and clone `options` into a fresh plain object (never a
+        // Proxy over frozen user options!) pinning `eval`, `execArgv` (including
+        // inherited `process.execArgv`), and `env` (`NODE_OPTIONS`).
         const options = args.length > 1 ? args[1] : undefined;
         if (isObjectLike(options)) {
           const wantsEval = Boolean(nativeReflectGet(options, "eval"));
           if (wantsEval && checkWorkerEval) {
             const path = "worker_threads.Worker(eval)";
-            if (
-              ctx.shouldBlock(
-                "builtin_module",
-                workerConstructTrap as StackBoundaryFn,
-              )
-            ) {
+            if (ctx.shouldBlock("builtin_module", boundary)) {
               const message = `${path} is blocked by no-eval`;
               const violation = ctx.recordViolation(
                 "builtin_module",
                 path,
                 message,
-                {
-                  boundaryFn: workerConstructTrap as StackBoundaryFn,
-                  mode: "block",
-                },
+                { boundaryFn: boundary, mode: "block" },
               );
               throw new NoEvalViolationError(message, violation);
             }
-            if (
-              ctx.shouldAudit(
-                "builtin_module",
-                workerConstructTrap as StackBoundaryFn,
-              )
-            ) {
+            if (ctx.shouldAudit("builtin_module", boundary)) {
               ctx.recordViolation(
                 "builtin_module",
                 path,
                 `${path} called (audit mode)`,
-                {
-                  boundaryFn: workerConstructTrap as StackBoundaryFn,
-                  mode: "audit",
-                },
+                { boundaryFn: boundary, mode: "audit" },
               );
             }
           }
 
           const rawExecArgv = nativeReflectGet(options, "execArgv");
-          const execArgvSnap = snapshotExecArgv(rawExecArgv);
-          if (execArgvSnap.values !== undefined) {
-            inspectWorkerCliTokens(
-              execArgvSnap.values,
-              "execArgv",
-              workerConstructTrap as StackBoundaryFn,
-            );
+          let finalExecArgv: unknown;
+          if (rawExecArgv === undefined) {
+            const inheritedSnap = inspectInheritedProcessExecArgv(boundary);
+            finalExecArgv = inheritedSnap.forwardValue;
+          } else {
+            const execArgvSnap = snapshotExecArgv(rawExecArgv);
+            if (execArgvSnap.values !== undefined) {
+              inspectWorkerCliTokens(execArgvSnap.values, "execArgv", boundary);
+            }
+            finalExecArgv = execArgvSnap.forwardValue;
           }
 
           const rawEnv = nativeReflectGet(options, "env");
-          let pinnedEnv: unknown = rawEnv;
+          let finalEnv: unknown = rawEnv;
           if (
             rawEnv === undefined ||
             (shareEnvSymbol !== undefined && rawEnv === shareEnvSymbol)
           ) {
-            inspectInheritedProcessNodeOptions(
-              workerConstructTrap as StackBoundaryFn,
-            );
+            inspectInheritedProcessNodeOptions(boundary);
           } else if (isObjectLike(rawEnv)) {
             const rawNodeOpts = nativeReflectGet(rawEnv, "NODE_OPTIONS");
             const hasNodeOpts =
@@ -1453,51 +1497,90 @@ export function installNodeHooks(
               inspectWorkerCliTokens(
                 parseNodeOptionsEnvVar(pinnedNodeOptsVal),
                 "NODE_OPTIONS",
-                workerConstructTrap as StackBoundaryFn,
+                boundary,
               );
             }
-            pinnedEnv = new nativeProxy(
+            finalEnv = cloneWorkerEnvWithPinnedNodeOptions(
               rawEnv,
-              createNullProtoProxyHandler({
-                get(t, prop, _receiver) {
-                  if (prop === "NODE_OPTIONS") return pinnedNodeOptsVal;
-                  return nativeReflectGet(t, prop, t);
-                },
-                getOwnPropertyDescriptor(t, prop) {
-                  const d = nativeGetOwnPropertyDescriptor(t, prop);
-                  if (prop === "NODE_OPTIONS" && d && d.configurable) {
-                    if (!hasNodeOpts) {
-                      return undefined;
-                    }
-                    return createNullProtoDataDescriptor(
-                      pinnedNodeOptsVal,
-                      true,
-                      Boolean(d.enumerable),
-                      true,
-                    );
-                  }
-                  return d;
-                },
-              }),
+              hasNodeOpts,
+              pinnedNodeOptsVal,
             );
           }
 
-          const pinnedOptions = new nativeProxy(
-            options,
-            createNullProtoProxyHandler({
-              get(t, prop, _receiver) {
-                if (prop === "eval") return wantsEval;
-                if (prop === "execArgv") return execArgvSnap.forwardValue;
-                if (prop === "env") return pinnedEnv;
-                return nativeReflectGet(t, prop, t);
-              },
-            }),
+          // Clone own enumerable properties into a fresh object preserving the
+          // prototype chain while shadowing `eval`, `execArgv`, and `env` with
+          // verified own data properties (immune to frozen-object Proxy invariants
+          // and sibling-getter TOCTOU mutations).
+          const clonedOptions = nativeObjectCreate(
+            nativeGetPrototypeOf(options),
+          ) as Record<PropertyKey, unknown>;
+          const optKeys = nativeReflectOwnKeys(options);
+          for (let i = 0; i < optKeys.length; i++) {
+            const key = optKeys[i];
+            if (key === "eval" || key === "execArgv" || key === "env") {
+              continue;
+            }
+            const desc = nativeGetOwnPropertyDescriptor(options, key);
+            if (!desc || !desc.enumerable) {
+              continue;
+            }
+            const val = nativeObjectHasOwn(desc, "value")
+              ? desc.value
+              : typeof desc.get === "function"
+                ? nativeReflectApply(desc.get, options, EMPTY_ARGS)
+                : undefined;
+            nativeDefineProperty(
+              clonedOptions,
+              key,
+              createNullProtoDataDescriptor(val, true, true, true),
+            );
+          }
+          nativeDefineProperty(
+            clonedOptions,
+            "eval",
+            createNullProtoDataDescriptor(wantsEval, true, true, true),
           );
-          defineIndexProperty(pinnedArgs, 1, pinnedOptions);
+          if (finalExecArgv !== undefined) {
+            nativeDefineProperty(
+              clonedOptions,
+              "execArgv",
+              createNullProtoDataDescriptor(finalExecArgv, true, true, true),
+            );
+          }
+          if (rawEnv !== undefined) {
+            nativeDefineProperty(
+              clonedOptions,
+              "env",
+              createNullProtoDataDescriptor(finalEnv, true, true, true),
+            );
+          }
+          defineIndexProperty(pinnedArgs, 1, clonedOptions);
         } else {
-          inspectInheritedProcessNodeOptions(
-            workerConstructTrap as StackBoundaryFn,
-          );
+          const inheritedSnap = inspectInheritedProcessExecArgv(boundary);
+          inspectInheritedProcessNodeOptions(boundary);
+          if (args.length < 2 || options === undefined) {
+            if (inheritedSnap.forwardValue !== undefined) {
+              const clonedOptions = {} as Record<PropertyKey, unknown>;
+              nativeDefineProperty(
+                clonedOptions,
+                "eval",
+                createNullProtoDataDescriptor(false, true, true, true),
+              );
+              nativeDefineProperty(
+                clonedOptions,
+                "execArgv",
+                createNullProtoDataDescriptor(
+                  inheritedSnap.forwardValue,
+                  true,
+                  true,
+                  true,
+                ),
+              );
+              defineIndexProperty(pinnedArgs, 1, clonedOptions);
+            } else if (args.length < 2) {
+              pinnedArgs.length = args.length;
+            }
+          }
         }
 
         return nativeReflectConstruct(target, pinnedArgs, newTarget);

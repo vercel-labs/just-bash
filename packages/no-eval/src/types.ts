@@ -53,7 +53,10 @@ export interface NoEvalBuiltinsOptions {
   readonly allowPackages?: readonly NoEvalBuiltinPackageAllowRule[];
   /** Block native `.node` addon loading via `process.dlopen` (default: `false`). */
   readonly blockNativeAddons?: boolean;
-  /** Block `new worker_threads.Worker(code, { eval: true })` (default: `true` when `blockBuiltins` is enabled). */
+  /**
+   * Optional override for top-level `blockWorkerEval`. When omitted, inherits
+   * the top-level `blockWorkerEval` option (default: `true`).
+   */
   readonly blockWorkerEval?: boolean;
 }
 
@@ -159,10 +162,15 @@ export interface InstallNoEvalOptions {
    */
   blockDataImports?: boolean;
   /**
-   * Node.js built-in module and native addon gating (default: `true`).
-   * Pass `true` (default) to block `DEFAULT_BLOCKED_BUILTINS` and
-   * `worker_threads.Worker({ eval: true })`, `false` to disable, an explicit
-   * array of built-in module names, or a `NoEvalBuiltinsOptions` object.
+   * Block `new worker_threads.Worker(code, { eval: true })` and eval flags
+   * (`-e` / `--eval` / `-p` / `--print`) in `Worker` `execArgv` / `NODE_OPTIONS`
+   * without blocking legitimate file-based `worker_threads` usage (default: `true`).
+   */
+  blockWorkerEval?: boolean;
+  /**
+   * Opt-in Node.js built-in module and native addon gating (default: `false`).
+   * Pass `true` to block `DEFAULT_BLOCKED_BUILTINS`, an explicit array of
+   * built-in module names, or a `NoEvalBuiltinsOptions` object.
    */
   blockBuiltins?:
     | boolean

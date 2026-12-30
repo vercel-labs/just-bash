@@ -265,7 +265,9 @@ function resolveAllowPackageRules(
   return nativeObjectFreeze(out);
 }
 
-function createDisabledBuiltinsConfig(): ResolvedBuiltinsConfig {
+function createDisabledBuiltinsConfig(
+  blockWorkerEval: boolean,
+): ResolvedBuiltinsConfig {
   const cfg = nativeObjectCreate(null) as Record<string, unknown>;
   nativeDefineProperty(
     cfg,
@@ -300,18 +302,19 @@ function createDisabledBuiltinsConfig(): ResolvedBuiltinsConfig {
   nativeDefineProperty(
     cfg,
     "blockWorkerEval",
-    createNullProtoDataDescriptor(false, false, true, false),
+    createNullProtoDataDescriptor(blockWorkerEval, false, true, false),
   );
   return nativeObjectFreeze(cfg) as unknown as ResolvedBuiltinsConfig;
 }
 
 export function resolveBuiltinsOptions(
   raw: InstallNoEvalOptions["blockBuiltins"],
+  topLevelBlockWorkerEval = true,
 ): ResolvedBuiltinsConfig {
-  if (raw === false) {
-    return createDisabledBuiltinsConfig();
+  if (raw === undefined || raw === false) {
+    return createDisabledBuiltinsConfig(topLevelBlockWorkerEval);
   }
-  if (raw === undefined || raw === true) {
+  if (raw === true) {
     const resolvedDefault = resolveBuiltinNameList(
       DEFAULT_BLOCKED_BUILTINS,
       "blockBuiltins",
@@ -345,7 +348,12 @@ export function resolveBuiltinsOptions(
     nativeDefineProperty(
       cfg,
       "blockWorkerEval",
-      createNullProtoDataDescriptor(true, false, true, false),
+      createNullProtoDataDescriptor(
+        topLevelBlockWorkerEval,
+        false,
+        true,
+        false,
+      ),
     );
     return nativeObjectFreeze(cfg) as unknown as ResolvedBuiltinsConfig;
   }
@@ -385,7 +393,12 @@ export function resolveBuiltinsOptions(
     nativeDefineProperty(
       cfg,
       "blockWorkerEval",
-      createNullProtoDataDescriptor(true, false, true, false),
+      createNullProtoDataDescriptor(
+        topLevelBlockWorkerEval,
+        false,
+        true,
+        false,
+      ),
     );
     return nativeObjectFreeze(cfg) as unknown as ResolvedBuiltinsConfig;
   }
@@ -436,7 +449,7 @@ export function resolveBuiltinsOptions(
       "no-eval: blockBuiltins.blockWorkerEval must be a boolean",
     );
   }
-  const blockWorkerEval = rawWorkerEval ?? true;
+  const blockWorkerEval = rawWorkerEval ?? topLevelBlockWorkerEval;
 
   const cfg = nativeObjectCreate(null) as Record<string, unknown>;
   nativeDefineProperty(
