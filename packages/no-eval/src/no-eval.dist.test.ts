@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
@@ -117,13 +117,13 @@ describe("no-eval dist and package release verification", () => {
   });
 
   it("enforces protoPollution seal and strict modes cleanly in browser bundles", () => {
-    const browserUrl = path.join(distDir, "browser.js");
+    const browserUrl = pathToFileURL(path.join(distDir, "browser.js")).href;
     const sealOut = execFileSync(
       process.execPath,
       [
         "--input-type=module",
         "-e",
-        `import { installNoEval, DEFAULT_BLOCKED_BUILTINS } from ${JSON.stringify(`file://${browserUrl}`)};
+        `import { installNoEval, DEFAULT_BLOCKED_BUILTINS } from ${JSON.stringify(browserUrl)};
 if (!Array.isArray(DEFAULT_BLOCKED_BUILTINS) || !DEFAULT_BLOCKED_BUILTINS.includes("vm")) {
   throw new Error("Missing DEFAULT_BLOCKED_BUILTINS in browser bundle");
 }
@@ -151,7 +151,7 @@ console.log("BROWSER_SEAL_OK");`,
       [
         "--input-type=module",
         "-e",
-        `import { installNoEval, NoEvalViolationError } from ${JSON.stringify(`file://${browserUrl}`)};
+        `import { installNoEval, NoEvalViolationError } from ${JSON.stringify(browserUrl)};
 const h = installNoEval({ protoPollution: "strict", logViolations: false });
 if (!h.isLocked() || h.getPatchFailures().length !== 0) {
   throw new Error("Browser strict installNoEval failed: " + JSON.stringify(h.getPatchFailures()));

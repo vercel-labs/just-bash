@@ -2515,34 +2515,156 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           else process.env.NODE_OPTIONS = prevNodeOpts;
         }
 
-        // 4c. Finding #73: lazy getter cannot mutate pinned eval/execArgv/env on clonedOptions
-        let getterMutateErr = null;
+        // 4c. Finding #73: lazy getter receives original options as this so
+        // this.eval = true mutates options (NOT clonedOptions), leaving
+        // clonedOptions.eval pinned to false (Node rejects filename with ERR_WORKER_PATH).
+        let workerPathErr = null;
         try {
           new Worker("throw new Error('EVAL_MUTATED')", {
             eval: false,
             execArgv: [],
             get argv() {
-              try {
-                this.eval = true;
-              } catch (e) {
-                getterMutateErr = e;
-              }
-              try {
-                this.env.NODE_OPTIONS = "--import=data:text/javascript,export%20default%201";
-              } catch {}
+              this.eval = true;
               return [];
             },
           });
-        } catch {
-          // Expected ENOENT / ERR_WORKER_PATH since eval stayed false
+        } catch (e) {
+          workerPathErr = e;
         }
-        if (!(getterMutateErr instanceof TypeError)) {
-          throw new Error("Expected pinned clonedOptions.eval to be non-writable (Finding #73)");
+        if (!workerPathErr || workerPathErr.code !== "ERR_WORKER_PATH") {
+          throw new Error("Expected clonedOptions.eval to stay false (ERR_WORKER_PATH), got " + String(workerPathErr));
+        }
+
+        // 8a. vercel[bot]: Class with #private field getter on options works cleanly (this === options)
+        class PrivateFieldWorkerOpts {
+          #wd;
+          constructor(wd) {
+            this.#wd = wd;
+            this.execArgv = [];
+          }
+          get workerData() {
+            return this.#wd;
+          }
+        }
+        const privOpts = new PrivateFieldWorkerOpts("PRIVATE_FIELD_OK");
+        const wPriv = new Worker(${JSON.stringify(safeWorker)}, privOpts);
+        const mPriv = await new Promise((res, rej) => { wPriv.once("message", res); wPriv.once("error", rej); });
+        await wPriv.terminate();
+        if (!mPriv.ok || mPriv.wd !== "PRIVATE_FIELD_OK") {
+          throw new Error("Expected #private field getter on options to work, got " + JSON.stringify(mPriv));
+        }
+
+        // 8b. vercel[bot]: SHARE_ENV lazy getter mutating process.env.NODE_OPTIONS must be blocked!
+        const prevShareEnvOpts = process.env.NODE_OPTIONS;
+        delete process.env.NODE_OPTIONS;
+        let shareEnvGetterErr = null;
+        try {
+          const { SHARE_ENV } = await import("node:worker_threads");
+          new Worker(${JSON.stringify(safeWorker)}, {
+            env: SHARE_ENV,
+            execArgv: [],
+            get name() {
+              process.env.NODE_OPTIONS = "--import=data:text/javascript,export%20default%201";
+              return "w";
+            },
+          });
+        } catch (e) {
+          shareEnvGetterErr = e;
+        } finally {
+          if (prevShareEnvOpts === undefined) delete process.env.NODE_OPTIONS;
+          else process.env.NODE_OPTIONS = prevShareEnvOpts;
+        }
+        if (!(shareEnvGetterErr instanceof NoEvalViolationError) || shareEnvGetterErr.violation.type !== "data_import") {
+          throw new Error("Expected SHARE_ENV lazy getter NODE_OPTIONS mutation to throw NoEvalViolationError(data_import), got " + String(shareEnvGetterErr));
+        }
+
+        // 8c. auto-maintain: Plain non-URL object { href: safeWorker } must NOT be coerced into a valid Worker path!
+        let badArgErr = null;
+        try {
+          new Worker({ href: ${JSON.stringify(safeWorker)} }, { execArgv: [] });
+        } catch (e) {
+          badArgErr = e;
+        }
+        if (!badArgErr || badArgErr.code !== "ERR_INVALID_ARG_TYPE") {
+          throw new Error("Expected ERR_INVALID_ARG_TYPE for plain { href } Worker arg, got " + String(badArgErr));
         }
 
         console.log("AUTO_MAINTAIN_ROUND2_OK");
       `);
       expect(s7.trim()).toBe("AUTO_MAINTAIN_ROUND2_OK");
+
+      // 8d & 8e. auto-maintain: WHATWG-normalized `node:` URL matching in registerHooks,
+      // process.binding("contextify"/"spawn_sync") gating, and module.registerHooks blocking
+      const { stdout: s8 } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ blockBuiltins: true, logViolations: false });
+
+        // 8d. WHATWG-obfuscated node: URLs returned by post-install registerHooks must be blocked!
+        if (typeof nodeModule.registerHooks === "function") {
+          nodeModule.registerHooks({
+            resolve(spec, ctx, next) {
+              if (spec === "x:upper-node-vm") {
+                return { url: "NODE:vm", shortCircuit: true };
+              }
+              if (spec === "x:ctrl-node-vm") {
+                return { url: "\\x01no\\tde:vm", shortCircuit: true };
+              }
+              return next(spec, ctx);
+            },
+          });
+          for (const spec of ["x:upper-node-vm", "x:ctrl-node-vm"]) {
+            let caught = null;
+            try {
+              await import(spec);
+            } catch (e) {
+              caught = e;
+            }
+            if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+              throw new Error("Expected " + spec + " blocked with builtin_module, got " + String(caught));
+            }
+          }
+        }
+
+        // 8e. process.binding("contextify") & process.binding("spawn_sync") blocked when blockBuiltins: true
+        if (typeof process.binding === "function") {
+          for (const bindingName of ["contextify", "spawn_sync"]) {
+            let caught = null;
+            try {
+              process.binding(bindingName);
+            } catch (e) {
+              caught = e;
+            }
+            if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+              throw new Error("Expected process.binding(" + bindingName + ") blocked with builtin_module, got " + String(caught));
+            }
+          }
+        }
+
+        console.log("AUTO_MAINTAIN_ROUND3_BUILTINS_OK");
+      `);
+      expect(s8.trim()).toBe("AUTO_MAINTAIN_ROUND3_BUILTINS_OK");
+
+      // 8f. module.registerHooks(...) blocked outright when blockBuiltins includes "module"
+      const { stdout: s8f } = runIsolated(`
+        import * as nodeModule from "node:module";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+        installNoEval({ blockBuiltins: ["module"], logViolations: false });
+        if (typeof nodeModule.registerHooks === "function") {
+          let caught = null;
+          try {
+            nodeModule.registerHooks({ resolve(s, c, n) { return n(s, c); } });
+          } catch (e) {
+            caught = e;
+          }
+          if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module" || caught.violation.path !== "module.registerHooks") {
+            throw new Error("Expected module.registerHooks blocked when blockBuiltins includes module, got " + String(caught));
+          }
+        }
+        console.log("AUTO_MAINTAIN_ROUND3_REGHOOKS_OK");
+      `);
+      expect(s8f.trim()).toBe("AUTO_MAINTAIN_ROUND3_REGHOOKS_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

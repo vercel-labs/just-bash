@@ -35,6 +35,7 @@ import {
   nativeObjectCreate,
   nativeObjectFreeze,
   nativeObjectHasOwn,
+  nativeObjectProto,
   nativeProxy,
   nativeReflectApply,
   nativeReflectConstruct,
@@ -101,18 +102,23 @@ type ModuleLoadFn = (
 ) => unknown;
 
 type GetBuiltinModuleFn = (id: unknown) => unknown;
+type ProcessBindingFn = (name: unknown) => unknown;
 type DlopenFn = (...args: unknown[]) => unknown;
 
 // Capture Node process & module intrinsics ONCE at module load.
 const nativeProcess:
   | (object & {
       getBuiltinModule?: GetBuiltinModuleFn;
+      binding?: ProcessBindingFn;
+      _linkedBinding?: ProcessBindingFn;
       dlopen?: DlopenFn;
     })
   | undefined =
   typeof process !== "undefined" && isObjectLike(process)
     ? (process as unknown as object & {
         getBuiltinModule?: GetBuiltinModuleFn;
+        binding?: ProcessBindingFn;
+        _linkedBinding?: ProcessBindingFn;
         dlopen?: DlopenFn;
       })
     : undefined;
@@ -120,6 +126,16 @@ const nativeProcess:
 const nativeGetBuiltinModule: GetBuiltinModuleFn | undefined =
   nativeProcess && typeof nativeProcess.getBuiltinModule === "function"
     ? nativeProcess.getBuiltinModule
+    : undefined;
+
+const nativeProcessBinding: ProcessBindingFn | undefined =
+  nativeProcess && typeof nativeProcess.binding === "function"
+    ? nativeProcess.binding
+    : undefined;
+
+const nativeProcessLinkedBinding: ProcessBindingFn | undefined =
+  nativeProcess && typeof nativeProcess._linkedBinding === "function"
+    ? nativeProcess._linkedBinding
     : undefined;
 
 const nativeDlopen: DlopenFn | undefined =
@@ -331,6 +347,112 @@ function detectDataOrBlobScheme(raw: string): "data:" | "blob:" | undefined {
   if (prefix === "data:") return "data:";
   if (prefix === "blob:") return "blob:";
   return undefined;
+}
+
+/**
+ * WHATWG URL-compliant `node:` URL extractor.
+ *
+ * Strips leading C0 control/space bytes (`<= 0x20`), skips embedded `\t`,
+ * `\n`, `\r`, matches ASCII case-insensitive `"node:"`, and returns the
+ * normalized built-in module name (or `undefined` for non-`node:` URLs).
+ */
+function extractNormalizedNodeBuiltinUrl(raw: string): string | undefined {
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    const code = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+    if (code <= 0x20) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  if (i >= len) {
+    return undefined;
+  }
+  // Fast path: first non-C0 char must be 'n' or 'N'.
+  const first = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+  if (first !== 0x6e && first !== 0x4e) {
+    return undefined;
+  }
+  let matched = 0;
+  // Expected: 'n'(0x6e), 'o'(0x6f), 'd'(0x64), 'e'(0x65), ':'(0x3a)
+  while (i < len && matched < 5) {
+    const code = nativeReflectApply(nativeStringCharCodeAt, raw, [i]);
+    i += 1;
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      continue;
+    }
+    const lower = code >= 0x41 && code <= 0x5a ? code + 0x20 : code;
+    if (
+      (matched === 0 && lower === 0x6e) ||
+      (matched === 1 && lower === 0x6f) ||
+      (matched === 2 && lower === 0x64) ||
+      (matched === 3 && lower === 0x65) ||
+      (matched === 4 && lower === 0x3a)
+    ) {
+      matched += 1;
+    } else {
+      return undefined;
+    }
+  }
+  if (matched !== 5) {
+    return undefined;
+  }
+  // Collect remainder stripping WHATWG-ignored embedded TAB/LF/CR and trailing C0/space
+  let end = len;
+  while (end > i) {
+    const code = nativeReflectApply(nativeStringCharCodeAt, raw, [end - 1]);
+    if (code <= 0x20) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  let rest = "";
+  for (let j = i; j < end; j++) {
+    const code = nativeReflectApply(nativeStringCharCodeAt, raw, [j]);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      continue;
+    }
+    rest += nativeReflectApply(nativeStringSlice, raw, [j, j + 1]);
+  }
+  return normalizeRuntimeBuiltinSpecifier(rest);
+}
+
+function mapProcessBindingToBuiltin(name: string): string | undefined {
+  if (name === "contextify") return "vm";
+  if (name === "spawn_sync" || name === "process_wrap") return "child_process";
+  if (name === "inspector") return "inspector";
+  return undefined;
+}
+
+/**
+ * Snapshot a `worker_threads.Worker` `filename` argument WITHOUT coercing
+ * non-string / non-`URL` plain objects (so `{ href: "/tmp/w.js" }` is passed
+ * through untouched and Node natively throws `ERR_INVALID_ARG_TYPE`).
+ */
+function snapshotWorkerFilenameArg(raw: unknown): {
+  readonly text: string | undefined;
+  readonly forwardArg: unknown;
+} {
+  if (typeof raw === "string") {
+    return { text: raw, forwardArg: raw };
+  }
+  if (isObjectLike(raw) && nativeUrlHrefGet !== undefined) {
+    try {
+      const href = nativeReflectApply(nativeUrlHrefGet, raw, EMPTY_ARGS);
+      if (typeof href === "string") {
+        return {
+          text: href,
+          forwardArg: NativeURL !== undefined ? new NativeURL(href) : href,
+        };
+      }
+    } catch {
+      // Not a genuine URL instance; forward untouched so Node rejects it.
+    }
+  }
+  return { text: undefined, forwardArg: raw };
 }
 
 function snapshotSpecifierArg(raw: unknown): {
@@ -745,7 +867,9 @@ export function installNodeHooks(
     }
 
     if (checkBuiltins && typeof specifier === "string") {
-      const normalized = normalizeRuntimeBuiltinSpecifier(specifier);
+      const normalized =
+        extractNormalizedNodeBuiltinUrl(specifier) ??
+        normalizeRuntimeBuiltinSpecifier(specifier);
       if (isBuiltinMatched(ctx.builtins.modules, normalized)) {
         checkedBuiltin = normalized;
         const info = getImporter();
@@ -780,12 +904,10 @@ export function installNodeHooks(
             enforceDataImport(scheme, info.importerPath, undefined, boundaryFn);
           }
         }
-        if (
-          checkBuiltins &&
-          nativeReflectApply(nativeStringStartsWith, resolvedUrl, ["node:"])
-        ) {
-          const normalized = normalizeRuntimeBuiltinSpecifier(resolvedUrl);
+        if (checkBuiltins) {
+          const normalized = extractNormalizedNodeBuiltinUrl(resolvedUrl);
           if (
+            normalized !== undefined &&
             normalized !== checkedBuiltin &&
             isBuiltinMatched(ctx.builtins.modules, normalized)
           ) {
@@ -1085,15 +1207,13 @@ export function installNodeHooks(
                       );
                     }
                   }
-                  if (
-                    checkBuiltins &&
-                    nativeReflectApply(nativeStringStartsWith, targetUrl, [
-                      "node:",
-                    ])
-                  ) {
+                  if (checkBuiltins) {
                     const normalized =
-                      normalizeRuntimeBuiltinSpecifier(targetUrl);
-                    if (isBuiltinMatched(ctx.builtins.modules, normalized)) {
+                      extractNormalizedNodeBuiltinUrl(targetUrl);
+                    if (
+                      normalized !== undefined &&
+                      isBuiltinMatched(ctx.builtins.modules, normalized)
+                    ) {
                       const loadCaller = resolveAuthenticImporter(
                         wrappedLoad as StackBoundaryFn,
                         undefined,
@@ -1270,6 +1390,59 @@ export function installNodeHooks(
       getBuiltinGuard,
       "process.getBuiltinModule",
     );
+  }
+
+  // 2b. process.binding & process._linkedBinding guards when vm / child_process / inspector are blocked
+  if (
+    checkBuiltins &&
+    nativeProcess &&
+    (isBuiltinMatched(ctx.builtins.modules, "vm") ||
+      isBuiltinMatched(ctx.builtins.modules, "child_process") ||
+      isBuiltinMatched(ctx.builtins.modules, "inspector"))
+  ) {
+    const installBindingGuard = (
+      propName: "binding" | "_linkedBinding",
+      origFn: ProcessBindingFn,
+    ): void => {
+      const bindingGuard: ProcessBindingFn = function noEvalProcessBindingGuard(
+        this: unknown,
+        name: unknown,
+      ): unknown {
+        if (typeof name === "string") {
+          const mapped = mapProcessBindingToBuiltin(name);
+          if (
+            mapped !== undefined &&
+            isBuiltinMatched(ctx.builtins.modules, mapped)
+          ) {
+            const info = resolveAuthenticImporter(
+              bindingGuard as StackBoundaryFn,
+              undefined,
+              false,
+            );
+            enforceBuiltinModule(
+              mapped,
+              info.importerPath,
+              info.packageName,
+              `process.${propName}(${name})`,
+              bindingGuard as StackBoundaryFn,
+            );
+          }
+        }
+        return nativeReflectApply(origFn, this ?? nativeProcess, [name]);
+      };
+      ctx.installGuardedAccessor(
+        nativeProcess,
+        propName,
+        bindingGuard,
+        `process.${propName}`,
+      );
+    };
+    if (nativeProcessBinding) {
+      installBindingGuard("binding", nativeProcessBinding);
+    }
+    if (nativeProcessLinkedBinding) {
+      installBindingGuard("_linkedBinding", nativeProcessLinkedBinding);
+    }
   }
 
   // 3. worker_threads.Worker guard (active whenever blockDataImports OR blockWorkerEval)
@@ -1460,9 +1633,11 @@ export function installNodeHooks(
           defineIndexProperty(pinnedArgs, i, args[i]);
         }
 
-        // 3a. Snapshot and inspect args[0] (`filename` string / URL / object)
+        // 3a. Snapshot and inspect args[0] (`filename` string or genuine URL only;
+        // never coerce plain objects like `{ href: "..." }` so Node natively
+        // throws `ERR_INVALID_ARG_TYPE`).
         if (args.length > 0) {
-          const fileSnap = snapshotSpecifierArg(args[0]);
+          const fileSnap = snapshotWorkerFilenameArg(args[0]);
           defineIndexProperty(pinnedArgs, 0, fileSnap.forwardArg);
           if (checkDataImports && fileSnap.text !== undefined) {
             const scheme = detectDataOrBlobScheme(fileSnap.text);
@@ -1558,13 +1733,56 @@ export function installNodeHooks(
             );
           }
 
-          // Copy own descriptors verbatim (without eagerly invoking unknown or
-          // unrelated getters, while preserving non-enumerable properties like
-          // `workerData` and `transferList`) and ALWAYS shadow `eval`,
-          // `execArgv`, and `env` with verified own data properties.
-          const clonedOptions = nativeObjectCreate(
-            nativeGetPrototypeOf(options),
-          ) as Record<PropertyKey, unknown>;
+          const isInheritedExecArgv = rawExecArgv === undefined;
+          const isShareEnv =
+            shareEnvSymbol !== undefined && rawEnv === shareEnvSymbol;
+
+          const wrapOptionAccessor = (
+            desc: PropertyDescriptor,
+          ): PropertyDescriptor => {
+            const origGet = desc.get;
+            const origSet = desc.set;
+            const boundGet =
+              typeof origGet === "function"
+                ? function noEvalBoundWorkerOptionGet(): unknown {
+                    const value = nativeReflectApply(
+                      origGet,
+                      options,
+                      EMPTY_ARGS,
+                    );
+                    if (isShareEnv) {
+                      inspectInheritedProcessNodeOptions(boundary);
+                    }
+                    if (isInheritedExecArgv) {
+                      inspectInheritedProcessExecArgv(boundary);
+                    }
+                    return value;
+                  }
+                : undefined;
+            const boundSet =
+              typeof origSet === "function"
+                ? function noEvalBoundWorkerOptionSet(val: unknown): void {
+                    nativeReflectApply(origSet, options, [val]);
+                  }
+                : undefined;
+            return createNullProtoAccessorDescriptor(
+              boundGet,
+              boundSet,
+              Boolean(desc.enumerable),
+              Boolean(desc.configurable),
+            );
+          };
+
+          // Copy own descriptors verbatim (binding accessors to original
+          // `options` so `#private` fields / `WeakMap`s work and post-getter
+          // `SHARE_ENV` / inherited `execArgv` re-validation closes TOCTOU,
+          // without eagerly invoking unknown getters) and ALWAYS shadow `eval`,
+          // `execArgv`, and `env` with frozen own data properties.
+          const optionsProto = nativeGetPrototypeOf(options);
+          const clonedOptions = nativeObjectCreate(optionsProto) as Record<
+            PropertyKey,
+            unknown
+          >;
           const optKeys = nativeReflectOwnKeys(options);
           for (let i = 0; i < optKeys.length; i++) {
             const key = optKeys[i];
@@ -1582,14 +1800,48 @@ export function installNodeHooks(
                   Boolean(desc.enumerable),
                   Boolean(desc.configurable),
                 )
-              : createNullProtoAccessorDescriptor(
-                  desc.get,
-                  desc.set,
-                  Boolean(desc.enumerable),
-                  Boolean(desc.configurable),
-                );
+              : wrapOptionAccessor(desc);
             nativeDefineProperty(clonedOptions, key, safeDesc);
           }
+
+          // Also bind inherited prototype accessors (e.g. class getters reading
+          // `#private` fields or mutating `process.env.NODE_OPTIONS`) to
+          // `options` while stopping at `Object.prototype` / `null`.
+          let curProto: object | null = optionsProto;
+          for (
+            let depth = 0;
+            depth < 32 && curProto !== null && curProto !== nativeObjectProto;
+            depth++
+          ) {
+            const protoKeys = nativeReflectOwnKeys(curProto);
+            for (let i = 0; i < protoKeys.length; i++) {
+              const key = protoKeys[i];
+              if (
+                key === "eval" ||
+                key === "execArgv" ||
+                key === "env" ||
+                key === "constructor" ||
+                nativeObjectHasOwn(clonedOptions, key)
+              ) {
+                continue;
+              }
+              const pDesc = nativeGetOwnPropertyDescriptor(curProto, key);
+              if (
+                pDesc &&
+                !nativeObjectHasOwn(pDesc, "value") &&
+                (typeof pDesc.get === "function" ||
+                  typeof pDesc.set === "function")
+              ) {
+                nativeDefineProperty(
+                  clonedOptions,
+                  key,
+                  wrapOptionAccessor(pDesc),
+                );
+              }
+            }
+            curProto = nativeGetPrototypeOf(curProto);
+          }
+
           nativeDefineProperty(
             clonedOptions,
             "eval",
