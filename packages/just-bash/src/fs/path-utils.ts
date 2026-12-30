@@ -7,16 +7,16 @@
  */
 
 /** Maximum depth for symlink resolution loops. */
-export const MAX_SYMLINK_DEPTH = 40;
+export const MAX_SYMLINK_DEPTH: number = 40;
 
 /** Default directory permissions. */
-export const DEFAULT_DIR_MODE = 0o755;
+export const DEFAULT_DIR_MODE: number = 0o755;
 
 /** Default file permissions. */
-export const DEFAULT_FILE_MODE = 0o644;
+export const DEFAULT_FILE_MODE: number = 0o644;
 
 /** Default symlink permissions. */
-export const SYMLINK_MODE = 0o777;
+export const SYMLINK_MODE: number = 0o777;
 
 /**
  * Normalize a virtual path: resolve `.` and `..`, ensure it starts with `/`,
