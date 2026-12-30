@@ -2313,6 +2313,63 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
         console.log("AUTO_MAINTAIN_4_OK");
       `);
       expect(s4.trim()).toBe("AUTO_MAINTAIN_4_OK");
+
+      // 5. Finding #72 + vercel[bot] Worker options clone hardening:
+      // (a) shadowed proto.env.NODE_OPTIONS cannot leak when own env: undefined is set
+      // (b) env: null inspects inherited process.env.NODE_OPTIONS
+      // (c) non-enumerable own workerData is preserved on cloned options
+      const workerEcho = path.join(tmpDir, "echo-worker-data.mjs");
+      fs.writeFileSync(
+        workerEcho,
+        'import { parentPort, workerData } from "node:worker_threads";\nparentPort?.postMessage(workerData);\n',
+      );
+      const { stdout: s5 } = runIsolated(`
+        import { Worker } from "node:worker_threads";
+        import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+
+        installNoEval({ logViolations: false });
+
+        // (a) Shadowed prototype env with malicious NODE_OPTIONS must NOT leak through own env: undefined
+        const poisonedProto = {
+          env: {
+            NODE_OPTIONS: "--import=data:text/javascript,throw%20new%20Error('PROTO_ENV_LEAKED')",
+          },
+        };
+        const shadowedOpts = Object.create(poisonedProto);
+        Object.defineProperty(shadowedOpts, "execArgv", { value: [], enumerable: true, configurable: true });
+        Object.defineProperty(shadowedOpts, "env", { value: undefined, enumerable: true, configurable: true });
+        // (c) Also attach a non-enumerable own workerData property and verify it is preserved!
+        Object.defineProperty(shadowedOpts, "workerData", {
+          value: "NON_ENUM_WORKER_DATA_OK",
+          enumerable: false,
+          configurable: true,
+        });
+        const received = await new Promise((resolve, reject) => {
+          const w = new Worker(${JSON.stringify(workerEcho)}, shadowedOpts);
+          w.on("message", resolve);
+          w.on("error", reject);
+        });
+        if (received !== "NON_ENUM_WORKER_DATA_OK") {
+          throw new Error("Expected non-enumerable workerData to be preserved, got " + String(received));
+        }
+
+        // (b) env: null must inspect inherited process.env.NODE_OPTIONS
+        process.env.NODE_OPTIONS = "--import=data:text/javascript,export%20default%201";
+        let nullEnvErr;
+        try {
+          new Worker(${JSON.stringify(workerEcho)}, { execArgv: [], env: null });
+        } catch (e) {
+          nullEnvErr = e;
+        } finally {
+          delete process.env.NODE_OPTIONS;
+        }
+        if (!(nullEnvErr instanceof NoEvalViolationError) || nullEnvErr.violation.type !== "data_import") {
+          throw new Error("Expected env: null with inherited NODE_OPTIONS data: import to be blocked, got " + String(nullEnvErr));
+        }
+
+        console.log("WORKER_CLONE_HARDENING_OK");
+      `);
+      expect(s5.trim()).toBe("WORKER_CLONE_HARDENING_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

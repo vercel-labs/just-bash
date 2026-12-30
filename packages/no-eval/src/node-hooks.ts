@@ -1480,6 +1480,7 @@ export function installNodeHooks(
           let finalEnv: unknown = rawEnv;
           if (
             rawEnv === undefined ||
+            rawEnv === null ||
             (shareEnvSymbol !== undefined && rawEnv === shareEnvSymbol)
           ) {
             inspectInheritedProcessNodeOptions(boundary);
@@ -1507,10 +1508,11 @@ export function installNodeHooks(
             );
           }
 
-          // Clone own enumerable properties into a fresh object preserving the
-          // prototype chain while shadowing `eval`, `execArgv`, and `env` with
-          // verified own data properties (immune to frozen-object Proxy invariants
-          // and sibling-getter TOCTOU mutations).
+          // Clone all own properties (including non-enumerable options such as
+          // `workerData`) into a fresh object preserving the prototype chain
+          // while ALWAYS shadowing `eval`, `execArgv`, and `env` with verified
+          // own data properties so inherited prototype values can never leak
+          // through and frozen options never trip Proxy invariants.
           const clonedOptions = nativeObjectCreate(
             nativeGetPrototypeOf(options),
           ) as Record<PropertyKey, unknown>;
@@ -1521,7 +1523,7 @@ export function installNodeHooks(
               continue;
             }
             const desc = nativeGetOwnPropertyDescriptor(options, key);
-            if (!desc || !desc.enumerable) {
+            if (!desc) {
               continue;
             }
             const val = nativeObjectHasOwn(desc, "value")
@@ -1532,7 +1534,12 @@ export function installNodeHooks(
             nativeDefineProperty(
               clonedOptions,
               key,
-              createNullProtoDataDescriptor(val, true, true, true),
+              createNullProtoDataDescriptor(
+                val,
+                true,
+                Boolean(desc.enumerable),
+                true,
+              ),
             );
           }
           nativeDefineProperty(
@@ -1540,20 +1547,16 @@ export function installNodeHooks(
             "eval",
             createNullProtoDataDescriptor(wantsEval, true, true, true),
           );
-          if (finalExecArgv !== undefined) {
-            nativeDefineProperty(
-              clonedOptions,
-              "execArgv",
-              createNullProtoDataDescriptor(finalExecArgv, true, true, true),
-            );
-          }
-          if (rawEnv !== undefined) {
-            nativeDefineProperty(
-              clonedOptions,
-              "env",
-              createNullProtoDataDescriptor(finalEnv, true, true, true),
-            );
-          }
+          nativeDefineProperty(
+            clonedOptions,
+            "execArgv",
+            createNullProtoDataDescriptor(finalExecArgv, true, true, true),
+          );
+          nativeDefineProperty(
+            clonedOptions,
+            "env",
+            createNullProtoDataDescriptor(finalEnv, true, true, true),
+          );
           defineIndexProperty(pinnedArgs, 1, clonedOptions);
         } else {
           const inheritedSnap = inspectInheritedProcessExecArgv(boundary);
