@@ -1902,10 +1902,95 @@ export function installNodeHooks(
             "env",
             createNullProtoDataDescriptor(finalEnv, false, true, false),
           );
+          // When inheriting live `process.execArgv` or `SHARE_ENV`
+          // `process.env.NODE_OPTIONS`, eagerly snapshot `argv`, `name`, and
+          // `resourceLimits` into primitive values BEFORE final re-validation
+          // so nested `toString()` / getter coercion inside native `Worker`
+          // cannot inject `--import=data:...` or `--eval` after validation.
+          if (isInheritedExecArgv || isShareEnv) {
+            if (nativeObjectHasOwn(clonedOptions, "argv")) {
+              const rawArgv = nativeReflectGet(clonedOptions, "argv");
+              if (nativeArrayIsArray(rawArgv)) {
+                const pinnedArgv = new NativeArray<string>();
+                for (let i = 0; i < rawArgv.length; i++) {
+                  defineIndexProperty(pinnedArgv, i, nativeString(rawArgv[i]));
+                }
+                nativeDefineProperty(
+                  clonedOptions,
+                  "argv",
+                  createNullProtoDataDescriptor(
+                    nativeObjectFreeze(pinnedArgv),
+                    false,
+                    true,
+                    false,
+                  ),
+                );
+              }
+            }
+            if (nativeObjectHasOwn(clonedOptions, "name")) {
+              const rawName = nativeReflectGet(clonedOptions, "name");
+              if (rawName !== undefined && rawName !== null) {
+                nativeDefineProperty(
+                  clonedOptions,
+                  "name",
+                  createNullProtoDataDescriptor(
+                    nativeString(rawName),
+                    false,
+                    true,
+                    false,
+                  ),
+                );
+              }
+            }
+            if (nativeObjectHasOwn(clonedOptions, "resourceLimits")) {
+              const rawLimits = nativeReflectGet(
+                clonedOptions,
+                "resourceLimits",
+              );
+              if (isObjectLike(rawLimits)) {
+                const pinnedLimits = nativeObjectCreate(null) as Record<
+                  string,
+                  unknown
+                >;
+                const limitKeys = [
+                  "maxYoungGenerationSizeMb",
+                  "maxOldGenerationSizeMb",
+                  "codeRangeSizeMb",
+                  "stackSizeMb",
+                  "maxTotalBufferSizeMb",
+                ] as const;
+                for (let i = 0; i < limitKeys.length; i++) {
+                  const lk = limitKeys[i];
+                  const lv = nativeReflectGet(rawLimits, lk);
+                  if (lv !== undefined) {
+                    const safeLv = isObjectLike(lv)
+                      ? nativeObjectFreeze(nativeObjectCreate(null))
+                      : lv;
+                    nativeDefineProperty(
+                      pinnedLimits,
+                      lk,
+                      createNullProtoDataDescriptor(safeLv, false, true, false),
+                    );
+                  }
+                }
+                nativeDefineProperty(
+                  clonedOptions,
+                  "resourceLimits",
+                  createNullProtoDataDescriptor(
+                    nativeObjectFreeze(pinnedLimits),
+                    false,
+                    true,
+                    false,
+                  ),
+                );
+              }
+            }
+          }
           // Re-validate inherited `process.execArgv` and `SHARE_ENV`
           // `process.env.NODE_OPTIONS` immediately before `Reflect.construct`
-          // so any `env` getter or Proxy `ownKeys`/`getOwnPropertyDescriptor`
-          // trap invoked during cloning cannot inject flags after validation.
+          // so any `env` getter, nested `argv`/`resourceLimits`/`name`
+          // coercion, or Proxy trap invoked during cloning cannot inject flags
+          // after validation.
           if (isInheritedExecArgv) {
             inspectInheritedProcessExecArgv(boundary);
           }

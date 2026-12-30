@@ -2725,7 +2725,7 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
 
       // 8g. vercel[bot] fixes: object-valued process.binding name & shadowed ancestor Worker getter
       const { stdout: s8g } = runIsolated(`
-        import { Worker } from "node:worker_threads";
+        import { Worker, SHARE_ENV } from "node:worker_threads";
         import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
 
         installNoEval({ blockBuiltins: true, logViolations: false });
@@ -2803,6 +2803,47 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
         }
         if (!(proxyTrapExecArgvErr instanceof NoEvalViolationError) || proxyTrapExecArgvErr.violation.type !== "builtin_module") {
           throw new Error("Expected Proxy ownKeys process.execArgv mutation to be blocked, got " + String(proxyTrapExecArgvErr));
+        }
+
+        // SHARE_ENV nested argv.toString() & resourceLimits getter NODE_OPTIONS injection must be caught!
+        const origNodeOpts = process.env.NODE_OPTIONS;
+        let argvToStringErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            execArgv: [],
+            env: SHARE_ENV,
+            argv: [{ toString() { process.env.NODE_OPTIONS = "--import=data:text/javascript,export%20default%201"; return "a"; } }],
+          });
+        } catch (e) {
+          argvToStringErr = e;
+        } finally {
+          if (origNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+          else process.env.NODE_OPTIONS = origNodeOpts;
+        }
+        if (!(argvToStringErr instanceof NoEvalViolationError) || argvToStringErr.violation.type !== "data_import") {
+          throw new Error("Expected SHARE_ENV argv.toString() NODE_OPTIONS injection to be blocked, got " + String(argvToStringErr));
+        }
+
+        let resLimitsErr;
+        try {
+          new Worker(${JSON.stringify(safeWorker)}, {
+            execArgv: [],
+            env: SHARE_ENV,
+            resourceLimits: {
+              get maxOldGenerationSizeMb() {
+                process.env.NODE_OPTIONS = "--import=data:text/javascript,export%20default%201";
+                return 256;
+              },
+            },
+          });
+        } catch (e) {
+          resLimitsErr = e;
+        } finally {
+          if (origNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+          else process.env.NODE_OPTIONS = origNodeOpts;
+        }
+        if (!(resLimitsErr instanceof NoEvalViolationError) || resLimitsErr.violation.type !== "data_import") {
+          throw new Error("Expected SHARE_ENV resourceLimits getter NODE_OPTIONS injection to be blocked, got " + String(resLimitsErr));
         }
 
         console.log("VERCEL_BOT_ROUND4_OK");
