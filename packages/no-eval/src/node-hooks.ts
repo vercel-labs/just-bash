@@ -576,12 +576,19 @@ function resolveAuthenticImporter(
 }
 
 /**
- * ASCII case-insensitive check for `"NODE_OPTIONS"` (Windows environment
- * variable names are case-insensitive, so `node_options` / `Node_Options`
- * are also consumed by Node's `Worker` on Windows).
+ * Environment variable name check for `"NODE_OPTIONS"`. On Windows, environment
+ * variable names are case-insensitive (`node_options`, `Node_Options`), whereas
+ * on POSIX only exact `"NODE_OPTIONS"` is interpreted by Node.js.
  */
+const isWindowsPlatform =
+  nativeProcess !== undefined &&
+  nativeReflectGet(nativeProcess, "platform") === "win32";
+
 function isNodeOptionsEnvKey(key: PropertyKey): boolean {
-  if (typeof key !== "string" || key.length !== 12) {
+  if (key === "NODE_OPTIONS") {
+    return true;
+  }
+  if (!isWindowsPlatform || typeof key !== "string" || key.length !== 12) {
     return false;
   }
   const target = "node_options";
@@ -753,9 +760,44 @@ function isEvalExecArgvFlag(arg: string): boolean {
   const rawFlag =
     eqIdx === -1 ? arg : nativeReflectApply(nativeStringSlice, arg, [0, eqIdx]);
   const flag = normalizeLongFlagName(rawFlag);
-  return (
-    flag === "-e" || flag === "--eval" || flag === "-p" || flag === "--print"
-  );
+  if (
+    flag === "-e" ||
+    flag === "--eval" ||
+    flag === "-p" ||
+    flag === "--print"
+  ) {
+    return true;
+  }
+  // Catch combined short forms such as `-eCODE`, `-pCODE`, `-pe`, `-ep`, `-ip`.
+  if (
+    rawFlag.length >= 2 &&
+    nativeReflectApply(nativeStringCharCodeAt, rawFlag, [0]) === 0x2d &&
+    nativeReflectApply(nativeStringCharCodeAt, rawFlag, [1]) !== 0x2d
+  ) {
+    const second = nativeReflectApply(nativeStringCharCodeAt, rawFlag, [1]);
+    // `-e...` or `-p...`
+    if (second === 0x65 || second === 0x70) {
+      return true;
+    }
+    // Short option clusters like `-pe` / `-ip` (all ASCII letters containing `e` or `p`)
+    let allLetters = true;
+    let hasEvalShort = false;
+    for (let i = 1; i < rawFlag.length; i++) {
+      const ch = nativeReflectApply(nativeStringCharCodeAt, rawFlag, [i]);
+      const isLetter = (ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a);
+      if (!isLetter) {
+        allLetters = false;
+        break;
+      }
+      if (ch === 0x65 || ch === 0x70) {
+        hasEvalShort = true;
+      }
+    }
+    if (allLetters && hasEvalShort) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function loadWorkerThreadsBypassingHooks(): object | undefined {
@@ -1050,7 +1092,7 @@ export function installNodeHooks(
                   typeof parentFilename === "string"
                     ? parentFilename
                     : undefined,
-                  true,
+                  false,
                 );
                 enforceBuiltinModule(
                   normalized,

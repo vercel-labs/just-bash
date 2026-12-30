@@ -387,34 +387,49 @@ function describePolicyDowngrade(
   ) {
     return `protoPollution is "${activeProto}" (requested "${requested.protoPollution}")`;
   }
-  if (
+  const requestedDataImports =
     requested.blockDataImports &&
+    !safeSetHas(requested.excludeViolationTypes, "data_import");
+  if (
+    requestedDataImports &&
     !active.blockDataImports &&
     (canEnforceNodeDataImports() || active.blockDataImportsRequested === false)
   ) {
     return "blockDataImports is disabled by active policy";
   }
   if (canEnforceNodeWorkerGuard()) {
-    if (requested.builtins.moduleList.length > 0) {
+    const requestedBuiltinsExcluded = safeSetHas(
+      requested.excludeViolationTypes,
+      "builtin_module",
+    );
+    const requestedModuleList = requestedBuiltinsExcluded
+      ? []
+      : requested.builtins.moduleList;
+    if (requestedModuleList.length > 0) {
       const effectiveActiveBuiltins = canEnforceNodeBuiltins()
         ? (active.blockedBuiltins ?? [])
         : (active.blockedBuiltinsRequested ?? active.blockedBuiltins ?? []);
       const activeBlockedSet = createSetFromArray(effectiveActiveBuiltins);
-      for (let i = 0; i < requested.builtins.moduleList.length; i++) {
-        const modName = requested.builtins.moduleList[i];
+      for (let i = 0; i < requestedModuleList.length; i++) {
+        const modName = requestedModuleList[i];
         if (!isBuiltinMatched(activeBlockedSet, modName)) {
           return `built-in module "${modName}" is not blocked by active policy`;
         }
       }
     }
-    if (requested.builtins.blockNativeAddons && !active.blockNativeAddons) {
+    const requestedNativeAddons =
+      requested.builtins.blockNativeAddons &&
+      !safeSetHas(requested.excludeViolationTypes, "native_addon");
+    if (requestedNativeAddons && !active.blockNativeAddons) {
       return "blockNativeAddons is disabled by active policy";
     }
-    if (requested.builtins.blockWorkerEval && !active.blockWorkerEval) {
+    const requestedWorkerEval =
+      requested.builtins.blockWorkerEval && !requestedBuiltinsExcluded;
+    if (requestedWorkerEval && !active.blockWorkerEval) {
       return "blockWorkerEval is disabled by active policy";
     }
     const activePkgFps = active.allowBuiltinPackageFingerprints ?? [];
-    if (requested.builtins.moduleList.length > 0 && activePkgFps.length > 0) {
+    if (requestedModuleList.length > 0 && activePkgFps.length > 0) {
       const requestedPkgFps = createSetFromArray(
         fingerprintBuiltinPackageRules(requested.builtins.allowPackages),
       );

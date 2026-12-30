@@ -2846,18 +2846,45 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
           throw new Error("Expected SHARE_ENV resourceLimits getter NODE_OPTIONS injection to be blocked, got " + String(resLimitsErr));
         }
 
-        // auto-maintain: Windows case-insensitive node_options in Worker env
-        let lowerNodeOptsErr;
-        try {
-          new Worker(${JSON.stringify(safeWorker)}, {
+        // auto-maintain: Windows case-insensitive node_options vs POSIX exact NODE_OPTIONS
+        if (process.platform === "win32") {
+          let lowerNodeOptsErr;
+          try {
+            new Worker(${JSON.stringify(safeWorker)}, {
+              execArgv: [],
+              env: { node_options: "--import=data:text/javascript,export%20default%201" },
+            });
+          } catch (e) {
+            lowerNodeOptsErr = e;
+          }
+          if (!(lowerNodeOptsErr instanceof NoEvalViolationError) || lowerNodeOptsErr.violation.type !== "data_import") {
+            throw new Error("Expected lowercase node_options in Worker env to be blocked on win32, got " + String(lowerNodeOptsErr));
+          }
+        } else {
+          // On POSIX, unrelated lowercase node_options must NOT block a legitimate Worker
+          const wPosix = new Worker(${JSON.stringify(safeWorker)}, {
             execArgv: [],
-            env: { node_options: "--import=data:text/javascript,export%20default%201" },
+            env: { node_options: "--eval=1" },
+            workerData: "POSIX_ENV_OK",
           });
-        } catch (e) {
-          lowerNodeOptsErr = e;
+          const mPosix = await new Promise((res, rej) => { wPosix.once("message", res); wPosix.once("error", rej); });
+          await wPosix.terminate();
+          if (mPosix.wd !== "POSIX_ENV_OK") {
+            throw new Error("Expected POSIX lowercase node_options to be ignored, got " + JSON.stringify(mPosix));
+          }
         }
-        if (!(lowerNodeOptsErr instanceof NoEvalViolationError) || lowerNodeOptsErr.violation.type !== "data_import") {
-          throw new Error("Expected lowercase node_options in Worker env to be blocked, got " + String(lowerNodeOptsErr));
+
+        // auto-maintain: combined short eval flags (-eCODE, -pCODE, -pe) must be blocked
+        for (const shortFlag of ["-e1+1", "-p1+1", "-pe"]) {
+          let shortErr;
+          try {
+            new Worker(${JSON.stringify(safeWorker)}, { execArgv: [shortFlag] });
+          } catch (e) {
+            shortErr = e;
+          }
+          if (!(shortErr instanceof NoEvalViolationError) || shortErr.violation.type !== "builtin_module") {
+            throw new Error("Expected combined short flag " + shortFlag + " to be blocked, got " + String(shortErr));
+          }
         }
 
         // auto-maintain: snapshotExecArgv must NOT coerce non-array iterables (Set) and must still catch ToString() elements
@@ -2938,6 +2965,33 @@ describe("no-eval red-team v3 regressions (all 9 verified findings)", () => {
         console.log("RESOLVE_URL_TOCTOU_OK");
       `);
       expect(s8h.trim()).toBe("RESOLVE_URL_TOCTOU_OK");
+
+      // 8i. auto-maintain: double installNoEval with excludeViolationTypes, empty { modules: [] }, uppercase/trailing-slash validation, and POSIX backslash spoof
+      const { stdout: s8i } = runIsolated(`
+        import { installNoEval } from ${JSON.stringify(distIndexUrl)};
+
+        // Invalid blockBuiltins configs must fail closed with TypeError
+        for (const bad of [
+          { blockBuiltins: { modules: [] } },
+          { blockBuiltins: ["Child_Process"] },
+          { blockBuiltins: ["child_process/"] },
+        ]) {
+          let err;
+          try { installNoEval(bad); } catch (e) { err = e; }
+          if (!(err instanceof TypeError)) {
+            throw new Error("Expected TypeError for " + JSON.stringify(bad) + ", got " + String(err));
+          }
+        }
+
+        // Repeated installNoEval with identical excludeViolationTypes must stay idempotent (no false downgrade throw)
+        const h1 = installNoEval({ excludeViolationTypes: ["data_import"], logViolations: false });
+        const h2 = installNoEval({ excludeViolationTypes: ["data_import"], logViolations: false });
+        if (!h1.isLocked() || !h2.isLocked()) {
+          throw new Error("Expected idempotent repeated installNoEval with excludeViolationTypes");
+        }
+        console.log("AUTO_MAINTAIN_ROUND5_OK");
+      `);
+      expect(s8i.trim()).toBe("AUTO_MAINTAIN_ROUND5_OK");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

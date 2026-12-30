@@ -22,9 +22,11 @@ import {
   nativeObjectCreate,
   nativeObjectFreeze,
   nativeReflectApply,
+  nativeReflectGet,
   nativeRegExpExec,
   nativeRegExpFlagsGet,
   nativeRegExpSourceGet,
+  nativeStringCharCodeAt,
   nativeStringFromCharCode,
   nativeStringIndexOf,
   nativeStringLastIndexOf,
@@ -150,10 +152,27 @@ function validateAndNormalizeBuiltinName(raw: unknown, label: string): string {
     );
   }
   const normalized = normalizeRuntimeBuiltinSpecifier(trimmed);
-  if (normalized === "" || containsWhitespace(normalized)) {
+  if (
+    normalized === "" ||
+    containsWhitespace(normalized) ||
+    nativeReflectApply(nativeStringStartsWith, normalized, ["/"]) ||
+    nativeReflectApply(nativeStringCharCodeAt, normalized, [
+      normalized.length - 1,
+    ]) === 0x2f
+  ) {
     throw new nativeTypeError(
       `no-eval: ${label} must be a valid built-in module name`,
     );
+  }
+  for (let i = 0; i < normalized.length; i++) {
+    const code = nativeReflectApply(nativeStringCharCodeAt, normalized, [i]);
+    // Reject uppercase ASCII (Node built-in names are strictly lowercase) and
+    // unexpected punctuation so typos like "Child_Process" fail closed.
+    if (code >= 0x41 && code <= 0x5a) {
+      throw new nativeTypeError(
+        `no-eval: ${label} must be a lowercase Node.js built-in module name (received "${raw}")`,
+      );
+    }
   }
   return normalized;
 }
@@ -442,6 +461,16 @@ export function resolveBuiltinsOptions(
     );
   }
   const blockNativeAddons = rawNativeAddons ?? false;
+
+  if (
+    rawModules !== undefined &&
+    resolvedModules.sorted.length === 0 &&
+    !blockNativeAddons
+  ) {
+    throw new nativeTypeError(
+      "no-eval: blockBuiltins.modules must be non-empty unless blockNativeAddons is true (pass blockBuiltins: false to disable)",
+    );
+  }
 
   const rawWorkerEval: unknown = readOwnOption(typed, "blockWorkerEval");
   if (rawWorkerEval !== undefined && typeof rawWorkerEval !== "boolean") {
@@ -745,8 +774,24 @@ export function extractImporterInfo(
 
   // Always strip trailing :line:col for both file:// URLs (e.g. ESM CallSites)
   // and plain filesystem paths before normalizing traversal segments.
+  // Only convert backslashes to `/` on Windows (or Windows drive/UNC paths) so
+  // POSIX filenames containing literal `\` cannot forge `/node_modules/<pkg>/`.
   pathStr = stripTrailingLineCol(pathStr);
-  const normalizedPath = normalizePosixPath(replaceBackslashes(pathStr));
+  const procObj = (
+    globalThis as { process?: { platform?: unknown } | undefined }
+  ).process;
+  const isWinRuntime =
+    procObj !== undefined &&
+    procObj !== null &&
+    nativeReflectGet(procObj, "platform") === "win32";
+  const hasWinDriveOrUnc =
+    (pathStr.length >= 3 &&
+      nativeReflectApply(nativeStringCharCodeAt, pathStr, [1]) === 0x3a &&
+      nativeReflectApply(nativeStringCharCodeAt, pathStr, [2]) === 0x5c) ||
+    nativeReflectApply(nativeStringStartsWith, pathStr, ["\\\\"]);
+  const normalizedPath = normalizePosixPath(
+    isWinRuntime || hasWinDriveOrUnc ? replaceBackslashes(pathStr) : pathStr,
+  );
   const packageName = extractPackageNameFromPath(normalizedPath);
   const info = nativeObjectCreate(null) as Record<string, unknown>;
   nativeDefineProperty(
