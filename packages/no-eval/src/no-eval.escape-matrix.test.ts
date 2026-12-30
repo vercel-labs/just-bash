@@ -21,7 +21,7 @@ describe("no-eval exhaustive escape matrix", () => {
       if (!secondary.isLocked() || secondary === handle) {
         throw new Error("Expected separate read-only secondary installNoEval() handle");
       }
-      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)", "module.registerHooks(builtin_module)"];
       if (JSON.stringify(handle.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("Unexpected patchFailures: " + JSON.stringify(handle.getPatchFailures()));
       }
@@ -314,7 +314,7 @@ describe("no-eval exhaustive escape matrix", () => {
       }
 
       const guard = installNoEval();
-      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)", "module.registerHooks(builtin_module)"];
       if (!guard.isLocked() || JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("installNoEval failed: " + JSON.stringify(guard.getPatchFailures()));
       }
@@ -965,7 +965,7 @@ describe("no-eval exhaustive escape matrix", () => {
       globalThis.Set = origSet;
       globalThis.Map = origMap;
 
-      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)", "module.registerHooks(builtin_module)"];
       if (JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("Unexpected patchFailures: " + JSON.stringify(guard.getPatchFailures()));
       }

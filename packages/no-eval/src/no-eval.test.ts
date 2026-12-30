@@ -88,7 +88,7 @@ describe("no-eval permanent lockdown core protections", () => {
       if (isNoEvalLocked() !== false) throw new Error("Expected unlocked initially");
       const guard = installNoEval({ logViolations: false });
       if (!guard.isLocked() || !isNoEvalLocked()) throw new Error("Expected locked");
-      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)", "module.registerHooks(builtin_module)"];
       if (JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("Unexpected patch failures: " + JSON.stringify(guard.getPatchFailures()));
       }
@@ -1297,8 +1297,8 @@ describe("no-eval Node built-in module & native addon gating (blockBuiltins)", (
         },
         logViolations: false,
       });
-      // Weaker request (default installNoEval with blockBuiltins: false, protoPollution: "seal") succeeds
-      const h1 = installNoEval({ logViolations: false });
+      // Weaker request (blockBuiltins: false, protoPollution: "seal") succeeds
+      const h1 = installNoEval({ blockBuiltins: false, logViolations: false });
       // Reordered allowPackages builtins succeeds
       const h2 = installNoEval({
         protoPollution: "seal",
@@ -1312,6 +1312,21 @@ describe("no-eval Node built-in module & native addon gating (blockBuiltins)", (
       console.log("STRONGER_POLICY_OK");
     `);
     expect(okOut.trim()).toBe("STRONGER_POLICY_OK");
+
+    // Verify blockBuiltins defaults to true in installNoEval()
+    const { stdout: defaultBuiltinsOut } = runIsolated(`
+      import * as nodeModule from "node:module";
+      import { installNoEval, NoEvalViolationError } from ${JSON.stringify(distIndexUrl)};
+      const req = nodeModule.createRequire(import.meta.url);
+      installNoEval({ logViolations: false });
+      let caught;
+      try { req("node:child_process"); } catch (e) { caught = e; }
+      if (!(caught instanceof NoEvalViolationError) || caught.violation.type !== "builtin_module") {
+        throw new Error("Expected installNoEval() to block node:child_process by default, got " + String(caught));
+      }
+      console.log("DEFAULT_BLOCK_BUILTINS_OK");
+    `);
+    expect(defaultBuiltinsOut.trim()).toBe("DEFAULT_BLOCK_BUILTINS_OK");
   });
 });
 

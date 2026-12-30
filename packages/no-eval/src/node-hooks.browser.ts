@@ -97,6 +97,10 @@ export function canEnforceNodeDataImports(): boolean {
   return false;
 }
 
+export function canEnforceNodeBuiltins(): boolean {
+  return false;
+}
+
 export function installNodeHooks(
   _ctx: InstallNodeHooksContext,
 ): InstalledNodeHooksState {

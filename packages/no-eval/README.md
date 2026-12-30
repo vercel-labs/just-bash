@@ -140,8 +140,8 @@ Every violation writes a single grep-friendly, JSON-parseable line to **captured
 | `ShadowRealm` & `ShadowRealm.prototype.{evaluate,importValue}` | Yes (`blockShadowRealm`) | `"shadow_realm"` |
 | `Object.prototype` new properties / deletions (`({}).__proto__.x = ...`, `Object.defineProperty(Object.prototype, ...)`) | Yes (`protoPollution: "seal"`) | Native `TypeError` (or `"proto_pollution"` in `"strict"` mode) |
 | `obj.__proto__ = ...` & overwriting core `Object.prototype` methods (`toString`, `constructor`, ...) | Opt-in (`protoPollution: "strict"`) | `"proto_pollution"` |
-| Dynamic `import("data:...")` / `import("blob:...")` (Node.js `>= 22.15` / `24`) | Yes (`blockDataImports`) | `"data_import"` |
-| Node.js built-ins (`vm`, `child_process`, `worker_threads`, `inspector`, `inspector/promises`, `repl`) via ESM `import()`, CJS `require()`, `process.getBuiltinModule()`, & `Worker({ eval: true })` | Opt-in (`blockBuiltins`) | `"builtin_module"` |
+| Dynamic `import("data:...")` / `import("blob:...")`, `module.register("data:...")`, synthetic `registerHooks` `load()`, & `Worker` `data:`/`NODE_OPTIONS` (Node.js `>= 22.15` / `24`) | Yes (`blockDataImports`) | `"data_import"` |
+| Node.js built-ins (`vm`, `child_process`, `worker_threads`, `inspector`, `inspector/promises`, `repl` + subpaths) via ESM `import()`, CJS `require()`, `process.getBuiltinModule()`, & `Worker({ eval: true })` | Yes (`blockBuiltins`) | `"builtin_module"` |
 | Native `.node` addons via `process.dlopen` | Opt-in (`blockBuiltins: { blockNativeAddons: true }`) | `"native_addon"` |
 | V8 `Error.prepareStackTrace` `CallSite.getFunction()` / `getThis()` | Opt-in (`prepareStackTrace: "sanitize"` or `"block"`) | `"error_prepare_stack_trace"` |
 | `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` | Opt-in (`blockWebAssembly: true`) | `"webassembly"` |
@@ -157,7 +157,7 @@ Legitimate `setTimeout(() => ..., ms)`, `new Proxy(...)`, `Object.defineProperty
 
 ### Node.js Built-in Module & Native Addon Gating (`blockBuiltins`)
 
-Opt-in gating for high-risk Node.js built-ins across ESM `import()`, CJS `require()`, `process.getBuiltinModule()`, `worker_threads.Worker({ eval: true })`, and `process.dlopen`:
+Enabled **by default** (`blockBuiltins: true` in `1.0.0`) to gate high-risk Node.js built-ins (`DEFAULT_BLOCKED_BUILTINS` and their subpaths, such as `node:inspector/promises`) across ESM `import()`, CJS `require()`, `process.getBuiltinModule()`, `worker_threads.Worker({ eval: true })`, and `Worker` `execArgv`/`NODE_OPTIONS` (while leaving `blockNativeAddons: false` by default so native `.node` addons such as `sharp` continue working unless opted in):
 
 ```ts
 import { installNoEval } from "no-eval";
@@ -175,6 +175,9 @@ installNoEval({
   },
 });
 ```
+
+> **Upgrading from `0.1.0` to `1.0.0` (breaking safe-by-default changes)**:
+> `installNoEval()` and `no-eval/lock` now enable `protoPollution: "seal"`, `blockDataImports: true`, and `blockBuiltins: true` by default. If your app or a dependency requires one of the blocked built-ins, prefer scoped `blockBuiltins: { allowPackages: [...] }`, or opt out explicitly via `blockBuiltins: false`, `protoPollution: "allow"`, or `blockDataImports: false`.
 
 - Uses synchronous `module.registerHooks({ resolve })` on Node.js `>= 22.15` / `24` (intercepting both ESM and CJS) with a CJS `Module._load` fallback on Node.js `20.x`.
 - `allowPackages` extracts the package name from the last `/node_modules/` segment (supporting standard, scoped `@scope/pkg`, and pnpm `.pnpm/.../node_modules/<pkg>/` layouts). Prefer exact package strings or anchored `RegExp` patterns.
@@ -216,8 +219,8 @@ installNoEval({
 | `blockShadowRealm` | `boolean` | `true` | Block `ShadowRealm` and `ShadowRealm.prototype.{evaluate,importValue}` |
 | `blockWebAssembly` | `boolean` | `false` | Block `WebAssembly.compile*` / `instantiate*` / `Module` / `Instance` |
 | `protoPollution` | `"allow" \| "seal" \| "strict"` | `"seal"` | `Object.prototype` hardening (`"seal"` calls `Object.seal(Object.prototype)` at `1.00x` native V8 speed; `"strict"` adds `__proto__` setter and core method guards; `"allow"` disables) |
-| `blockDataImports` | `boolean` | `true` | Block dynamic `import("data:...")` and `import("blob:...")` via synchronous `module.registerHooks` on Node.js `>= 22.15` / `24` |
-| `blockBuiltins` | `boolean \| NoEvalBuiltinName[] \| NoEvalBuiltinsOptions` | `false` | Opt-in Node.js built-in module gating (`modules`, `allowPackages`, `blockNativeAddons`, `blockWorkerEval`) |
+| `blockDataImports` | `boolean` | `true` | Block dynamic `import("data:...")` / `import("blob:...")`, `module.register("data:...")`, synthetic `registerHooks` `load()`, and `Worker` `data:`/`NODE_OPTIONS` on Node.js `>= 22.15` / `24` |
+| `blockBuiltins` | `boolean \| NoEvalBuiltinName[] \| NoEvalBuiltinsOptions` | `true` | Node.js built-in module gating (`DEFAULT_BLOCKED_BUILTINS` + subpaths + `Worker({ eval: true })` by default; pass `false` to disable, an array to narrow, or `{ modules, allowPackages, blockNativeAddons, blockWorkerEval }`) |
 | `excludeViolationTypes` | `NoEvalViolationType[]` | `[]` | Violation types to skip |
 | `allowCallers` | `NoEvalCallerAllowRule[]` | `[]` | Stack-trace allow-list (`match: "caller"` default prevents callback-trampoline bypasses; prefer anchored `RegExp` patterns like `/\/node_modules\/ajv\/dist\/compile\/index\.js(?::\d+:\d+)?$/`) |
 

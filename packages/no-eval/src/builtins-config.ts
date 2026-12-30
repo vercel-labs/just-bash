@@ -308,10 +308,10 @@ function createDisabledBuiltinsConfig(): ResolvedBuiltinsConfig {
 export function resolveBuiltinsOptions(
   raw: InstallNoEvalOptions["blockBuiltins"],
 ): ResolvedBuiltinsConfig {
-  if (raw === undefined || raw === false) {
+  if (raw === false) {
     return createDisabledBuiltinsConfig();
   }
-  if (raw === true) {
+  if (raw === undefined || raw === true) {
     const resolvedDefault = resolveBuiltinNameList(
       DEFAULT_BLOCKED_BUILTINS,
       "blockBuiltins",

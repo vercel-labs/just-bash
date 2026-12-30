@@ -253,6 +253,10 @@ export function canEnforceNodeDataImports(): boolean {
   return nativeRegisterHooks !== undefined;
 }
 
+export function canEnforceNodeBuiltins(): boolean {
+  return true;
+}
+
 function createHooksState(
   dataImportsActive: boolean,
   builtinsActive: boolean,

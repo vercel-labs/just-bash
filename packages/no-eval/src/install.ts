@@ -45,6 +45,7 @@ import {
   observeAsyncCallback,
 } from "./log.js";
 import {
+  canEnforceNodeBuiltins,
   canEnforceNodeDataImports,
   type InstalledNodeHooksState,
   installNodeHooks,
@@ -388,54 +389,56 @@ function describePolicyDowngrade(
   ) {
     return "blockDataImports is disabled by active policy";
   }
-  if (requested.builtins.moduleList.length > 0) {
-    const activeBlockedSet = createSetFromArray(active.blockedBuiltins ?? []);
-    for (let i = 0; i < requested.builtins.moduleList.length; i++) {
-      const modName = requested.builtins.moduleList[i];
-      if (!isBuiltinMatched(activeBlockedSet, modName)) {
-        return `built-in module "${modName}" is not blocked by active policy`;
-      }
-    }
-  }
-  if (requested.builtins.blockNativeAddons && !active.blockNativeAddons) {
-    return "blockNativeAddons is disabled by active policy";
-  }
-  if (requested.builtins.blockWorkerEval && !active.blockWorkerEval) {
-    return "blockWorkerEval is disabled by active policy";
-  }
-  const activePkgFps = active.allowBuiltinPackageFingerprints ?? [];
-  if (requested.builtins.moduleList.length > 0 && activePkgFps.length > 0) {
-    const requestedPkgFps = createSetFromArray(
-      fingerprintBuiltinPackageRules(requested.builtins.allowPackages),
-    );
-    for (let i = 0; i < activePkgFps.length; i++) {
-      const fp = activePkgFps[i];
-      const barIdx = nativeReflectApply(nativeStringLastIndexOf, fp, ["|"]);
-      const builtinName =
-        barIdx !== -1
-          ? nativeReflectApply(nativeStringSlice, fp, [barIdx + 1])
-          : "";
-      let weakensRequested = isBuiltinMatched(
-        requested.builtins.modules,
-        builtinName,
-      );
-      if (!weakensRequested && builtinName !== "") {
-        const prefix = `${builtinName}/`;
-        for (let j = 0; j < requested.builtins.moduleList.length; j++) {
-          if (
-            nativeReflectApply(
-              nativeStringStartsWith,
-              requested.builtins.moduleList[j],
-              [prefix],
-            )
-          ) {
-            weakensRequested = true;
-            break;
-          }
+  if (canEnforceNodeBuiltins()) {
+    if (requested.builtins.moduleList.length > 0) {
+      const activeBlockedSet = createSetFromArray(active.blockedBuiltins ?? []);
+      for (let i = 0; i < requested.builtins.moduleList.length; i++) {
+        const modName = requested.builtins.moduleList[i];
+        if (!isBuiltinMatched(activeBlockedSet, modName)) {
+          return `built-in module "${modName}" is not blocked by active policy`;
         }
       }
-      if (weakensRequested && !safeSetHas(requestedPkgFps, fp)) {
-        return "blockBuiltins.allowPackages has broader allowlist rules in active policy";
+    }
+    if (requested.builtins.blockNativeAddons && !active.blockNativeAddons) {
+      return "blockNativeAddons is disabled by active policy";
+    }
+    if (requested.builtins.blockWorkerEval && !active.blockWorkerEval) {
+      return "blockWorkerEval is disabled by active policy";
+    }
+    const activePkgFps = active.allowBuiltinPackageFingerprints ?? [];
+    if (requested.builtins.moduleList.length > 0 && activePkgFps.length > 0) {
+      const requestedPkgFps = createSetFromArray(
+        fingerprintBuiltinPackageRules(requested.builtins.allowPackages),
+      );
+      for (let i = 0; i < activePkgFps.length; i++) {
+        const fp = activePkgFps[i];
+        const barIdx = nativeReflectApply(nativeStringLastIndexOf, fp, ["|"]);
+        const builtinName =
+          barIdx !== -1
+            ? nativeReflectApply(nativeStringSlice, fp, [barIdx + 1])
+            : "";
+        let weakensRequested = isBuiltinMatched(
+          requested.builtins.modules,
+          builtinName,
+        );
+        if (!weakensRequested && builtinName !== "") {
+          const prefix = `${builtinName}/`;
+          for (let j = 0; j < requested.builtins.moduleList.length; j++) {
+            if (
+              nativeReflectApply(
+                nativeStringStartsWith,
+                requested.builtins.moduleList[j],
+                [prefix],
+              )
+            ) {
+              weakensRequested = true;
+              break;
+            }
+          }
+        }
+        if (weakensRequested && !safeSetHas(requestedPkgFps, fp)) {
+          return "blockBuiltins.allowPackages has broader allowlist rules in active policy";
+        }
       }
     }
   }

@@ -159,9 +159,10 @@ export interface InstallNoEvalOptions {
    */
   blockDataImports?: boolean;
   /**
-   * Opt-in Node.js built-in module and native addon gating (default: `false`).
-   * Pass `true` to block `DEFAULT_BLOCKED_BUILTINS`, an explicit array of
-   * built-in module names, or a `NoEvalBuiltinsOptions` configuration object.
+   * Node.js built-in module and native addon gating (default: `true`).
+   * Pass `true` (default) to block `DEFAULT_BLOCKED_BUILTINS` and
+   * `worker_threads.Worker({ eval: true })`, `false` to disable, an explicit
+   * array of built-in module names, or a `NoEvalBuiltinsOptions` object.
    */
   blockBuiltins?:
     | boolean
