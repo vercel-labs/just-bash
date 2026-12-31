@@ -126,4 +126,42 @@ describe("AWK Execution Limits", () => {
       expect(result.exitCode).toBeDefined();
     });
   });
+
+  describe("exec() budget", () => {
+    const nested =
+      "awk 'BEGIN{for(i=0;i<9999;i++)for(j=0;j<9999;j++)for(k=0;k<9999;k++)x++}'";
+
+    it("counts loop iterations against maxWorkUnits", async () => {
+      const bash = new Bash({ executionLimits: { maxWorkUnits: 1000 } });
+      const result = await bash.exec(nested);
+      expect(result.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
+      expect(result.stderr).toContain("work limit exceeded (1000)");
+    });
+
+    it("counts function calls against maxWorkUnits", async () => {
+      const bash = new Bash({ executionLimits: { maxWorkUnits: 1000 } });
+      const result = await bash.exec(
+        "awk 'function f(n){return n<2?1:f(n-1)+f(n-2)} BEGIN{print f(30)}'",
+      );
+      expect(result.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
+      expect(result.stderr).toContain("work limit exceeded (1000)");
+    });
+
+    it("stops at the execution deadline", async () => {
+      const bash = new Bash({ executionLimits: { maxExecutionTimeMs: 100 } });
+      const result = await bash.exec(nested);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("exceeded execution deadline");
+    });
+
+    it("lets an abort timer fire during a loop", async () => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 100);
+      const result = await new Bash().exec(nested, {
+        signal: controller.signal,
+      });
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("aborted");
+    });
+  });
 });

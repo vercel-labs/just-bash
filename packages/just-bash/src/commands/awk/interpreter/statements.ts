@@ -12,6 +12,7 @@ import {
 import { utf8ByteLength } from "../../printf/escapes.js";
 import type { AwkArrayAccess, AwkExpr, AwkStmt, AwkVariable } from "../ast.js";
 import { formatPrintf } from "../builtins.js";
+import { chargeStep } from "./budget.js";
 import type { AwkRuntimeContext } from "./context.js";
 import { evalExpr, setBlockExecutor } from "./expressions.js";
 import { isTruthy, toAwkString, toNumber } from "./type-coercion.js";
@@ -389,6 +390,7 @@ async function executeWhile(
       );
     }
 
+    await withDefenseContext(ctx, "loop budget", () => chargeStep(ctx));
     ctx.loopContinue = false;
     await withDefenseContext(ctx, "while body execution", () =>
       executeStmt(ctx, stmt.body),
@@ -424,6 +426,7 @@ async function executeDoWhile(
       );
     }
 
+    await withDefenseContext(ctx, "loop budget", () => chargeStep(ctx));
     ctx.loopContinue = false;
     await withDefenseContext(ctx, "do-while body execution", () =>
       executeStmt(ctx, stmt.body),
@@ -487,6 +490,7 @@ async function executeFor(
       );
     }
 
+    await withDefenseContext(ctx, "loop budget", () => chargeStep(ctx));
     ctx.loopContinue = false;
     await withDefenseContext(ctx, "for body execution", () =>
       executeStmt(ctx, stmt.body),
@@ -522,6 +526,7 @@ async function executeForIn(
   for (const key of Object.keys(array)) {
     ctx.vars[stmt.variable] = key;
 
+    await withDefenseContext(ctx, "loop budget", () => chargeStep(ctx));
     ctx.loopContinue = false;
     await withDefenseContext(ctx, "for-in body execution", () =>
       executeStmt(ctx, stmt.body),
