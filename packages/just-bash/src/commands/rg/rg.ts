@@ -19,6 +19,8 @@ import { formatTypeList } from "./file-types.js";
 import { parseArgs } from "./rg-parser.js";
 import { executeSearch } from "./rg-search.js";
 
+declare const __BROWSER__: boolean | undefined;
+
 const rgHelp = {
   name: "rg",
   summary: "recursively search for a pattern",
@@ -110,6 +112,19 @@ export const rgCommand: RuntimeCommand = {
         stdout: formatTypeList(),
         stderr: "",
         exitCode: 0,
+      };
+    }
+
+    if (
+      typeof __BROWSER__ !== "undefined" &&
+      __BROWSER__ &&
+      parseResult.options.searchZip
+    ) {
+      return {
+        stdout: "",
+        stderr:
+          "rg: -z/--search-zip is not available in browser environments\n",
+        exitCode: 2,
       };
     }
 
