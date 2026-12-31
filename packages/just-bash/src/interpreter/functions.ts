@@ -213,7 +213,11 @@ export async function callFunction(
     if (error instanceof ControlFlowError && prepared) {
       await routeControlFlowError(ctx, error, func.redirections, prepared);
       if (error instanceof ReturnError) {
-        return result(error.stdout, error.stderr, error.exitCode);
+        const returned = result(error.stdout, error.stderr, error.exitCode);
+        if (error.outputChunks?.length) {
+          returned.internalOutputChunks = error.outputChunks;
+        }
+        return returned;
       }
     }
     throw error;

@@ -14,11 +14,19 @@ import type { HereDocNode, RedirectionNode, WordNode } from "../ast/types.js";
 import {
   encodeUtf8ToBytes,
   latin1FromBytes,
+  type OutputKind,
   readBytesFrom,
+  stdoutKind,
   utf8ByteLength,
 } from "../encoding.js";
 import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
-import type { ExecResult } from "../types.js";
+import {
+  chunksDescribe,
+  chunksToText,
+  joinChunkTexts,
+  orderedOutput,
+} from "../output-chunks.js";
+import type { ExecResult, OutputChunk } from "../types.js";
 import {
   ControlFlowError,
   ErrexitError,
@@ -131,7 +139,7 @@ type PreparedDupSource = {
 type RedirectSink =
   | { kind: "live-stdout" }
   | { kind: "live-stderr" }
-  | { kind: "file"; path: string; append: boolean }
+  | { kind: "file"; path: string; append: boolean; group: FdGroup }
   | {
       kind: "descriptor";
       source: PreparedDupSource;
@@ -435,7 +443,12 @@ async function prepareRedirectionsWithState(
     }
     return entry.path === DEV_NULL
       ? { kind: "discard" }
-      : { kind: "file", path: entry.path, append: entry.append };
+      : {
+          kind: "file",
+          path: entry.path,
+          append: entry.append,
+          group: createFdGroup(encodeFdEntry(entry)),
+        };
   };
   const snapshot = transaction.numericSnapshot;
   let stdin: string | undefined;
@@ -496,6 +509,8 @@ async function prepareRedirectionsWithState(
     group?: FdGroup,
   ): void => {
     if (fd === null || fd >= FIRST_USER_FD) return;
+    // Every fd this open reaches joins its group, `&> f` and `> f 3>&1` alike.
+    if (sink?.kind === "file") group ??= sink.group;
     // A scoped <> open may be duplicated before it has any table binding.
     if (!group && entry.kind === "readwrite") {
       group = createFdGroup(encodeFdEntry(entry));
@@ -1148,14 +1163,23 @@ export async function routeControlFlowError(
       : error instanceof ExecutionLimitError
         ? ExecutionLimitError.EXIT_CODE
         : 0;
+  const carried = makeResult(error.stdout, error.stderr, exitCode);
+  if (error.outputChunks?.length) {
+    carried.internalOutputChunks = error.outputChunks;
+  }
   const routed = await applyRedirections(
     ctx,
-    makeResult(error.stdout, error.stderr, exitCode),
+    carried,
     redirections.length > 0,
     prepared.outputRoutes,
   );
   error.stdout = routed.stdout;
   error.stderr = routed.stderr;
+  error.outputChunks = orderedOutput(
+    routed.internalOutputChunks,
+    routed.stdout,
+    routed.stderr,
+  );
   error.internalOutputAccounting = routed.internalOutputAccounting ?? {
     stdout: utf8ByteLength(routed.stdout),
     stderr: utf8ByteLength(routed.stderr),
@@ -1206,6 +1230,59 @@ export async function withPreparedRedirections(
   }
 }
 
+/**
+ * The two streams merged into one, in the order the interpreter recorded them,
+ * so a duplication like `2>&1` splices stderr where it was written instead of
+ * appending it after all of stdout.
+ *
+ * Falls back to stdout-then-stderr whenever the recorded chunks no longer
+ * describe both pending strings -- a single command records no order, and the
+ * redirection list above may have rewritten a stream (an ambiguous-redirect
+ * message, a target that failed to open).
+ *
+ * The pieces keep their own shapes, since the two streams reaching one
+ * descriptor need not agree on one: stdout may be byte-shaped, and stderr is
+ * Unicode.
+ */
+function piecesInRecordedOrder(
+  chunks: OutputChunk[] | undefined,
+  pendingStdout: string,
+  pendingStderr: string,
+  kindOfStdout: OutputKind,
+): { text: string; kind: OutputKind }[] {
+  if (chunksDescribe(chunks, pendingStdout, pendingStderr)) return chunks;
+  return [
+    { text: pendingStdout, kind: kindOfStdout },
+    { text: pendingStderr, kind: "text" },
+  ];
+}
+
+/**
+ * Whether both fds ended up on one open descriptor, which is what makes a
+ * duplication carry the two streams in the order they were written. Two
+ * independent redirects to one path (`> f 2> f`) are two opens, each with a
+ * group of its own.
+ */
+function shareOneDescriptor(fd1: RedirectSink, fd2: RedirectSink): boolean {
+  if (fd1 === fd2) return true;
+  if (fd1.kind === "live-stdout" || fd1.kind === "live-stderr") {
+    return fd1.kind === fd2.kind;
+  }
+  const group = openGroup(fd1);
+  return group !== undefined && group === openGroup(fd2);
+}
+
+function openGroup(sink: RedirectSink): FdGroup | undefined {
+  if (sink.kind === "file") return sink.group;
+  return sink.kind === "descriptor" ? sink.source.group : undefined;
+}
+
+/** Which of the caller's own streams a sink is, if either. */
+function liveStreamOf(sink: RedirectSink): "stdout" | "stderr" | undefined {
+  if (sink.kind === "live-stdout") return "stdout";
+  return sink.kind === "live-stderr" ? "stderr" : undefined;
+}
+
 export async function applyRedirections(
   ctx: InterpreterContext,
   result: ExecResult,
@@ -1245,13 +1322,19 @@ export async function applyRedirections(
 
   const { stdout: fd1Sink, stderr: fd2Sink } = outputRoutes;
 
+  // The order of whatever is still on the caller's streams once delivery is
+  // done, and the shape stdout is left in. Both describe only what this
+  // function hands back, so an enclosing scope can go on merging along them.
+  let deliveredChunks: OutputChunk[] | undefined;
+  let mergedStdoutKind: OutputKind | undefined;
+
   // Deliver content still held in the streams to each fd's final sink.
   // "live-stdout" / "live-stderr" mean the caller's own streams as they were
   // before any redirection — a dup snapshot of a live fd keeps pointing
   // there even if a later redirection sends the source fd elsewhere.
   //
-  // A duplication (`2>&1`) shares the source fd's sink OBJECT — one open
-  // descriptor, so both streams go through it in order. Two independent
+  // A duplication (`2>&1`) puts both fds on one open descriptor (see
+  // `shareOneDescriptor`), so both streams go through it in order. Two independent
   // redirects that happen to name the same path (`> f 2> f`) are separate
   // sinks delivered separately. Ordinary file sinks replace the file contents;
   // this buffered representation does not preserve independent write offsets.
@@ -1280,30 +1363,58 @@ export async function applyRedirections(
         await ctx.fs.writeFile(sink.path, content, encoding);
       }
     };
-    if (
-      fd1Sink === fd2Sink &&
-      (fd1Sink.kind === "file" || fd1Sink.kind === "descriptor")
-    ) {
-      // stdout-then-stderr order, not the command's temporal write order:
-      // ExecResult accumulates the two streams separately, so interleaving
-      // is not recorded anywhere in the interpreter. This matches the
-      // convention of the live-stream merge (`stdout += stderr`) used for a
-      // bare `2>&1`.
-      const combined = pendingStdout + pendingStderr;
-      if (combined !== "") {
-        if (fd1Sink.kind === "file") {
-          await deliverToFile(fd1Sink, combined, getStdoutEncoding(combined));
-        } else {
-          await writeFdEntry(
-            ctx,
-            fd1Sink.source.entry,
-            fd1Sink.source.group,
-            combined,
-            getStdoutEncoding(combined),
-          );
+    if (shareOneDescriptor(fd1Sink, fd2Sink)) {
+      // One descriptor carries both streams, so they arrive at it in the order
+      // they were written.
+      const pieces = piecesInRecordedOrder(
+        result.internalOutputChunks,
+        pendingStdout,
+        pendingStderr,
+        stdoutIsBytes ? "bytes" : "text",
+      );
+      const combined =
+        fd1Sink.kind === "live-stderr"
+          ? { text: chunksToText(pieces), kind: "text" as const }
+          : joinChunkTexts(pieces);
+      if (combined.text !== "") {
+        const encoding = combined.kind === "bytes" ? "binary" : "utf8";
+        switch (fd1Sink.kind) {
+          case "live-stdout":
+            stdout += combined.text;
+            mergedStdoutKind = combined.kind;
+            break;
+          case "live-stderr":
+            stderr += combined.text;
+            break;
+          case "file":
+            await deliverToFile(fd1Sink, combined.text, encoding);
+            break;
+          case "descriptor":
+            await writeFdEntry(
+              ctx,
+              fd1Sink.source.entry,
+              fd1Sink.source.group,
+              combined.text,
+              encoding,
+            );
+            break;
+          case "invalid-output":
+            break;
+          case "discard":
+            break;
+        }
+        const landedOn = liveStreamOf(fd1Sink);
+        if (landedOn) {
+          deliveredChunks = [
+            { stream: landedOn, text: combined.text, kind: combined.kind },
+          ];
         }
       }
     } else {
+      if (fd1Sink.kind === "live-stderr" && stdoutIsBytes) {
+        pendingStdout = chunksToText([{ text: pendingStdout, kind: "bytes" }]);
+      }
+      if (fd2Sink.kind === "live-stdout") mergedStdoutKind = "text";
       for (const [content, sink, isStdout] of [
         [pendingStdout, fd1Sink, true],
         [pendingStderr, fd2Sink, false],
@@ -1340,19 +1451,50 @@ export async function applyRedirections(
             break;
         }
       }
+      // Each stream went to a destination of its own, so what stayed with the
+      // caller keeps the order it was written in — re-tagged for the stream it
+      // landed on, since a swap (`1>&2 2>&1`) sends each to the other, and
+      // minus any piece routed away from the caller along with the content it
+      // describes. Nothing is recorded where nothing was: an order the
+      // upstream never observed must stay unobserved, or a single command's
+      // two strings would come out of here claiming to be stdout-then-stderr.
+      const stdoutTo = liveStreamOf(fd1Sink);
+      const stderrTo = liveStreamOf(fd2Sink);
+      const recorded = result.internalOutputChunks;
+      if (chunksDescribe(recorded, pendingStdout, pendingStderr)) {
+        deliveredChunks = recorded.flatMap((chunk) => {
+          const landedOn = chunk.stream === "stdout" ? stdoutTo : stderrTo;
+          return landedOn ? [{ ...chunk, stream: landedOn }] : [];
+        });
+      }
     }
   }
 
   const finalResult = makeResult(stdout, stderr, exitCode);
+  // Carry the write order across this layer, so a scope that redirects
+  // nothing (or redirects only one fd) does not flatten what it relays and
+  // leave an enclosing `2>&1` with two strings to guess at.
+  if (deliveredChunks?.length) {
+    finalResult.internalOutputChunks = deliveredChunks;
+  }
   // Preserve the upstream's stdout shape through the redirection layer so
   // the next stage (pipeline glue, output boundary) can tell bytes-shaped
   // output from text-shaped output. Both the new `stdoutKind` field and
-  // the legacy `stdoutEncoding` alias are forwarded.
-  if (result.stdoutKind) {
-    finalResult.stdoutKind = result.stdoutKind;
-  }
-  if (result.stdoutEncoding === "binary") {
-    finalResult.stdoutEncoding = "binary";
+  // the legacy `stdoutEncoding` alias are forwarded. A merge that put both
+  // streams on the caller's stdout decides the shape itself: joining a byte
+  // buffer with Unicode text settles on bytes for the pair.
+  if (mergedStdoutKind) {
+    finalResult.stdoutKind = mergedStdoutKind;
+    if (mergedStdoutKind === "bytes" && result.stdoutEncoding === "binary") {
+      finalResult.stdoutEncoding = "binary";
+    }
+  } else {
+    if (result.stdoutKind) {
+      finalResult.stdoutKind = result.stdoutKind;
+    }
+    if (result.stdoutEncoding === "binary") {
+      finalResult.stdoutEncoding = "binary";
+    }
   }
   if (result.internalPipeStatusOverride) {
     finalResult.internalPipeStatusOverride = result.internalPipeStatusOverride;
@@ -1365,7 +1507,10 @@ export async function applyRedirections(
     const priorTotal =
       (result.internalOutputAccounting?.stdout ?? 0) +
       (result.internalOutputAccounting?.stderr ?? 0);
-    const finalStdoutBytes = utf8ByteLength(finalResult.stdout);
+    const finalStdoutBytes =
+      stdoutKind(finalResult) === "bytes"
+        ? finalResult.stdout.length
+        : utf8ByteLength(finalResult.stdout);
     const finalStderrBytes = utf8ByteLength(finalResult.stderr);
     const inheritedStdout = Math.min(finalStdoutBytes, priorTotal);
     finalResult.internalOutputAccounting = {
