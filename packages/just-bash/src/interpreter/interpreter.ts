@@ -42,6 +42,7 @@ import {
   SecurityViolationError,
 } from "../security/defense-in-depth-box.js";
 import type {
+  BinaryExecutor,
   CommandRegistry,
   ExecResult,
   FeatureCoverageWriter,
@@ -155,6 +156,8 @@ export interface InterpreterOptions {
     argsJson: string,
     abortSignal: AbortSignal,
   ) => Promise<string>;
+  /** Host-supplied runner for executable files the shell cannot interpret */
+  binaryExecutor?: BinaryExecutor;
 }
 
 export class Interpreter {
@@ -178,6 +181,7 @@ export class Interpreter {
       requireDefenseContext: options.requireDefenseContext ?? false,
       jsBootstrapCode: options.jsBootstrapCode,
       invokeTool: options.invokeTool,
+      binaryExecutor: options.binaryExecutor,
     };
   }
 

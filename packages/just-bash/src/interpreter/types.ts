@@ -13,6 +13,7 @@ import type { IFileSystem } from "../fs/interface.js";
 import type { ExecutionLimits } from "../limits.js";
 import type { SecureFetch } from "../network/index.js";
 import type {
+  BinaryExecutor,
   CommandExecOptions,
   CommandRegistry,
   ExecResult,
@@ -519,4 +520,10 @@ export interface InterpreterContext {
     argsJson: string,
     abortSignal: AbortSignal,
   ) => Promise<string>;
+  /**
+   * Host-supplied runner for executable files the shell cannot interpret.
+   * When present, an executable that resolves to a script-path command is
+   * offered to it before being read as shell source.
+   */
+  binaryExecutor?: BinaryExecutor;
 }
