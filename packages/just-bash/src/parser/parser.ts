@@ -52,6 +52,7 @@ import {
 } from "./parser-substitution.js";
 import {
   MAX_INPUT_SIZE,
+  MAX_REPORTED_TOKEN_LENGTH,
   MAX_TOKENS,
   ParseBudget,
   ParseException,
@@ -245,13 +246,24 @@ export class Parser {
     if (this.check(type)) {
       return this.advance();
     }
+    if (message) {
+      this.error(message);
+    }
+    this.unexpected();
+  }
+
+  /** Fail at the current token, worded as bash words it. */
+  unexpected(): never {
     const token = this.current();
-    throw new ParseException(
-      message || `Expected ${type}, got ${token.type}`,
-      token.line,
-      token.column,
-      token,
-    );
+    if (token.type === TokenType.EOF) {
+      this.error("syntax error: unexpected end of file");
+    }
+    let word = token.type === TokenType.NEWLINE ? "newline" : token.value;
+    // The error is reported without being charged against maxOutputSize.
+    if (word.length > MAX_REPORTED_TOKEN_LENGTH) {
+      word = `${word.slice(0, MAX_REPORTED_TOKEN_LENGTH)}...`;
+    }
+    this.error(`syntax error near unexpected token \`${word}'`);
   }
 
   error(message: string): never {

@@ -95,7 +95,14 @@ const LONG_OPTION_MAP = new Map<string, keyof ShellOptions | null>([
   ["interactive-comments", null],
   ["keyword", null],
   ["onecmd", null],
+  ["history", null],
+  ["nolog", null],
 ]);
+
+/** Whether `set -o NAME` accepts the name. */
+export function isSetOptionName(name: string): boolean {
+  return LONG_OPTION_MAP.has(name);
+}
 
 // List of implemented options to display in `set -o` / `set +o` output
 const DISPLAY_OPTIONS: (keyof ShellOptions)[] = [

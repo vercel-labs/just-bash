@@ -5,7 +5,8 @@
  * in the current environment (variables persist after eval).
  */
 
-import { type ParseException, parse } from "../../parser/parser.js";
+import { parse } from "../../parser/parser.js";
+import { describeSyntaxError, isSyntaxError } from "../../parser/types.js";
 import type { ExecResult } from "../../types.js";
 import {
   BreakError,
@@ -82,8 +83,8 @@ export async function handleEval(
     ) {
       throw error;
     }
-    if ((error as ParseException).name === "ParseException") {
-      return failure(`bash: eval: ${(error as Error).message}\n`);
+    if (isSyntaxError(error)) {
+      return failure(`bash: eval: ${describeSyntaxError(error)}\n`);
     }
     throw error;
   } finally {
