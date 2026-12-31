@@ -428,9 +428,17 @@ export class Interpreter {
     scriptPath: string,
     args: string[],
     stdin = "",
+    stdinOwned = false,
+    stdinClosed = false,
   ): Promise<ExecResult> {
-    return executeUserScriptHelper(this.ctx, scriptPath, args, stdin, (ast) =>
-      this.executeScript(ast),
+    return executeUserScriptHelper(
+      this.ctx,
+      scriptPath,
+      args,
+      stdin,
+      stdinOwned,
+      stdinClosed,
+      (ast) => this.executeScript(ast),
     );
   }
 
@@ -552,11 +560,17 @@ export class Interpreter {
     node: CommandNode,
     stdin: string,
     stdinOwned = false,
+    stdinClosed = false,
   ): Promise<ExecResult> {
     const procSubMark = markProcessSubstitutions(this.ctx);
     let result: ExecResult;
     try {
-      result = await this.executeCommandInner(node, stdin, stdinOwned);
+      result = await this.executeCommandInner(
+        node,
+        stdin,
+        stdinOwned,
+        stdinClosed,
+      );
     } catch (error) {
       await releaseProcessSubstitutions(this.ctx, procSubMark).catch(
         (cleanupError: unknown) => {
@@ -585,6 +599,7 @@ export class Interpreter {
     node: CommandNode,
     stdin: string,
     stdinOwned: boolean,
+    stdinClosed: boolean,
   ): Promise<ExecResult> {
     this.assertDefenseContext("command");
     this.ctx.executionScope.throwIfAborted("command");
@@ -592,23 +607,23 @@ export class Interpreter {
     this.ctx.coverage?.hit(`bash:cmd:${node.type}`);
     switch (node.type) {
       case "SimpleCommand":
-        return this.executeSimpleCommand(node, stdin, stdinOwned);
+        return this.executeSimpleCommand(node, stdin, stdinOwned, stdinClosed);
       case "If":
-        return executeIf(this.ctx, node);
+        return executeIf(this.ctx, node, stdin, stdinOwned, stdinClosed);
       case "For":
-        return executeFor(this.ctx, node);
+        return executeFor(this.ctx, node, stdin, stdinOwned, stdinClosed);
       case "CStyleFor":
-        return executeCStyleFor(this.ctx, node);
+        return executeCStyleFor(this.ctx, node, stdin, stdinOwned, stdinClosed);
       case "While":
-        return executeWhile(this.ctx, node, stdin);
+        return executeWhile(this.ctx, node, stdin, stdinOwned, stdinClosed);
       case "Until":
-        return executeUntil(this.ctx, node, stdin);
+        return executeUntil(this.ctx, node, stdin, stdinOwned, stdinClosed);
       case "Case":
-        return executeCase(this.ctx, node);
+        return executeCase(this.ctx, node, stdin, stdinOwned, stdinClosed);
       case "Subshell":
-        return this.executeSubshell(node, stdin, stdinOwned);
+        return this.executeSubshell(node, stdin, stdinOwned, stdinClosed);
       case "Group":
-        return this.executeGroup(node, stdin, stdinOwned);
+        return this.executeGroup(node, stdin, stdinOwned, stdinClosed);
       case "FunctionDef":
         return executeFunctionDef(this.ctx, node);
       case "ArithmeticCommand":
@@ -623,14 +638,16 @@ export class Interpreter {
   private async executeSimpleCommand(
     node: SimpleCommandNode,
     stdin: string,
-    stdinProvided: boolean,
+    stdinOwned = false,
+    stdinClosed = false,
   ): Promise<ExecResult> {
     let transaction: RedirectionTransaction | undefined;
     try {
       return await this.executeSimpleCommandInner(
         node,
         stdin,
-        stdinProvided,
+        stdinOwned,
+        stdinClosed,
         (created) => {
           transaction = created;
         },
@@ -650,7 +667,8 @@ export class Interpreter {
   private async executeSimpleCommandInner(
     node: SimpleCommandNode,
     stdin: string,
-    stdinProvided: boolean,
+    stdinOwned: boolean,
+    stdinClosed: boolean,
     onTransaction: (transaction: RedirectionTransaction) => void,
   ): Promise<ExecResult> {
     // Update currentLine for $LINENO
@@ -721,7 +739,7 @@ export class Interpreter {
           BARE_REDIRECTION_POLICY,
         );
         onTransaction(transaction);
-        const preparedRedirections = await transaction.prepare(stdin);
+        const preparedRedirections = await transaction.prepare();
         if (preparedRedirections.error) {
           restoreTempAssignments();
           if (!preparedRedirections.errorCause) {
@@ -886,7 +904,7 @@ export class Interpreter {
         : SIMPLE_REDIRECTION_POLICY,
     );
     onTransaction(transaction);
-    const preparedRedirections = await transaction.prepare(stdin);
+    const preparedRedirections = await transaction.prepare();
     if (preparedRedirections.error) {
       restoreTempAssignments();
       if (!preparedRedirections.errorCause) {
@@ -896,14 +914,33 @@ export class Interpreter {
       return preparedRedirectionError(preparedRedirections);
     }
     const stdinSourceFd = preparedRedirections.stdinSourceFd;
-    // Builtins (eval, functions, wrappers) treat any fd-0 route as ownership,
-    // including one a persistent `exec <` set up earlier. External commands
-    // count only a pipeline or this command's own fd-0 replacement as direct
-    // input and otherwise fall back to the enclosing stdin. That fallback
-    // still differs from bash after an empty persistent `exec <` (bash: EOF).
-    const stdinRedirected = preparedRedirections.stdin !== undefined;
+    // Two things a command can be told about fd 0. It owns the descriptor when
+    // a redirection gave it one here or the pipeline it sits in did, which
+    // decides whether eval, a function, or `command` read their own stream or
+    // the enclosing one; `0<&-` counts, since a closed fd 0 is still not the
+    // shell's. It is connected when something is on the other end: a
+    // redirection or a pipe that this command carries, or, for an fd 0 no
+    // redirection touched (`<&0` included), whatever the command inherited:
+    // an owned stream from the caller, bytes, or the enclosing scope's stream,
+    // each of which can itself be a closed fd 0 carried down from a `0<&-`
+    // higher up. A closed fd 0 is connected to nothing.
+    const stdinRedirected =
+      stdinOwned || preparedRedirections.stdin !== undefined;
+    const fd0 = preparedRedirections.stdinEntry;
+    const stdinConnected =
+      fd0 === undefined || (fd0.kind === "dup-in" && fd0.sourceFd === 0)
+        ? stdinOwned
+          ? !stdinClosed || stdin !== ""
+          : stdin !== "" ||
+            (this.ctx.state.groupStdin !== undefined &&
+              !this.ctx.state.groupStdinClosed)
+        : fd0.kind !== "closed";
+    // An external command counts only a pipeline or this command's own fd-0
+    // replacement as direct input and otherwise falls back to the enclosing
+    // stdin. That fallback still differs from bash after an empty persistent
+    // `exec <` (bash: EOF).
     const directStdinProvided =
-      stdinProvided || preparedRedirections.stdinReplaced;
+      stdinOwned || preparedRedirections.stdinReplaced;
     if (preparedRedirections.stdin !== undefined) {
       stdin = preparedRedirections.stdin;
     }
@@ -983,6 +1020,7 @@ export class Interpreter {
         false,
         stdinSourceFd,
         stdinRedirected,
+        stdinConnected,
         directStdinProvided,
         preparedRedirections.stdinUnavailable,
       );
@@ -1111,15 +1149,17 @@ export class Interpreter {
     useDefaultPath = false,
     stdinSourceFd = -1,
     stdinRedirected = false,
+    stdinConnected = false,
     stdinProvided = false,
     stdinUnavailable = false,
   ): Promise<ExecResult> {
     const dispatchCtx: BuiltinDispatchContext = {
       ctx: this.ctx,
-      runCommand: (name, a, qa, s, sf, udp, ssf, sr, sp, sd) =>
-        this.runCommand(name, a, qa, s, sf, udp, ssf, sr, sp, sd),
+      runCommand: (name, a, qa, s, sf, udp, ssf, sr, sc, sp, su) =>
+        this.runCommand(name, a, qa, s, sf, udp, ssf, sr, sc, sp, su),
       buildExportedEnv: () => this.buildExportedEnv(),
-      executeUserScript: (path, a, s) => this.executeUserScript(path, a, s),
+      executeUserScript: (path, a, s, so, sc) =>
+        this.executeUserScript(path, a, s, so, sc),
     };
 
     // Try builtin dispatch first
@@ -1133,6 +1173,7 @@ export class Interpreter {
       useDefaultPath,
       stdinSourceFd,
       stdinRedirected,
+      stdinConnected,
       stdinProvided,
       stdinUnavailable,
     );
@@ -1149,6 +1190,8 @@ export class Interpreter {
       args,
       stdin,
       useDefaultPath,
+      stdinRedirected,
+      stdinConnected,
       stdinProvided,
       stdinUnavailable,
     );
@@ -1174,6 +1217,7 @@ export class Interpreter {
     node: SubshellNode,
     stdin = "",
     stdinOwned = false,
+    stdinClosed = false,
   ): Promise<ExecResult> {
     return executeSubshellHelper(
       this.ctx,
@@ -1181,6 +1225,7 @@ export class Interpreter {
       stdin,
       (stmt) => this.executeStatement(stmt),
       stdinOwned,
+      stdinClosed,
     );
   }
 
@@ -1188,6 +1233,7 @@ export class Interpreter {
     node: GroupNode,
     stdin = "",
     stdinOwned = false,
+    stdinClosed = false,
   ): Promise<ExecResult> {
     return executeGroupHelper(
       this.ctx,
@@ -1195,6 +1241,7 @@ export class Interpreter {
       stdin,
       (stmt) => this.executeStatement(stmt),
       stdinOwned,
+      stdinClosed,
     );
   }
 
@@ -1206,36 +1253,31 @@ export class Interpreter {
       this.ctx.state.currentLine = node.line;
     }
 
-    return withPreparedRedirections(
-      this.ctx,
-      node.redirections,
-      "",
-      async () => {
-        try {
-          const arithResult = await evaluateArithmetic(
-            this.ctx,
-            node.expression.expression,
-          );
-          let bodyResult = testResult(arithResult !== 0);
-          if (this.ctx.state.expansionStderr) {
-            bodyResult = {
-              ...bodyResult,
-              stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
-            };
-            this.ctx.state.expansionStderr = "";
-          }
-          return bodyResult;
-        } catch (error) {
-          rethrowFatalExecutionError(error);
-          if (error instanceof ControlFlowError) {
-            throw error;
-          }
-          return failure(
-            `bash: arithmetic expression: ${(error as Error).message}\n`,
-          );
+    return withPreparedRedirections(this.ctx, node.redirections, async () => {
+      try {
+        const arithResult = await evaluateArithmetic(
+          this.ctx,
+          node.expression.expression,
+        );
+        let bodyResult = testResult(arithResult !== 0);
+        if (this.ctx.state.expansionStderr) {
+          bodyResult = {
+            ...bodyResult,
+            stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
+          };
+          this.ctx.state.expansionStderr = "";
         }
-      },
-    );
+        return bodyResult;
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) {
+          throw error;
+        }
+        return failure(
+          `bash: arithmetic expression: ${(error as Error).message}\n`,
+        );
+      }
+    });
   }
 
   private async executeConditionalCommand(
@@ -1246,37 +1288,29 @@ export class Interpreter {
       this.ctx.state.currentLine = node.line;
     }
 
-    return withPreparedRedirections(
-      this.ctx,
-      node.redirections,
-      "",
-      async () => {
-        try {
-          const condResult = await evaluateConditional(
-            this.ctx,
-            node.expression,
-          );
-          let bodyResult = testResult(condResult);
-          if (this.ctx.state.expansionStderr) {
-            bodyResult = {
-              ...bodyResult,
-              stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
-            };
-            this.ctx.state.expansionStderr = "";
-          }
-          return bodyResult;
-        } catch (error) {
-          rethrowFatalExecutionError(error);
-          if (error instanceof ControlFlowError) {
-            throw error;
-          }
-          const exitCode = error instanceof ArithmeticError ? 1 : 2;
-          return failure(
-            `bash: conditional expression: ${(error as Error).message}\n`,
-            exitCode,
-          );
+    return withPreparedRedirections(this.ctx, node.redirections, async () => {
+      try {
+        const condResult = await evaluateConditional(this.ctx, node.expression);
+        let bodyResult = testResult(condResult);
+        if (this.ctx.state.expansionStderr) {
+          bodyResult = {
+            ...bodyResult,
+            stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
+          };
+          this.ctx.state.expansionStderr = "";
         }
-      },
-    );
+        return bodyResult;
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) {
+          throw error;
+        }
+        const exitCode = error instanceof ArithmeticError ? 1 : 2;
+        return failure(
+          `bash: conditional expression: ${(error as Error).message}\n`,
+          exitCode,
+        );
+      }
+    });
   }
 }

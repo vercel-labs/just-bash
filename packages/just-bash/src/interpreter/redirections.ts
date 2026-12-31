@@ -162,6 +162,8 @@ export type PreparedRedirections = {
   stdinSourceFd: number;
   stdinReplaced: boolean;
   stdinUnavailable: boolean;
+  /** What fd 0 ended up on; the shell's own fd 0 is a `dup-in` of itself. */
+  stdinEntry: FdEntry | undefined;
   error: ExecResult | null;
   errorCause?: ExitError | ExecutionLimitError;
 };
@@ -183,7 +185,7 @@ type RedirectionTransactionState = {
 };
 
 export type RedirectionTransaction = {
-  prepare: (inheritedStdin?: string) => Promise<PreparedRedirections>;
+  prepare: () => Promise<PreparedRedirections>;
   finish: () => void;
 };
 
@@ -405,7 +407,6 @@ const hereDocContent = async (
 async function prepareRedirectionsWithState(
   ctx: InterpreterContext,
   redirections: RedirectionNode[],
-  inheritedStdin: string,
   transaction: RedirectionTransactionState,
 ): Promise<PreparedRedirections> {
   const standardRoute = (fd: number, fallback: FdEntry): PreparedDupSource => ({
@@ -461,6 +462,7 @@ async function prepareRedirectionsWithState(
     stdinSourceFd,
     stdinReplaced,
     stdinUnavailable,
+    stdinEntry: standardRoutes.get(0)?.entry,
     error: null,
   });
   const fail = async (
@@ -973,8 +975,9 @@ async function prepareRedirectionsWithState(
         } else {
           // Every other source reads as the inherited stdin, such as a saved
           // copy (`exec 3<&0; cmd <&3`) or a restore (`cmd < file 0<&3`), so
-          // fd 0 is not replaced.
-          stdin = inheritedStdin;
+          // fd 0 is left as if no redirection had touched it, and a command in
+          // a compound still learns whether anything is behind it.
+          stdin = undefined;
           stdinSourceFd = -1;
           stdinReplaced = false;
           stdinUnavailable = false;
@@ -1091,8 +1094,7 @@ export function createRedirectionTransaction(
   };
   let finished = false;
   return {
-    prepare: (inheritedStdin = "") =>
-      prepareRedirectionsWithState(ctx, redirections, inheritedStdin, state),
+    prepare: () => prepareRedirectionsWithState(ctx, redirections, state),
     finish: () => {
       if (finished) return;
       finished = true;
@@ -1162,10 +1164,34 @@ export async function routeControlFlowError(
   };
 }
 
+/**
+ * Whether these redirections close fd 0 (`0<&-`, `<&-`). The prepared `stdin`
+ * is `""` then, the same as a redirection from an empty file, and only the
+ * route tells the two apart.
+ */
+function closesStdin(prepared: PreparedRedirections): boolean {
+  return prepared.stdinEntry?.kind === "closed";
+}
+
+/**
+ * Whether a scope handed `stdin` by its caller, and owning it, owns a closed
+ * fd 0: its own redirections decide first (a file or here-doc opens it, `<&-`
+ * closes it), and otherwise the answer travels with the ownership, since an
+ * owned empty stream cannot say on its own whether a pipe ran dry or nothing
+ * was ever behind it.
+ */
+export function ownedStdinClosed(
+  prepared: PreparedRedirections,
+  stdin: string,
+  stdinClosed: boolean,
+): boolean {
+  if (prepared.stdin !== undefined) return closesStdin(prepared);
+  return stdin === "" && stdinClosed;
+}
+
 export async function withPreparedRedirections(
   ctx: InterpreterContext,
   redirections: RedirectionNode[],
-  inheritedStdin: string,
   run: (prepared: PreparedRedirections) => Promise<ExecResult>,
 ): Promise<ExecResult> {
   const transaction = createRedirectionTransaction(
@@ -1175,13 +1201,15 @@ export async function withPreparedRedirections(
   );
   let prepared: PreparedRedirections | undefined;
   try {
-    prepared = await transaction.prepare(inheritedStdin);
+    prepared = await transaction.prepare();
     if (prepared.error) return preparedRedirectionError(prepared);
     const savedGroupStdin = ctx.state.groupStdin;
     const savedGroupStdinSourceFd = ctx.state.groupStdinSourceFd;
+    const savedGroupStdinClosed = ctx.state.groupStdinClosed;
     if (prepared.stdin !== undefined) {
       ctx.state.groupStdin = prepared.stdin;
       ctx.state.groupStdinSourceFd = prepared.stdinSourceFd;
+      ctx.state.groupStdinClosed = closesStdin(prepared);
     }
     try {
       const result = await run(prepared);
@@ -1195,6 +1223,7 @@ export async function withPreparedRedirections(
       if (prepared.stdin !== undefined) {
         ctx.state.groupStdin = savedGroupStdin;
         ctx.state.groupStdinSourceFd = savedGroupStdinSourceFd;
+        ctx.state.groupStdinClosed = savedGroupStdinClosed;
       }
     }
   } catch (error) {

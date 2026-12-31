@@ -277,7 +277,10 @@ async function runBody(
   ctx.substitutionDepth = currentDepth + 1;
   ctx.state.bashPid = ctx.state.nextVirtualPid++;
   ctx.state.suppressVerbose = true;
-  if (stdin !== undefined) ctx.state.groupStdin = stdin;
+  if (stdin !== undefined) {
+    ctx.state.groupStdin = stdin;
+    ctx.state.groupStdinClosed = false;
+  }
 
   let result: ExecResult;
   try {
