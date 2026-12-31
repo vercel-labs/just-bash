@@ -95,6 +95,8 @@ const LONG_OPTION_MAP = new Map<string, keyof ShellOptions | null>([
   ["interactive-comments", null],
   ["keyword", null],
   ["onecmd", null],
+  ["history", null],
+  ["nolog", null],
 ]);
 
 /** Whether `set -o NAME` accepts the name. */

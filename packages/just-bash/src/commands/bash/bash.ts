@@ -88,7 +88,8 @@ interface Invocation {
  * Read options as bash does: every word up to the first operand, `--` or `-`
  * that starts with `-` or `+` is an option, single letters may be combined
  * (`-lc`, `-euo pipefail`), and `-c` is a flag rather than an option taking
- * the script, so `bash -c -e 'cmd'` works too.
+ * the script, so `bash -c -e 'cmd'` works too. Long options come first: after
+ * a single-letter one, `--posix` is refused.
  */
 function parseInvocation(
   shell: string,
@@ -108,6 +109,7 @@ function parseInvocation(
   });
 
   let i = 0;
+  let longOptionsEnded = false;
   while (i < args.length) {
     const arg = args[i];
     if (arg === "--" || arg === "-") {
@@ -115,6 +117,7 @@ function parseInvocation(
       break;
     }
     if (arg.startsWith("--")) {
+      if (longOptionsEnded) return usageError("--: invalid option");
       i++;
       if (arg === "--help") {
         return showHelp(
@@ -148,6 +151,7 @@ function parseInvocation(
       break;
     }
     const sign = arg[0];
+    longOptionsEnded = true;
     i++;
     for (const flag of arg.slice(1)) {
       if (flag === "c") {

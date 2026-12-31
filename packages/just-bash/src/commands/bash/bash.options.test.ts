@@ -8,6 +8,14 @@ async function run(command: string, files?: Record<string, string>) {
 }
 
 describe("bash/sh options", () => {
+  it.each(["history", "nolog"])("accepts -o %s", async (name) => {
+    expect(await run(`bash -o ${name} -c 'echo hi'`)).toMatchObject({
+      stdout: "hi\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   it.each([
     "bash -lc 'echo hi'",
     "bash -l -c 'echo hi'",
@@ -128,6 +136,8 @@ describe("bash/sh options", () => {
     ["bash -c", "bash: -c: option requires an argument\n"],
     ["bash -q -c 'echo hi'", "bash: -q: invalid option\n"],
     ["sh --bogus -c 'echo hi'", "sh: --bogus: invalid option\n"],
+    ["bash -l --version", "bash: --: invalid option\n"],
+    ["bash -e --posix -c 'echo hi'", "bash: --: invalid option\n"],
     ["bash -o", "bash: -o: option requires an argument\n"],
   ])("refuses %s with status 2", async (command, stderr) => {
     expect(await run(command)).toEqual({ stdout: "", stderr, exitCode: 2 });
@@ -156,7 +166,7 @@ describe("bash/sh options", () => {
   it.each([
     "bash --version",
     "sh --version",
-    "bash -l --version",
+    "bash --login --version",
   ])("%s names the bash version and just-bash", async (command) => {
     const { stdout, stderr, exitCode } = await run(command);
     expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
