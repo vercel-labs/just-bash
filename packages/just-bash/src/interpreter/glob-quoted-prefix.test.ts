@@ -77,3 +77,36 @@ describe("a glob after a quoted directory", () => {
     expect(result.exitCode).toBe(0);
   });
 });
+
+// Expected output from bash 5.3.
+describe("glob words with escapes and unusual names", () => {
+  const cases: [string, string, Record<string, string>][] = [
+    ["printf '[%s]' \\**", "[**]", {}],
+    ["printf '[%s]' \\**", "[*z]", { "*z": "" }],
+    ["shopt -s nullglob; printf '[%s]' x \\**", "[x]", {}],
+    ["i=0; printf '[%s]' $((i++))*", "[0*]", {}],
+    ["printf '[%s]' [a\\ b]x", "[[a b]x]", {}],
+    ["printf '[%s]' [a\" \"b]x", "[[a b]x]", {}],
+    ["x=c; printf '[%s]' \"a b\"$x*", "[a bc*]", {}],
+    ["d='a\\b'; printf '[%s]' $d/*", "[ab/f]", { "a\\b/g": "", "ab/f": "" }],
+  ];
+  it.each(cases)("%s prints %s", async (script, expected, names) => {
+    const files = Object.fromEntries(
+      Object.entries({ ".keep": "", ...names }).map(([k, v]) => [`/w/${k}`, v]),
+    );
+    const result = await new Bash({ files, cwd: "/w" }).exec(script);
+    expect(result.stdout).toBe(expected);
+  });
+
+  it("does not read a directory's own name as quoting under two globstars", async () => {
+    const files = {
+      "/w/in/\\.\\./z.txt": "",
+      "/w/in/a.txt": "",
+      "/w/outside.txt": "",
+    };
+    const result = await new Bash({ files, cwd: "/w/in" }).exec(
+      "shopt -s globstar; printf '[%s]' **/**/*.txt",
+    );
+    expect(result.stdout).toBe("[\\.\\./z.txt][a.txt]");
+  });
+});

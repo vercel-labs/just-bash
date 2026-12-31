@@ -11,7 +11,10 @@
 import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { ExecutionLimitError } from "../interpreter/errors.js";
-import { unescapeGlobPattern } from "../interpreter/expansion/glob-escape.js";
+import {
+  escapeGlobChars,
+  unescapeGlobPattern,
+} from "../interpreter/expansion/glob-escape.js";
 import {
   createUserRegex,
   DEFAULT_MAX_REGEX_PATTERN_LENGTH,
@@ -268,7 +271,10 @@ export class GlobExpander {
       results = await this.expandRecursive(pattern);
     } else {
       // When globstar is disabled or ** is not a complete segment, treat ** as *
-      const normalizedPattern = pattern.replace(/\*\*+/g, "*");
+      const normalizedPattern = pattern.replace(
+        /(\\[\s\S])|\*\*+/g,
+        (_stars, escaped?: string) => escaped ?? "*",
+      );
       results = await this.expandSimple(normalizedPattern);
     }
 
@@ -660,9 +666,9 @@ export class GlobExpander {
         }
 
         // From this directory, expand the sub-pattern (which contains **)
-        // Build a pattern relative to this directory
+        // Build a pattern relative to this directory, whose name is literal
         const patternFromHere =
-          dir === "." ? subPattern : `${dir}/${subPattern}`;
+          dir === "." ? subPattern : `${escapeGlobChars(dir)}/${subPattern}`;
         const subResults = await this.expandRecursive(patternFromHere);
         results.push(...subResults);
 
@@ -699,9 +705,9 @@ export class GlobExpander {
           }
         }
 
-        // From this directory, expand the sub-pattern
+        // From this directory, whose name is literal, expand the sub-pattern
         const patternFromHere =
-          dir === "." ? subPattern : `${dir}/${subPattern}`;
+          dir === "." ? subPattern : `${escapeGlobChars(dir)}/${subPattern}`;
         const subResults = await this.expandRecursive(patternFromHere);
         results.push(...subResults);
 

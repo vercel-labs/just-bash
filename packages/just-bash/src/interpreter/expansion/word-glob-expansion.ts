@@ -902,7 +902,7 @@ function splitsWhenUnmatched(wordParts: WordPart[]): boolean {
   return wordParts.some(
     (part) =>
       isPartSplittable(part) ||
-      (part.type === "Glob" && /[ \t\n]/.test(part.pattern)),
+      (part.type === "Glob" && /(?:^|[^\\])[ \t\n]/.test(part.pattern)),
   );
 }
 
@@ -935,8 +935,16 @@ async function handleFinalGlobExpansion(
       }
     }
 
-    // Unmatched, the word stands as written minus its quoting
-    const unmatched = unescapeGlobPattern(globPattern);
+    // Unmatched, the word stands as written minus its quoting. `value` has
+    // that already, except inside a bracket or extglob pattern, which keeps
+    // its quotes and backslashes. The pattern is a second expansion of the
+    // word, so it would show a side effect twice: `$((i++))*` as `1*` rather
+    // than `0*`.
+    const unmatched = wordParts.some(
+      (part) => part.type === "Glob" && /[\\'"]/.test(part.pattern),
+    )
+      ? unescapeGlobPattern(globPattern)
+      : value;
     if (splitsWhenUnmatched(wordParts) && !isIfsEmpty(ctx.state.env)) {
       const ifsChars = getIfs(ctx.state.env);
       const splitValues = splitByIfsForExpansion(
