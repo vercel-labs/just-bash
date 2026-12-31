@@ -2,6 +2,7 @@
  * Shared utilities for filesystem implementations
  */
 
+import { uint8ArrayFromLatin1 } from "../encoding.js";
 import type {
   BufferEncoding,
   ReadFileOptions,
@@ -31,7 +32,7 @@ export function toBuffer(
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     }
     const cleaned = content.replace(/[^A-Za-z0-9+/=]/g, "");
-    return Uint8Array.from(atob(cleaned), (c) => c.charCodeAt(0));
+    return uint8ArrayFromLatin1(atob(cleaned));
   }
   if (encoding === "hex") {
     if (typeof Buffer !== "undefined") {
@@ -51,13 +52,7 @@ export function toBuffer(
     return written === maxLen ? bytes : bytes.subarray(0, written);
   }
   if (encoding === "binary" || encoding === "latin1") {
-    // Iterate UTF-16 code units (not Unicode code points) so surrogate pairs
-    // produce consistent low-byte output at every string length.
-    const result = new Uint8Array(content.length);
-    for (let i = 0; i < content.length; i++) {
-      result[i] = content.charCodeAt(i) & 0xff;
-    }
-    return result;
+    return uint8ArrayFromLatin1(content);
   }
   // Default to UTF-8 for text content
   return textEncoder.encode(content);

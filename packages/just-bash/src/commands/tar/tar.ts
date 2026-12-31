@@ -6,7 +6,7 @@
  */
 
 import { BoundedStringBuilder } from "../../bounded-builder.js";
-import { latin1FromBytes } from "../../encoding.js";
+import { latin1FromBytes, uint8ArrayFromLatin1 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
@@ -854,9 +854,7 @@ async function extractTarArchive(
     }
   } else {
     // Read from stdin - convert binary string directly to bytes without UTF-8 re-encoding
-    archiveData = Uint8Array.from(latin1FromBytes(ctx.stdin), (c) =>
-      c.charCodeAt(0),
-    );
+    archiveData = uint8ArrayFromLatin1(latin1FromBytes(ctx.stdin));
   }
 
   // Parse archive - auto-detect compression or use flags
@@ -1157,9 +1155,7 @@ async function listTarArchive(
     }
   } else {
     // Read from stdin - convert binary string directly to bytes without UTF-8 re-encoding
-    archiveData = Uint8Array.from(latin1FromBytes(ctx.stdin), (c) =>
-      c.charCodeAt(0),
-    );
+    archiveData = uint8ArrayFromLatin1(latin1FromBytes(ctx.stdin));
   }
 
   // Parse archive - auto-detect compression or use flags
