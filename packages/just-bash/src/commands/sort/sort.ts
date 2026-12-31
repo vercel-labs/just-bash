@@ -181,14 +181,19 @@ export const sortCommand: RuntimeCommand = {
       lines.pop();
     }
 
-    // Create comparator
-    const comparator = createComparator(options);
+    // Create comparator. -u keeps the first of equal lines, so it turns off
+    // the whole-line tiebreaker.
+    const comparator = createComparator({
+      ...options,
+      stable: options.stable || options.unique,
+    });
 
     // Check mode: verify if already sorted
     if (options.checkOnly) {
       const checkFile = files.length > 0 ? files[0] : "-";
       for (let i = 1; i < lines.length; i++) {
-        if (comparator(lines[i - 1], lines[i]) > 0) {
+        const order = comparator(lines[i - 1], lines[i]);
+        if (order > 0 || (options.unique && order === 0)) {
           return {
             stdout: "",
             stderr: `sort: ${checkFile}:${i + 1}: disorder: ${lines[i]}\n`,

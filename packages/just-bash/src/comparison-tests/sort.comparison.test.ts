@@ -90,6 +90,39 @@ describe("sort command - Real Bash Comparison", () => {
       });
       await compareOutputs(env, testDir, "sort -nu test.txt");
     });
+
+    it("should compare every key", async () => {
+      const env = await setupFiles(testDir, {
+        "test.txt": "us,ny,1\nus,la,2\nus,ny,3\nuk,ld,4\n",
+      });
+      await compareOutputs(env, testDir, "sort -t, -k1,1 -k2,2 -u test.txt");
+    });
+
+    it("should compare each key with its own modifiers", async () => {
+      const env = await setupFiles(testDir, {
+        "test.txt": "a,1\na,2\nb,1\na,01\n",
+      });
+      await compareOutputs(env, testDir, "sort -t, -k1,1 -k2,2n -u test.txt");
+    });
+
+    for (const { flags, content } of [
+      { flags: "-nu", content: "2\n1\n01\n" },
+      { flags: "-bu", content: " a\na\nb\n" },
+      { flags: "-du", content: "a-b\nab\nb\n" },
+      { flags: "-hu", content: "1K\n1024\n1k\n" },
+      { flags: "-k1,1h -u", content: "1K a\n1024 b\n1K c\n" },
+      { flags: "-nu", content: "9007199254740993\n9007199254740992\n" },
+      { flags: "-Vu", content: "v9007199254740993\nv9007199254740992\n" },
+      {
+        flags: "-k1,1n -u",
+        content: `${"9".repeat(400)} a\n0${"9".repeat(400)} b\n`,
+      },
+    ]) {
+      it(`should compare lines like the sort with ${flags}: ${JSON.stringify(content.slice(0, 40))}`, async () => {
+        const env = await setupFiles(testDir, { "test.txt": content });
+        await compareOutputs(env, testDir, `sort ${flags} test.txt`);
+      });
+    }
   });
 
   describe("-k flag (key field)", () => {

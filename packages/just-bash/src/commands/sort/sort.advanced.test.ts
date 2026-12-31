@@ -158,6 +158,25 @@ describe("sort -c (check)", () => {
     const result = await env.exec("sort -cn /test.txt");
     expect(result.exitCode).toBe(0);
   });
+
+  it("should reject equal keys with -cu", async () => {
+    const env = new Bash({
+      files: { "/test.txt": "a,2\na,1\n" },
+    });
+    const result = await env.exec("sort -cu -t, -k1,1 /test.txt");
+    expect(result.stderr).toBe("sort: /test.txt:2: disorder: a,1\n");
+    expect(result.exitCode).toBe(1);
+  });
+});
+
+describe("sort -u (unique)", () => {
+  it("should keep keys that differ only in Unicode normalization", async () => {
+    const env = new Bash({
+      files: { "/test.txt": "\u00e9 1\ne\u0301 2\n" },
+    });
+    const result = await env.exec("sort -u -k1,1 /test.txt | wc -l");
+    expect(result.stdout.trim()).toBe("2");
+  });
 });
 
 describe("sort -o (output file)", () => {
