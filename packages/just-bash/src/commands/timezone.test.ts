@@ -86,10 +86,18 @@ describe("hasExplicitZone", () => {
   it.each([
     ["2021-01-01T10:00:00Z", true],
     ["2021-01-01T10:00:00+05:30", true],
+    ["2021-01-01T10:00:00.5+0530", true],
+    ["2021-01-01 10:00:00 +09", true],
+    ["2021-01-01 10:00 -5", true],
+    ["2021-01-01 10:00:00 +0900 ", true],
+    ["2021-01-01 10:00:00 +0900 (JST)", true],
     ["1 Jan 2021 10:00 EST", true],
     ["Jan 1 2021 10:00 GMT+0200", true],
     ["Jan 1 2021 10:00", false],
     ["2021-01-01 10:00:00", false],
+    ["2021-01-01", false],
+    ["01-01-2021", false],
+    ["Jan 1 2021 10:00 (local)", false],
     ["Tuesday", false],
   ])("reads %s as naming a zone: %s", (spelling, expected) => {
     expect(hasExplicitZone(spelling)).toBe(expected);

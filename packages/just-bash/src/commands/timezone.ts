@@ -152,15 +152,19 @@ export function currentYearInTimezone(
 }
 
 /**
- * True when `s` names its own zone: a trailing `Z` or numeric offset, or one
- * of the zone words the JS date parser honors (`UTC`, `GMT`, `EST`, ...).
- * Such a spelling means one instant wherever it is read, so `$TZ` stays out.
+ * True when `s` names its own zone: a trailing `Z` or numeric offset (`+09`,
+ * `+0900`, `+09:00`), or one of the zone words the JS date parser honors
+ * (`UTC`, `GMT`, `EST`, ...). Such a spelling means one instant wherever it is
+ * read, so `$TZ` stays out. An offset has to follow a time or a space, since
+ * `2021-01-01` ends in a sign and digits too.
  */
 export function hasExplicitZone(s: string): boolean {
+  // The JS date parser skips a parenthesized comment, as in `+0900 (JST)`.
+  const spelling = s.replace(/\([^()]*\)/g, " ").trim();
   return (
-    /Z$/i.test(s) ||
-    /[+-]\d{2}:?\d{2}$/.test(s) ||
-    /(?:^|[^a-z])(?:ut|utc|gmt|[ecmp][sd]t)(?:$|[^a-z])/i.test(s)
+    /Z$/i.test(spelling) ||
+    /(?:\s|:\d{2}(?:\.\d+)?)[+-]\d{1,2}(?::?\d{2})?$/.test(spelling) ||
+    /(?:^|[^a-z])(?:ut|utc|gmt|[ecmp][sd]t)(?:$|[^a-z])/i.test(spelling)
   );
 }
 
