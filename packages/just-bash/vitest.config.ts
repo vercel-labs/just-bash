@@ -44,6 +44,7 @@ export default defineConfig({
       ["forks", "**/python3.optin.test.ts"],
       ["forks", "**/python3.security.test.ts"],
       ["forks", "**/python3.stdlib.test.ts"],
+      ["forks", "**/python3.tracebacks.test.ts"],
       ["forks", "**/python-scripting.test.ts"],
       ["forks", "**/sqlite3.fuzz.test.ts"],
       ["forks", "**/sqlite3.worker-protocol-abuse.test.ts"],
