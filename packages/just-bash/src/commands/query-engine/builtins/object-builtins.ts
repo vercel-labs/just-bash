@@ -16,7 +16,12 @@ import {
 import { formatJsonValue, formatValueForError } from "../json-output.js";
 import type { AstNode } from "../parser.js";
 import { asQueryRecord, isSafeKey, safeSet } from "../safe-object.js";
-import { getValueDepth, type QueryValue } from "../value-operations.js";
+import {
+  compareJq,
+  deepEqual,
+  getValueDepth,
+  type QueryValue,
+} from "../value-operations.js";
 
 // Default max depth for nested structures
 const DEFAULT_MAX_JQ_DEPTH = 2000;
@@ -268,23 +273,18 @@ export function evalObjectBuiltin(
 
     case "unique":
       if (Array.isArray(value)) {
-        const maxBytes = Math.min(
-          ctx.limits.maxStringLength,
-          ctx.limits.maxOutputSize,
-        );
-        const seen = new Set<string>();
-        const result: QueryValue[] = [];
-        for (const item of value) {
-          const key = formatJsonValue(item, maxBytes, {
-            compact: true,
-            limitKind: "string_length",
-          });
-          if (!seen.has(key)) {
-            seen.add(key);
-            result.push(item);
-          }
-        }
-        return [result];
+        const options = {
+          maxDepth: ctx.limits.maxDepth,
+          visit: () => chargeQueryWork(ctx),
+        };
+        // jq sorts, then keeps one of each run of equal values. nan is never
+        // equal to nan, so every nan is kept.
+        const sorted = [...value].sort((a, b) => compareJq(a, b, options));
+        return [
+          sorted.filter(
+            (v, i) => i === 0 || !deepEqual(sorted[i - 1], v, options),
+          ),
+        ];
       }
       return [null];
 
