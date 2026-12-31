@@ -48,6 +48,25 @@ describe("xan parser and data resource limits", () => {
     );
   });
 
+  it(
+    "parses a large quoted single-column CSV without quadratic rescanning",
+    { timeout: 2_000 },
+    () => {
+      const row = '"abcdefgh"\n';
+      const result = parseCsv(`"col"\n${row.repeat(280_000)}`, {
+        maxStringLength: 4 * 1024 * 1024,
+        maxRows: 300_000,
+        maxCells: 300_000,
+        maxArrayElements: 300_000,
+      });
+
+      expect(result.headers).toEqual(["col"]);
+      expect(result.data).toHaveLength(280_000);
+      expect(result.data[0]?.col).toBe("abcdefgh");
+      expect(result.data[279_999]?.col).toBe("abcdefgh");
+    },
+  );
+
   it("bounds aggregate CSV cells independently from rows", () => {
     expect(() =>
       parseCsv("a,b\n1,2\n3,4\n", { maxRows: 10, maxCells: 3 }),
