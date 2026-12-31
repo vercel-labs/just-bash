@@ -1,6 +1,10 @@
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { dirname } from "../../fs/path-utils.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import { getErrorMessage } from "../../interpreter/helpers/errors.js";
+import {
+  getErrorCode,
+  getErrorMessage,
+} from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -60,6 +64,56 @@ function parseDateString(dateStr: string): Date | null {
   }
 
   return null;
+}
+
+/**
+ * Why a new file cannot be created at `path`, judged by its parent directory.
+ * writeFile creates missing parents, so touch has to ask before it writes.
+ * Any other lookup failure returns undefined and is left to the write.
+ */
+async function getParentError(
+  ctx: RuntimeCommandContext,
+  path: string,
+): Promise<string | undefined> {
+  const parent = dirname(path);
+  // The default cwd is not created on a filesystem without sync writes, such as
+  // ReadWriteFs, so a file directly in the cwd is always left to the write.
+  if (parent === ctx.cwd) return undefined;
+
+  try {
+    const stat = await ctx.fs.stat(parent);
+    return stat.isDirectory ? undefined : "Not a directory";
+  } catch (error) {
+    rethrowFatalExecutionError(error);
+    const code = getErrorCode(error);
+    if (code === "ENOTDIR") return "Not a directory";
+    if (code === "ELOOP") return "Too many levels of symbolic links";
+    if (code !== "ENOENT") return undefined;
+  }
+
+  // A filesystem may report a path below a file as missing, so find the deepest
+  // ancestor that exists and check whether it is a file. Everything above an
+  // existing path exists too, so a binary search finds it in a few lookups
+  // however deep the path is.
+  const names = parent.split("/");
+  let existing = 1;
+  let missing = names.length;
+  let isDirectory = true;
+  while (missing - existing > 1) {
+    const middle = Math.floor((existing + missing) / 2);
+    try {
+      const stat = await ctx.fs.stat(names.slice(0, middle).join("/"));
+      isDirectory = stat.isDirectory;
+      existing = middle;
+    } catch (error) {
+      rethrowFatalExecutionError(error);
+      const code = getErrorCode(error);
+      if (code === "ELOOP") return "Too many levels of symbolic links";
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+      missing = middle;
+    }
+  }
+  return isDirectory ? "No such file or directory" : "Not a directory";
 }
 
 export const touchCommand: RuntimeCommand = {
@@ -171,6 +225,12 @@ export const touchCommand: RuntimeCommand = {
         if (!exists) {
           if (noCreate) {
             // -c: don't create, just skip
+            continue;
+          }
+          const parentError = await getParentError(ctx, fullPath);
+          if (parentError) {
+            stderr += `touch: cannot touch '${file}': ${parentError}\n`;
+            exitCode = 1;
             continue;
           }
           await ctx.fs.writeFile(fullPath, "");
