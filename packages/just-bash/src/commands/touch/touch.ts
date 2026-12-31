@@ -80,28 +80,37 @@ async function getParentError(
   // ReadWriteFs, so a file directly in the cwd is always left to the write.
   if (parent === ctx.cwd) return undefined;
 
-  // When the parent is missing, look from the top down for a file standing in
-  // the path. The first missing directory ends the search, so a deep path that
-  // does not exist costs a few lookups rather than one per level.
-  let dir = parent;
-  let end = 0;
-  for (;;) {
+  try {
+    const stat = await ctx.fs.stat(parent);
+    return stat.isDirectory ? undefined : "Not a directory";
+  } catch (error) {
+    rethrowFatalExecutionError(error);
+    const code = getErrorCode(error);
+    if (code === "ENOTDIR") return "Not a directory";
+    if (code === "ELOOP") return "Too many levels of symbolic links";
+    if (code !== "ENOENT") return undefined;
+  }
+
+  // A filesystem may report a path below a file as missing, so find the deepest
+  // ancestor that exists and check whether it is a file. Everything above an
+  // existing path exists too, so a binary search finds it in a few lookups
+  // however deep the path is.
+  const names = parent.split("/");
+  let existing = 1;
+  let missing = names.length;
+  let isDirectory = true;
+  while (missing - existing > 1) {
+    const middle = Math.floor((existing + missing) / 2);
     try {
-      const stat = await ctx.fs.stat(dir);
-      if (!stat.isDirectory) return "Not a directory";
-      if (dir === parent) return undefined;
+      const stat = await ctx.fs.stat(names.slice(0, middle).join("/"));
+      isDirectory = stat.isDirectory;
+      existing = middle;
     } catch (error) {
       rethrowFatalExecutionError(error);
-      const code = getErrorCode(error);
-      if (code === "ENOTDIR") return "Not a directory";
-      if (code === "ELOOP") return "Too many levels of symbolic links";
-      if (dir !== parent) return "No such file or directory";
-      if (code !== "ENOENT") return undefined;
+      missing = middle;
     }
-    end = parent.indexOf("/", end + 1);
-    if (end === -1) return "No such file or directory";
-    dir = parent.slice(0, end);
   }
+  return isDirectory ? "No such file or directory" : "Not a directory";
 }
 
 export const touchCommand: RuntimeCommand = {

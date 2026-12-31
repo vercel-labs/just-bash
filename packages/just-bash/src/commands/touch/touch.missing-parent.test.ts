@@ -113,7 +113,11 @@ describe("touch parent lookup", () => {
     });
   });
 
-  it("does not look up every level of a deep missing path", async () => {
+  it.each([
+    ["every level is missing", 0, false],
+    ["only the last level is missing", 499, false],
+    ["a file stands half way down", 249, true],
+  ])("looks up few levels of a deep path when %s", async (_, depth, hasFile) => {
     let lookups = 0;
     class CountingFs extends InMemoryFs {
       override async stat(path: string) {
@@ -122,14 +126,18 @@ describe("touch parent lookup", () => {
       }
     }
     const env = new Bash({ fs: new CountingFs(), cwd: "/" });
+    const existing = `/${"a/".repeat(depth)}`;
+    await env.fs.mkdir(existing, { recursive: true });
+    if (hasFile) await env.fs.writeFile(`${existing}a`, "content");
     const file = `/${"a/".repeat(500)}new`;
     lookups = 0;
+    const reason = hasFile ? "Not a directory" : "No such file or directory";
     expect(await env.exec(`touch ${file}`)).toMatchObject({
       stdout: "",
-      stderr: `touch: cannot touch '${file}': No such file or directory\n`,
+      stderr: `touch: cannot touch '${file}': ${reason}\n`,
       exitCode: 1,
     });
-    expect(lookups).toBeLessThan(10);
+    expect(lookups).toBeLessThan(15);
   });
 
   it("reports a symlink loop", async () => {
