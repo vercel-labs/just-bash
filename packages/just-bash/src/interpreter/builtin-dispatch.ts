@@ -16,7 +16,7 @@ import { wrapAtomicSymlinkReplaceWriter } from "../fs/safe-write.js";
 import {
   getHostRoots,
   sanitizeErrorMessage,
-  sanitizeLeakedHostDetails,
+  sanitizeResultStderr,
 } from "../fs/sanitize-error.js";
 import { awaitWithDefenseContext } from "../security/defense-context.js";
 import {
@@ -1042,13 +1042,12 @@ export async function executeExternalCommand(
         );
       }
     }
-    const finalStderr =
+    const finalResult =
       !cmd.trusted && commandResult.stderr
-        ? sanitizeLeakedHostDetails(commandResult.stderr, getHostRoots(ctx.fs))
-        : commandResult.stderr;
+        ? sanitizeResultStderr(commandResult, getHostRoots(ctx.fs))
+        : commandResult;
     return {
-      ...commandResult,
-      stderr: finalStderr,
+      ...finalResult,
       internalStdinConsumed:
         commandResult.internalStdinConsumed ??
         (stdinAccessed ? stdin.length : 0),
