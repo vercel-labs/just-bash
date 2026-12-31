@@ -2,16 +2,12 @@ import { decodeBytesToUtf8 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
 import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type { ExecutionLimits } from "../../limits.js";
 import {
   assertDefenseContext,
   awaitWithDefenseContext,
 } from "../../security/defense-context.js";
-import { SecurityViolationError } from "../../security/defense-in-depth-box.js";
 import type {
   ExecResult,
   FeatureCoverageWriter,
@@ -377,6 +373,19 @@ async function processContent(
   return { output, exitCode };
 }
 
+/** An execution limit with sed's diagnostic and no partial output; any other error as it is. */
+function withSedPrefix(error: unknown): unknown {
+  if (error instanceof ExecutionLimitError) {
+    return new ExecutionLimitError(
+      error.message,
+      error.limitType,
+      "",
+      `sed: ${sanitizeErrorMessage(error.message)}\n`,
+    );
+  }
+  return error;
+}
+
 export const sedCommand: RuntimeCommand = {
   name: "sed",
   async execute(
@@ -555,20 +564,7 @@ export const sedCommand: RuntimeCommand = {
             writeFileReplacingSymlink(ctx.fs, filePath, result.output),
           );
         } catch (e) {
-          if (
-            e instanceof SecurityViolationError ||
-            e instanceof ExecutionAbortedError
-          ) {
-            throw e;
-          }
-          if (e instanceof ExecutionLimitError) {
-            const message = sanitizeErrorMessage(e.message);
-            return {
-              stdout: "",
-              stderr: `sed: ${message}\n`,
-              exitCode: ExecutionLimitError.EXIT_CODE,
-            };
-          }
+          rethrowFatalExecutionError(withSedPrefix(e));
           return {
             stdout: "",
             stderr: `sed: ${file}: No such file or directory\n`,
@@ -603,20 +599,7 @@ export const sedCommand: RuntimeCommand = {
           exitCode: result.exitCode ?? 0,
         };
       } catch (e) {
-        if (
-          e instanceof SecurityViolationError ||
-          e instanceof ExecutionAbortedError
-        ) {
-          throw e;
-        }
-        if (e instanceof ExecutionLimitError) {
-          const message = sanitizeErrorMessage(e.message);
-          return {
-            stdout: "",
-            stderr: `sed: ${message}\n`,
-            exitCode: ExecutionLimitError.EXIT_CODE,
-          };
-        }
+        rethrowFatalExecutionError(withSedPrefix(e));
         throw e;
       }
     }
@@ -641,20 +624,7 @@ export const sedCommand: RuntimeCommand = {
             ctx.fs.readFile(filePath),
           );
         } catch (e) {
-          if (
-            e instanceof SecurityViolationError ||
-            e instanceof ExecutionAbortedError
-          ) {
-            throw e;
-          }
-          if (e instanceof ExecutionLimitError) {
-            const message = sanitizeErrorMessage(e.message);
-            return {
-              stdout: "",
-              stderr: `sed: ${message}\n`,
-              exitCode: ExecutionLimitError.EXIT_CODE,
-            };
-          }
+          rethrowFatalExecutionError(withSedPrefix(e));
           return {
             stdout: "",
             stderr: `sed: ${file}: No such file or directory\n`,
@@ -691,20 +661,7 @@ export const sedCommand: RuntimeCommand = {
         exitCode: result.exitCode ?? 0,
       };
     } catch (e) {
-      if (
-        e instanceof SecurityViolationError ||
-        e instanceof ExecutionAbortedError
-      ) {
-        throw e;
-      }
-      if (e instanceof ExecutionLimitError) {
-        const message = sanitizeErrorMessage(e.message);
-        return {
-          stdout: "",
-          stderr: `sed: ${message}\n`,
-          exitCode: ExecutionLimitError.EXIT_CODE,
-        };
-      }
+      rethrowFatalExecutionError(withSedPrefix(e));
       throw e;
     }
   },
