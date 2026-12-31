@@ -936,14 +936,13 @@ async function handleFinalGlobExpansion(
     }
 
     // Unmatched, the word stands as written minus its quoting. `value` has
-    // that already, except inside a bracket or extglob pattern, which keeps
-    // its quotes and backslashes. The pattern is a second expansion of the
-    // word, so it would show a side effect twice: `$((i++))*` as `1*` rather
-    // than `0*`.
+    // that already, except inside a bracket or extglob pattern, whose
+    // quoting is still backslashes in it. `globPattern` is a second expansion of the word, so it
+    // would show a side effect twice: `$((i++))*` as `1*` rather than `0*`.
     const unmatched = wordParts.some(
       (part) => part.type === "Glob" && /[\\'"]/.test(part.pattern),
     )
-      ? unescapeGlobPattern(globPattern)
+      ? unescapeGlobPattern(value)
       : value;
     if (splitsWhenUnmatched(wordParts) && !isIfsEmpty(ctx.state.env)) {
       const ifsChars = getIfs(ctx.state.env);

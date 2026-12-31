@@ -85,6 +85,7 @@ describe("glob words with escapes and unusual names", () => {
     ["printf '[%s]' \\**", "[*z]", { "*z": "" }],
     ["shopt -s nullglob; printf '[%s]' x \\**", "[x]", {}],
     ["i=0; printf '[%s]' $((i++))*", "[0*]", {}],
+    ["i=0; printf '[%s]' $((i++))[z\\q]", "[0[zq]]", {}],
     ["printf '[%s]' [a\\ b]x", "[[a b]x]", {}],
     ["printf '[%s]' [a\" \"b]x", "[[a b]x]", {}],
     ["x=c; printf '[%s]' \"a b\"$x*", "[a bc*]", {}],
