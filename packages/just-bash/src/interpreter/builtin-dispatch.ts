@@ -12,7 +12,12 @@ import {
   type ExecutionScope,
 } from "../execution-scope.js";
 import { getFileSystemIdentity, isFileSystemIdentity } from "../fs/identity.js";
-import { sanitizeErrorMessage } from "../fs/sanitize-error.js";
+import { wrapAtomicSymlinkReplaceWriter } from "../fs/safe-write.js";
+import {
+  getHostRoots,
+  sanitizeErrorMessage,
+  sanitizeLeakedHostDetails,
+} from "../fs/sanitize-error.js";
 import { awaitWithDefenseContext } from "../security/defense-context.js";
 import {
   DefenseInDepthBox,
@@ -93,6 +98,8 @@ export type RunCommandFn = (
   stdinSourceFd?: number,
   stdinRedirected?: boolean,
   stdinConnected?: boolean,
+  stdinProvided?: boolean,
+  stdinUnavailable?: boolean,
 ) => Promise<ExecResult>;
 
 interface RevocableCommandContext {
@@ -283,9 +290,12 @@ function createRevocableCommandContext(
     writable: true,
   });
 
+  const wrappedFs = wrapCapability(context.fs);
+  wrapAtomicSymlinkReplaceWriter(context.fs, wrappedFs, wrapFunction);
+
   const descriptors = Object.getOwnPropertyDescriptors(context);
   Object.assign(descriptors, {
-    fs: dataDescriptor(wrapCapability(context.fs)),
+    fs: dataDescriptor(wrappedFs),
     env: dataDescriptor(wrapCapability(context.env)),
     limits: dataDescriptor(Object.freeze({ ...context.limits })),
     exportedEnv: dataDescriptor(
@@ -466,6 +476,13 @@ export async function dispatchBuiltin(
    * is connected to nothing. Handed to the command the builtins wrap.
    */
   stdinConnected = false,
+  /**
+   * True when a pipeline or this command's own fd-0 redirection gave it
+   * stdin, even when empty. Only external commands use it; wrappers that
+   * re-dispatch forward it.
+   */
+  stdinProvided = false,
+  stdinUnavailable = false,
 ): Promise<ExecResult | null> {
   const { ctx, runCommand } = dispatchCtx;
   // An owned fd 0 with nothing on it is a closed one (`cmd 0<&-`), which the
@@ -613,6 +630,8 @@ export async function dispatchBuiltin(
       stdin,
       stdinRedirected,
       stdinConnected,
+      stdinProvided,
+      stdinUnavailable,
     );
   }
   if (commandName === "builtin") {
@@ -622,6 +641,8 @@ export async function dispatchBuiltin(
       stdin,
       stdinRedirected,
       stdinConnected,
+      stdinProvided,
+      stdinUnavailable,
     );
   }
   if (commandName === "shopt") {
@@ -645,6 +666,8 @@ export async function dispatchBuiltin(
       -1,
       stdinRedirected,
       stdinConnected,
+      stdinProvided,
+      stdinUnavailable,
     );
     return { ...result, internalProducerOmitsShellPrefix: true };
   }
@@ -693,6 +716,8 @@ async function handleCommandBuiltin(
   /** Forwarded to the wrapped command: it runs on this command's fd 0. */
   stdinRedirected = false,
   stdinConnected = false,
+  stdinProvided = false,
+  stdinUnavailable = false,
 ): Promise<ExecResult> {
   const { ctx, runCommand } = dispatchCtx;
 
@@ -747,6 +772,8 @@ async function handleCommandBuiltin(
     -1,
     stdinRedirected,
     stdinConnected,
+    stdinProvided,
+    stdinUnavailable,
   );
 }
 
@@ -760,6 +787,8 @@ async function handleBuiltinBuiltin(
   /** Forwarded to the wrapped builtin: it runs on this command's fd 0. */
   stdinRedirected = false,
   stdinConnected = false,
+  stdinProvided = false,
+  stdinUnavailable = false,
 ): Promise<ExecResult> {
   const { runCommand } = dispatchCtx;
 
@@ -793,6 +822,8 @@ async function handleBuiltinBuiltin(
     -1,
     stdinRedirected,
     stdinConnected,
+    stdinProvided,
+    stdinUnavailable,
   );
 }
 
@@ -809,6 +840,8 @@ export async function executeExternalCommand(
   /** See `dispatchBuiltin`. */
   stdinOwned = false,
   stdinConnected = false,
+  stdinProvided = false,
+  stdinUnavailable = false,
 ): Promise<ExecResult> {
   const { ctx, buildExportedEnv, executeUserScript } = dispatchCtx;
 
@@ -865,16 +898,13 @@ export async function executeExternalCommand(
     ctx.state.hashTable.set(commandName, cmdPath);
   }
 
-  // Use groupStdin as fallback if no stdin from redirections/pipeline —
-  // needed for commands inside groups/functions that receive stdin via
-  // heredoc. The pipeline glue (pipeline-execution.ts) and the
-  // stdin-source sites (heredoc, here-string, `< file`, options.stdin)
-  // are responsible for handing us a latin1-shaped byte buffer; we just
-  // brand it. Commands that decode their input internally (sed, jq,
-  // ...) return text via `textOutput()`, and the pipe / redirect layer
-  // converts to bytes on their behalf.
+  // Direct pipeline or redirection input wins even when empty. Inherited group
+  // stdin keeps the established content-based fallback until descriptor-aware
+  // ownership can be preserved across every nested execution path.
+  const commandStdinProvided =
+    stdinProvided || stdinUnavailable || stdin.length > 0;
   const effectiveStdin = unsafeBytesFromLatin1(
-    stdin || ctx.state.groupStdin || "",
+    commandStdinProvided ? stdin : ctx.state.groupStdin || "",
   );
   let stdinAccessed = false;
 
@@ -949,6 +979,8 @@ export async function executeExternalCommand(
     // arrive as no bytes, and a command that reads stdin only when it has one
     // (ripgrep, which otherwise walks the directory) needs the distinction.
     stdinConnected,
+    stdinProvided: commandStdinProvided,
+    stdinUnavailable,
     limits: ctx.limits,
     executionScope: cmd.internalIsExtension
       ? createCommandExecutionBudget(ctx.executionScope)
@@ -1045,8 +1077,26 @@ export async function executeExternalCommand(
       ? // Trusted host-extension commands may opt in to unrestricted globals.
         await DefenseInDepthBox.runTrustedAsync(runBoundedCommand)
       : await runBoundedCommand();
+    if (!cmd.trusted) {
+      // Fail-closed security violation latch: ensure swallowed strict-mode
+      // SecurityViolationErrors still abort the command.
+      DefenseInDepthBox.throwIfStrictViolation();
+      // Enforce post-command abort and stderr host-leak scrubbing across both
+      // built-in commands and untrusted customCommands.
+      ctx.executionScope?.throwIfAborted(commandName);
+      if (ctx.state.signal?.aborted) {
+        throw new ExecutionAbortedError(
+          `bash: ${commandName}: execution aborted\n`,
+        );
+      }
+    }
+    const finalStderr =
+      !cmd.trusted && commandResult.stderr
+        ? sanitizeLeakedHostDetails(commandResult.stderr, getHostRoots(ctx.fs))
+        : commandResult.stderr;
     return {
       ...commandResult,
+      stderr: finalStderr,
       internalStdinConsumed:
         commandResult.internalStdinConsumed ??
         (stdinAccessed ? stdin.length : 0),

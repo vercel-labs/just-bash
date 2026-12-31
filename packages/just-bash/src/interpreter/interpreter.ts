@@ -28,6 +28,10 @@ import {
 } from "../encoding.js";
 import { ExecutionOutputAccumulator } from "../execution-output.js";
 import type { ExecutionScope } from "../execution-scope.js";
+import {
+  isFatalExecutionError,
+  rethrowFatalExecutionError,
+} from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { mapToRecord } from "../helpers/env.js";
 import type { ExecutionLimits } from "../limits.js";
@@ -70,6 +74,7 @@ import {
   BraceExpansionError,
   BreakError,
   ContinueError,
+  ControlFlowError,
   ErrexitError,
   ExecutionAbortedError,
   ExecutionLimitError,
@@ -244,6 +249,7 @@ export class Interpreter {
     );
 
     for (const statement of node.statements) {
+      this.ctx.executionScope.throwIfAborted("script");
       try {
         const result = await this.executeStatement(statement);
         // Decode each statement's stdout to text via its explicit `stdoutKind`
@@ -438,6 +444,7 @@ export class Interpreter {
 
   private async executeStatement(node: StatementNode): Promise<ExecResult> {
     this.assertDefenseContext("statement");
+    this.ctx.executionScope.throwIfAborted("statement");
 
     // Check for abort signal (cooperative cancellation by timeout command)
     if (this.ctx.state.signal?.aborted) {
@@ -566,7 +573,11 @@ export class Interpreter {
       );
     } catch (error) {
       await releaseProcessSubstitutions(this.ctx, procSubMark).catch(
-        () => undefined,
+        (cleanupError: unknown) => {
+          if (!isFatalExecutionError(error)) {
+            rethrowFatalExecutionError(cleanupError);
+          }
+        },
       );
       throw error;
     }
@@ -591,6 +602,7 @@ export class Interpreter {
     stdinClosed: boolean,
   ): Promise<ExecResult> {
     this.assertDefenseContext("command");
+    this.ctx.executionScope.throwIfAborted("command");
 
     this.ctx.coverage?.hit(`bash:cmd:${node.type}`);
     switch (node.type) {
@@ -749,10 +761,8 @@ export class Interpreter {
         const redirected = await applyRedirections(
           this.ctx,
           baseResult,
-          node.redirections,
-          preparedRedirections.targets,
-          preparedRedirections.dupSources,
-          preparedRedirections.standardRoutes,
+          node.redirections.length > 0,
+          preparedRedirections.outputRoutes,
         );
         transaction.finish();
         return redirected;
@@ -916,7 +926,7 @@ export class Interpreter {
     // higher up. A closed fd 0 is connected to nothing.
     const stdinRedirected =
       stdinOwned || preparedRedirections.stdin !== undefined;
-    const fd0 = preparedRedirections.standardRoutes.get(0);
+    const fd0 = preparedRedirections.stdinEntry;
     const stdinConnected =
       fd0 === undefined || (fd0.kind === "dup-in" && fd0.sourceFd === 0)
         ? stdinOwned
@@ -925,6 +935,12 @@ export class Interpreter {
             (this.ctx.state.groupStdin !== undefined &&
               !this.ctx.state.groupStdinClosed)
         : fd0.kind !== "closed";
+    // An external command counts only a pipeline or this command's own fd-0
+    // replacement as direct input and otherwise falls back to the enclosing
+    // stdin. That fallback still differs from bash after an empty persistent
+    // `exec <` (bash: EOF).
+    const directStdinProvided =
+      stdinOwned || preparedRedirections.stdinReplaced;
     if (preparedRedirections.stdin !== undefined) {
       stdin = preparedRedirections.stdin;
     }
@@ -1005,8 +1021,11 @@ export class Interpreter {
         stdinSourceFd,
         stdinRedirected,
         stdinConnected,
+        directStdinProvided,
+        preparedRedirections.stdinUnavailable,
       );
     } catch (error) {
+      rethrowFatalExecutionError(error);
       // For break/continue, we still need to apply redirections before propagating
       // This handles cases like "break > file" where the file should be created
       if (error instanceof BreakError || error instanceof ContinueError) {
@@ -1037,10 +1056,8 @@ export class Interpreter {
     cmdResult = await applyRedirections(
       this.ctx,
       cmdResult,
-      node.redirections,
-      preparedRedirections.targets,
-      preparedRedirections.dupSources,
-      preparedRedirections.standardRoutes,
+      node.redirections.length > 0,
+      preparedRedirections.outputRoutes,
       cmdResult.internalProducerCommand ?? commandName,
       cmdResult.internalProducerOmitsShellPrefix,
     );
@@ -1133,11 +1150,13 @@ export class Interpreter {
     stdinSourceFd = -1,
     stdinRedirected = false,
     stdinConnected = false,
+    stdinProvided = false,
+    stdinUnavailable = false,
   ): Promise<ExecResult> {
     const dispatchCtx: BuiltinDispatchContext = {
       ctx: this.ctx,
-      runCommand: (name, a, qa, s, sf, udp, ssf, sr, sc) =>
-        this.runCommand(name, a, qa, s, sf, udp, ssf, sr, sc),
+      runCommand: (name, a, qa, s, sf, udp, ssf, sr, sc, sp, su) =>
+        this.runCommand(name, a, qa, s, sf, udp, ssf, sr, sc, sp, su),
       buildExportedEnv: () => this.buildExportedEnv(),
       executeUserScript: (path, a, s, so, sc) =>
         this.executeUserScript(path, a, s, so, sc),
@@ -1155,6 +1174,8 @@ export class Interpreter {
       stdinSourceFd,
       stdinRedirected,
       stdinConnected,
+      stdinProvided,
+      stdinUnavailable,
     );
 
     if (builtinResult !== null)
@@ -1171,6 +1192,8 @@ export class Interpreter {
       useDefaultPath,
       stdinRedirected,
       stdinConnected,
+      stdinProvided,
+      stdinUnavailable,
     );
     return { ...externalResult, internalProducerCommand: commandName };
   }
@@ -1250,6 +1273,10 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) {
+            throw error;
+          }
           return failure(
             `bash: arithmetic expression: ${(error as Error).message}\n`,
           );
@@ -1286,6 +1313,10 @@ export class Interpreter {
           }
           return bodyResult;
         } catch (error) {
+          rethrowFatalExecutionError(error);
+          if (error instanceof ControlFlowError) {
+            throw error;
+          }
           const exitCode = error instanceof ArithmeticError ? 1 : 2;
           return failure(
             `bash: conditional expression: ${(error as Error).message}\n`,

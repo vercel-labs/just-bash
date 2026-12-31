@@ -1865,31 +1865,26 @@ describeDefense("DefenseInDepthBox", () => {
         expect(error?.message).toContain("not defined");
       });
 
-      it("should allow Object.defineProperty to shadow blocked globals (known limitation)", async () => {
-        // KNOWN LIMITATION: Object.defineProperty can replace our proxy with
-        // a custom function. Primary sandboxing should prevent this.
+      it("should block Object.defineProperty from shadowing blocked globals", async () => {
         const box = DefenseInDepthBox.getInstance(true);
         const handle = box.activate();
 
-        let result: string | undefined;
+        let error: Error | undefined;
         await handle.run(async () => {
-          // Replace Function with attacker's version (factory pattern)
-          Object.defineProperty(globalThis, "Function", {
-            value: () => () => "shadowed",
-            writable: true,
-            configurable: true,
-          });
-
-          // Use the shadowed version as a factory
-          // Note: can't use `new` since arrow functions aren't constructors
-          const fn = Function();
-          result = (fn as () => string)();
+          try {
+            Object.defineProperty(globalThis, "Function", {
+              value: () => () => "shadowed",
+              writable: true,
+              configurable: true,
+            });
+          } catch (e) {
+            error = e as Error;
+          }
         });
 
         handle.deactivate();
 
-        // This succeeds - defineProperty bypasses our protection
-        expect(result).toBe("shadowed");
+        expect(error).toBeInstanceOf(SecurityViolationError);
       });
     });
 

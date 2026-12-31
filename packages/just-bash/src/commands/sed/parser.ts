@@ -10,10 +10,14 @@ interface ParseResult {
   error?: string;
 }
 
+// @banned-pattern-ignore: V8 call-stack invariant for recursive sed group parsing
+const MAX_SAFE_SED_GROUP_DEPTH = 256;
+
 class SedParser {
   private tokens: SedToken[] = [];
   private pos = 0;
   private extendedRegex = false;
+  private groupDepth = 0;
 
   constructor(
     private scripts: string[],
@@ -308,8 +312,8 @@ class SedParser {
   ): { command: SedCommand | null; error?: string } {
     this.advance();
 
-    const source = token.source || "";
-    const dest = token.dest || "";
+    const source = Array.from(token.source ?? "");
+    const dest = Array.from(token.dest ?? "");
 
     if (source.length !== dest.length) {
       return {
@@ -318,14 +322,11 @@ class SedParser {
       };
     }
 
-    return {
-      command: {
-        type: "transliterate",
-        address,
-        source,
-        dest,
-      },
-    };
+    const map = new Map<string, string>();
+    for (let i = 0; i < source.length; i++) {
+      if (!map.has(source[i])) map.set(source[i], dest[i]);
+    }
+    return { command: { type: "transliterate", address, map } };
   }
 
   private parseTextCommand(
@@ -351,46 +352,58 @@ class SedParser {
     command: SedCommand | null;
     error?: string;
   } {
-    this.advance(); // consume {
-
-    const commands: SedCommand[] = [];
-
-    while (!this.isAtEnd() && !this.check(SedTokenType.RBRACE)) {
-      // Skip empty tokens
-      if (
-        this.check(SedTokenType.NEWLINE) ||
-        this.check(SedTokenType.SEMICOLON)
-      ) {
-        this.advance();
-        continue;
-      }
-
-      const posBefore = this.pos;
-      const result = this.parseCommand();
-      if (result.error) {
-        return { command: null, error: result.error };
-      }
-      if (result.command) {
-        commands.push(result.command);
-      }
-      // Defense-in-depth: if parseCommand() didn't consume any tokens,
-      // force advance to prevent infinite loops on unexpected input.
-      if (this.pos === posBefore && !this.isAtEnd()) {
-        return {
-          command: null,
-          error: `unknown command: '${this.peek()?.value ?? this.peek()?.type}'`,
-        };
-      }
+    this.groupDepth++;
+    if (this.groupDepth > MAX_SAFE_SED_GROUP_DEPTH) {
+      this.groupDepth--;
+      throw new ExecutionLimitError(
+        `sed: group nesting depth limit exceeded (${MAX_SAFE_SED_GROUP_DEPTH})`,
+        "recursion",
+      );
     }
+    try {
+      this.advance(); // consume {
 
-    if (!this.check(SedTokenType.RBRACE)) {
-      return { command: null, error: "unmatched brace in grouped commands" };
+      const commands: SedCommand[] = [];
+
+      while (!this.isAtEnd() && !this.check(SedTokenType.RBRACE)) {
+        // Skip empty tokens
+        if (
+          this.check(SedTokenType.NEWLINE) ||
+          this.check(SedTokenType.SEMICOLON)
+        ) {
+          this.advance();
+          continue;
+        }
+
+        const posBefore = this.pos;
+        const result = this.parseCommand();
+        if (result.error) {
+          return { command: null, error: result.error };
+        }
+        if (result.command) {
+          commands.push(result.command);
+        }
+        // Defense-in-depth: if parseCommand() didn't consume any tokens,
+        // force advance to prevent infinite loops on unexpected input.
+        if (this.pos === posBefore && !this.isAtEnd()) {
+          return {
+            command: null,
+            error: `unknown command: '${this.peek()?.value ?? this.peek()?.type}'`,
+          };
+        }
+      }
+
+      if (!this.check(SedTokenType.RBRACE)) {
+        return { command: null, error: "unmatched brace in grouped commands" };
+      }
+      this.advance(); // consume }
+
+      return {
+        command: { type: "group", address, commands },
+      };
+    } finally {
+      this.groupDepth--;
     }
-    this.advance(); // consume }
-
-    return {
-      command: { type: "group", address, commands },
-    };
   }
 
   private parseAddressRange():

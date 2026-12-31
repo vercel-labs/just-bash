@@ -40,21 +40,64 @@ function assertFormattingBudget(
   options: FormatOptions,
 ): number {
   const limit = options.maxOutputSize ?? Number.MAX_SAFE_INTEGER;
-  let inputBytes = Buffer.byteLength(options.separator, "utf8");
-  inputBytes += Buffer.byteLength(options.newline, "utf8");
-  for (const column of columns) inputBytes += Buffer.byteLength(column, "utf8");
+  const sepBytes = Buffer.byteLength(options.separator, "utf8");
+  const nlBytes = Buffer.byteLength(options.newline, "utf8");
+  let inputBytes = sepBytes + nlBytes;
+  let maxColLen = 5;
+  const colWidths = columns.map((column) => {
+    inputBytes += Buffer.byteLength(column, "utf8");
+    if (column.length > maxColLen) maxColLen = column.length;
+    return column.length;
+  });
+
+  const needsWidthEstimate =
+    options.mode === "column" ||
+    options.mode === "table" ||
+    options.mode === "box";
+
   for (const row of rows) {
     inputBytes += row.length * 16;
-    for (const value of row)
+    for (let i = 0; i < row.length; i++) {
+      const value = row[i];
       inputBytes += valueInputByteLength(value, options.nullValue);
+      if (needsWidthEstimate) {
+        const len = valueToString(value, options.nullValue).length;
+        if (i < colWidths.length && len > colWidths[i]) {
+          colWidths[i] = len;
+        }
+      }
+    }
     if (inputBytes > limit) break;
   }
 
   // JSON, HTML and quoting can expand every input byte. Eight times the raw
   // payload plus structural overhead is a deliberately conservative ceiling,
   // checked before padEnd/repeat/map/join allocate formatted copies.
+  const totalLines = rows.length + (options.header ? 1 : 0);
+  const sepAmplification =
+    options.mode === "list" ||
+    options.mode === "tabs" ||
+    options.mode === "quote"
+      ? totalLines * (Math.max(0, columns.length - 1) * sepBytes + nlBytes)
+      : totalLines * nlBytes;
+
+  let paddingAmplification = 0;
+  if (needsWidthEstimate && columns.length > 0) {
+    let rowWidth = 0;
+    for (const width of colWidths) rowWidth += width;
+    // Box borders use 3-byte UTF-8 box-drawing characters (─, │, ┌, etc.).
+    const widthMultiplier = options.mode === "box" ? 3 : 1;
+    paddingAmplification =
+      (rows.length + 4) * (rowWidth * widthMultiplier + columns.length * 6);
+  } else if (options.mode === "line" && columns.length > 0) {
+    paddingAmplification = rows.length * columns.length * (maxColLen + 4);
+  }
+
   const worstCase =
-    inputBytes * 8 + (rows.length + 3) * (columns.length + 3) * 16;
+    Math.max(
+      inputBytes * 8 + (rows.length + 3) * (columns.length + 3) * 16,
+      paddingAmplification,
+    ) + sepAmplification;
   if (!Number.isSafeInteger(worstCase) || worstCase > limit) {
     throw new Error(`formatted output exceeds ${limit} byte limit`);
   }
@@ -122,7 +165,7 @@ function valueToString(value: unknown, nullValue: string): string {
   }
   // Real sqlite3 outputs full IEEE 754 precision for floats
   if (typeof value === "number" && !Number.isInteger(value)) {
-    return value.toPrecision(17).replace(/\.?0+$/, "");
+    return floatToFullPrecision(value);
   }
   return String(value);
 }
@@ -190,20 +233,31 @@ function escapeCsvField(value: string): string {
  * Convert float to full precision string (matching real sqlite3)
  */
 function floatToFullPrecision(value: number): string {
-  return value.toPrecision(17).replace(/\.?0+$/, "");
+  if (!Number.isFinite(value)) return String(value);
+  const str = value.toPrecision(17);
+  const expIdx = str.search(/[eE]/);
+  if (expIdx !== -1) {
+    const mantissa = str
+      .slice(0, expIdx)
+      .replace(/(\.\d*?[1-9])0+$/, "$1")
+      .replace(/\.0+$/, "");
+    return `${mantissa}${str.slice(expIdx)}`;
+  }
+  return str.includes(".") ? str.replace(/\.?0+$/, "") : str;
 }
 
 /**
  * Convert value to JSON representation with full float precision
  */
 function valueToJson(value: unknown): string {
-  if (value === null) return "null";
+  if (value === null || value === undefined) return "null";
   if (typeof value === "number") {
+    if (!Number.isFinite(value)) return "null";
     if (Number.isInteger(value)) return String(value);
     return floatToFullPrecision(value);
   }
   if (typeof value === "string") return JSON.stringify(value);
-  return JSON.stringify(value);
+  return JSON.stringify(value) ?? "null";
 }
 
 /**
@@ -232,8 +286,12 @@ function formatLine(
 ): string {
   if (columns.length === 0 || rows.length === 0) return "";
 
-  // Find max column name length for alignment, minimum 5 chars to match real sqlite3
-  const maxColLen = Math.max(5, ...columns.map((c) => c.length));
+  // Find max column name length for alignment, minimum 5 chars to match real sqlite3.
+  // Compute iteratively to avoid argument-spread stack overflows on wide schemas.
+  let maxColLen = 5;
+  for (const column of columns) {
+    if (column.length > maxColLen) maxColLen = column.length;
+  }
 
   const lines: string[] = [];
   for (const row of rows) {
