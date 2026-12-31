@@ -69,6 +69,12 @@ export type TokenType =
 export interface Token {
   type: TokenType;
   value?: string | number;
+  /**
+   * Set only on a STRING that contains a real `\(...)` interpolation: the
+   * value with its literal backslashes still escaped, so that they can be told
+   * apart from the start of an interpolation.
+   */
+  template?: string;
   pos: number;
 }
 
