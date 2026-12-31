@@ -4,12 +4,13 @@
  * Shared types, interfaces, and constants used across parser modules.
  */
 
-import { type Token, TokenType } from "./lexer.js";
+import { type LexerError, type Token, TokenType } from "./lexer.js";
 
 // Parser limits to prevent hangs and resource exhaustion
 export const MAX_INPUT_SIZE = 1_000_000; // 1MB max input
 export const MAX_TOKENS = 100_000; // Max tokens to parse
 const MAX_PARSE_ITERATIONS = 1_000_000; // Max iterations in parsing loops
+export const MAX_REPORTED_TOKEN_LENGTH = 200; // Max characters of a token quoted in an error
 export const MAX_PARSER_DEPTH = 200; // Max recursion depth for nested constructs
 
 export enum WordParseContext {
@@ -87,13 +88,25 @@ export class ParseException extends Error {
   }
 }
 
+/** Whether a script failed to parse, in the lexer or in the parser. */
+export function isSyntaxError(
+  error: unknown,
+): error is ParseException | LexerError {
+  const name = (error as Error | undefined)?.name;
+  return name === "ParseException" || name === "LexerError";
+}
+
 /**
- * A parse error worded as bash words one after the script's name:
+ * A syntax error worded as bash words one after the script's name:
  * `line N: syntax error ...`. Bash reports it as `NAME: line N: ...`, NAME
  * being `bash: -c` for a command string, a script's path, or `bash` for a
  * script read from stdin.
  */
-export function describeParseError(error: ParseException): string {
+export function describeSyntaxError(
+  error: ParseException | LexerError,
+): string {
+  // A lexer error's message already starts with its line.
+  if (!("reason" in error)) return error.message;
   const reason = error.reason ?? error.message;
   const message = reason.startsWith("syntax error")
     ? reason

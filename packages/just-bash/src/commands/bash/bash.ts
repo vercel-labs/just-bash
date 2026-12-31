@@ -1,6 +1,8 @@
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { mergeToNullPrototype } from "../../helpers/env.js";
+import { isSetOptionName } from "../../interpreter/builtins/set.js";
+import { isShoptOptionName } from "../../interpreter/builtins/shopt.js";
 import { BASH_VERSION } from "../../shell-metadata.js";
 import type {
   ExecResult,
@@ -71,7 +73,6 @@ const IGNORED_LONG_OPTIONS = new Set([
   "--norc",
 ]);
 const LONG_OPTIONS_WITH_VALUE = new Set(["--init-file", "--rcfile"]);
-const OPTION_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 
 interface Invocation {
   /** `-c`: the first operand is the script, the second `$0`. */
@@ -150,9 +151,9 @@ function parseInvocation(
     i++;
     for (const flag of arg.slice(1)) {
       if (flag === "c") {
-        invocation.command ||= sign === "-";
+        invocation.command = true;
       } else if (flag === "s") {
-        invocation.stdin ||= sign === "-";
+        invocation.stdin = true;
       } else if (IGNORED_FLAGS.includes(flag)) {
         // accepted, see IGNORED_FLAGS
       } else if (flag === "o" || flag === "O") {
@@ -161,12 +162,15 @@ function parseInvocation(
           return usageError(`${sign}${flag}: option requires an argument`);
         }
         i++;
-        if (!OPTION_NAME.test(name)) {
-          return usageError(`${name}: invalid option name`);
-        }
         if (flag === "o") {
+          if (!isSetOptionName(name)) {
+            return usageError(`${name}: invalid option name`);
+          }
           setArgs.push(`${sign}o`, name);
         } else {
+          if (!isShoptOptionName(name)) {
+            return usageError(`${name}: invalid shell option name`);
+          }
           invocation.setup.push(`shopt ${sign === "-" ? "-s" : "-u"} ${name}`);
         }
       } else if (SET_FLAGS.includes(flag)) {
@@ -216,13 +220,10 @@ async function runShell(
   if (stdin || operands.length === 0) {
     const stdinText = decodeBytesToUtf8(ctx.stdin);
     if (stdinText.trim()) {
-      return executeScript(stdinText, shell, operands, ctx, setup, shell);
+      // The script is what stdin held, so its commands find stdin at its end.
+      return executeScript(stdinText, shell, operands, ctx, setup, shell, "");
     }
-    // No stdin - interactive mode is not supported, but the options still
-    // apply, so one set or shopt refuses still ends the shell with status 2.
-    if (setup.length > 0) {
-      return executeScript("", shell, operands, ctx, setup, shell);
-    }
+    // No stdin - interactive mode is not supported
     return { stdout: "", stderr: "", exitCode: 0 };
   }
 
@@ -260,6 +261,8 @@ async function executeScript(
   setup: string[],
   /** What a syntax error is reported under: `bash: -c`, the script's path. */
   reportAs: string,
+  /** What the script's commands read as stdin; the shell's own by default. */
+  scriptStdin?: string,
 ): Promise<ExecResult> {
   if (!ctx.exec) {
     return {
@@ -299,11 +302,10 @@ async function executeScript(
 
   // Options given on the command line run as `set`/`shopt` ahead of the
   // script, on its first line so $LINENO still counts the script's own lines.
-  // An option `set` or `shopt` refuses ends the shell with status 2, as bash
-  // does, before any of the script runs. Each word is a flag or a name
-  // `parseInvocation` checked, so nothing here needs quoting.
+  // Each word is a flag or a name `parseInvocation` checked, so nothing here
+  // needs quoting and neither builtin refuses it.
   if (setup.length > 0) {
-    scriptToRun = `${setup.map((line) => `${line} || exit 2; `).join("")}${scriptToRun}`;
+    scriptToRun = `${setup.map((line) => `${line}; `).join("")}${scriptToRun}`;
   }
 
   // Execute the script as-is, preserving newlines for proper parsing
@@ -312,7 +314,8 @@ async function executeScript(
   // Forward our already-byte-shaped stdin verbatim — `stdinKind: "bytes"`
   // tells the nested exec entry to skip the default text-mode UTF-8
   // encoding and avoid double-encoding.
-  const nestedExec = ctx.execWithInheritedStdin;
+  const nestedExec =
+    scriptStdin === undefined ? ctx.execWithInheritedStdin : undefined;
   const result = nestedExec
     ? await nestedExec(scriptToRun, {
         env: positionalEnv,
@@ -325,7 +328,7 @@ async function executeScript(
         env: positionalEnv,
         newShell: true,
         cwd: ctx.cwd,
-        stdin: latin1FromBytes(ctx.stdin),
+        stdin: scriptStdin ?? latin1FromBytes(ctx.stdin),
         stdinKind: "bytes",
         signal: ctx.signal,
         scriptName: reportAs,

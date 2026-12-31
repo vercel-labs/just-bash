@@ -97,6 +97,11 @@ function isStubOption(opt: string): boolean {
   return STUB_OPTIONS.includes(opt as (typeof STUB_OPTIONS)[number]);
 }
 
+/** Whether `shopt -s NAME` accepts the name. */
+export function isShoptOptionName(name: string): boolean {
+  return isShoptOption(name) || isStubOption(name);
+}
+
 export function handleShopt(
   ctx: InterpreterContext,
   args: string[],
@@ -231,7 +236,7 @@ export function handleShopt(
   let outputBytes = 0;
 
   for (const name of optionNames) {
-    if (!isShoptOption(name) && !isStubOption(name)) {
+    if (!isShoptOptionName(name)) {
       stderrBytes = pushBoundedLine(
         stderrLines,
         `shopt: ${name}: invalid shell option name`,

@@ -18,6 +18,8 @@ describe("bash/sh options", () => {
     "bash -ilc 'echo hi'",
     "sh -lc 'echo hi'",
     "bash +e -c 'echo hi'",
+    "bash +c 'echo hi'",
+    "echo 'echo hi' | bash +s",
   ])("accepts %s", async (command) => {
     expect(await run(command)).toEqual({
       stdout: "hi\n",
@@ -91,6 +93,17 @@ describe("bash/sh options", () => {
     );
   });
 
+  it.each([
+    "bash",
+    "bash -s",
+  ])("leaves the commands of a script from stdin nothing to read: %s", async (shell) => {
+    expect(await run(`printf 'cat\\necho hi\\n' | ${shell}`)).toEqual({
+      stdout: "hi\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   it("applies options to a script file", async () => {
     const files = { "/run.sh": "false\necho after\n", "/a.sh": "echo $1\n" };
     expect(await run("bash -e /run.sh", files)).toEqual({
@@ -120,20 +133,16 @@ describe("bash/sh options", () => {
     expect(await run(command)).toEqual({ stdout: "", stderr, exitCode: 2 });
   });
 
-  it("ends with status 2 before the script on an option set refuses", async () => {
-    const result = await run("bash -o bogus -c 'echo ran'");
-    expect(result.stdout).toBe("");
-    expect(result.stderr).toContain("bogus");
-    expect(result.exitCode).toBe(2);
-  });
-
   it.each([
-    "bash -o bogus",
-    "bash -O bogus",
-  ])("refuses %s with no script at status 2", async (command) => {
-    const result = await run(command);
-    expect(result.stderr).toContain("bogus");
-    expect(result.exitCode).toBe(2);
+    ["bash -o bogus", "bash: bogus: invalid option name\n"],
+    ["bash -o bogus -c 'echo ran'", "bash: bogus: invalid option name\n"],
+    ["bash -o bogus -c 'if'", "bash: bogus: invalid option name\n"],
+    ["bash -o bogus /missing", "bash: bogus: invalid option name\n"],
+    ["bash -O bogus", "bash: bogus: invalid shell option name\n"],
+    ["bash -O bogus -c 'if'", "bash: bogus: invalid shell option name\n"],
+    ["bash -O bogus /missing", "bash: bogus: invalid shell option name\n"],
+  ])("refuses the option name before reading the script: %s", async (command, stderr) => {
+    expect(await run(command)).toEqual({ stdout: "", stderr, exitCode: 2 });
   });
 
   it("takes a shopt name with digits", async () => {
@@ -210,6 +219,43 @@ describe("bash/sh options", () => {
         stderr: "/t.sh: line 2: syntax error near unexpected token `then'\n",
         exitCode: 0,
       });
+    });
+
+    describe("in the lexer", () => {
+      const quote = { "/q.sh": 'echo ok\necho "abc\n' };
+      const reason = "line 2: unexpected EOF while looking for matching `\"'\n";
+
+      it.each([
+        ["bash /q.sh", `/q.sh: ${reason}`],
+        ["bash < /q.sh", `bash: ${reason}`],
+        ['bash -c "$(cat /q.sh)"', `bash: -c: ${reason}`],
+        ['sh -c "$(cat /q.sh)"', `sh: -c: ${reason}`],
+      ])("%s", async (command, stderr) => {
+        expect(await run(command, quote)).toEqual({
+          stdout: "",
+          stderr,
+          exitCode: 2,
+        });
+      });
+
+      it.each([
+        ["source /q.sh", `/q.sh: ${reason}`],
+        ['eval "$(cat /q.sh)"', `bash: eval: ${reason}`],
+      ])("%s, with status 1", async (command, stderr) => {
+        expect(await run(`${command}; echo $?`, quote)).toEqual({
+          stdout: "1\n",
+          stderr,
+          exitCode: 0,
+        });
+      });
+    });
+
+    it("quotes only the start of a long token", async () => {
+      const { stderr, exitCode } = await run(`for x; ${"w".repeat(50_000)}`);
+      expect(stderr).toBe(
+        `bash: line 1: syntax error near unexpected token \`${"w".repeat(200)}...'\n`,
+      );
+      expect(exitCode).toBe(2);
     });
 
     it("counts a shebang line", async () => {

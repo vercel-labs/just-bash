@@ -13,7 +13,7 @@ import type {
 import { ExecutionOutputAccumulator } from "../execution-output.js";
 import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import { Parser } from "../parser/parser.js";
-import { describeParseError, type ParseException } from "../parser/types.js";
+import { describeSyntaxError, isSyntaxError } from "../parser/types.js";
 import type { ExecResult } from "../types.js";
 import {
   BreakError,
@@ -370,10 +370,8 @@ export async function executeUserScript(
     }
 
     // Handle parse errors
-    if ((error as ParseException).name === "ParseException") {
-      return failure(
-        `${scriptPath}: ${describeParseError(error as ParseException)}\n`,
-      );
+    if (isSyntaxError(error)) {
+      return failure(`${scriptPath}: ${describeSyntaxError(error)}\n`);
     }
 
     throw error;

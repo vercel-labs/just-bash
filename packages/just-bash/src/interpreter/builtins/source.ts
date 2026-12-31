@@ -3,8 +3,8 @@
  */
 
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
-import { type ParseException, parse } from "../../parser/parser.js";
-import { describeParseError } from "../../parser/types.js";
+import { parse } from "../../parser/parser.js";
+import { describeSyntaxError, isSyntaxError } from "../../parser/types.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError, ExitError, ReturnError } from "../errors.js";
 import { failure, result } from "../helpers/result.js";
@@ -146,10 +146,8 @@ export async function handleSource(
       return result(error.stdout, error.stderr, error.exitCode);
     }
 
-    if ((error as ParseException).name === "ParseException") {
-      return failure(
-        `${filename}: ${describeParseError(error as ParseException)}\n`,
-      );
+    if (isSyntaxError(error)) {
+      return failure(`${filename}: ${describeSyntaxError(error)}\n`);
     }
     throw error;
   }
