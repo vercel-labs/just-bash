@@ -7,6 +7,7 @@
  */
 
 import type { InterpreterContext } from "../types.js";
+import { executeCommandSubstitutionFromString } from "./pattern-expansion.js";
 import { getVariable } from "./variable.js";
 
 /**
@@ -169,18 +170,7 @@ export async function expandSubscriptForAssocArray(
         }
         // Extract and execute the command
         const cmdStr = inner.slice(i + 2, j - 1);
-        if (ctx.execFn) {
-          const cmdResult = await ctx.execFn(cmdStr, {
-            signal: ctx.state.signal,
-          });
-          // Strip trailing newlines like command substitution does
-          result += cmdResult.stdout.replace(/\n+$/, "");
-          // Forward stderr to expansion stderr
-          if (cmdResult.stderr) {
-            ctx.state.expansionStderr =
-              (ctx.state.expansionStderr || "") + cmdResult.stderr;
-          }
-        }
+        result += await executeCommandSubstitutionFromString(ctx, cmdStr);
         i = j;
       } else if (inner[i + 1] === "{") {
         // Check for ${...} - find matching }
@@ -218,16 +208,7 @@ export async function expandSubscriptForAssocArray(
         j++;
       }
       const cmdStr = inner.slice(i + 1, j);
-      if (ctx.execFn) {
-        const cmdResult = await ctx.execFn(cmdStr, {
-          signal: ctx.state.signal,
-        });
-        result += cmdResult.stdout.replace(/\n+$/, "");
-        if (cmdResult.stderr) {
-          ctx.state.expansionStderr =
-            (ctx.state.expansionStderr || "") + cmdResult.stderr;
-        }
-      }
+      result += await executeCommandSubstitutionFromString(ctx, cmdStr);
       i = j + 1;
     } else {
       result += inner[i];
