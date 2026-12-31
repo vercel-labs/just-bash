@@ -26,11 +26,7 @@ import {
   ExitError,
   ReturnError,
 } from "./errors.js";
-import {
-  expandRedirectTarget,
-  expandWord,
-  hasQuotedMultiValueAt,
-} from "./expansion.js";
+import { expandRedirectTarget, expandWord } from "./expansion.js";
 import {
   closeFd,
   createFdGroup,
@@ -589,17 +585,13 @@ async function prepareRedirectionsWithState(
 
     let target: string;
     const isDup = redir.operator === ">&" || redir.operator === "<&";
-    if (isDup) {
-      if (hasQuotedMultiValueAt(ctx, redir.target as WordNode)) {
-        return fail(makeResult("", "bash: $@: ambiguous redirect\n", 1), index);
-      }
-      target = await expandWord(ctx, redir.target as WordNode);
-    } else if (redir.operator === "<<<") {
+    if (redir.operator === "<<<") {
       target = await expandWord(ctx, redir.target as WordNode);
     } else {
       const expanded = await expandRedirectTarget(
         ctx,
         redir.target as WordNode,
+        isDup,
       );
       if ("error" in expanded) {
         return fail(makeResult("", expanded.error, 1), index);

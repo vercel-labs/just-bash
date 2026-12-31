@@ -41,7 +41,7 @@ export type ExpandPartFn = (
  * Check if a ParameterExpansion with a default/alternative value should use that value.
  * Returns the operation word parts if the value should be used, null otherwise.
  */
-async function shouldUseOperationWord(
+export async function shouldUseOperationWord(
   ctx: InterpreterContext,
   part: ParameterExpansionPart,
 ): Promise<WordPart[] | null> {
