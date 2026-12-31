@@ -119,6 +119,18 @@ describe("find failing part way through a batch", () => {
     expect(unhandled).toEqual([]);
   });
 
+  it("ends under timeout with reads in flight, and the script continues", async () => {
+    const bash = new Bash({ fs: new SlowReaddirFs(tree(), 250) });
+
+    const result = await bash.exec("timeout 0.35 find /t -type f; echo $?");
+    // Long enough for every read still in flight to settle.
+    await new Promise((resolve) => hostSetTimeout(resolve, 500));
+
+    expect(result.stdout).toBe("124\n");
+    expect(result.exitCode).toBe(0);
+    expect(unhandled).toEqual([]);
+  });
+
   it("fails on a traversal limit without waiting for a read that never settles", async () => {
     const bash = new Bash({
       fs: new SlowReaddirFs(tree(), 20, new Set(["/t/d29"])),
