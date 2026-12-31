@@ -51,4 +51,23 @@ describe("fd duplication merges by each stream's own shape", () => {
     expect(result.stdout).toBe("café\ngrün\n");
     expect(result.stderr).toBe("");
   });
+
+  // One command writes both, so its stdout reaches the redirection as bytes.
+  it.each([
+    ["back onto stdout", "{ cat /bytes.txt 1>&2; } 2>&1 | od -An -c"],
+    [
+      "to a file beside wider text",
+      "{ cat /bytes.txt 1>&2; echo → >&2; } 2> /out; head -n 1 /out | od -An -c",
+    ],
+    [
+      "through a swap",
+      "{ cat /bytes.txt 3>&1 1>&2 2>&3; } 2> /out; od -An -c /out",
+    ],
+  ])("keeps bytes sent to stderr intact %s", async (_, script) => {
+    const env = await setup();
+    const result = await env.exec(script);
+    expect(result.stdout).toBe("   c   a   f 303 251  \\n\n");
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+  });
 });

@@ -348,8 +348,7 @@ export class Interpreter {
             throw error;
           }
           // Outside loops (level exceeded loop depth), silently continue with next statement
-          output.append("stdout", error.stdout);
-          output.append("stderr", error.stderr);
+          output.appendError(error);
           continue;
         }
         // Handle return - prepend accumulated output before propagating

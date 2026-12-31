@@ -16,11 +16,13 @@ import {
   latin1FromBytes,
   type OutputKind,
   readBytesFrom,
+  stdoutKind,
   utf8ByteLength,
 } from "../encoding.js";
 import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import {
   chunksDescribe,
+  chunksToText,
   joinChunkTexts,
   orderedOutput,
 } from "../output-chunks.js";
@@ -1238,24 +1240,21 @@ export async function withPreparedRedirections(
  * redirection list above may have rewritten a stream (an ambiguous-redirect
  * message, a target that failed to open).
  *
- * Either way the pieces are joined by shape rather than concatenated, since
- * the two streams reaching one descriptor need not agree on one: a
- * byte-shaped stdout and a Unicode stderr are both written through the single
- * encoding this returns.
+ * The pieces keep their own shapes, since the two streams reaching one
+ * descriptor need not agree on one: stdout may be byte-shaped, and stderr is
+ * Unicode.
  */
-function mergeInRecordedOrder(
+function piecesInRecordedOrder(
   chunks: OutputChunk[] | undefined,
   pendingStdout: string,
   pendingStderr: string,
-  stdoutKind: OutputKind,
-): { text: string; kind: OutputKind } {
-  if (!chunksDescribe(chunks, pendingStdout, pendingStderr)) {
-    return joinChunkTexts([
-      { text: pendingStdout, kind: stdoutKind },
-      { text: pendingStderr, kind: "text" },
-    ]);
-  }
-  return joinChunkTexts(chunks);
+  kindOfStdout: OutputKind,
+): { text: string; kind: OutputKind }[] {
+  if (chunksDescribe(chunks, pendingStdout, pendingStderr)) return chunks;
+  return [
+    { text: pendingStdout, kind: kindOfStdout },
+    { text: pendingStderr, kind: "text" },
+  ];
 }
 
 /**
@@ -1367,12 +1366,16 @@ export async function applyRedirections(
     if (shareOneDescriptor(fd1Sink, fd2Sink)) {
       // One descriptor carries both streams, so they arrive at it in the order
       // they were written.
-      const combined = mergeInRecordedOrder(
+      const pieces = piecesInRecordedOrder(
         result.internalOutputChunks,
         pendingStdout,
         pendingStderr,
         stdoutIsBytes ? "bytes" : "text",
       );
+      const combined =
+        fd1Sink.kind === "live-stderr"
+          ? { text: chunksToText(pieces), kind: "text" as const }
+          : joinChunkTexts(pieces);
       if (combined.text !== "") {
         const encoding = combined.kind === "bytes" ? "binary" : "utf8";
         switch (fd1Sink.kind) {
@@ -1408,6 +1411,10 @@ export async function applyRedirections(
         }
       }
     } else {
+      if (fd1Sink.kind === "live-stderr" && stdoutIsBytes) {
+        pendingStdout = chunksToText([{ text: pendingStdout, kind: "bytes" }]);
+      }
+      if (fd2Sink.kind === "live-stdout") mergedStdoutKind = "text";
       for (const [content, sink, isStdout] of [
         [pendingStdout, fd1Sink, true],
         [pendingStderr, fd2Sink, false],
@@ -1500,7 +1507,10 @@ export async function applyRedirections(
     const priorTotal =
       (result.internalOutputAccounting?.stdout ?? 0) +
       (result.internalOutputAccounting?.stderr ?? 0);
-    const finalStdoutBytes = utf8ByteLength(finalResult.stdout);
+    const finalStdoutBytes =
+      stdoutKind(finalResult) === "bytes"
+        ? finalResult.stdout.length
+        : utf8ByteLength(finalResult.stdout);
     const finalStderrBytes = utf8ByteLength(finalResult.stderr);
     const inheritedStdout = Math.min(finalStdoutBytes, priorTotal);
     finalResult.internalOutputAccounting = {

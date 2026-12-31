@@ -10,9 +10,11 @@
  */
 
 import {
+  decodeBytesToUtf8,
   encodeUtf8ToBytes,
   latin1FromBytes,
   type OutputKind,
+  unsafeBytesFromLatin1,
 } from "./encoding.js";
 import type { OutputChunk } from "./types.js";
 
@@ -24,7 +26,7 @@ import type { OutputChunk } from "./types.js";
  * the recording and the read can rewrite a stream -- a decode that reshapes
  * stdout, a diagnostic appended on the way out, an earlier pipeline stage's
  * stderr prepended -- and the recording then describes content the result no
- * longer carries. Reconstructing rather than trusting keeps the two strings
+ * longer carries. Checking rather than trusting keeps the two strings
  * authoritative: the sequence can reorder, never invent or drop.
  */
 export function chunksDescribe(
@@ -33,13 +35,18 @@ export function chunksDescribe(
   stderr: string,
 ): chunks is OutputChunk[] {
   if (!chunks?.length) return false;
-  let recordedStdout = "";
-  let recordedStderr = "";
-  for (const chunk of chunks) {
-    if (chunk.stream === "stdout") recordedStdout += chunk.text;
-    else recordedStderr += chunk.text;
+  let stdoutLength = 0;
+  let stderrLength = 0;
+  for (const { stream, text } of chunks) {
+    if (stream === "stdout") {
+      if (!stdout.startsWith(text, stdoutLength)) return false;
+      stdoutLength += text.length;
+    } else {
+      if (!stderr.startsWith(text, stderrLength)) return false;
+      stderrLength += text.length;
+    }
   }
-  return recordedStdout === stdout && recordedStderr === stderr;
+  return stdoutLength === stdout.length && stderrLength === stderr.length;
 }
 
 /**
@@ -101,6 +108,26 @@ export function joinChunkTexts(pieces: { text: string; kind: OutputKind }[]): {
     text: pieces.map((piece) => piece.text).join(""),
     kind: hasBytes ? "bytes" : "text",
   };
+}
+
+/**
+ * The pieces as Unicode text, the shape stderr always has. Neighboring byte
+ * pieces are decoded together, since a character can be split between them.
+ */
+export function chunksToText(
+  pieces: { text: string; kind: OutputKind }[],
+): string {
+  let text = "";
+  let bytes = "";
+  for (const piece of pieces) {
+    if (piece.kind === "bytes") {
+      bytes += piece.text;
+      continue;
+    }
+    text += decodeBytesToUtf8(unsafeBytesFromLatin1(bytes)) + piece.text;
+    bytes = "";
+  }
+  return text + decodeBytesToUtf8(unsafeBytesFromLatin1(bytes));
 }
 
 /**

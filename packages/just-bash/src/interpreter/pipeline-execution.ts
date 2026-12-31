@@ -8,14 +8,27 @@ import type { CommandNode, PipelineNode } from "../ast/types.js";
 import { latin1FromBytes, stdoutAsBytes, stdoutKind } from "../encoding.js";
 import { relinquishPipelineOutput } from "../execution-scope.js";
 import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
-import { chunksToBytes, orderedOutput } from "../output-chunks.js";
+import { chunksToBytes, orderedOutput, textChunks } from "../output-chunks.js";
 import { _performanceNow } from "../security/trusted-globals.js";
-import type { ExecResult } from "../types.js";
+import type { ExecResult, OutputChunk } from "../types.js";
 import { BadSubstitutionError, ErrexitError, ExitError } from "./errors.js";
 import { clearArray, setArrayElement } from "./helpers/array.js";
 import { OK } from "./helpers/result.js";
 import { beginIsolatedShellState } from "./state-transaction.js";
 import type { InterpreterContext } from "./types.js";
+
+/**
+ * The order a stage wrote its output in. A stage that wrote only to stdout
+ * is in order whether or not it recorded one.
+ */
+function resultOrder(result: ExecResult): OutputChunk[] | undefined {
+  return (
+    orderedOutput(result.internalOutputChunks, result.stdout, result.stderr) ??
+    (result.stderr === ""
+      ? [{ stream: "stdout", text: result.stdout, kind: stdoutKind(result) }]
+      : undefined)
+  );
+}
 
 /**
  * Type for executeCommand callback
@@ -236,9 +249,14 @@ export async function executePipeline(
   // In bash, stderr from each pipeline command goes to the terminal (parent),
   // not through the pipe. Only stdout flows through pipes.
   if (accumulatedStderr) {
+    const order = resultOrder(lastResult);
     lastResult = {
       ...lastResult,
       stderr: accumulatedStderr + lastResult.stderr,
+      internalOutputChunks: order && [
+        ...textChunks("", accumulatedStderr),
+        ...order,
+      ],
       internalOutputAccounting: {
         stdout: lastResult.internalOutputAccounting?.stdout ?? 0,
         stderr:
@@ -300,9 +318,14 @@ export async function executePipeline(
       timingOutput = `\nreal\t${realStr}\nuser\t0m0.000s\nsys\t0m0.000s\n`;
     }
 
+    const order = resultOrder(lastResult);
     lastResult = {
       ...lastResult,
       stderr: lastResult.stderr + timingOutput,
+      internalOutputChunks: order && [
+        ...order,
+        ...textChunks("", timingOutput),
+      ],
     };
   }
 

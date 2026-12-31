@@ -25,8 +25,7 @@ export interface OutputChunk {
   stream: "stdout" | "stderr";
   text: string;
   /**
-   * Matches `ExecResult.stdoutKind`. A stderr piece is `"text"` unless a
-   * duplication put byte-shaped stdout on that stream.
+   * Matches `ExecResult.stdoutKind`. A stderr piece is always `"text"`.
    */
   kind: OutputKind;
 }

@@ -255,4 +255,33 @@ describe("fd duplication ordering through pipelines", () => {
     expect(result.stdout).toBe("O1\nE1\nO2\n");
     expect(result.stderr).toBe("");
   });
+
+  it.each([
+    [
+      "an earlier stage's stderr before the last stage's output",
+      "{ { echo E1 >&2; echo O1; } | { cat; echo E2 >&2; echo O2; }; } 2>&1",
+      "E1\nO1\nE2\nO2\n",
+    ],
+    [
+      "an earlier stage's stderr before a single last command",
+      "{ { echo E1 >&2; echo O1; } | cat; } 2>&1",
+      "E1\nO1\n",
+    ],
+    [
+      "a `break` outside a loop",
+      'eval "{ echo E >&2; echo O; break; }; echo A" 2>&1',
+      "E\nO\nA\n",
+    ],
+  ])("keeps %s", async (_, script, stdout) => {
+    const result = await new Bash().exec(script);
+    expect(result.stdout).toBe(stdout);
+    expect(result.stderr).toBe("");
+  });
+
+  it("puts a timed pipeline's report after its output", async () => {
+    const result = await new Bash().exec(
+      "{ time { echo O1; echo E >&2; echo O2; }; } 2>&1",
+    );
+    expect(result.stdout).toMatch(/^O1\nE\nO2\n\nreal\t/);
+  });
 });
