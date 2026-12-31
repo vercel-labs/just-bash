@@ -1,4 +1,8 @@
 import { decodeBytesToUtf8 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { writeFileReplacingSymlink } from "../../fs/safe-write.js";
+import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
+import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -208,7 +212,16 @@ export const sortCommand: RuntimeCommand = {
     // sort emits text; the pipeline handles encoding.
     if (options.outputFile) {
       const outPath = ctx.fs.resolvePath(ctx.cwd, options.outputFile);
-      await ctx.fs.writeFile(outPath, output);
+      try {
+        await writeFileReplacingSymlink(ctx.fs, outPath, output);
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        return {
+          stdout: "",
+          stderr: `sort: open failed: ${options.outputFile}: ${sanitizeErrorMessage(getErrorMessage(error))}\n`,
+          exitCode: 2,
+        };
+      }
       return { stdout: "", stderr: "", exitCode: 0 };
     }
 

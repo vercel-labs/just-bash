@@ -95,6 +95,7 @@ function parsePatternWord(p: Parser): WordNode {
     let pattern = "!(";
 
     while (depth > 0 && !p.check(TokenType.EOF)) {
+      p.checkIterationLimit();
       if (p.check(TokenType.LPAREN)) {
         depth++;
         pattern += "(";
@@ -140,6 +141,7 @@ function parseCondOr(p: Parser): ConditionalExpressionNode {
   // Skip newlines before ||
   p.skipNewlines();
   while (p.check(TokenType.OR_OR)) {
+    p.checkIterationLimit();
     p.advance();
     // Skip newlines after ||
     p.skipNewlines();
@@ -157,6 +159,7 @@ function parseCondAnd(p: Parser): ConditionalExpressionNode {
   // Skip newlines before &&
   p.skipNewlines();
   while (p.check(TokenType.AND_AND)) {
+    p.checkIterationLimit();
     p.advance();
     // Skip newlines after &&
     p.skipNewlines();
@@ -312,6 +315,7 @@ function parseRegexPattern(p: Parser): WordNode {
     p.check(TokenType.EOF);
 
   while (!isTerminator()) {
+    p.checkIterationLimit();
     const currentToken = p.current();
     const hasGap = lastTokenEnd >= 0 && currentToken.start > lastTokenEnd;
 

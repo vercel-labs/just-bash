@@ -1,3 +1,4 @@
+import { wrapAtomicSymlinkReplaceWriter } from "../fs/safe-write.js";
 import { assertDefenseContext } from "../security/defense-context.js";
 import type { RuntimeCommandContext } from "../types.js";
 
@@ -183,6 +184,29 @@ function wrapFileSystem(
       "fs.readdirWithFileTypes",
     );
   }
+
+  // createExclusive is optional on IFileSystem, and dropping it here would be
+  // silent and security-relevant: callers treat an absent method as a
+  // filesystem that cannot create atomically, so an unwrapped method would
+  // make mktemp fail outright under defense-in-depth — the configuration
+  // where the atomic path matters most.
+  if (fs.createExclusive) {
+    wrappedFs.createExclusive = wrapFunction(
+      fs.createExclusive.bind(fs),
+      requireDefenseContext,
+      component,
+      "fs.createExclusive",
+    );
+  }
+
+  wrapAtomicSymlinkReplaceWriter(fs, wrappedFs, (writer) =>
+    wrapFunction(
+      writer,
+      requireDefenseContext,
+      component,
+      "fs.writeFileReplacingSymlink",
+    ),
+  );
 
   return wrappedFs;
 }

@@ -282,7 +282,12 @@ export function sanitizeParsedData(
  * Returns null if the value is not a non-array object.
  */
 export function asQueryRecord(value: unknown): Record<string, unknown> | null {
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof Date)
+  ) {
     return value as Record<string, unknown>;
   }
   return null;

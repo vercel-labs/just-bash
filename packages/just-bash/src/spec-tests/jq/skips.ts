@@ -175,7 +175,6 @@ const SKIP_TESTS: Map<string, string> = new Map<string, string>([
   // ============================================================
   // path() with select/map
   // ============================================================
-  ["jq.test:path(.foo[0,1])", "Complex path with multiple indices"],
   ["jq.test:path(.[] | select(.>3))", "path with select not supported"],
   [
     "jq.test:try path(.a | map(select(.b == 0))) catch .",
@@ -193,7 +192,6 @@ const SKIP_TESTS: Map<string, string> = new Map<string, string>([
     "jq.test:try path(.a | map(select(.b == 0)) | .[]) catch .",
     "path with map/select not supported",
   ],
-  ["jq.test:path(.a[path(.b)[0]])", "Nested path expressions not supported"],
 
   // ============================================================
   // Update with select/empty
@@ -275,10 +273,6 @@ const SKIP_TESTS: Map<string, string> = new Map<string, string>([
   [
     'man.test:@sh "echo \\(.)"',
     "@sh format with string interpolation not supported",
-  ],
-  [
-    'man.test:. == {"b": {"d": (4 + 1e-20), "c": 3}, "a":1}',
-    "floating point comparison with epsilon",
   ],
   [
     "man.test:.[] as {$a, $b, c: {$d, $e}} ?// {$a, $b, c: [{$d, $e}]} | {$a, $b, $d, $e}",
@@ -399,10 +393,8 @@ const SKIP_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   },
 
   // path() function limitations
-  { pattern: /^path\(\.foo\[0,1\]\)$/, reason: "path multi-index" },
   { pattern: /path\(\.\[\] \| select/, reason: "path with select" },
   { pattern: /try path\(\.a \| map\(select/, reason: "path with map/select" },
-  { pattern: /path\(\.a\[path\(/, reason: "nested path" },
 
   // Update expressions with select/empty
   {
@@ -421,7 +413,6 @@ const SKIP_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\.\[\d+\.\d+:\d+\.\d+\] =/, reason: "Float slice assignment" },
 
   // del/delpaths edge cases
-  { pattern: /try delpaths\(\d+\)/, reason: "delpaths type error" },
   { pattern: /del\(\.\),/, reason: "del(.) expression" },
   { pattern: /del\(empty\)/, reason: "del(empty) expression" },
   { pattern: /del\(\(\.[^)]+,\.[^)]+\)/, reason: "del with comma expressions" },
@@ -498,7 +489,6 @@ const SKIP_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   },
 
   // Dynamic field access
-  { pattern: /\.foo\[\.baz\]/, reason: "Dynamic field access" },
 
   // Keywords as identifiers
   { pattern: /\$foreach.*\$and.*\$or/, reason: "Keywords as variables" },

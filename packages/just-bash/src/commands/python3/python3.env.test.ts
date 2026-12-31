@@ -312,4 +312,23 @@ EOF`);
       expect(result.exitCode).toBe(0);
     });
   });
+
+  describe("timezone isolation", () => {
+    it("defaults to UTC offset 0 without leaking host ICU timezone", async () => {
+      const env = new Bash({ python: true });
+      const utcResult = await env.exec(
+        `python3 -c "import time; print(time.timezone, time.daylight)"`,
+      );
+      expect(utcResult.stderr).toBe("");
+      expect(utcResult.exitCode).toBe(0);
+      expect(utcResult.stdout.trim()).toBe("0 0");
+
+      const customTzResult = await env.exec(
+        `TZ=Custom/Probe python3 -c "import os, time; print(os.environ.get('TZ'), time.timezone, time.daylight)"`,
+      );
+      expect(customTzResult.stderr).toBe("");
+      expect(customTzResult.exitCode).toBe(0);
+      expect(customTzResult.stdout.trim()).toBe("Custom/Probe 0 0");
+    });
+  });
 });

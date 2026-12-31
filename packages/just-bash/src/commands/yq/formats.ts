@@ -12,6 +12,7 @@ import YAML from "yaml";
 import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { utf8ByteLength } from "../../encoding.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { safeJsonParse } from "../../utils/json.js";
 import type { QueryValue } from "../query-engine/index.js";
 import { formatJsonValue } from "../query-engine/json-output.js";
 import {
@@ -143,11 +144,47 @@ function parseCsv(
   delimiter: string,
   hasHeader: boolean,
 ): unknown[] {
-  const result = Papa.parse(input, {
+  const options = {
     delimiter: delimiter || undefined, // undefined triggers auto-detection
+    skipEmptyLines: true,
+  };
+  const renamedHeaders = new Map<number, string>();
+  if (hasHeader) {
+    // Read the first nonempty row as data so we can reserve all of its
+    // names before assigning suffixes, without Papa Parse warning on duplicates.
+    Papa.parse<string[]>(input, {
+      ...options,
+      step({ data }, parser) {
+        parser.abort();
+        // Papa Parse strips a leading BOM from each header.
+        const headers = data.map((header) => header.replace(/^\uFEFF/, ""));
+        const usedNames = new Set(headers);
+        const nextSuffix = new Map<string, number>();
+        for (const [index, header] of headers.entries()) {
+          let suffix = nextSuffix.get(header);
+          if (suffix === undefined) {
+            nextSuffix.set(header, 1);
+            continue;
+          }
+          let candidate: string;
+          do {
+            candidate = `${header}_${suffix++}`;
+          } while (usedNames.has(candidate));
+          usedNames.add(candidate);
+          nextSuffix.set(header, suffix);
+          renamedHeaders.set(index, candidate);
+        }
+      },
+    });
+  }
+
+  const result = Papa.parse(input, {
+    ...options,
     header: hasHeader,
     dynamicTyping: true,
-    skipEmptyLines: true,
+    // Papa Parse calls transformHeader twice. Returning the same name by
+    // column index on both passes keeps the rename idempotent.
+    transformHeader: (header, index) => renamedHeaders.get(index) ?? header,
   });
   return result.data;
 }
@@ -161,6 +198,97 @@ function formatCsv(value: unknown, delimiter: string): string {
   }
   // Use comma as default for output (empty means auto-detect for input only)
   return Papa.unparse(value as unknown[], { delimiter: delimiter || "," });
+}
+
+// @banned-pattern-ignore: V8 call-stack invariant for third-party yaml parser recursion
+const MAX_SAFE_YAML_NESTING_DEPTH = 256;
+
+/**
+ * Bound YAML nesting depth across flow collections (`[`, `{`), inline block
+ * sequences (`- - - ...`), and increasing block indentation levels before
+ * invoking the recursive YAML parser, which can otherwise overflow
+ * V8's call stack on adversarial deeply nested inputs.
+ */
+function assertYamlNestingDepth(
+  input: string,
+  limits: SanitizeParsedDataLimits,
+): void {
+  const maxDepth = Math.min(
+    limits.maxDepth ?? MAX_SAFE_YAML_NESTING_DEPTH,
+    MAX_SAFE_YAML_NESTING_DEPTH,
+  );
+  const throwDepth = (): never => {
+    throw new ExecutionLimitError(
+      `query input depth limit exceeded (${maxDepth})`,
+      "recursion",
+    );
+  };
+
+  const indentStack: number[] = [];
+  let flowDepth = 0;
+  let indent = 0;
+  let inlineDepth: number | null = 0;
+  let blockScalar = false;
+  const tokens = new YAML.Lexer().lex(input);
+  for (const token of tokens) {
+    const type = YAML.CST.tokenType(token);
+    if (type === "block-scalar-header") blockScalar = true;
+    if (type === "scalar") {
+      // The next lexeme is the entire plain or block scalar, not syntax.
+      tokens.next();
+      if (blockScalar) {
+        blockScalar = false;
+        continue;
+      }
+    }
+    if (type === "newline") {
+      indent = 0;
+      inlineDepth = 0;
+      continue;
+    }
+    if (type === "space") {
+      if (inlineDepth === 0) indent += token.length;
+      continue;
+    }
+    if (type === "doc-mode" || type === "comment") continue;
+    if (type === "flow-error-end") {
+      flowDepth = 0;
+      continue;
+    }
+
+    if (inlineDepth === 0 && flowDepth === 0) {
+      while (
+        indentStack.length > 0 &&
+        indentStack[indentStack.length - 1] >= indent
+      ) {
+        indentStack.pop();
+      }
+      indentStack.push(indent);
+      if (indentStack.length > maxDepth) throwDepth();
+    }
+
+    if (type === "flow-seq-start" || type === "flow-map-start") {
+      flowDepth++;
+      if (indentStack.length + flowDepth > maxDepth) throwDepth();
+    } else if (type === "flow-seq-end" || type === "flow-map-end") {
+      if (flowDepth > 0) flowDepth--;
+    }
+
+    // Count only leading chains of block indicators, e.g. `- -` or `? -`.
+    if (
+      flowDepth === 0 &&
+      inlineDepth !== null &&
+      (type === "seq-item-ind" ||
+        type === "explicit-key-ind" ||
+        type === "map-value-ind")
+    ) {
+      inlineDepth++;
+      // The indentation stack already counts the first indicator on this line.
+      if (indentStack.length + inlineDepth - 1 > maxDepth) throwDepth();
+    } else {
+      inlineDepth = null;
+    }
+  }
 }
 
 /**
@@ -178,15 +306,16 @@ export function parseInput(
 
   switch (options.inputFormat) {
     case "yaml":
-      // SECURITY: maxAliasCount limits YAML alias expansion (billion-laughs defense).
-      // Default schema is 'core' which does NOT resolve !!js/function or other
-      // code-execution tags (those are only in 'yaml-1.1' schema).
-      return sanitize(YAML.parse(trimmed, { maxAliasCount: 100 }));
+      // SECURITY: bound nesting before parsing to avoid V8 stack overflow,
+      // limit alias expansion (billion-laughs defense), and silence YAML warnings
+      // so untrusted tags do not emit to host Node.js stderr.
+      assertYamlNestingDepth(trimmed, limits);
+      return sanitize(
+        YAML.parse(trimmed, { maxAliasCount: 100, logLevel: "error" }),
+      );
 
     case "json":
-      // SECURITY: JSON.parse returns plain objects — sanitizeParsedData converts
-      // them to null-prototype objects at the boundary.
-      return sanitize(JSON.parse(trimmed));
+      return safeJsonParse(trimmed, limits);
 
     case "xml": {
       const parser = new XMLParser({
@@ -262,7 +391,8 @@ export function parseAllYamlDocuments(
     if (lineEnd === -1) break;
     lineStart = lineEnd + 1;
   }
-  const docs = YAML.parseAllDocuments(input);
+  assertYamlNestingDepth(input, limits);
+  const docs = YAML.parseAllDocuments(input, { logLevel: "error" });
   if (docs.length > maxDocuments) {
     throw new ExecutionLimitError(
       `query input document limit exceeded (${maxDocuments})`,
@@ -299,9 +429,10 @@ export function extractFrontMatter(
     if (endMatch && endMatch.index !== undefined) {
       const yamlContent = trimmed.slice(3, endMatch.index + 3);
       const remaining = trimmed.slice(endMatch.index + 3 + endMatch[0].length);
+      assertYamlNestingDepth(yamlContent, limits);
       return {
         frontMatter: sanitizeParsedData(
-          YAML.parse(yamlContent, { maxAliasCount: 100 }),
+          YAML.parse(yamlContent, { maxAliasCount: 100, logLevel: "error" }),
           limits,
         ),
         content: remaining,
@@ -332,7 +463,7 @@ export function extractFrontMatter(
       const jsonContent = trimmed.slice(3, endMatch.index + 3);
       const remaining = trimmed.slice(endMatch.index + 3 + endMatch[0].length);
       return {
-        frontMatter: sanitizeParsedData(JSON.parse(jsonContent), limits),
+        frontMatter: safeJsonParse(jsonContent, limits),
         content: remaining,
       };
     }
@@ -371,6 +502,10 @@ export function formatOutput(
     }
 
     case "xml": {
+      if (value === null) {
+        serialized = "";
+        break;
+      }
       const builder = new XMLBuilder({
         ignoreAttributes: false,
         attributeNamePrefix: options.xmlAttributePrefix,
@@ -459,6 +594,12 @@ function assertExternalSerializationFits(
       continue;
     }
     const { value: current, depth, labelBytes } = frame;
+    if (depth > MAX_SAFE_YAML_NESTING_DEPTH) {
+      throw new ExecutionLimitError(
+        `query serialization depth limit exceeded (${MAX_SAFE_YAML_NESTING_DEPTH})`,
+        "recursion",
+      );
+    }
     if (typeof current === "string") {
       add(labelBytes + depth * options.indent);
       add(utf8ByteLength(current) * (depth === 0 ? 1 : escapeFactor));

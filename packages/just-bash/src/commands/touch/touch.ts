@@ -1,4 +1,5 @@
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { sanitizeErrorMessage } from "../../fs/sanitize-error.js";
 import { getErrorMessage } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
@@ -294,10 +295,8 @@ export const touchCommand: RuntimeCommand = {
             : time;
         await ctx.fs.utimes(fullPath, time, mtime);
       } catch (error) {
-        // A limit, an abort or a security violation is not this file failing
-        // to be touched; it has to keep going up.
         rethrowFatalExecutionError(error);
-        stderr += `touch: cannot touch '${file}': ${getErrorMessage(error)}\n`;
+        stderr += `touch: cannot touch '${file}': ${sanitizeErrorMessage(getErrorMessage(error))}\n`;
         exitCode = 1;
       }
     }

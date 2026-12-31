@@ -65,6 +65,7 @@ export interface AwkRuntimeContext {
   arrayElementCount: number;
   recordsProcessed: number;
   currentRecursionDepth: number;
+  exprDepth: number;
 
   // Control flow
   exitCode: number;
@@ -79,6 +80,8 @@ export interface AwkRuntimeContext {
 
   // Output buffer (stdout)
   output: string;
+  // Cumulative bytes written through file redirections (> and >>)
+  fileWriteBytes: number;
 
   // Filesystem access for getline < file and print > file
   fs?: AwkFileSystem;
@@ -171,6 +174,7 @@ export function createRuntimeContext(
     arrayElementCount: 0,
     recordsProcessed: 0,
     currentRecursionDepth: 0,
+    exprDepth: 0,
 
     exitCode: 0,
     shouldExit: false,
@@ -182,6 +186,7 @@ export function createRuntimeContext(
     inEndBlock: false,
 
     output: "",
+    fileWriteBytes: 0,
     openedFiles: new Set(),
 
     fs,
