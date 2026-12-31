@@ -739,7 +739,7 @@ export class Interpreter {
           BARE_REDIRECTION_POLICY,
         );
         onTransaction(transaction);
-        const preparedRedirections = await transaction.prepare(stdin);
+        const preparedRedirections = await transaction.prepare();
         if (preparedRedirections.error) {
           restoreTempAssignments();
           if (!preparedRedirections.errorCause) {
@@ -904,7 +904,7 @@ export class Interpreter {
         : SIMPLE_REDIRECTION_POLICY,
     );
     onTransaction(transaction);
-    const preparedRedirections = await transaction.prepare(stdin);
+    const preparedRedirections = await transaction.prepare();
     if (preparedRedirections.error) {
       restoreTempAssignments();
       if (!preparedRedirections.errorCause) {
@@ -1253,36 +1253,31 @@ export class Interpreter {
       this.ctx.state.currentLine = node.line;
     }
 
-    return withPreparedRedirections(
-      this.ctx,
-      node.redirections,
-      "",
-      async () => {
-        try {
-          const arithResult = await evaluateArithmetic(
-            this.ctx,
-            node.expression.expression,
-          );
-          let bodyResult = testResult(arithResult !== 0);
-          if (this.ctx.state.expansionStderr) {
-            bodyResult = {
-              ...bodyResult,
-              stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
-            };
-            this.ctx.state.expansionStderr = "";
-          }
-          return bodyResult;
-        } catch (error) {
-          rethrowFatalExecutionError(error);
-          if (error instanceof ControlFlowError) {
-            throw error;
-          }
-          return failure(
-            `bash: arithmetic expression: ${(error as Error).message}\n`,
-          );
+    return withPreparedRedirections(this.ctx, node.redirections, async () => {
+      try {
+        const arithResult = await evaluateArithmetic(
+          this.ctx,
+          node.expression.expression,
+        );
+        let bodyResult = testResult(arithResult !== 0);
+        if (this.ctx.state.expansionStderr) {
+          bodyResult = {
+            ...bodyResult,
+            stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
+          };
+          this.ctx.state.expansionStderr = "";
         }
-      },
-    );
+        return bodyResult;
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) {
+          throw error;
+        }
+        return failure(
+          `bash: arithmetic expression: ${(error as Error).message}\n`,
+        );
+      }
+    });
   }
 
   private async executeConditionalCommand(
@@ -1293,37 +1288,29 @@ export class Interpreter {
       this.ctx.state.currentLine = node.line;
     }
 
-    return withPreparedRedirections(
-      this.ctx,
-      node.redirections,
-      "",
-      async () => {
-        try {
-          const condResult = await evaluateConditional(
-            this.ctx,
-            node.expression,
-          );
-          let bodyResult = testResult(condResult);
-          if (this.ctx.state.expansionStderr) {
-            bodyResult = {
-              ...bodyResult,
-              stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
-            };
-            this.ctx.state.expansionStderr = "";
-          }
-          return bodyResult;
-        } catch (error) {
-          rethrowFatalExecutionError(error);
-          if (error instanceof ControlFlowError) {
-            throw error;
-          }
-          const exitCode = error instanceof ArithmeticError ? 1 : 2;
-          return failure(
-            `bash: conditional expression: ${(error as Error).message}\n`,
-            exitCode,
-          );
+    return withPreparedRedirections(this.ctx, node.redirections, async () => {
+      try {
+        const condResult = await evaluateConditional(this.ctx, node.expression);
+        let bodyResult = testResult(condResult);
+        if (this.ctx.state.expansionStderr) {
+          bodyResult = {
+            ...bodyResult,
+            stderr: this.ctx.state.expansionStderr + bodyResult.stderr,
+          };
+          this.ctx.state.expansionStderr = "";
         }
-      },
-    );
+        return bodyResult;
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        if (error instanceof ControlFlowError) {
+          throw error;
+        }
+        const exitCode = error instanceof ArithmeticError ? 1 : 2;
+        return failure(
+          `bash: conditional expression: ${(error as Error).message}\n`,
+          exitCode,
+        );
+      }
+    });
   }
 }

@@ -60,19 +60,15 @@ export async function executeSubshell(
   ctx.state.loopDepth = 0;
   ctx.state.bashPid = ctx.state.nextVirtualPid++;
   try {
-    return await withPreparedRedirections(
-      ctx,
-      node.redirections,
-      stdin,
-      (prepared) =>
-        executeSubshellBody(
-          ctx,
-          node,
-          prepared.stdin ?? stdin,
-          executeStatement,
-          stdinOwned || prepared.stdin !== undefined,
-          ownedStdinClosed(prepared, stdin, stdinClosed),
-        ),
+    return await withPreparedRedirections(ctx, node.redirections, (prepared) =>
+      executeSubshellBody(
+        ctx,
+        node,
+        prepared.stdin ?? stdin,
+        executeStatement,
+        stdinOwned || prepared.stdin !== undefined,
+        ownedStdinClosed(prepared, stdin, stdinClosed),
+      ),
     );
   } finally {
     restoreState();
@@ -213,7 +209,7 @@ export async function executeGroup(
    */
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     executeGroupBody(
       ctx,
       node,

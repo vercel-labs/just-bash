@@ -185,7 +185,7 @@ type RedirectionTransactionState = {
 };
 
 export type RedirectionTransaction = {
-  prepare: (inheritedStdin?: string) => Promise<PreparedRedirections>;
+  prepare: () => Promise<PreparedRedirections>;
   finish: () => void;
 };
 
@@ -407,7 +407,6 @@ const hereDocContent = async (
 async function prepareRedirectionsWithState(
   ctx: InterpreterContext,
   redirections: RedirectionNode[],
-  inheritedStdin: string,
   transaction: RedirectionTransactionState,
 ): Promise<PreparedRedirections> {
   const standardRoute = (fd: number, fallback: FdEntry): PreparedDupSource => ({
@@ -976,8 +975,9 @@ async function prepareRedirectionsWithState(
         } else {
           // Every other source reads as the inherited stdin, such as a saved
           // copy (`exec 3<&0; cmd <&3`) or a restore (`cmd < file 0<&3`), so
-          // fd 0 is not replaced.
-          stdin = inheritedStdin;
+          // fd 0 is left as if no redirection had touched it, and a command in
+          // a compound still learns whether anything is behind it.
+          stdin = undefined;
           stdinSourceFd = -1;
           stdinReplaced = false;
           stdinUnavailable = false;
@@ -1094,8 +1094,7 @@ export function createRedirectionTransaction(
   };
   let finished = false;
   return {
-    prepare: (inheritedStdin = "") =>
-      prepareRedirectionsWithState(ctx, redirections, inheritedStdin, state),
+    prepare: () => prepareRedirectionsWithState(ctx, redirections, state),
     finish: () => {
       if (finished) return;
       finished = true;
@@ -1193,7 +1192,6 @@ export function ownedStdinClosed(
 export async function withPreparedRedirections(
   ctx: InterpreterContext,
   redirections: RedirectionNode[],
-  inheritedStdin: string,
   run: (prepared: PreparedRedirections) => Promise<ExecResult>,
 ): Promise<ExecResult> {
   const transaction = createRedirectionTransaction(
@@ -1203,7 +1201,7 @@ export async function withPreparedRedirections(
   );
   let prepared: PreparedRedirections | undefined;
   try {
-    prepared = await transaction.prepare(inheritedStdin);
+    prepared = await transaction.prepare();
     if (prepared.error) return preparedRedirectionError(prepared);
     const savedGroupStdin = ctx.state.groupStdin;
     const savedGroupStdinSourceFd = ctx.state.groupStdinSourceFd;

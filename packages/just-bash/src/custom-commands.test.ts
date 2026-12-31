@@ -416,6 +416,11 @@ describe("custom-commands", () => {
         ["a pipe into `source`", "printf '' | source /script"],
         ["an empty here-string", "probe <<< ''"],
         ["a self-duplication inside a pipe", "printf '' | probe <&0"],
+        ["a group's self-duplication in a pipe", "printf '' | { probe; } <&0"],
+        [
+          "an output process substitution under a closed fd 0",
+          "{ printf '' > >(probe); } 0<&-",
+        ],
         [
           "a closed fd 0 reopened by an inner redirection",
           "{ probe < /empty; } 0<&-",
@@ -432,6 +437,11 @@ describe("custom-commands", () => {
         ["a nested shell with nothing to hand on", "bash -c probe"],
         ["a closed fd 0", "probe 0<&-"],
         ["a self-duplication of an unconnected fd 0", "probe <&0"],
+        ["the same on a group", "{ probe; } <&0"],
+        ["the same on a subshell", "(probe) <&0"],
+        ["the same on a function call", "f() { probe; }; f <&0"],
+        ["the same on `eval`", "eval probe <&0"],
+        ["the same on an if", "if true; then probe; fi <&0"],
         ["a script run with nothing to hand on", "/script"],
         ["an if with nothing to hand on", "if true; then probe; fi"],
         ["a closed fd 0 on a group", "{ probe; } 0<&-"],

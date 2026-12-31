@@ -190,7 +190,7 @@ export async function callFunction(
     SIMPLE_REDIRECTION_POLICY,
   );
   try {
-    prepared = await redirectionTransaction.prepare(stdin);
+    prepared = await redirectionTransaction.prepare();
     if (prepared.error) return preparedRedirectionError(prepared);
     const effectiveStdin = prepared.stdin ?? stdin;
     // The body owns fd 0 when anything gave the function one: a pipe or a

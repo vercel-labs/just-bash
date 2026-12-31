@@ -197,7 +197,7 @@ export async function executeIf(
   stdinOwned = false,
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     withCompoundStdin(ctx, prepared, stdin, stdinOwned, stdinClosed, () =>
       executeIfBody(ctx, node),
     ),
@@ -234,7 +234,7 @@ export async function executeFor(
   stdinOwned = false,
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     withCompoundStdin(ctx, prepared, stdin, stdinOwned, stdinClosed, () =>
       executeForBody(ctx, node),
     ),
@@ -341,7 +341,7 @@ export async function executeCStyleFor(
   stdinOwned = false,
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     withCompoundStdin(ctx, prepared, stdin, stdinOwned, stdinClosed, () =>
       executeCStyleForBody(ctx, node),
     ),
@@ -444,7 +444,7 @@ export async function executeWhile(
   stdinOwned = false,
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     withCompoundStdin(ctx, prepared, stdin, stdinOwned, stdinClosed, () =>
       executeWhileBody(ctx, node),
     ),
@@ -568,7 +568,7 @@ export async function executeUntil(
   stdinOwned = false,
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     withCompoundStdin(ctx, prepared, stdin, stdinOwned, stdinClosed, () =>
       executeUntilBody(ctx, node),
     ),
@@ -645,7 +645,7 @@ export async function executeCase(
   stdinOwned = false,
   stdinClosed = false,
 ): Promise<ExecResult> {
-  return withPreparedRedirections(ctx, node.redirections, stdin, (prepared) =>
+  return withPreparedRedirections(ctx, node.redirections, (prepared) =>
     withCompoundStdin(ctx, prepared, stdin, stdinOwned, stdinClosed, () =>
       executeCaseBody(ctx, node),
     ),
