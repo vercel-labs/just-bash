@@ -44,8 +44,9 @@ import type { NoEvalCallerAllowRule, NoEvalViolationType } from "./types.js";
 
 /**
  * Default violation types permitted by `allowEval()` / `allowCallers` when
- * `types` is omitted. Intentionally excludes `"tamper_attempt"` and
- * `"error_prepare_stack_trace"`.
+ * `types` is omitted. Intentionally excludes `"tamper_attempt"`,
+ * `"error_prepare_stack_trace"`, `"proto_pollution"`, `"data_import"`,
+ * `"builtin_module"`, and `"native_addon"`.
  */
 export const DEFAULT_CODEGEN_VIOLATION_TYPES: readonly NoEvalViolationType[] =
   nativeObjectFreeze([
@@ -72,6 +73,10 @@ export const ALL_VIOLATION_TYPES: readonly NoEvalViolationType[] =
     "webassembly",
     "error_prepare_stack_trace",
     "tamper_attempt",
+    "proto_pollution",
+    "data_import",
+    "builtin_module",
+    "native_addon",
   ]);
 
 const VALID_VIOLATION_TYPE_SET: ReadonlySet<NoEvalViolationType> =
@@ -94,7 +99,7 @@ function stripStatefulRegExpFlags(flags: string): string {
   return out;
 }
 
-function cloneCallerRegExp(re: NativeRegExpLike): NativeRegExpLike {
+export function cloneCallerRegExp(re: NativeRegExpLike): NativeRegExpLike {
   const source = nativeRegExpSourceGet
     ? nativeReflectApply(nativeRegExpSourceGet, re, EMPTY_ARGS)
     : re.source;
@@ -461,7 +466,7 @@ function extractLocationFromStackLine(line: string): string {
   return line;
 }
 
-function captureAuthenticCallerLocations(
+export function captureAuthenticCallerLocations(
   boundaryFn?: StackBoundaryFn,
 ): Array<string | undefined> {
   // On V8 (where Error.captureStackTrace exists), always use structured V8
@@ -530,6 +535,7 @@ export function isAllowedByCaller(
   type: NoEvalViolationType,
   rules: readonly ResolvedCallerAllowRule[],
   boundaryFn?: StackBoundaryFn,
+  explicitCallerLocation?: string,
 ): boolean {
   if (rules.length === 0) {
     return false;
@@ -544,11 +550,21 @@ export function isAllowedByCaller(
   if (!hasCandidate) {
     return false;
   }
+  const normalizedExplicit =
+    typeof explicitCallerLocation === "string" &&
+    !isUntrustedCallerLocation(explicitCallerLocation)
+      ? replaceBackslashes(explicitCallerLocation)
+      : undefined;
   const locations = captureAuthenticCallerLocations(boundaryFn);
-  if (locations.length === 0) {
+  const immediateCaller =
+    normalizedExplicit !== undefined
+      ? normalizedExplicit
+      : locations.length > 0
+        ? locations[0]
+        : undefined;
+  if (immediateCaller === undefined && locations.length === 0) {
     return false;
   }
-  const immediateCaller = locations[0];
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (!safeSetHas(rule.types, type)) continue;
@@ -560,6 +576,12 @@ export function isAllowedByCaller(
         return true;
       }
     } else {
+      if (
+        normalizedExplicit !== undefined &&
+        matchesCallerPattern(normalizedExplicit, rule.pattern)
+      ) {
+        return true;
+      }
       for (let j = 0; j < locations.length; j++) {
         const frameLoc = locations[j];
         if (

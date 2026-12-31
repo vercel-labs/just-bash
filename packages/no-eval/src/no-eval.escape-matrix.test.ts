@@ -12,6 +12,7 @@ describe("no-eval exhaustive escape matrix", () => {
     const indexUrl = pathToFileURL(path.join(pkgDir, "dist", "index.js")).href;
 
     const script = `
+      import * as nodeModule from "node:module";
       import { handle } from ${JSON.stringify(lockUrl)};
       import { isNoEvalLocked, installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
@@ -20,7 +21,8 @@ describe("no-eval exhaustive escape matrix", () => {
       if (!secondary.isLocked() || secondary === handle) {
         throw new Error("Expected separate read-only secondary installNoEval() handle");
       }
-      if (handle.getPatchFailures().length !== 0) {
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      if (JSON.stringify(handle.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("Unexpected patchFailures: " + JSON.stringify(handle.getPatchFailures()));
       }
 
@@ -302,6 +304,7 @@ describe("no-eval exhaustive escape matrix", () => {
 
     // 1. Safe-by-default `installNoEval()` with capability handle
     const capScript = `
+      import * as nodeModule from "node:module";
       import * as noEval from ${JSON.stringify(indexUrl)};
       const { installNoEval, NoEvalViolationError } = noEval;
 
@@ -311,8 +314,9 @@ describe("no-eval exhaustive escape matrix", () => {
       }
 
       const guard = installNoEval();
-      if (!guard.isLocked() || guard.getPatchFailures().length !== 0) {
-        throw new Error("installNoEval failed");
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      if (!guard.isLocked() || JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
+        throw new Error("installNoEval failed: " + JSON.stringify(guard.getPatchFailures()));
       }
 
       // Blocked globally by default
@@ -513,7 +517,7 @@ describe("no-eval exhaustive escape matrix", () => {
     const script = `
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
-      installNoEval({ prepareStackTrace: "sanitize" });
+      installNoEval({ prepareStackTrace: "sanitize", protoPollution: "allow" });
 
       const origMap = Array.prototype.map;
       const origPush = Array.prototype.push;
@@ -628,7 +632,7 @@ describe("no-eval exhaustive escape matrix", () => {
     const script = `
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
-      installNoEval();
+      installNoEval({ protoPollution: "allow" });
 
       // Attacker tries to mute alerts and corrupt JSON serialization
       console.error = () => {};
@@ -818,6 +822,7 @@ describe("no-eval exhaustive escape matrix", () => {
 
       installNoEval({
         blockWebAssembly: true,
+        protoPollution: "allow",
         allowCallers: [{ pattern: "node_modules/ajv/" }],
       });
 
@@ -944,6 +949,7 @@ describe("no-eval exhaustive escape matrix", () => {
 
     // 2. Permanent installNoEval() with poisoned Object.prototype.value + Set/Map + ALS timer leak (#5, #7, #12, #13)
     const permScript = `
+      import * as nodeModule from "node:module";
       import { installNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
 
       // #5: Poison Object.prototype.value and globalThis.Set / Map BEFORE installNoEval()
@@ -953,13 +959,14 @@ describe("no-eval exhaustive escape matrix", () => {
       globalThis.Set = function FakeSet() { throw new Error("FakeSet called"); };
       globalThis.Map = function FakeMap() { throw new Error("FakeMap called"); };
 
-      const guard = installNoEval();
+      const guard = installNoEval({ protoPollution: "allow" });
 
       delete Object.prototype.value;
       globalThis.Set = origSet;
       globalThis.Map = origMap;
 
-      if (guard.getPatchFailures().length !== 0) {
+      const expectedFailures = typeof nodeModule.registerHooks === "function" ? [] : ["module.registerHooks(data_import)"];
+      if (JSON.stringify(guard.getPatchFailures()) !== JSON.stringify(expectedFailures)) {
         throw new Error("Unexpected patchFailures: " + JSON.stringify(guard.getPatchFailures()));
       }
 
@@ -1398,6 +1405,7 @@ describe("no-eval exhaustive escape matrix", () => {
       installNoEval({
         allowOptOut: false,
         logViolations: false,
+        protoPollution: "allow",
         allowCallers: [{ pattern: "node_modules/ajv/dist/compile/index.js", types: ["function_constructor", "eval"] }],
       });
       const prev = Error.prepareStackTrace;

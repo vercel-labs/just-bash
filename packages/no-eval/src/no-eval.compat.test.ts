@@ -157,6 +157,7 @@ describe("no-eval compatibility and config validation", () => {
       import { installNoEval } from ${JSON.stringify(distIndexUrl)};
       const handle = installNoEval({
         prepareStackTrace: "sanitize",
+        protoPollution: "allow",
         logViolations: false,
       });
       for (let i = 0; i < 1005; i++) {
