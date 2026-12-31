@@ -36,6 +36,7 @@ import type {
 } from "../interface.js";
 import { resolvePath as resolveVPath } from "../path-utils.js";
 import {
+  classifyUnresolvablePath,
   isPathWithinRoot,
   nativeRealpathSync,
   normalizePath,
@@ -43,6 +44,7 @@ import {
   resolveCanonicalPathNoSymlinks,
   resolvePathComponentsWithinRoot,
   sanitizeFsError,
+  UNRESOLVABLE_PATH_ERRORS,
   validatePath,
   validateRootDirectory,
 } from "../real-fs-utils.js";
@@ -57,6 +59,7 @@ const RW_PASSTHROUGH_ERRORS = [
   "ENOTSUP",
   "EISDIR:",
   "ENOTDIR:",
+  "ELOOP:",
 ] as const;
 
 export interface ReadWriteFsOptions {
@@ -177,6 +180,19 @@ export class ReadWriteFs implements IFileSystem {
       ? resolveCanonicalPath(realPath, this.canonicalRoot)
       : resolveCanonicalPathNoSymlinks(realPath, this.root, this.canonicalRoot);
     if (canonical === null) {
+      // Report why the lookup failed (ENOTDIR, EACCES, ELOOP) when that shows
+      // nothing outside the sandbox; otherwise keep the fail-closed message.
+      const code = classifyUnresolvablePath(
+        realPath,
+        this.root,
+        this.canonicalRoot,
+        this.allowSymlinks,
+      );
+      if (code) {
+        throw new Error(
+          `${code}: ${UNRESOLVABLE_PATH_ERRORS[code]}, '${virtualPath}'`,
+        );
+      }
       throw new Error(
         `EACCES: permission denied, '${virtualPath}' resolves outside sandbox`,
       );
