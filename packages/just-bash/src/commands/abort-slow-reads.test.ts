@@ -13,23 +13,23 @@ const pause = () =>
 class SlowFs extends InMemoryFs {
   override async stat(path: string): Promise<FsStat> {
     await pause();
-    return super.stat(path);
+    return await super.stat(path);
   }
   override async lstat(path: string): Promise<FsStat> {
     await pause();
-    return super.lstat(path);
+    return await super.lstat(path);
   }
   override async readdir(path: string): Promise<string[]> {
     await pause();
-    return super.readdir(path);
+    return await super.readdir(path);
   }
   override async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
     await pause();
-    return super.readdirWithFileTypes(path);
+    return await super.readdirWithFileTypes(path);
   }
   override async readFileBuffer(path: string): Promise<Uint8Array> {
     await pause();
-    return super.readFileBuffer(path);
+    return await super.readFileBuffer(path);
   }
 }
 
@@ -57,8 +57,16 @@ describe("aborting a command whose reads outlast the cleanup grace", () => {
     "ls -R /t",
     "du /t",
     "cp -r /t /u",
+    "head /t/a",
+    "bash /run",
   ])("leaves no unhandled rejection: %s", async (command) => {
-    const files = { "/t/a": "hello", "/t/b": "", "/t/c": "", "/t/d": "" };
+    const files = {
+      "/run": "cat /t/a /t/b",
+      "/t/a": "hello",
+      "/t/b": "",
+      "/t/c": "",
+      "/t/d": "",
+    };
     const exits = await Promise.all(
       // Abort during the first read, the second, and the third.
       [100, 350, 600].map(async (abortAfterMs) => {
