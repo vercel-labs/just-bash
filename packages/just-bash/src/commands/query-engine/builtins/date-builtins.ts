@@ -4,6 +4,8 @@
  * Handles date and time functions like now, gmtime, mktime, strftime, strptime, etc.
  */
 
+import { BoundedStringBuilder } from "../../../bounded-builder.js";
+import { ExecutionLimitError } from "../../../interpreter/errors.js";
 import type { EvalContext } from "../evaluator.js";
 import type { AstNode } from "../parser.js";
 import type { QueryValue } from "../value-operations.js";
@@ -152,18 +154,65 @@ export function evalDateBuiltin(
         "December",
       ];
       const pad = (n: number, w = 2) => String(n).padStart(w, "0");
-      const result = fmt
-        .replace(/%Y/g, String(date.getUTCFullYear()))
-        .replace(/%m/g, pad(date.getUTCMonth() + 1))
-        .replace(/%d/g, pad(date.getUTCDate()))
-        .replace(/%H/g, pad(date.getUTCHours()))
-        .replace(/%M/g, pad(date.getUTCMinutes()))
-        .replace(/%S/g, pad(date.getUTCSeconds()))
-        .replace(/%A/g, dayNames[date.getUTCDay()])
-        .replace(/%B/g, monthNames[date.getUTCMonth()])
-        .replace(/%Z/g, "UTC")
-        .replace(/%%/g, "%");
-      return [result];
+      const maxBytes = Math.min(
+        ctx.limits.maxStringLength,
+        ctx.limits.maxOutputSize,
+      );
+      const builder = new BoundedStringBuilder(
+        maxBytes,
+        "strftime",
+        () =>
+          new ExecutionLimitError(
+            `strftime output exceeded string length limit (${maxBytes} bytes)`,
+            "string_length",
+          ),
+      );
+      for (let i = 0; i < fmt.length; i++) {
+        const ch = fmt[i];
+        if (ch === "%" && i + 1 < fmt.length) {
+          const spec = fmt[i + 1];
+          let expanded: string | null = null;
+          switch (spec) {
+            case "Y":
+              expanded = String(date.getUTCFullYear());
+              break;
+            case "m":
+              expanded = pad(date.getUTCMonth() + 1);
+              break;
+            case "d":
+              expanded = pad(date.getUTCDate());
+              break;
+            case "H":
+              expanded = pad(date.getUTCHours());
+              break;
+            case "M":
+              expanded = pad(date.getUTCMinutes());
+              break;
+            case "S":
+              expanded = pad(date.getUTCSeconds());
+              break;
+            case "A":
+              expanded = dayNames[date.getUTCDay()];
+              break;
+            case "B":
+              expanded = monthNames[date.getUTCMonth()];
+              break;
+            case "Z":
+              expanded = "UTC";
+              break;
+            case "%":
+              expanded = "%";
+              break;
+          }
+          if (expanded !== null) {
+            builder.append(expanded);
+            i++;
+            continue;
+          }
+        }
+        builder.append(ch);
+      }
+      return [builder.build()];
     }
 
     case "strptime": {

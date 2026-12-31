@@ -1,3 +1,4 @@
+import { forkFdGroups } from "./fd-table.js";
 import { cloneArrays } from "./helpers/array.js";
 import type { CompletionSpec, InterpreterState, ShellArray } from "./types.js";
 
@@ -24,28 +25,6 @@ function cloneCompletionSpecs(
         ]),
       )
     : undefined;
-}
-
-/**
- * Copy the fd alias groups, preserving the sharing structure: descriptors
- * that shared one Set in the original must share one Set in the copy, or the
- * subshell's reads would only move some of the aliases.
- */
-function cloneFdAliases(
-  aliases: Map<number, Set<number>> | undefined,
-): Map<number, Set<number>> | undefined {
-  if (!aliases) return undefined;
-  const copiedGroups = new Map<Set<number>, Set<number>>();
-  const cloned = new Map<number, Set<number>>();
-  for (const [fd, group] of aliases) {
-    let copy = copiedGroups.get(group);
-    if (!copy) {
-      copy = new Set(group);
-      copiedGroups.set(group, copy);
-    }
-    cloned.set(fd, copy);
-  }
-  return cloned;
 }
 
 function cloneLocalArrayScopes(
@@ -97,6 +76,7 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
     shoptOptions: state.shoptOptions,
     fileDescriptors: state.fileDescriptors,
     inputFds: state.inputFds,
+    deviceFds: state.deviceFds,
     fdAliases: state.fdAliases,
     closedStandardFds: state.closedStandardFds,
     nextFd: state.nextFd,
@@ -152,7 +132,8 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
     : undefined;
   // Travels with the descriptor table it classifies.
   state.inputFds = state.inputFds ? new Set(state.inputFds) : undefined;
-  state.fdAliases = cloneFdAliases(state.fdAliases);
+  state.deviceFds = state.deviceFds ? new Set(state.deviceFds) : undefined;
+  state.fdAliases = forkFdGroups(state.fdAliases);
   state.closedStandardFds = state.closedStandardFds
     ? new Set(state.closedStandardFds)
     : undefined;
@@ -170,7 +151,7 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
     (vars) => new Set(vars),
   );
   state.declaredVars = new Set(state.declaredVars);
-  state.localScopes = state.localScopes.map((scope) => new Map(scope));
+  state.localScopes = (state.localScopes ?? []).map((scope) => new Map(scope));
   state.localArrayScopes = cloneLocalArrayScopes(state.localArrayScopes);
   state.localVarDepth = state.localVarDepth
     ? new Map(state.localVarDepth)
@@ -211,5 +192,10 @@ export function beginIsolatedShellState(state: InterpreterState): () => void {
     if (restored) return;
     restored = true;
     Object.assign(state, saved);
+    // Child reads and writes changed the shared descriptions, even when the
+    // child subsequently closed or rebound every descriptor pointing at them.
+    for (const [fd, group] of state.fdAliases ?? []) {
+      state.fileDescriptors?.set(fd, group.description.raw);
+    }
   };
 }

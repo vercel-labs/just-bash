@@ -14,6 +14,7 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { sanitizeHostErrorMessage } from "../../fs/sanitize-error.js";
+import { isBlockedWorkerModuleRequest } from "../../security/defense-shared.js";
 import {
   WorkerDefenseInDepth,
   type WorkerDefenseStats,
@@ -22,6 +23,7 @@ import {
   sanitizeUnknownError,
   wrapWasmCallback,
 } from "../../security/wasm-callback.js";
+import { safeJsonParseObject } from "../../utils/json.js";
 import { SyncBackend } from "../worker-bridge/sync-backend.js";
 
 export interface WorkerInput {
@@ -92,36 +94,8 @@ try {
   ) {
     const originalLoad = NodeModule._load;
     const originalResolveFilename = NodeModule._resolveFilename;
-    const blockedModules = new Set([
-      "child_process",
-      "node:child_process",
-      "cluster",
-      "node:cluster",
-      "dgram",
-      "node:dgram",
-      "dns",
-      "node:dns",
-      "net",
-      "node:net",
-      "tls",
-      "node:tls",
-      "vm",
-      "node:vm",
-      "v8",
-      "node:v8",
-      "inspector",
-      "node:inspector",
-      "inspector/promises",
-      "node:inspector/promises",
-      "trace_events",
-      "node:trace_events",
-      "perf_hooks",
-      "node:perf_hooks",
-      "worker_threads",
-      "node:worker_threads",
-    ]);
     NodeModule._load = function (request: string, ...rest: unknown[]) {
-      if (blockedModules.has(request)) {
+      if (isBlockedWorkerModuleRequest(request)) {
         throw new Error(
           `[Defense-in-depth] require('${request}') is blocked in worker context`,
         );
@@ -132,7 +106,7 @@ try {
       request: string,
       ...rest: unknown[]
     ) {
-      if (blockedModules.has(request)) {
+      if (isBlockedWorkerModuleRequest(request)) {
         throw new Error(
           `[Defense-in-depth] resolving '${request}' is blocked in worker context`,
         );
@@ -553,6 +527,7 @@ function createHOSTFS(
             content = backend.readFile(path);
           }
         } catch (_e) {
+          // leaf-catch: isolated worker thread SharedArrayBuffer bridge; main-thread fatal errors are handled on the host side
           if (isCreate && isWrite) {
             content = new Uint8Array(0);
           } else {
@@ -1083,14 +1058,25 @@ function createHTTPFS(backend: SyncBackend, FS: EmscriptenFS) {
         if (stream.hostModified && stream.hostContent) {
           const reqJson = decoder.decode(stream.hostContent);
           try {
-            const req = JSON.parse(reqJson);
+            const req = safeJsonParseObject(reqJson);
+            if (!req || typeof req.url !== "string") {
+              throw new TypeError("Invalid HTTP request payload");
+            }
+            const rawHeaders = req.headers;
+            const headers =
+              rawHeaders &&
+              typeof rawHeaders === "object" &&
+              !Array.isArray(rawHeaders)
+                ? (rawHeaders as Record<string, string>)
+                : undefined;
             const result = backend.httpRequest(req.url, {
-              method: req.method || "GET",
-              headers: req.headers || undefined,
-              body: req.body || undefined,
+              method: typeof req.method === "string" ? req.method : "GET",
+              headers,
+              body: typeof req.body === "string" ? req.body : undefined,
             });
             lastResponse = encoder.encode(JSON.stringify(result));
           } catch (e) {
+            // leaf-catch: isolated worker thread HTTP bridge returns sanitized JSON error to guest
             const message = sanitizeHostErrorMessage((e as Error).message);
             lastResponse = encoder.encode(JSON.stringify({ error: message }));
           }
@@ -1375,6 +1361,7 @@ async function runPython(input: WorkerInput): Promise<WorkerOutput> {
       printErr: onPrintErr,
     });
   } catch (e) {
+    // leaf-catch: isolated worker thread bootstrap returns structured error to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,
@@ -1400,6 +1387,7 @@ async function runPython(input: WorkerInput): Promise<WorkerOutput> {
     Module.FS.mkdir("/host");
     Module.FS.mount(HOSTFS, { root: "/" }, "/host");
   } catch (e) {
+    // leaf-catch: isolated worker thread Emscripten MEMFS mount error returned to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,
@@ -1413,6 +1401,7 @@ async function runPython(input: WorkerInput): Promise<WorkerOutput> {
     Module.FS.mkdir("/_jb_http");
     Module.FS.mount(HTTPFS, { root: "/" }, "/_jb_http");
   } catch (e) {
+    // leaf-catch: isolated worker thread Emscripten HTTPFS mount error returned to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,
@@ -1452,7 +1441,7 @@ sys.exit(_jb_exit_code)
   try {
     Module.FS.mkdir("/tmp");
   } catch (_e) {
-    // Already exists
+    // leaf-catch: isolated worker thread Emscripten MEMFS /tmp may already exist
   }
 
   const encoder = new TextEncoder();
@@ -1494,6 +1483,38 @@ let defense: WorkerDefenseInDepth | null = null;
 function activateDefense(protocolToken: string): void {
   if (defense) return;
 
+  // Remove Node's lazy undici globals before WorkerDefenseInDepth inspects
+  // globalThis so undici and its async llhttp.wasm loader never initialize
+  // inside the worker realm.
+  for (const name of [
+    "WebSocket",
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "EventSource",
+  ]) {
+    try {
+      // @banned-pattern-ignore: static allowlist of Node lazy undici globals only
+      Reflect.deleteProperty(globalThis, name);
+    } catch {
+      // leaf-catch: best-effort pre-defense removal of lazy undici globals
+    }
+  }
+
+  // Always lock Date.prototype.getTimezoneOffset to 0 so Emscripten's _tzset_js
+  // can never leak the host machine's local ICU timezone offset into Python's
+  // time.timezone / time.daylight / time.tzname (even when a guest sets TZ=...).
+  try {
+    Object.defineProperty(Date.prototype, "getTimezoneOffset", {
+      value: () => 0,
+      writable: false,
+      configurable: false,
+    });
+  } catch {
+    // Best-effort if already non-configurable
+  }
+
   // Degrade performance to ms precision BEFORE defense activates.
   // Emscripten's _emscripten_get_now() needs a working timer, but
   // sub-ms precision enables timing side-channel attacks. Replacing
@@ -1505,6 +1526,22 @@ function activateDefense(protocolToken: string): void {
     writable: true,
     configurable: true,
   });
+
+  // Hide Node 22+'s host navigator getter before defense activates: CPython's
+  // _Py_emscripten_runtime() probes `typeof navigator == "object"` on startup.
+  // Defining it as non-configurable undefined avoids leaking host userAgent /
+  // hardwareConcurrency while letting Emscripten fall back cleanly without a
+  // defense violation.
+  try {
+    Object.defineProperty(globalThis, "navigator", {
+      value: undefined,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  } catch {
+    // Best-effort if already non-configurable
+  }
 
   const onViolation = wrapWasmCallback(
     "python3-worker",

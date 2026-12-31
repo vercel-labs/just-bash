@@ -5,13 +5,13 @@
  */
 
 import { decodeBytesToUtf8, unsafeBytesFromLatin1 } from "../../../encoding.js";
+import { rethrowFatalExecutionError } from "../../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../../interpreter/errors.js";
 import { createUserRegex } from "../../../regex/index.js";
 import {
   assertDefenseContext,
   awaitWithDefenseContext,
 } from "../../../security/defense-context.js";
-import { SecurityViolationError } from "../../../security/defense-in-depth-box.js";
 import { applyNumericBinaryOp } from "../../../shared/operators.js";
 import type {
   AwkArrayAccess,
@@ -66,6 +66,9 @@ function withDefenseContext<T>(
   return awaitWithDefenseContext(ctx.requireDefenseContext, "awk", phase, op);
 }
 
+// @banned-pattern-ignore: V8 call-stack invariant for async expression evaluation frames
+const MAX_SAFE_AWK_EXPR_DEPTH = 256;
+
 /**
  * Evaluate an AWK expression asynchronously.
  */
@@ -74,6 +77,27 @@ export async function evalExpr(
   expr: AwkExpr,
 ): Promise<AwkValue> {
   assertAwkDefenseContext(ctx, "expression evaluation");
+  if (ctx.exprDepth >= MAX_SAFE_AWK_EXPR_DEPTH) {
+    throw new ExecutionLimitError(
+      `awk: expression depth limit exceeded (${MAX_SAFE_AWK_EXPR_DEPTH})`,
+      "recursion",
+      ctx.output,
+    );
+  }
+  ctx.exprDepth++;
+  try {
+    return await withDefenseContext(ctx, "expression body evaluation", () =>
+      evalExprInner(ctx, expr),
+    );
+  } finally {
+    ctx.exprDepth--;
+  }
+}
+
+async function evalExprInner(
+  ctx: AwkRuntimeContext,
+  expr: AwkExpr,
+): Promise<AwkValue> {
   ctx.coverage?.hit(`awk:expr:${expr.type}`);
   switch (expr.type) {
     case "number":
@@ -179,111 +203,126 @@ async function evalBinaryOp(
   expr: { operator: string; left: AwkExpr; right: AwkExpr },
 ): Promise<AwkValue> {
   assertAwkDefenseContext(ctx, "binary expression evaluation");
-  const op = expr.operator;
 
-  // Short-circuit evaluation for logical operators
-  if (op === "||") {
-    return isTruthy(
-      await withDefenseContext(ctx, "logical-or left evaluation", () =>
-        evalExpr(ctx, expr.left),
-      ),
-    ) ||
-      isTruthy(
+  // Flatten left-leaning binary chains iteratively so long chains
+  // (e.g. `1+1+...`, `"a" "a" ...`, `0 || 0 || ...`, `1 && 1 && ...`)
+  // evaluate in O(1) JS call-stack depth instead of overflowing V8.
+  const steps: Array<{ operator: string; right: AwkExpr }> = [];
+  let base: AwkExpr = expr.left;
+  steps.push({ operator: expr.operator, right: expr.right });
+  while (base.type === "binary") {
+    steps.push({ operator: base.operator, right: base.right });
+    base = base.left;
+  }
+  steps.reverse();
+
+  let acc = await withDefenseContext(ctx, "binary left evaluation", () =>
+    evalExpr(ctx, base),
+  );
+
+  for (const step of steps) {
+    const op = step.operator;
+    const rightExpr = step.right;
+
+    // Short-circuit evaluation for logical operators
+    if (op === "||") {
+      if (isTruthy(acc)) {
+        acc = 1;
+        continue;
+      }
+      acc = isTruthy(
         await withDefenseContext(ctx, "logical-or right evaluation", () =>
-          evalExpr(ctx, expr.right),
+          evalExpr(ctx, rightExpr),
         ),
       )
-      ? 1
-      : 0;
-  }
-  if (op === "&&") {
-    return isTruthy(
-      await withDefenseContext(ctx, "logical-and left evaluation", () =>
-        evalExpr(ctx, expr.left),
-      ),
-    ) &&
-      isTruthy(
+        ? 1
+        : 0;
+      continue;
+    }
+    if (op === "&&") {
+      if (!isTruthy(acc)) {
+        acc = 0;
+        continue;
+      }
+      acc = isTruthy(
         await withDefenseContext(ctx, "logical-and right evaluation", () =>
-          evalExpr(ctx, expr.right),
+          evalExpr(ctx, rightExpr),
         ),
       )
-      ? 1
-      : 0;
-  }
+        ? 1
+        : 0;
+      continue;
+    }
 
-  // Regex match operators - handle regex literal specially
-  if (op === "~") {
-    const left = await withDefenseContext(ctx, "regex left evaluation", () =>
-      evalExpr(ctx, expr.left),
+    // Regex match operators - handle regex literal specially
+    if (op === "~") {
+      if (rightExpr.type === "regex") ctx.coverage?.hit("awk:expr:regex");
+      const pattern =
+        rightExpr.type === "regex"
+          ? rightExpr.pattern
+          : toAwkString(
+              await withDefenseContext(ctx, "regex right evaluation", () =>
+                evalExpr(ctx, rightExpr),
+              ),
+            );
+      try {
+        acc = createUserRegex(pattern).test(toAwkString(acc)) ? 1 : 0;
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        acc = 0;
+      }
+      continue;
+    }
+    if (op === "!~") {
+      if (rightExpr.type === "regex") ctx.coverage?.hit("awk:expr:regex");
+      const pattern =
+        rightExpr.type === "regex"
+          ? rightExpr.pattern
+          : toAwkString(
+              await withDefenseContext(
+                ctx,
+                "negated-regex right evaluation",
+                () => evalExpr(ctx, rightExpr),
+              ),
+            );
+      try {
+        acc = createUserRegex(pattern).test(toAwkString(acc)) ? 0 : 1;
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        acc = 1;
+      }
+      continue;
+    }
+
+    const right = await withDefenseContext(ctx, "binary right evaluation", () =>
+      evalExpr(ctx, rightExpr),
     );
-    if (expr.right.type === "regex") ctx.coverage?.hit("awk:expr:regex");
-    const pattern =
-      expr.right.type === "regex"
-        ? expr.right.pattern
-        : toAwkString(
-            await withDefenseContext(ctx, "regex right evaluation", () =>
-              evalExpr(ctx, expr.right),
-            ),
-          );
-    try {
-      return createUserRegex(pattern).test(toAwkString(left)) ? 1 : 0;
-    } catch {
-      return 0;
+
+    // String concatenation
+    if (op === " ") {
+      const result = toAwkString(acc) + toAwkString(right);
+      if (ctx.maxOutputSize > 0 && result.length > ctx.maxOutputSize) {
+        throw new ExecutionLimitError(
+          `awk: string concatenation size limit exceeded (${ctx.maxOutputSize} bytes)`,
+          "string_length",
+          ctx.output,
+        );
+      }
+      acc = result;
+      continue;
     }
-  }
-  if (op === "!~") {
-    const left = await withDefenseContext(
-      ctx,
-      "negated-regex left evaluation",
-      () => evalExpr(ctx, expr.left),
-    );
-    if (expr.right.type === "regex") ctx.coverage?.hit("awk:expr:regex");
-    const pattern =
-      expr.right.type === "regex"
-        ? expr.right.pattern
-        : toAwkString(
-            await withDefenseContext(
-              ctx,
-              "negated-regex right evaluation",
-              () => evalExpr(ctx, expr.right),
-            ),
-          );
-    try {
-      return createUserRegex(pattern).test(toAwkString(left)) ? 0 : 1;
-    } catch {
-      return 1;
+
+    // Comparison operators
+    if (isComparisonOp(op)) {
+      acc = evalComparison(acc, right, op);
+      continue;
     }
+
+    // Arithmetic operators
+    acc = applyNumericBinaryOp(toNumber(acc), toNumber(right), op);
   }
 
-  const left = await withDefenseContext(ctx, "binary left evaluation", () =>
-    evalExpr(ctx, expr.left),
-  );
-  const right = await withDefenseContext(ctx, "binary right evaluation", () =>
-    evalExpr(ctx, expr.right),
-  );
-
-  // String concatenation
-  if (op === " ") {
-    const result = toAwkString(left) + toAwkString(right);
-    if (ctx.maxOutputSize > 0 && result.length > ctx.maxOutputSize) {
-      throw new ExecutionLimitError(
-        `awk: string concatenation size limit exceeded (${ctx.maxOutputSize} bytes)`,
-        "string_length",
-        ctx.output,
-      );
-    }
-    return result;
-  }
-
-  // Comparison operators
-  if (isComparisonOp(op)) {
-    return evalComparison(left, right, op);
-  }
-
-  // Arithmetic operators
-  const leftNum = toNumber(left);
-  const rightNum = toNumber(right);
-  return applyNumericBinaryOp(leftNum, rightNum, op);
+  return acc;
 }
 
 function isComparisonOp(op: string): boolean {
@@ -734,9 +773,7 @@ async function evalGetlineFromCommand(
       stream = { lines, index: -1 };
       ctx.getlineCommandStreams.set(cmd, stream);
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
-        throw e;
-      }
+      rethrowFatalExecutionError(e);
       return -1; // Error running command
     }
   }
@@ -803,9 +840,7 @@ async function evalGetlineFromFile(
       stream = { lines, index: -1 };
       ctx.getlineFileStreams.set(filePath, stream);
     } catch (e) {
-      if (e instanceof SecurityViolationError) {
-        throw e;
-      }
+      rethrowFatalExecutionError(e);
       return -1; // Error reading file
     }
   }

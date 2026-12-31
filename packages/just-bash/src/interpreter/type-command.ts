@@ -19,6 +19,7 @@ import {
   type WordNode,
   type WordPart,
 } from "../ast/types.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { IFileSystem } from "../fs/interface.js";
 import { serializeWord } from "../transform/serialize.js";
 import type { CommandRegistry, ExecResult } from "../types.js";
@@ -444,7 +445,8 @@ export async function handleCommandV(
               found = true;
             }
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // If stat fails, treat as not found
         }
       }
@@ -469,7 +471,8 @@ export async function handleCommandV(
             foundPath = cmdPath;
             break;
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           // File doesn't exist in this directory, continue searching
         }
       }
@@ -518,7 +521,8 @@ export async function findFirstInPath(
         if (!isExecutable) {
           return null;
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // If stat fails, assume it's not a valid path
         return null;
       }
@@ -546,7 +550,8 @@ export async function findFirstInPath(
         if (stat.isDirectory || (stat.mode & 0o111) === 0) {
           continue; // Skip directories
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         // If stat fails, skip this path
         continue;
       }

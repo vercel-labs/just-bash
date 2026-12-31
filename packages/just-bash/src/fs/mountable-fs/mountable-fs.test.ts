@@ -662,4 +662,165 @@ describe("MountableFs", () => {
       expect(entries).toContain("data");
     });
   });
+
+  describe("readdirWithFileTypes", () => {
+    it("merges base entries and child mount points in sorted order with accurate types", async () => {
+      const base = new InMemoryFs({
+        "/root.txt": "root",
+        "/mnt/base_file.txt": "base",
+        "/mnt/shadowed": "base-file-shadowed-by-mount",
+      });
+      const mounted = new InMemoryFs({ "/inside.txt": "ok" });
+      await mounted.mkdir("/subdir");
+      await mounted.symlink("/subdir", "/dir_link");
+      await mounted.symlink("/missing", "/broken_link");
+
+      const mfs = new MountableFs({
+        base,
+        mounts: [
+          { mountPoint: "/mnt/data", filesystem: mounted },
+          { mountPoint: "/mnt/shadowed", filesystem: new InMemoryFs() },
+        ],
+      });
+
+      // Virtual + base parent directory: child mounts appear as directories and override shadowed files
+      const mntEntries = await mfs.readdirWithFileTypes("/mnt");
+      expect(mntEntries).toEqual([
+        {
+          name: "base_file.txt",
+          isFile: true,
+          isDirectory: false,
+          isSymbolicLink: false,
+        },
+        {
+          name: "data",
+          isFile: false,
+          isDirectory: true,
+          isSymbolicLink: false,
+        },
+        {
+          name: "shadowed",
+          isFile: false,
+          isDirectory: true,
+          isSymbolicLink: false,
+        },
+      ]);
+      expect(mntEntries.map((e) => e.name)).toEqual(await mfs.readdir("/mnt"));
+
+      // Inside mount point: symlinks (including directory symlinks and broken symlinks) report isSymbolicLink: true, isDirectory: false
+      const dataEntries = await mfs.readdirWithFileTypes("/mnt/data");
+      expect(dataEntries).toEqual([
+        {
+          name: "broken_link",
+          isFile: false,
+          isDirectory: false,
+          isSymbolicLink: true,
+        },
+        {
+          name: "dir_link",
+          isFile: false,
+          isDirectory: false,
+          isSymbolicLink: true,
+        },
+        {
+          name: "inside.txt",
+          isFile: true,
+          isDirectory: false,
+          isSymbolicLink: false,
+        },
+        {
+          name: "subdir",
+          isFile: false,
+          isDirectory: true,
+          isSymbolicLink: false,
+        },
+      ]);
+      expect(dataEntries.map((e) => e.name)).toEqual(
+        await mfs.readdir("/mnt/data"),
+      );
+    });
+
+    it("falls back to readdir + lstat (never stat) when mounted fs omits readdirWithFileTypes", async () => {
+      const backing = new InMemoryFs({ "/f.txt": "x" });
+      await backing.mkdir("/real_dir");
+      await backing.symlink("/real_dir", "/sym_to_dir");
+      await backing.symlink("/nowhere", "/dangling");
+
+      const minimalFs = {
+        readFile: backing.readFile.bind(backing),
+        readFileBuffer: backing.readFileBuffer.bind(backing),
+        writeFile: backing.writeFile.bind(backing),
+        appendFile: backing.appendFile.bind(backing),
+        exists: backing.exists.bind(backing),
+        stat: backing.stat.bind(backing),
+        lstat: backing.lstat.bind(backing),
+        mkdir: backing.mkdir.bind(backing),
+        readdir: backing.readdir.bind(backing),
+        rm: backing.rm.bind(backing),
+        cp: backing.cp.bind(backing),
+        mv: backing.mv.bind(backing),
+        resolvePath: backing.resolvePath.bind(backing),
+        getAllPaths: backing.getAllPaths.bind(backing),
+        chmod: backing.chmod.bind(backing),
+        symlink: backing.symlink.bind(backing),
+        link: backing.link.bind(backing),
+        readlink: backing.readlink.bind(backing),
+        realpath: backing.realpath.bind(backing),
+        utimes: backing.utimes.bind(backing),
+      };
+
+      const mfs = new MountableFs({
+        base: new InMemoryFs(),
+        mounts: [{ mountPoint: "/custom", filesystem: minimalFs }],
+      });
+
+      const entries = await mfs.readdirWithFileTypes("/custom");
+      expect(entries).toEqual([
+        {
+          name: "dangling",
+          isFile: false,
+          isDirectory: false,
+          isSymbolicLink: true,
+        },
+        {
+          name: "f.txt",
+          isFile: true,
+          isDirectory: false,
+          isSymbolicLink: false,
+        },
+        {
+          name: "real_dir",
+          isFile: false,
+          isDirectory: true,
+          isSymbolicLink: false,
+        },
+        {
+          name: "sym_to_dir",
+          isFile: false,
+          isDirectory: false,
+          isSymbolicLink: true,
+        },
+      ]);
+    });
+
+    it("succeeds on pure virtual parent directories and rejects missing paths or null bytes", async () => {
+      const mfs = new MountableFs({
+        base: new InMemoryFs(),
+        mounts: [{ mountPoint: "/a/b/c", filesystem: new InMemoryFs() }],
+      });
+
+      expect(await mfs.readdirWithFileTypes("/a")).toEqual([
+        { name: "b", isFile: false, isDirectory: true, isSymbolicLink: false },
+      ]);
+      expect(await mfs.readdirWithFileTypes("/a/b")).toEqual([
+        { name: "c", isFile: false, isDirectory: true, isSymbolicLink: false },
+      ]);
+      await expect(mfs.readdirWithFileTypes("/nonexistent")).rejects.toThrow(
+        "ENOENT",
+      );
+      await expect(mfs.readdirWithFileTypes("/a\0b")).rejects.toThrow(
+        "null byte",
+      );
+    });
+  });
 });
