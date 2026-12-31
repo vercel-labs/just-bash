@@ -33,7 +33,7 @@ class SlowFs extends InMemoryFs {
   }
 }
 
-describe("aborting a command whose reads outlast the cleanup grace", () => {
+describe("commands that end with slow reads in flight", () => {
   const unhandled: unknown[] = [];
   const record = (reason: unknown) => {
     unhandled.push(reason);
@@ -51,6 +51,8 @@ describe("aborting a command whose reads outlast the cleanup grace", () => {
   it.each([
     "grep hello /t/a /t/b /t/c /t/d",
     "grep -r hello /t",
+    "fgrep hello /t/a /t/b /t/c /t/d",
+    "egrep hello /t/a /t/b /t/c /t/d",
     "rg hello /t",
     "tar -cf /o.tar /t",
     "tree /t",
@@ -59,7 +61,7 @@ describe("aborting a command whose reads outlast the cleanup grace", () => {
     "cp -r /t /u",
     "head /t/a",
     "bash /run",
-  ])("leaves no unhandled rejection: %s", async (command) => {
+  ])("leaves no unhandled rejection when aborted: %s", async (command) => {
     const files = {
       "/run": "cat /t/a /t/b",
       "/t/a": "hello",
@@ -81,6 +83,25 @@ describe("aborting a command whose reads outlast the cleanup grace", () => {
     await new Promise((resolve) => hostSetTimeout(resolve, 400));
 
     expect(exits).toEqual([124, 124, 124]);
+    expect(unhandled).toEqual([]);
+  });
+
+  it.each([
+    "shopt -s globstar; echo /t/**/*",
+    "echo /t/*/*/*",
+  ])("leaves no unhandled rejection when a glob hits its limit: %s", async (command) => {
+    const files = Object.fromEntries(
+      Array.from({ length: 25 }, (_, i) => [`/t/d${i}/e/f`, ""]),
+    );
+    const bash = new Bash({
+      fs: new SlowFs(files),
+      executionLimits: { maxGlobOperations: 30 },
+    });
+    const result = await bash.exec(command);
+    // Long enough for every read still in flight to settle.
+    await new Promise((resolve) => hostSetTimeout(resolve, 600));
+
+    expect(result.exitCode).toBe(126);
     expect(unhandled).toEqual([]);
   });
 });

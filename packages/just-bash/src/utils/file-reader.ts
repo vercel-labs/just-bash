@@ -9,6 +9,7 @@ import { type ByteString, EMPTY_BYTES, readBytesFrom } from "../encoding.js";
 import { ExecutionLimitError } from "../interpreter/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../types.js";
 import { DEFAULT_BATCH_SIZE } from "./constants.js";
+import { settleBatch } from "./settle-batch.js";
 
 export interface ReadFilesOptions {
   /** Command name for error messages */
@@ -103,7 +104,7 @@ export async function readFiles(
   // Process files in parallel batches for better performance
   for (let i = 0; i < files.length; i += batchSize) {
     const batch = files.slice(i, i + batchSize);
-    const batchResults = await Promise.all(
+    const batchResults = await settleBatch(
       batch.map(async (file) => {
         if (allowStdinMarker && file === "-") {
           return {

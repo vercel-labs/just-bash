@@ -17,6 +17,7 @@ import {
   type RegexLike,
 } from "../regex/index.js";
 import { DEFAULT_BATCH_SIZE } from "../utils/constants.js";
+import { settleBatch } from "../utils/settle-batch.js";
 import {
   buildMatchingParenMap,
   globignorePatternToRegex,
@@ -213,7 +214,7 @@ export class GlobExpander {
     );
 
     // Run all glob expansions in parallel
-    const expandedResults = await Promise.all(
+    const expandedResults = await settleBatch(
       expansionPromises.map((p) => (p ? p : Promise.resolve(null))),
     );
 
@@ -477,7 +478,7 @@ export class GlobExpander {
           }
         }
 
-        const allResults = await Promise.all(matchPromises);
+        const allResults = await settleBatch(matchPromises);
         for (const pathList of allResults) {
           results.push(...pathList);
         }
@@ -559,7 +560,7 @@ export class GlobExpander {
           }
         }
 
-        const allResults = await Promise.all(matchPromises);
+        const allResults = await settleBatch(matchPromises);
         for (const pathList of allResults) {
           results.push(...pathList);
         }
@@ -649,7 +650,7 @@ export class GlobExpander {
         // Also recurse into subdirectories (because the first ** can match multiple levels)
         for (let i = 0; i < dirs.length; i += DEFAULT_BATCH_SIZE) {
           const batch = dirs.slice(i, i + DEFAULT_BATCH_SIZE);
-          await Promise.all(
+          await settleBatch(
             batch.map((dirPath) =>
               this.walkDirectoryMultiGlobstar(dirPath, subPattern, results),
             ),
@@ -688,7 +689,7 @@ export class GlobExpander {
         // Recurse into subdirectories
         for (let i = 0; i < dirs.length; i += DEFAULT_BATCH_SIZE) {
           const batch = dirs.slice(i, i + DEFAULT_BATCH_SIZE);
-          await Promise.all(
+          await settleBatch(
             batch.map((dirPath) =>
               this.walkDirectoryMultiGlobstar(dirPath, subPattern, results),
             ),
@@ -745,7 +746,7 @@ export class GlobExpander {
         // Process directories in parallel batches
         for (let i = 0; i < dirs.length; i += DEFAULT_BATCH_SIZE) {
           const batch = dirs.slice(i, i + DEFAULT_BATCH_SIZE);
-          await Promise.all(
+          await settleBatch(
             batch.map((dirPath) =>
               this.walkDirectory(dirPath, filePattern, results),
             ),
@@ -766,7 +767,7 @@ export class GlobExpander {
 
         for (let i = 0; i < entries.length; i += DEFAULT_BATCH_SIZE) {
           const batch = entries.slice(i, i + DEFAULT_BATCH_SIZE);
-          const batchResults = await Promise.all(
+          const batchResults = await settleBatch(
             batch.map(async (entry) => {
               const entryPath = dir === "." ? entry : `${dir}/${entry}`;
               const fullEntryPath = this.fs.resolvePath(this.cwd, entryPath);
@@ -805,7 +806,7 @@ export class GlobExpander {
         const dirs = entryInfos.filter((e) => e.isDirectory);
         for (let i = 0; i < dirs.length; i += DEFAULT_BATCH_SIZE) {
           const batch = dirs.slice(i, i + DEFAULT_BATCH_SIZE);
-          await Promise.all(
+          await settleBatch(
             batch.map((entry) =>
               this.walkDirectory(entry.path, filePattern, results),
             ),

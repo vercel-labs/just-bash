@@ -1103,7 +1103,7 @@ export const fgrepCommand: RuntimeCommand = {
     ctx: RuntimeCommandContext,
   ): Promise<ExecResult> {
     // Insert -F at the beginning of args
-    return grepCommand.execute(["-F", ...args], ctx);
+    return await grepCommand.execute(["-F", ...args], ctx);
   },
 };
 
@@ -1116,7 +1116,7 @@ export const egrepCommand: RuntimeCommand = {
     ctx: RuntimeCommandContext,
   ): Promise<ExecResult> {
     // Insert -E at the beginning of args
-    return grepCommand.execute(["-E", ...args], ctx);
+    return await grepCommand.execute(["-E", ...args], ctx);
   },
 };
 
