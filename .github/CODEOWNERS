@@ -1,5 +1,7 @@
 # Default: changes anywhere need a review from a maintainer.
-* @cramforce @prha @privatenumber
+# Core maintainers + @vercel/division-tech-leads (expanded as individuals because
+# vercel-labs does not yet have an ent:division-tech-leads team).
+* @cramforce @privatenumber @qiao @Timer @AndrewBarba @jarneson @matthewbinshtok @ctgowrie @mknichel @jaygengelbach @thomaswang-ctrl
 
 # Release plumbing — the workflow is bound to npm Trusted Publisher by
 # filename, so a rename or behavioural change is a security-relevant edit.

@@ -7,6 +7,9 @@ export type StackBoundaryFn = (...args: never[]) => unknown;
 
 export const nativeObjectCreate: typeof Object.create = Object.create;
 export const nativeObjectFreeze: typeof Object.freeze = Object.freeze;
+export const nativeObjectSeal: typeof Object.seal = Object.seal;
+export const nativeObjectIsExtensible: typeof Object.isExtensible =
+  Object.isExtensible;
 export const nativeDefineProperty: typeof Object.defineProperty =
   Object.defineProperty;
 export const nativeGetOwnPropertyDescriptor: typeof Object.getOwnPropertyDescriptor =
@@ -124,6 +127,9 @@ export const nativePerformanceNow: (() => number) | undefined =
     ? nativePerformance.now.bind(nativePerformance)
     : undefined;
 
+export const nativeString: StringConstructor = String;
+export const nativeStringCharCodeAt: typeof String.prototype.charCodeAt =
+  String.prototype.charCodeAt;
 export const nativeStringIndexOf: typeof String.prototype.indexOf =
   String.prototype.indexOf;
 export const nativeStringLastIndexOf: typeof String.prototype.lastIndexOf =
@@ -136,6 +142,20 @@ export const nativeStringStartsWith: typeof String.prototype.startsWith =
   String.prototype.startsWith;
 export const nativeStringEndsWith: typeof String.prototype.endsWith =
   String.prototype.endsWith;
+export const nativeStringToLowerCase: typeof String.prototype.toLowerCase =
+  String.prototype.toLowerCase;
+export const nativeStringFromCharCode: typeof String.fromCharCode =
+  String.fromCharCode;
+export const nativeDecodeURIComponent: typeof decodeURIComponent =
+  decodeURIComponent;
+export const NativeURL: typeof URL | undefined =
+  typeof URL === "function" ? URL : undefined;
+export const nativeUrlHrefGet: ((this: URL) => string) | undefined =
+  NativeURL !== undefined
+    ? (nativeGetOwnPropertyDescriptor(NativeURL.prototype, "href")?.get as
+        | ((this: URL) => string)
+        | undefined)
+    : undefined;
 
 export const EMPTY_ARGS: readonly unknown[] = nativeObjectFreeze([]);
 
@@ -195,6 +215,90 @@ export function createNullProtoAccessorDescriptor(
   desc.enumerable = enumerable;
   desc.configurable = configurable;
   return desc;
+}
+
+function createValueOnlyDescriptor(value: unknown): PropertyDescriptor {
+  const desc = nativeObjectCreate(null) as PropertyDescriptor;
+  desc.value = value;
+  return desc;
+}
+
+/**
+ * Spec-compliant override-safe assignment for inherited accessors when
+ * `receiver !== target`.
+ *
+ * Returns `true` when `receiver` is a forwarding `Proxy` to `target` (sharing
+ * identical own `get`/`set` functions), signaling the caller to execute the
+ * direct target violation/block/audit path instead of defining a property on
+ * the receiver.
+ */
+export function assignOnNonTargetReceiver(
+  target: object,
+  receiver: unknown,
+  prop: PropertyKey,
+  value: unknown,
+  selfGet: () => unknown,
+  selfSet: (this: unknown, value: unknown) => void,
+  origAccessorDesc: PropertyDescriptor,
+): boolean {
+  const propLabel = typeof prop === "symbol" ? "symbol" : nativeString(prop);
+  if (!isObjectLike(receiver)) {
+    throw new nativeTypeError(
+      `Cannot create property '${propLabel}' on ${typeof receiver}`,
+    );
+  }
+  const verifyTargetIntact = (): boolean => {
+    const afterTargetDesc = nativeGetOwnPropertyDescriptor(target, prop);
+    if (
+      afterTargetDesc === undefined ||
+      afterTargetDesc.get !== selfGet ||
+      afterTargetDesc.set !== selfSet
+    ) {
+      try {
+        nativeDefineProperty(target, prop, origAccessorDesc);
+      } catch {
+        // Best-effort restore
+      }
+      return true;
+    }
+    return false;
+  };
+  const ownDesc = nativeGetOwnPropertyDescriptor(receiver, prop);
+  if (ownDesc !== undefined) {
+    if (ownDesc.get === selfGet && ownDesc.set === selfSet) {
+      return true;
+    }
+    if (
+      nativeObjectHasOwn(ownDesc, "get") ||
+      nativeObjectHasOwn(ownDesc, "set")
+    ) {
+      if (typeof ownDesc.set === "function") {
+        nativeReflectApply(ownDesc.set, receiver, [value]);
+        return verifyTargetIntact();
+      }
+      throw new nativeTypeError(
+        `Cannot set property ${propLabel} of object which has only a getter`,
+      );
+    }
+    if (ownDesc.writable === false) {
+      throw new nativeTypeError(
+        `Cannot assign to read only property '${propLabel}' of object`,
+      );
+    }
+    nativeDefineProperty(receiver, prop, createValueOnlyDescriptor(value));
+    return verifyTargetIntact();
+  }
+  if (!nativeObjectIsExtensible(receiver)) {
+    throw new nativeTypeError(
+      `Cannot add property ${propLabel}, object is not extensible`,
+    );
+  }
+  nativeDefineProperty(
+    receiver,
+    prop,
+    createNullProtoDataDescriptor(value, true, true, true),
+  );
+  return verifyTargetIntact();
 }
 
 export function setOwnDataProperty(
@@ -333,6 +437,23 @@ export function cloneArray<T>(items: readonly T[]): T[] {
   const out = new NativeArray<T>(items.length);
   for (let i = 0; i < items.length; i++) {
     defineIndexProperty(out, i, items[i]);
+  }
+  return out;
+}
+
+/**
+ * Primordial-safe lexicographic string sort (never invokes `Array.prototype.sort`).
+ */
+export function sortStrings(items: readonly string[]): string[] {
+  const out = cloneArray(items);
+  for (let i = 1; i < out.length; i++) {
+    const key = out[i];
+    let j = i - 1;
+    while (j >= 0 && out[j] > key) {
+      defineIndexProperty(out, j + 1, out[j]);
+      j -= 1;
+    }
+    defineIndexProperty(out, j + 1, key);
   }
   return out;
 }

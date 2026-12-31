@@ -20,6 +20,12 @@ import {
   createAsyncContextStorage,
 } from "./async-context.js";
 import {
+  fingerprintBuiltinPackageRules,
+  isBuiltinMatched,
+  type ResolvedBuiltinsConfig,
+  resolveBuiltinsOptions,
+} from "./builtins-config.js";
+import {
   captureImmediateCaller,
   captureSafeStackString,
   DEFAULT_CODEGEN_VIOLATION_TYPES,
@@ -39,6 +45,14 @@ import {
   observeAsyncCallback,
 } from "./log.js";
 import {
+  canEnforceNodeBuiltins,
+  canEnforceNodeDataImports,
+  canEnforceNodeWorkerGuard,
+  type InstalledNodeHooksState,
+  installNodeHooks,
+} from "./node-hooks.js";
+import {
+  assignOnNonTargetReceiver,
   cloneArray,
   createNullProtoAccessorDescriptor,
   createNullProtoDataDescriptor,
@@ -61,6 +75,9 @@ import {
   nativeProxy,
   nativeReflectApply,
   nativeReflectConstruct,
+  nativeStringLastIndexOf,
+  nativeStringSlice,
+  nativeStringStartsWith,
   nativeStringTrim,
   nativeTypeError,
   readOwnOption,
@@ -72,11 +89,13 @@ import {
   safeWeakSetHas,
   setOwnDataProperty,
 } from "./primordials.js";
+import { installProtoPollutionGuard } from "./proto.js";
 import {
   type InstallNoEvalOptions,
   type NoEvalAllowOptions,
   type NoEvalLockHandle,
   type NoEvalPrepareStackTraceMode,
+  type NoEvalProtoPollutionMode,
   type NoEvalViolation,
   type NoEvalViolationCallback,
   NoEvalViolationError,
@@ -100,6 +119,9 @@ interface ResolvedInstallOptions {
   readonly blockStringTimers: boolean;
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
+  readonly protoPollution: NoEvalProtoPollutionMode;
+  readonly blockDataImports: boolean;
+  readonly builtins: ResolvedBuiltinsConfig;
   readonly prepareStackTrace: NoEvalPrepareStackTraceMode;
   readonly allowOptOut: boolean;
   readonly allowCallers: readonly ResolvedCallerAllowRule[];
@@ -115,6 +137,14 @@ interface InstalledPermanentPolicy {
   readonly blockStringTimers: boolean;
   readonly blockShadowRealm: boolean;
   readonly blockWebAssembly: boolean;
+  readonly protoPollution: NoEvalProtoPollutionMode;
+  readonly blockDataImports: boolean;
+  readonly blockDataImportsRequested?: boolean;
+  readonly blockedBuiltins: readonly string[];
+  readonly blockedBuiltinsRequested?: readonly string[];
+  readonly blockNativeAddons: boolean;
+  readonly blockWorkerEval: boolean;
+  readonly allowBuiltinPackageFingerprints: readonly string[];
   readonly prepareStackTrace: NoEvalPrepareStackTraceMode;
   readonly allowOptOut: boolean;
   readonly allowCallerFingerprints: readonly string[];
@@ -172,21 +202,25 @@ function resolveInstallOptions(
       'no-eval: prepareStackTrace must be "sanitize", "block", or "allow"',
     );
   }
-  const rawExcluded = readOwnOption(options, "excludeViolationTypes");
-  const excludeSet: ReadonlySet<NoEvalViolationType> =
-    rawExcluded !== undefined
-      ? createSetFromArray(rawExcluded)
-      : createSetFromArray<NoEvalViolationType>([]);
-  const allowCallers = resolveCallerAllowRules(
-    readOwnOption(options, "allowCallers"),
-  );
-
+  const rawProto = readOwnOption(options, "protoPollution");
+  if (
+    rawProto !== undefined &&
+    rawProto !== "allow" &&
+    rawProto !== "seal" &&
+    rawProto !== "strict"
+  ) {
+    throw new nativeTypeError(
+      'no-eval: protoPollution must be "allow", "seal", or "strict"',
+    );
+  }
   const readBooleanOption = (
     key:
       | "auditMode"
       | "blockStringTimers"
       | "blockShadowRealm"
       | "blockWebAssembly"
+      | "blockDataImports"
+      | "blockWorkerEval"
       | "allowOptOut"
       | "logViolations"
       | "logEmptyProbes",
@@ -201,6 +235,20 @@ function resolveInstallOptions(
     }
     return val;
   };
+
+  const topLevelBlockWorkerEval = readBooleanOption("blockWorkerEval", true);
+  const builtins = resolveBuiltinsOptions(
+    readOwnOption(options, "blockBuiltins"),
+    topLevelBlockWorkerEval,
+  );
+  const rawExcluded = readOwnOption(options, "excludeViolationTypes");
+  const excludeSet: ReadonlySet<NoEvalViolationType> =
+    rawExcluded !== undefined
+      ? createSetFromArray(rawExcluded)
+      : createSetFromArray<NoEvalViolationType>([]);
+  const allowCallers = resolveCallerAllowRules(
+    readOwnOption(options, "allowCallers"),
+  );
 
   const resolved = nativeObjectCreate(null) as Record<string, unknown>;
   setOwnDataProperty(
@@ -229,6 +277,13 @@ function resolveInstallOptions(
     "blockWebAssembly",
     readBooleanOption("blockWebAssembly", false),
   );
+  setOwnDataProperty(resolved, "protoPollution", rawProto ?? "seal");
+  setOwnDataProperty(
+    resolved,
+    "blockDataImports",
+    readBooleanOption("blockDataImports", true),
+  );
+  setOwnDataProperty(resolved, "builtins", builtins);
   setOwnDataProperty(resolved, "prepareStackTrace", rawPrepare ?? "allow");
   setOwnDataProperty(
     resolved,
@@ -294,6 +349,12 @@ function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
   return 0;
 }
 
+function protoPollutionRank(mode: NoEvalProtoPollutionMode): number {
+  if (mode === "strict") return 2;
+  if (mode === "seal") return 1;
+  return 0;
+}
+
 function describePolicyDowngrade(
   active: InstalledPermanentPolicy,
   requested: ResolvedInstallOptions,
@@ -318,6 +379,91 @@ function describePolicyDowngrade(
   }
   if (requested.blockWebAssembly && !active.blockWebAssembly) {
     return "blockWebAssembly is disabled by active policy";
+  }
+  const activeProto = active.protoPollution ?? "allow";
+  if (
+    protoPollutionRank(requested.protoPollution) >
+    protoPollutionRank(activeProto)
+  ) {
+    return `protoPollution is "${activeProto}" (requested "${requested.protoPollution}")`;
+  }
+  const requestedDataImports =
+    requested.blockDataImports &&
+    !safeSetHas(requested.excludeViolationTypes, "data_import");
+  if (
+    requestedDataImports &&
+    !active.blockDataImports &&
+    (canEnforceNodeDataImports() || active.blockDataImportsRequested === false)
+  ) {
+    return "blockDataImports is disabled by active policy";
+  }
+  if (canEnforceNodeWorkerGuard()) {
+    const requestedBuiltinsExcluded = safeSetHas(
+      requested.excludeViolationTypes,
+      "builtin_module",
+    );
+    const requestedModuleList = requestedBuiltinsExcluded
+      ? []
+      : requested.builtins.moduleList;
+    if (requestedModuleList.length > 0) {
+      const effectiveActiveBuiltins = canEnforceNodeBuiltins()
+        ? (active.blockedBuiltins ?? [])
+        : (active.blockedBuiltinsRequested ?? active.blockedBuiltins ?? []);
+      const activeBlockedSet = createSetFromArray(effectiveActiveBuiltins);
+      for (let i = 0; i < requestedModuleList.length; i++) {
+        const modName = requestedModuleList[i];
+        if (!isBuiltinMatched(activeBlockedSet, modName)) {
+          return `built-in module "${modName}" is not blocked by active policy`;
+        }
+      }
+    }
+    const requestedNativeAddons =
+      requested.builtins.blockNativeAddons &&
+      !safeSetHas(requested.excludeViolationTypes, "native_addon");
+    if (requestedNativeAddons && !active.blockNativeAddons) {
+      return "blockNativeAddons is disabled by active policy";
+    }
+    const requestedWorkerEval =
+      requested.builtins.blockWorkerEval && !requestedBuiltinsExcluded;
+    if (requestedWorkerEval && !active.blockWorkerEval) {
+      return "blockWorkerEval is disabled by active policy";
+    }
+    const activePkgFps = active.allowBuiltinPackageFingerprints ?? [];
+    if (requestedModuleList.length > 0 && activePkgFps.length > 0) {
+      const requestedPkgFps = createSetFromArray(
+        fingerprintBuiltinPackageRules(requested.builtins.allowPackages),
+      );
+      for (let i = 0; i < activePkgFps.length; i++) {
+        const fp = activePkgFps[i];
+        const barIdx = nativeReflectApply(nativeStringLastIndexOf, fp, ["|"]);
+        const builtinName =
+          barIdx !== -1
+            ? nativeReflectApply(nativeStringSlice, fp, [barIdx + 1])
+            : "";
+        let weakensRequested = isBuiltinMatched(
+          requested.builtins.modules,
+          builtinName,
+        );
+        if (!weakensRequested && builtinName !== "") {
+          const prefix = `${builtinName}/`;
+          for (let j = 0; j < requested.builtins.moduleList.length; j++) {
+            if (
+              nativeReflectApply(
+                nativeStringStartsWith,
+                requested.builtins.moduleList[j],
+                [prefix],
+              )
+            ) {
+              weakensRequested = true;
+              break;
+            }
+          }
+        }
+        if (weakensRequested && !safeSetHas(requestedPkgFps, fp)) {
+          return "blockBuiltins.allowPackages has broader allowlist rules in active policy";
+        }
+      }
+    }
   }
   if (
     prepareStackTraceRank(requested.prepareStackTrace) >
@@ -347,6 +493,7 @@ function describePolicyDowngrade(
 function createPolicySnapshot(
   resolved: ResolvedInstallOptions,
   locked: boolean,
+  hookState: InstalledNodeHooksState,
 ): InstalledPermanentPolicy {
   const obj = nativeObjectCreate(null) as Record<string, unknown>;
   setOwnDataProperty(obj, "auditMode", resolved.auditMode);
@@ -359,6 +506,37 @@ function createPolicySnapshot(
   setOwnDataProperty(obj, "blockStringTimers", resolved.blockStringTimers);
   setOwnDataProperty(obj, "blockShadowRealm", resolved.blockShadowRealm);
   setOwnDataProperty(obj, "blockWebAssembly", resolved.blockWebAssembly);
+  setOwnDataProperty(obj, "protoPollution", resolved.protoPollution);
+  setOwnDataProperty(obj, "blockDataImports", hookState.dataImportsActive);
+  setOwnDataProperty(
+    obj,
+    "blockDataImportsRequested",
+    resolved.blockDataImports,
+  );
+  setOwnDataProperty(
+    obj,
+    "blockedBuiltins",
+    hookState.builtinsActive
+      ? resolved.builtins.moduleList
+      : nativeObjectFreeze([]),
+  );
+  setOwnDataProperty(
+    obj,
+    "blockedBuiltinsRequested",
+    canEnforceNodeWorkerGuard()
+      ? resolved.builtins.moduleList
+      : nativeObjectFreeze([]),
+  );
+  setOwnDataProperty(obj, "blockNativeAddons", hookState.nativeAddonsActive);
+  setOwnDataProperty(obj, "blockWorkerEval", hookState.workerEvalActive);
+  setOwnDataProperty(
+    obj,
+    "allowBuiltinPackageFingerprints",
+    hookState.builtinsActive ||
+      (canEnforceNodeWorkerGuard() && resolved.builtins.enabled)
+      ? fingerprintBuiltinPackageRules(resolved.builtins.allowPackages)
+      : nativeObjectFreeze([]),
+  );
   setOwnDataProperty(obj, "prepareStackTrace", resolved.prepareStackTrace);
   setOwnDataProperty(obj, "allowOptOut", resolved.allowOptOut);
   setOwnDataProperty(
@@ -665,11 +843,19 @@ export function installNoEval(
   const shouldBlock = (
     type: NoEvalViolationType,
     boundaryFn?: StackBoundaryFn,
+    explicitCallerLocation?: string,
   ): boolean => {
     if (resolved.auditMode) return false;
     if (safeSetHas(resolved.excludeViolationTypes, type)) return false;
     if (isOptedOut(type)) return false;
-    if (isAllowedByCaller(type, resolved.allowCallers, boundaryFn))
+    if (
+      isAllowedByCaller(
+        type,
+        resolved.allowCallers,
+        boundaryFn,
+        explicitCallerLocation,
+      )
+    )
       return false;
     return true;
   };
@@ -677,11 +863,19 @@ export function installNoEval(
   const shouldAudit = (
     type: NoEvalViolationType,
     boundaryFn?: StackBoundaryFn,
+    explicitCallerLocation?: string,
   ): boolean => {
     if (!resolved.auditMode) return false;
     if (safeSetHas(resolved.excludeViolationTypes, type)) return false;
     if (isOptedOut(type)) return false;
-    if (isAllowedByCaller(type, resolved.allowCallers, boundaryFn))
+    if (
+      isAllowedByCaller(
+        type,
+        resolved.allowCallers,
+        boundaryFn,
+        explicitCallerLocation,
+      )
+    )
       return false;
     return true;
   };
@@ -692,11 +886,13 @@ export function installNoEval(
     message: string,
     meta?: {
       readonly boundaryFn?: StackBoundaryFn;
+      readonly callerOverride?: string;
       readonly mode?: "block" | "audit";
       readonly emptyProbe?: boolean;
     },
   ): NoEvalViolation => {
-    const caller = captureImmediateCaller(meta?.boundaryFn);
+    const caller =
+      meta?.callerOverride ?? captureImmediateCaller(meta?.boundaryFn);
     const isEmptyProbe =
       meta !== undefined &&
       nativeObjectHasOwn(meta, "emptyProbe") &&
@@ -825,14 +1021,18 @@ export function installNoEval(
       value: unknown,
     ): void {
       if (allowSubclassReceiver && this !== target) {
-        if (isObjectLike(this)) {
-          nativeDefineProperty(
-            this,
-            prop,
-            createNullProtoDataDescriptor(value, true, true, true),
-          );
+        const forwardedToTarget = assignOnNonTargetReceiver(
+          target,
+          this,
+          prop,
+          value,
+          guardedGet,
+          guardedSet,
+          accessorDesc,
+        );
+        if (!forwardedToTarget) {
+          return;
         }
-        return;
       }
       if (shouldBlock("tamper_attempt", guardedSet as StackBoundaryFn)) {
         const message = `${path} modification is blocked by no-eval`;
@@ -853,17 +1053,14 @@ export function installNoEval(
       assignedValue = value;
       assignedWhenUnblocked = true;
     };
+    const accessorDesc = createNullProtoAccessorDescriptor(
+      guardedGet,
+      guardedSet,
+      origDesc?.enumerable ?? false,
+      !hardLock,
+    );
     try {
-      nativeDefineProperty(
-        target,
-        prop,
-        createNullProtoAccessorDescriptor(
-          guardedGet,
-          guardedSet,
-          origDesc?.enumerable ?? false,
-          !hardLock,
-        ),
-      );
+      nativeDefineProperty(target, prop, accessorDesc);
       return true;
     } catch {
       recordFailure(path);
@@ -1130,6 +1327,32 @@ export function installNoEval(
     }
   }
 
+  // 7. Node.js module hooks (`blockDataImports` + opt-in `blockBuiltins` / `dlopen` / `Worker({ eval: true })`)
+  const installedHookState = installNodeHooks({
+    blockDataImports: resolved.blockDataImports,
+    builtins: resolved.builtins,
+    excludeViolationTypes: resolved.excludeViolationTypes,
+    shouldBlock,
+    shouldAudit,
+    recordViolation,
+    recordFailure,
+    createBlockingFunctionProxy,
+    installGuardedAccessor,
+    patchPrototypeConstructor,
+  });
+
+  // 8. Prototype-pollution hardening (`protoPollution`: "seal" | "strict" | "allow")
+  installProtoPollutionGuard({
+    mode: resolved.protoPollution,
+    hardLock,
+    excluded: safeSetHas(resolved.excludeViolationTypes, "proto_pollution"),
+    shouldBlock: (boundaryFn) => shouldBlock("proto_pollution", boundaryFn),
+    shouldAudit: (boundaryFn) => shouldAudit("proto_pollution", boundaryFn),
+    recordViolation: (path, message, boundaryFn, mode) =>
+      recordViolation("proto_pollution", path, message, { boundaryFn, mode }),
+    recordFailure,
+  });
+
   const patchFailuresSnapshot: readonly string[] = cloneArray(patchFailures);
   const criticalFailures = findCriticalPatchFailures(
     patchFailuresSnapshot,
@@ -1155,7 +1378,11 @@ export function installNoEval(
     );
   }
 
-  const installedPolicy = createPolicySnapshot(resolved, isEffectivelyLocked);
+  const installedPolicy = createPolicySnapshot(
+    resolved,
+    isEffectivelyLocked,
+    installedHookState,
+  );
   permanentInstalledPolicy = installedPolicy;
   permanentLocked = isEffectivelyLocked;
 
