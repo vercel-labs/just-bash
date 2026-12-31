@@ -13,6 +13,8 @@
 
 import type { SecurityViolationType } from "./types.js";
 
+declare const __BROWSER__: boolean | undefined;
+
 /**
  * Strategy for handling a blocked global.
  * - "throw": Replace with a proxy that throws on access/call
@@ -120,378 +122,390 @@ export function getBlockedGlobals(): BlockedGlobal[] {
     // 2. Blocking process entirely breaks normal async operation
     // 3. The primary code execution vectors (Function, eval) are already blocked
     // However, we DO block specific dangerous process properties.
-    {
-      prop: "env",
-      target: process,
-      violationType: "process_env",
-      strategy: "throw",
-      reason: "process.env could leak sensitive environment variables",
-      // Node.js internals and bundled dependencies read these env vars
-      // during module loading, file watching, and I/O within the
-      // AsyncLocalStorage context. None are user secrets.
-      allowedKeys: new Set([
-        // Node.js core
-        "NODE_V8_COVERAGE",
-        "NODE_DEBUG",
-        "NODE_DEBUG_NATIVE",
-        "NODE_COMPILE_CACHE",
-        "NODE_ENV",
-        "WATCH_REPORT_DEPENDENCIES",
-        // Dependencies
-        "FORCE_COLOR", // chalk/supports-color
-        "DEBUG", // debug package
-        "UNDICI_NO_FG", // undici (Node.js fetch)
-        "JEST_WORKER_ID", // jest/vitest worker detection
-        "__MINIMATCH_TESTING_PLATFORM__", // minimatch
-        "LOG_TOKENS", // query engine debug logging
-        "LOG_STREAM", // query engine debug logging
-      ]),
-    },
-    {
-      prop: "binding",
-      target: process,
-      violationType: "process_binding",
-      strategy: "throw",
-      reason: "process.binding provides access to native Node.js modules",
-    },
-    {
-      prop: "_linkedBinding",
-      target: process,
-      violationType: "process_binding",
-      strategy: "throw",
-      reason:
-        "process._linkedBinding provides access to native Node.js modules",
-    },
-    {
-      prop: "dlopen",
-      target: process,
-      violationType: "process_dlopen",
-      strategy: "throw",
-      reason: "process.dlopen allows loading native addons",
-    },
-    {
-      prop: "_debugProcess",
-      target: process,
-      violationType: "process_binding",
-      strategy: "throw",
-      reason: "process._debugProcess can enable the V8 inspector on processes",
-    },
-    {
-      prop: "_debugEnd",
-      target: process,
-      violationType: "process_binding",
-      strategy: "throw",
-      reason: "process._debugEnd controls the host V8 inspector",
-    },
-    {
-      prop: "openStdin",
-      target: process,
-      violationType: "process_binding",
-      strategy: "throw",
-      reason: "process.openStdin attaches directly to the host process stdin",
-    },
-    ...[
-      "_getActiveHandles",
-      "_getActiveRequests",
-      "_rawDebug",
-      "_fatalException",
-      "_startProfilerIdleNotifier",
-      "_stopProfilerIdleNotifier",
-      "getuid",
-      "geteuid",
-      "getgid",
-      "getegid",
-      "getgroups",
-      "setuid",
-      "seteuid",
-      "setgid",
-      "setegid",
-      "setgroups",
-      "initgroups",
-    ].map(
-      (prop): BlockedGlobal => ({
-        prop,
-        target: process,
-        violationType: "process_binding",
-        strategy: "throw",
-        reason: `process.${prop} exposes host handles, direct debug output, or OS credentials`,
-      }),
-    ),
-    ...[
-      "moduleLoadList",
-      "_preload_modules",
-      "allowedNodeEnvironmentFlags",
-    ].map(
-      (prop): BlockedGlobal => ({
-        prop,
-        target: process,
-        violationType: "process_report",
-        strategy: "throw",
-        reason: `process.${prop} discloses host runtime modules or flags`,
-      }),
-    ),
-    {
-      prop: "hasUncaughtExceptionCaptureCallback",
-      target: process,
-      violationType: "process_exception_handler",
-      strategy: "throw",
-      reason:
-        "process.hasUncaughtExceptionCaptureCallback discloses host exception handler state",
-    },
-    {
-      prop: "emitWarning",
-      target: process,
-      violationType: "process_exception_handler",
-      strategy: "throw",
-      reason: "process.emitWarning injects spoofed host runtime warnings",
-    },
-    {
-      prop: "getBuiltinModule",
-      target: process,
-      violationType: "process_get_builtin_module",
-      strategy: "throw",
-      reason:
-        "process.getBuiltinModule allows loading native Node.js modules (fs, child_process, vm)",
-    },
-    // Note: process.mainModule is handled specially in defense-in-depth-box.ts
-    // and worker-defense-in-depth.ts because it may be undefined in ESM contexts
-    // but we still want to block both reading and setting it.
+    ...((typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+    typeof process !== "undefined" &&
+    process !== null
+      ? ([
+          {
+            prop: "env",
+            target: process,
+            violationType: "process_env",
+            strategy: "throw",
+            reason: "process.env could leak sensitive environment variables",
+            // Node.js internals and bundled dependencies read these env vars
+            // during module loading, file watching, and I/O within the
+            // AsyncLocalStorage context. None are user secrets.
+            allowedKeys: new Set([
+              // Node.js core
+              "NODE_V8_COVERAGE",
+              "NODE_DEBUG",
+              "NODE_DEBUG_NATIVE",
+              "NODE_COMPILE_CACHE",
+              "NODE_ENV",
+              "WATCH_REPORT_DEPENDENCIES",
+              // Dependencies
+              "FORCE_COLOR", // chalk/supports-color
+              "DEBUG", // debug package
+              "UNDICI_NO_FG", // undici (Node.js fetch)
+              "JEST_WORKER_ID", // jest/vitest worker detection
+              "__MINIMATCH_TESTING_PLATFORM__", // minimatch
+              "LOG_TOKENS", // query engine debug logging
+              "LOG_STREAM", // query engine debug logging
+            ]),
+          },
+          {
+            prop: "binding",
+            target: process,
+            violationType: "process_binding",
+            strategy: "throw",
+            reason: "process.binding provides access to native Node.js modules",
+          },
+          {
+            prop: "_linkedBinding",
+            target: process,
+            violationType: "process_binding",
+            strategy: "throw",
+            reason:
+              "process._linkedBinding provides access to native Node.js modules",
+          },
+          {
+            prop: "dlopen",
+            target: process,
+            violationType: "process_dlopen",
+            strategy: "throw",
+            reason: "process.dlopen allows loading native addons",
+          },
+          {
+            prop: "_debugProcess",
+            target: process,
+            violationType: "process_binding",
+            strategy: "throw",
+            reason:
+              "process._debugProcess can enable the V8 inspector on processes",
+          },
+          {
+            prop: "_debugEnd",
+            target: process,
+            violationType: "process_binding",
+            strategy: "throw",
+            reason: "process._debugEnd controls the host V8 inspector",
+          },
+          {
+            prop: "openStdin",
+            target: process,
+            violationType: "process_binding",
+            strategy: "throw",
+            reason:
+              "process.openStdin attaches directly to the host process stdin",
+          },
+          ...[
+            "_getActiveHandles",
+            "_getActiveRequests",
+            "_rawDebug",
+            "_fatalException",
+            "_startProfilerIdleNotifier",
+            "_stopProfilerIdleNotifier",
+            "getuid",
+            "geteuid",
+            "getgid",
+            "getegid",
+            "getgroups",
+            "setuid",
+            "seteuid",
+            "setgid",
+            "setegid",
+            "setgroups",
+            "initgroups",
+          ].map(
+            (prop): BlockedGlobal => ({
+              prop,
+              target: process,
+              violationType: "process_binding",
+              strategy: "throw",
+              reason: `process.${prop} exposes host handles, direct debug output, or OS credentials`,
+            }),
+          ),
+          ...[
+            "moduleLoadList",
+            "_preload_modules",
+            "allowedNodeEnvironmentFlags",
+          ].map(
+            (prop): BlockedGlobal => ({
+              prop,
+              target: process,
+              violationType: "process_report",
+              strategy: "throw",
+              reason: `process.${prop} discloses host runtime modules or flags`,
+            }),
+          ),
+          {
+            prop: "hasUncaughtExceptionCaptureCallback",
+            target: process,
+            violationType: "process_exception_handler",
+            strategy: "throw",
+            reason:
+              "process.hasUncaughtExceptionCaptureCallback discloses host exception handler state",
+          },
+          {
+            prop: "emitWarning",
+            target: process,
+            violationType: "process_exception_handler",
+            strategy: "throw",
+            reason: "process.emitWarning injects spoofed host runtime warnings",
+          },
+          {
+            prop: "getBuiltinModule",
+            target: process,
+            violationType: "process_get_builtin_module",
+            strategy: "throw",
+            reason:
+              "process.getBuiltinModule allows loading native Node.js modules (fs, child_process, vm)",
+          },
+          // Note: process.mainModule is handled specially in defense-in-depth-box.ts
+          // and worker-defense-in-depth.ts because it may be undefined in ESM contexts
+          // but we still want to block both reading and setting it.
 
-    // Process control vectors
-    {
-      prop: "exit",
-      target: process,
-      violationType: "process_exit",
-      strategy: "throw",
-      reason: "process.exit could terminate the interpreter",
-    },
-    {
-      prop: "reallyExit",
-      target: process,
-      violationType: "process_exit",
-      strategy: "throw",
-      reason: "process.reallyExit could terminate the interpreter",
-    },
-    {
-      prop: "execve",
-      target: process,
-      violationType: "process_exit",
-      strategy: "throw",
-      reason:
-        "process.execve invokes execve(2) to replace the host process with an arbitrary binary",
-    },
-    {
-      prop: "assert",
-      target: process,
-      violationType: "process_binding",
-      strategy: "throw",
-      reason: "process.assert is an internal host assertion primitive",
-    },
-    {
-      prop: "abort",
-      target: process,
-      violationType: "process_exit",
-      strategy: "throw",
-      reason: "process.abort could crash the interpreter",
-    },
-    {
-      prop: "kill",
-      target: process,
-      violationType: "process_kill",
-      strategy: "throw",
-      reason: "process.kill could signal other processes",
-    },
-    {
-      prop: "_kill",
-      target: process,
-      violationType: "process_kill",
-      strategy: "throw",
-      reason: "process._kill could signal other processes",
-    },
+          // Process control vectors
+          {
+            prop: "exit",
+            target: process,
+            violationType: "process_exit",
+            strategy: "throw",
+            reason: "process.exit could terminate the interpreter",
+          },
+          {
+            prop: "reallyExit",
+            target: process,
+            violationType: "process_exit",
+            strategy: "throw",
+            reason: "process.reallyExit could terminate the interpreter",
+          },
+          {
+            prop: "execve",
+            target: process,
+            violationType: "process_exit",
+            strategy: "throw",
+            reason:
+              "process.execve invokes execve(2) to replace the host process with an arbitrary binary",
+          },
+          {
+            prop: "assert",
+            target: process,
+            violationType: "process_binding",
+            strategy: "throw",
+            reason: "process.assert is an internal host assertion primitive",
+          },
+          {
+            prop: "abort",
+            target: process,
+            violationType: "process_exit",
+            strategy: "throw",
+            reason: "process.abort could crash the interpreter",
+          },
+          {
+            prop: "kill",
+            target: process,
+            violationType: "process_kill",
+            strategy: "throw",
+            reason: "process.kill could signal other processes",
+          },
+          {
+            prop: "_kill",
+            target: process,
+            violationType: "process_kill",
+            strategy: "throw",
+            reason: "process._kill could signal other processes",
+          },
 
-    // Privilege escalation vectors
-    {
-      prop: "setuid",
-      target: process,
-      violationType: "process_setuid",
-      strategy: "throw",
-      reason: "process.setuid could escalate privileges",
-    },
-    {
-      prop: "setgid",
-      target: process,
-      violationType: "process_setuid",
-      strategy: "throw",
-      reason: "process.setgid could escalate privileges",
-    },
-    {
-      prop: "seteuid",
-      target: process,
-      violationType: "process_setuid",
-      strategy: "throw",
-      reason: "process.seteuid could escalate effective user privileges",
-    },
-    {
-      prop: "setegid",
-      target: process,
-      violationType: "process_setuid",
-      strategy: "throw",
-      reason: "process.setegid could escalate effective group privileges",
-    },
-    {
-      prop: "initgroups",
-      target: process,
-      violationType: "process_setuid",
-      strategy: "throw",
-      reason: "process.initgroups could modify supplementary group IDs",
-    },
-    {
-      prop: "setgroups",
-      target: process,
-      violationType: "process_setuid",
-      strategy: "throw",
-      reason: "process.setgroups could modify supplementary group IDs",
-    },
+          // Privilege escalation vectors
+          {
+            prop: "setuid",
+            target: process,
+            violationType: "process_setuid",
+            strategy: "throw",
+            reason: "process.setuid could escalate privileges",
+          },
+          {
+            prop: "setgid",
+            target: process,
+            violationType: "process_setuid",
+            strategy: "throw",
+            reason: "process.setgid could escalate privileges",
+          },
+          {
+            prop: "seteuid",
+            target: process,
+            violationType: "process_setuid",
+            strategy: "throw",
+            reason: "process.seteuid could escalate effective user privileges",
+          },
+          {
+            prop: "setegid",
+            target: process,
+            violationType: "process_setuid",
+            strategy: "throw",
+            reason: "process.setegid could escalate effective group privileges",
+          },
+          {
+            prop: "initgroups",
+            target: process,
+            violationType: "process_setuid",
+            strategy: "throw",
+            reason: "process.initgroups could modify supplementary group IDs",
+          },
+          {
+            prop: "setgroups",
+            target: process,
+            violationType: "process_setuid",
+            strategy: "throw",
+            reason: "process.setgroups could modify supplementary group IDs",
+          },
 
-    // File permission manipulation
-    {
-      prop: "umask",
-      target: process,
-      violationType: "process_umask",
-      strategy: "throw",
-      reason: "process.umask could modify file creation permissions",
-    },
+          // File permission manipulation
+          {
+            prop: "umask",
+            target: process,
+            violationType: "process_umask",
+            strategy: "throw",
+            reason: "process.umask could modify file creation permissions",
+          },
 
-    // Information disclosure vectors
-    // Note: process.argv and process.execArgv are arrays (objects) so get object proxies
-    {
-      prop: "argv",
-      target: process,
-      violationType: "process_argv",
-      strategy: "throw",
-      reason: "process.argv may contain secrets in CLI arguments",
-    },
-    {
-      prop: "execArgv",
-      target: process,
-      violationType: "process_argv",
-      strategy: "throw",
-      reason:
-        "process.execArgv may contain host paths or secrets in Node flags",
-    },
-    // Note: process.execPath and process.argv0 are string primitives, handled specially
-    // in defense-in-depth-box.ts and worker-defense-in-depth.ts
+          // Information disclosure vectors
+          // Note: process.argv and process.execArgv are arrays (objects) so get object proxies
+          {
+            prop: "argv",
+            target: process,
+            violationType: "process_argv",
+            strategy: "throw",
+            reason: "process.argv may contain secrets in CLI arguments",
+          },
+          {
+            prop: "execArgv",
+            target: process,
+            violationType: "process_argv",
+            strategy: "throw",
+            reason:
+              "process.execArgv may contain host paths or secrets in Node flags",
+          },
+          // Note: process.execPath and process.argv0 are string primitives, handled specially
+          // in defense-in-depth-box.ts and worker-defense-in-depth.ts
 
-    // Note: process.connected is a boolean primitive, handled specially
-    // in defense-in-depth-box.ts and worker-defense-in-depth.ts
+          // Note: process.connected is a boolean primitive, handled specially
+          // in defense-in-depth-box.ts and worker-defense-in-depth.ts
 
-    // Working directory access/manipulation
-    {
-      prop: "cwd",
-      target: process,
-      violationType: "process_chdir",
-      strategy: "throw",
-      reason: "process.cwd could disclose real host working directory path",
-    },
-    {
-      prop: "chdir",
-      target: process,
-      violationType: "process_chdir",
-      strategy: "throw",
-      reason: "process.chdir could confuse the interpreter's CWD tracking",
-    },
+          // Working directory access/manipulation
+          {
+            prop: "cwd",
+            target: process,
+            violationType: "process_chdir",
+            strategy: "throw",
+            reason:
+              "process.cwd could disclose real host working directory path",
+          },
+          {
+            prop: "chdir",
+            target: process,
+            violationType: "process_chdir",
+            strategy: "throw",
+            reason:
+              "process.chdir could confuse the interpreter's CWD tracking",
+          },
 
-    // Diagnostic report and host runtime introspection
-    {
-      prop: "report",
-      target: process,
-      violationType: "process_report",
-      strategy: "throw",
-      reason:
-        "process.report could disclose full environment, host paths, and system info",
-    },
-    {
-      prop: "config",
-      target: process,
-      violationType: "process_report",
-      strategy: "throw",
-      reason:
-        "process.config could disclose host build paths and runtime configuration",
-    },
-    {
-      prop: "getActiveResourcesInfo",
-      target: process,
-      violationType: "process_report",
-      strategy: "throw",
-      reason:
-        "process.getActiveResourcesInfo could disclose active host handles and sockets",
-    },
+          // Diagnostic report and host runtime introspection
+          {
+            prop: "report",
+            target: process,
+            violationType: "process_report",
+            strategy: "throw",
+            reason:
+              "process.report could disclose full environment, host paths, and system info",
+          },
+          {
+            prop: "config",
+            target: process,
+            violationType: "process_report",
+            strategy: "throw",
+            reason:
+              "process.config could disclose host build paths and runtime configuration",
+          },
+          {
+            prop: "getActiveResourcesInfo",
+            target: process,
+            violationType: "process_report",
+            strategy: "throw",
+            reason:
+              "process.getActiveResourcesInfo could disclose active host handles and sockets",
+          },
 
-    // Environment file loading (Node 21.7+)
-    {
-      prop: "loadEnvFile",
-      target: process,
-      violationType: "process_env",
-      strategy: "throw",
-      reason: "process.loadEnvFile could load env files bypassing env proxy",
-    },
+          // Environment file loading (Node 21.7+)
+          {
+            prop: "loadEnvFile",
+            target: process,
+            violationType: "process_env",
+            strategy: "throw",
+            reason:
+              "process.loadEnvFile could load env files bypassing env proxy",
+          },
 
-    // Exception handler and runtime diagnostic manipulation
-    {
-      prop: "setUncaughtExceptionCaptureCallback",
-      target: process,
-      violationType: "process_exception_handler",
-      strategy: "throw",
-      reason:
-        "setUncaughtExceptionCaptureCallback could intercept security errors",
-    },
-    {
-      prop: "setSourceMapsEnabled",
-      target: process,
-      violationType: "process_exception_handler",
-      strategy: "throw",
-      reason:
-        "process.setSourceMapsEnabled mutates global Node.js diagnostic state",
-    },
-    ...[
-      "on",
-      "once",
-      "addListener",
-      "prependListener",
-      "prependOnceListener",
-      "listeners",
-      "rawListeners",
-      "removeAllListeners",
-      "removeListener",
-      "off",
-      "setMaxListeners",
-    ].map(
-      (prop): BlockedGlobal => ({
-        prop,
-        target: process,
-        violationType: "process_exception_handler",
-        strategy: "throw",
-        reason:
-          "process-global listener APIs can hijack, inspect, or strip host events",
-      }),
-    ),
+          // Exception handler and runtime diagnostic manipulation
+          {
+            prop: "setUncaughtExceptionCaptureCallback",
+            target: process,
+            violationType: "process_exception_handler",
+            strategy: "throw",
+            reason:
+              "setUncaughtExceptionCaptureCallback could intercept security errors",
+          },
+          {
+            prop: "setSourceMapsEnabled",
+            target: process,
+            violationType: "process_exception_handler",
+            strategy: "throw",
+            reason:
+              "process.setSourceMapsEnabled mutates global Node.js diagnostic state",
+          },
+          ...[
+            "on",
+            "once",
+            "addListener",
+            "prependListener",
+            "prependOnceListener",
+            "listeners",
+            "rawListeners",
+            "removeAllListeners",
+            "removeListener",
+            "off",
+            "setMaxListeners",
+          ].map(
+            (prop): BlockedGlobal => ({
+              prop,
+              target: process,
+              violationType: "process_exception_handler",
+              strategy: "throw",
+              reason:
+                "process-global listener APIs can hijack, inspect, or strip host events",
+            }),
+          ),
 
-    // IPC communication vectors (may be undefined in non-IPC contexts)
-    {
-      prop: "send",
-      target: process,
-      violationType: "process_send",
-      strategy: "throw",
-      reason:
-        "process.send could communicate with parent process in IPC contexts",
-    },
-    {
-      prop: "channel",
-      target: process,
-      violationType: "process_channel",
-      strategy: "throw",
-      reason: "process.channel could access IPC channel to parent process",
-    },
+          // IPC communication vectors (may be undefined in non-IPC contexts)
+          {
+            prop: "send",
+            target: process,
+            violationType: "process_send",
+            strategy: "throw",
+            reason:
+              "process.send could communicate with parent process in IPC contexts",
+          },
+          {
+            prop: "channel",
+            target: process,
+            violationType: "process_channel",
+            strategy: "throw",
+            reason:
+              "process.channel could access IPC channel to parent process",
+          },
+        ] as BlockedGlobal[])
+      : []),
 
     // Timing side-channel vectors
     {
@@ -573,63 +587,72 @@ export function getBlockedGlobals(): BlockedGlobal[] {
           },
         ]
       : []),
-    {
-      prop: "cpuUsage",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.cpuUsage could enable timing side-channel attacks",
-    },
-    {
-      prop: "threadCpuUsage",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.threadCpuUsage could enable timing side-channel attacks",
-    },
-    {
-      prop: "memoryUsage",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.memoryUsage could enable timing side-channel attacks",
-    },
-    {
-      prop: "resourceUsage",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason:
-        "process.resourceUsage could enable timing and memory side-channel attacks",
-    },
-    {
-      prop: "uptime",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.uptime exposes high-resolution host process timing",
-    },
-    {
-      prop: "constrainedMemory",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.constrainedMemory exposes host memory limits",
-    },
-    {
-      prop: "availableMemory",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.availableMemory exposes host memory pressure",
-    },
-    {
-      prop: "hrtime",
-      target: process,
-      violationType: "process_timing",
-      strategy: "throw",
-      reason: "process.hrtime could enable timing side-channel attacks",
-    },
+    ...((typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+    typeof process !== "undefined" &&
+    process !== null
+      ? ([
+          {
+            prop: "cpuUsage",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason: "process.cpuUsage could enable timing side-channel attacks",
+          },
+          {
+            prop: "threadCpuUsage",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason:
+              "process.threadCpuUsage could enable timing side-channel attacks",
+          },
+          {
+            prop: "memoryUsage",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason:
+              "process.memoryUsage could enable timing side-channel attacks",
+          },
+          {
+            prop: "resourceUsage",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason:
+              "process.resourceUsage could enable timing and memory side-channel attacks",
+          },
+          {
+            prop: "uptime",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason:
+              "process.uptime exposes high-resolution host process timing",
+          },
+          {
+            prop: "constrainedMemory",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason: "process.constrainedMemory exposes host memory limits",
+          },
+          {
+            prop: "availableMemory",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason: "process.availableMemory exposes host memory pressure",
+          },
+          {
+            prop: "hrtime",
+            target: process,
+            violationType: "process_timing",
+            strategy: "throw",
+            reason: "process.hrtime could enable timing side-channel attacks",
+          },
+        ] as BlockedGlobal[])
+      : []),
 
     // We also don't block `require` because:
     // 1. It may not exist in all environments (ESM)
@@ -781,22 +804,28 @@ export function getBlockedGlobals(): BlockedGlobal[] {
     // Block direct access to process.stdout and process.stderr to prevent
     // writing to the host's actual stdout/stderr, bypassing the interpreter's
     // output accumulation.
-    {
-      prop: "stdout",
-      target: process,
-      violationType: "process_stdout",
-      strategy: "throw",
-      reason:
-        "process.stdout could bypass interpreter output to write to host stdout",
-    },
-    {
-      prop: "stderr",
-      target: process,
-      violationType: "process_stderr",
-      strategy: "throw",
-      reason:
-        "process.stderr could bypass interpreter output to write to host stderr",
-    },
+    ...((typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+    typeof process !== "undefined" &&
+    process !== null
+      ? ([
+          {
+            prop: "stdout",
+            target: process,
+            violationType: "process_stdout",
+            strategy: "throw",
+            reason:
+              "process.stdout could bypass interpreter output to write to host stdout",
+          },
+          {
+            prop: "stderr",
+            target: process,
+            violationType: "process_stderr",
+            strategy: "throw",
+            reason:
+              "process.stderr could bypass interpreter output to write to host stderr",
+          },
+        ] as BlockedGlobal[])
+      : []),
 
     // Prototype pollution vectors
     {

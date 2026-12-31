@@ -66,7 +66,6 @@ import {
  * In Node.js builds, this will be false (or undefined, which is falsy).
  */
 declare const __BROWSER__: boolean | undefined;
-const IS_BROWSER = typeof __BROWSER__ !== "undefined" && __BROWSER__;
 
 // Capture native descriptor APIs before any defense patches wrap Object/Reflect
 // so patch installation and teardown never self-block.
@@ -121,7 +120,7 @@ let nodeBufferApi: Record<string, unknown> | null = null;
 // process.getBuiltinModule() is unavailable before Node 22 and require() is
 // unavailable in native ESM. The browser build aliases these imports to an
 // inert shim and dead-code-eliminates this branch via __BROWSER__.
-if (!IS_BROWSER) {
+if (typeof __BROWSER__ === "undefined" || !__BROWSER__) {
   try {
     AsyncLocalStorageClass = nodeAsyncHooks.AsyncLocalStorage as
       | (new <T>() => AsyncLocalStorageType<T>)
@@ -181,7 +180,7 @@ interface DefenseContext {
 // AsyncLocalStorage instance to track whether current async context is within bash.exec()
 // Only created in Node.js environments (not in browser builds)
 const executionContext: AsyncLocalStorageType<DefenseContext> | null =
-  !IS_BROWSER && AsyncLocalStorageClass
+  (typeof __BROWSER__ === "undefined" || !__BROWSER__) && AsyncLocalStorageClass
     ? new AsyncLocalStorageClass<DefenseContext>()
     : null;
 
@@ -222,7 +221,10 @@ type ResolvedDefenseConfig = Omit<DefenseInDepthConfig, "enabled"> & {
 };
 
 function hasContextualDynamicImportProtection(): boolean {
-  return !IS_BROWSER && typeof nodeModuleApi?.registerHooks === "function";
+  return (
+    (typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+    typeof nodeModuleApi?.registerHooks === "function"
+  );
 }
 
 /**
@@ -567,7 +569,10 @@ export class DefenseInDepthBox {
           : "scoped-best-effort",
       };
     }
-    if (!executionContext || IS_BROWSER) {
+    if (
+      !executionContext ||
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__)
+    ) {
       return {
         requested: this.config.requested,
         state: "unsupported",
@@ -578,9 +583,10 @@ export class DefenseInDepthBox {
         intrinsicProtection: this.config.processLifetimeIntrinsicHardening
           ? "process-lifetime"
           : "scoped-best-effort",
-        reason: IS_BROWSER
-          ? "defense-in-depth is unavailable in browser builds (no AsyncLocalStorage)"
-          : "AsyncLocalStorage (node:async_hooks) is unavailable",
+        reason:
+          typeof __BROWSER__ !== "undefined" && __BROWSER__
+            ? "defense-in-depth is unavailable in browser builds (no AsyncLocalStorage)"
+            : "AsyncLocalStorage (node:async_hooks) is unavailable",
       };
     }
     return {
@@ -635,12 +641,19 @@ export class DefenseInDepthBox {
   activate(): DefenseInDepthHandle {
     // In browser environments, defense-in-depth is disabled (no AsyncLocalStorage)
     // Also disabled when config.enabled is false
-    if (!IS_BROWSER && this.config.enabled && !executionContext) {
+    if (
+      (typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+      this.config.enabled &&
+      !executionContext
+    ) {
       throw new Error(
         "DefenseInDepthBox: enabled protection requires node:async_hooks and node:module",
       );
     }
-    if (IS_BROWSER || !this.config.enabled) {
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      !this.config.enabled
+    ) {
       // Return a no-op handle
       const executionId = generateUUID();
       let deactivated = false;
@@ -777,7 +790,11 @@ export class DefenseInDepthBox {
     if (target === globalThis) {
       return `globalThis.${prop}`;
     }
-    if (target === process) {
+    if (
+      (typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+      typeof process !== "undefined" &&
+      target === process
+    ) {
       return `process.${prop}`;
     }
     if (target === Error) {
@@ -875,7 +892,11 @@ export class DefenseInDepthBox {
    * inside runTrusted(), or when the immediate caller is a Node.js bundled dep.
    */
   private shouldBlock(): boolean {
-    if (IS_BROWSER || this.config.auditMode || !executionContext) {
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      this.config.auditMode ||
+      !executionContext
+    ) {
       return false;
     }
     const store = executionContext?.getStore();
@@ -1357,7 +1378,10 @@ export class DefenseInDepthBox {
     for (const sym of getUndiciGlobalDispatcherSymbols()) {
       addProtectedProperty(globalThis, sym);
     }
-    if (typeof process !== "undefined") {
+    if (
+      (typeof __BROWSER__ === "undefined" || !__BROWSER__) &&
+      typeof process !== "undefined"
+    ) {
       addProtectedProperty(process, "stdout");
       addProtectedProperty(process, "stderr");
     }
@@ -2033,7 +2057,11 @@ export class DefenseInDepthBox {
    * CommonJS workers. We block both reading and setting.
    */
   private protectProcessMainModule(): void {
-    if (typeof process === "undefined") return;
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      typeof process === "undefined"
+    )
+      return;
 
     const box = this;
 
@@ -2114,7 +2142,11 @@ export class DefenseInDepthBox {
    * with getter/setter (same pattern as protectProcessMainModule).
    */
   private protectProcessExecPath(): void {
-    if (typeof process === "undefined") return;
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      typeof process === "undefined"
+    )
+      return;
 
     const box = this;
 
@@ -2188,7 +2220,11 @@ export class DefenseInDepthBox {
    * runtime binary path (same disclosure surface as process.execPath).
    */
   private protectProcessArgv0(): void {
-    if (typeof process === "undefined") return;
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      typeof process === "undefined"
+    )
+      return;
 
     const box = this;
 
@@ -2262,7 +2298,11 @@ export class DefenseInDepthBox {
    * writable to spoof the host process title.
    */
   private protectProcessTitle(): void {
-    if (typeof process === "undefined") return;
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      typeof process === "undefined"
+    )
+      return;
 
     const box = this;
 
@@ -2640,7 +2680,11 @@ export class DefenseInDepthBox {
   private protectLazyProcessProperties(
     excludedViolationTypes: Set<SecurityViolationType>,
   ): void {
-    if (typeof process === "undefined") return;
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      typeof process === "undefined"
+    )
+      return;
     const box = this;
 
     for (const [prop, violationType] of LAZY_PROCESS_PROPERTY_SPECS) {
@@ -2822,7 +2866,11 @@ export class DefenseInDepthBox {
    * both the ESM loader and CJS resolution (none known).
    */
   private protectDynamicImport(): void {
-    if (IS_BROWSER || DefenseInDepthBox.importHooksRegistered) return;
+    if (
+      (typeof __BROWSER__ !== "undefined" && __BROWSER__) ||
+      DefenseInDepthBox.importHooksRegistered
+    )
+      return;
 
     try {
       const mod = nodeModuleApi;
@@ -3057,7 +3105,8 @@ export class DefenseInDepthBox {
    * require handle, inspect loaded host module caches, or inject compile hooks.
    */
   private protectAdditionalModuleSurface(): void {
-    if (IS_BROWSER || !nodeModuleClass) return;
+    if ((typeof __BROWSER__ !== "undefined" && __BROWSER__) || !nodeModuleClass)
+      return;
     const ModuleClass = nodeModuleClass;
 
     const isBunRuntime =
@@ -3107,7 +3156,7 @@ export class DefenseInDepthBox {
     prop: "_load" | "_resolveFilename",
     violationType: "module_load" | "module_resolve_filename",
   ): void {
-    if (IS_BROWSER) return;
+    if (typeof __BROWSER__ !== "undefined" && __BROWSER__) return;
     const path = `Module.${prop}`;
 
     try {

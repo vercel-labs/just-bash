@@ -51,14 +51,18 @@ describe("browser bundle safety", () => {
 
     it("should not contain direct node: protocol imports in bundle code", () => {
       const bundleContent = readFileSync(browserBundlePath, "utf-8");
-      // The browser bundle should externalize all node: imports
-      // Check for common patterns that indicate node: modules are bundled
-      // Note: We check for function calls, not just string presence
-      // since the external declaration might still reference them
+      // The browser bundle should not leave any node: builtins imported
+      // at top level (including node:zlib, which is aliased to the browser shim).
       expect(bundleContent).not.toMatch(/require\s*\(\s*["']node:/);
-      expect(bundleContent).not.toMatch(/from\s*["']node:fs["']/);
-      expect(bundleContent).not.toMatch(/from\s*["']node:path["']/);
-      expect(bundleContent).not.toMatch(/from\s*["']node:child_process["']/);
+      expect(bundleContent).not.toMatch(/from\s*["']node:/);
+    });
+
+    it("should not contain unguarded Node process references from defense-in-depth", () => {
+      const bundleContent = readFileSync(browserBundlePath, "utf-8");
+      // blocked-globals.ts and defense-in-depth-box.ts should eliminate
+      // Node-only process setup and process-target entries in browser builds.
+      expect(bundleContent).not.toContain("target:process");
+      expect(bundleContent).not.toContain("getBuiltinModule");
     });
 
     it("should not contain native module artifacts", () => {
