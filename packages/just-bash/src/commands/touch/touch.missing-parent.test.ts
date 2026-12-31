@@ -178,4 +178,28 @@ describe("touch parent lookup", () => {
     });
     expect(await env.readFile("/dir/new")).toBe("");
   });
+
+  it.each([
+    ["EACCES: permission denied", 0, ""],
+    [
+      "ELOOP: too many levels of symbolic links",
+      1,
+      "touch: cannot touch '/a/b/c/new': Too many levels of symbolic links\n",
+    ],
+  ])("does not take an ancestor that fails with %s for a missing one", async (reason, exitCode, stderr) => {
+    class OpaqueAncestorFs extends InMemoryFs {
+      override async stat(path: string) {
+        if (path === "/a/b") throw new Error(`${reason}, stat '${path}'`);
+        return super.stat(path);
+      }
+    }
+    const env = new Bash({
+      fs: new OpaqueAncestorFs({ "/a/.keep": "" }),
+    });
+    expect(await env.exec("touch /a/b/c/new")).toMatchObject({
+      stdout: "",
+      stderr,
+      exitCode,
+    });
+  });
 });

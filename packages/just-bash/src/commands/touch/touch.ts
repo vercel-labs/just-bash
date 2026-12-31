@@ -107,6 +107,9 @@ async function getParentError(
       existing = middle;
     } catch (error) {
       rethrowFatalExecutionError(error);
+      const code = getErrorCode(error);
+      if (code === "ELOOP") return "Too many levels of symbolic links";
+      if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
       missing = middle;
     }
   }
