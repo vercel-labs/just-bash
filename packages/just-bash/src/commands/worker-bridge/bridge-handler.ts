@@ -129,6 +129,8 @@ export class BridgeHandler {
    * Run the handler loop until EXIT operation or timeout.
    */
   async run(timeoutMs: number): Promise<BridgeOutput> {
+    // A stop that arrived before the loop started (the worker could not be
+    // constructed, or the command was canceled first) ends it here.
     if (this.stopped) {
       return this.output;
     }
@@ -165,6 +167,10 @@ export class BridgeHandler {
     return this.output;
   }
 
+  /**
+   * Ends the loop. An operation already in flight runs to completion first,
+   * so run() returns only after its host side effects have landed.
+   */
   stop(): void {
     this.stopped = true;
     this.running = false;
