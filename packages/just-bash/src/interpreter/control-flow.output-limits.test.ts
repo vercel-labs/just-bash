@@ -57,6 +57,14 @@ describe("compound control-flow output limits", () => {
     expect(result.exitCode).toBe(ExecutionLimitError.EXIT_CODE);
   });
 
+  it("charges output once when exit unwinds a redirected group", async () => {
+    const bash = new Bash({ executionLimits: { maxOutputSize: 6 } });
+    const result = await bash.exec("{ echo 12345; exit 1; } > /tmp/log");
+
+    expect(result).toMatchObject({ stdout: "", stderr: "", exitCode: 1 });
+    expect(await bash.fs.readFile("/tmp/log")).toBe("12345\n");
+  });
+
   it("keeps nested compound output bounded", async () => {
     const bash = new Bash({ executionLimits: { maxOutputSize: 10 } });
     const result = await bash.exec(
