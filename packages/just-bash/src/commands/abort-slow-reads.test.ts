@@ -1,0 +1,78 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Bash } from "../Bash.js";
+import { InMemoryFs } from "../fs/in-memory-fs/in-memory-fs.js";
+import type { DirentEntry, FsStat } from "../fs/interface.js";
+
+// Taken before any command runs: the defense-in-depth box blocks the global
+// during an execution, and a real disk's reads settle on the host's own timers.
+const hostSetTimeout = setTimeout;
+const pause = () =>
+  new Promise<void>((resolve) => hostSetTimeout(resolve, 250));
+
+/** Every read takes 250ms, longer than the 100ms cleanup grace after an abort. */
+class SlowFs extends InMemoryFs {
+  override async stat(path: string): Promise<FsStat> {
+    await pause();
+    return super.stat(path);
+  }
+  override async lstat(path: string): Promise<FsStat> {
+    await pause();
+    return super.lstat(path);
+  }
+  override async readdir(path: string): Promise<string[]> {
+    await pause();
+    return super.readdir(path);
+  }
+  override async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
+    await pause();
+    return super.readdirWithFileTypes(path);
+  }
+  override async readFileBuffer(path: string): Promise<Uint8Array> {
+    await pause();
+    return super.readFileBuffer(path);
+  }
+}
+
+describe("aborting a command whose reads outlast the cleanup grace", () => {
+  const unhandled: unknown[] = [];
+  const record = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+
+  beforeEach(() => {
+    unhandled.length = 0;
+    process.on("unhandledRejection", record);
+  });
+
+  afterEach(() => {
+    process.off("unhandledRejection", record);
+  });
+
+  it.each([
+    "grep hello /t/a /t/b /t/c /t/d",
+    "grep -r hello /t",
+    "rg hello /t",
+    "tar -cf /o.tar /t",
+    "tree /t",
+    "ls -R /t",
+    "du /t",
+    "cp -r /t /u",
+  ])("leaves no unhandled rejection: %s", async (command) => {
+    const files = { "/t/a": "hello", "/t/b": "", "/t/c": "", "/t/d": "" };
+    const exits = await Promise.all(
+      // Abort during the first read, the second, and the third.
+      [100, 350, 600].map(async (abortAfterMs) => {
+        const controller = new AbortController();
+        hostSetTimeout(() => controller.abort(), abortAfterMs);
+        const bash = new Bash({ fs: new SlowFs(files) });
+        const result = await bash.exec(command, { signal: controller.signal });
+        return result.exitCode;
+      }),
+    );
+    // Long enough for every read still in flight to settle.
+    await new Promise((resolve) => hostSetTimeout(resolve, 400));
+
+    expect(exits).toEqual([124, 124, 124]);
+    expect(unhandled).toEqual([]);
+  });
+});

@@ -5,10 +5,7 @@ import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { DirentEntry } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { getErrorCode } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
@@ -20,66 +17,6 @@ import { formatMode } from "../format-mode.js";
 
 // Use a larger batch size for find to maximize parallel I/O
 const FIND_BATCH_SIZE = 500;
-
-/**
- * Wait for a batch of nodes, failing on the first failure or as soon as the
- * command's signal aborts, without waiting for the rest.
- *
- * Every node gets its rejection handler here, at once, through `await` rather
- * than `Promise.prototype.then`. The defense-in-depth box blocks a `then`
- * callback that runs after the command's execution has been deactivated and
- * re-raises its error on a promise nothing holds, so `Promise.all` and
- * `Promise.allSettled` both leave an unhandled rejection behind for each node
- * that fails after `find` has returned, which ends a Node process that has no
- * handler. `await` does not go through the patched `then`, so a node that
- * fails late, even past the dispatcher's cleanup grace, is still handled.
- * Not waiting for the rest keeps one stalled read from holding `find` open.
- */
-function settleBatch<T>(
-  work: readonly Promise<T>[],
-  signal: AbortSignal | undefined,
-): Promise<T[]> {
-  return new Promise<T[]>((resolve, reject) => {
-    const values: T[] = [];
-    let remaining = work.length;
-    let done = false;
-    const onAbort = () => fail(signal?.reason ?? new ExecutionAbortedError());
-    const finish = () => {
-      done = true;
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const fail = (error: unknown) => {
-      if (done) return;
-      finish();
-      reject(error);
-    };
-    const watch = async (node: Promise<T>, index: number) => {
-      try {
-        values[index] = await node;
-      } catch (error) {
-        // leaf-catch: every error, fatal ones included, rejects the batch find awaits
-        fail(error);
-        return;
-      }
-      remaining--;
-      if (remaining === 0 && !done) {
-        finish();
-        resolve(values);
-      }
-    };
-    for (let index = 0; index < work.length; index++) {
-      void watch(work[index], index);
-    }
-    if (remaining === 0) {
-      finish();
-      resolve(values);
-    } else if (signal?.aborted) {
-      onAbort();
-    } else {
-      signal?.addEventListener("abort", onAbort, { once: true });
-    }
-  });
-}
 
 // Tracing helpers
 interface TraceCounters {
@@ -140,6 +77,7 @@ function emitTraceSummary(
   });
 }
 
+import { settleBatch } from "../../utils/settle-batch.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 import {
   applyWidth,
@@ -786,7 +724,6 @@ export const findCommand: RuntimeCommand = {
             workCursor = batchEnd;
             const nodes = await settleBatch(
               batch.map((q) => processNode(q.item)),
-              ctx.signal,
             );
             traceCounters.batchCount++;
             traceCounters.batchTime += Date.now() - batchStart;
@@ -893,7 +830,6 @@ export const findCommand: RuntimeCommand = {
                 const node = await processNode(item);
                 return node ? { node, orderIndex } : null;
               }),
-              ctx.signal,
             );
             traceCounters.batchCount++;
             traceCounters.batchTime += Date.now() - batchStart;

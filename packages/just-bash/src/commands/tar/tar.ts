@@ -17,6 +17,7 @@ import type {
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import { formatMode } from "../format-mode.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 import {
@@ -352,7 +353,7 @@ async function collectFiles(
           return { entries, errors: ["tar: operation aborted"] };
         if (budget?.limitError) break;
         const batch = items.slice(i, i + BATCH_SIZE);
-        const results = await Promise.all(
+        const results = await settleBatch(
           batch.map((item) =>
             collectFiles(
               ctx,
@@ -1373,15 +1374,15 @@ export const tarCommand: RuntimeCommand = {
     }
 
     if (options.create) {
-      return createTarArchive(ctx, options, finalFiles);
+      return await createTarArchive(ctx, options, finalFiles);
     } else if (options.append) {
-      return appendTarArchive(ctx, options, finalFiles);
+      return await appendTarArchive(ctx, options, finalFiles);
     } else if (options.update) {
-      return updateTarArchive(ctx, options, finalFiles);
+      return await updateTarArchive(ctx, options, finalFiles);
     } else if (options.extract) {
-      return extractTarArchive(ctx, options, finalFiles);
+      return await extractTarArchive(ctx, options, finalFiles);
     } else {
-      return listTarArchive(ctx, options, finalFiles);
+      return await listTarArchive(ctx, options, finalFiles);
     }
   },
 };

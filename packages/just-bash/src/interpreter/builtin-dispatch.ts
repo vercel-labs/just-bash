@@ -367,11 +367,20 @@ async function runWithExecutionDeadline(
   let abortListener: (() => void) | undefined;
   let graceTimer: ReturnType<typeof _setTimeoutIfFinite>;
 
-  const commandPromise = Promise.resolve().then(run);
-  const settled = commandPromise.then(
-    (result) => ({ kind: "result" as const, result }),
-    (error: unknown) => ({ kind: "error" as const, error }),
-  );
+  // A command can outlast the cleanup grace and fail after its execution has
+  // been deactivated, when the patched `Promise.prototype.then` would block a
+  // handler and re-raise the error as an unhandled rejection. `await` does not
+  // go through it.
+  const settle = async () => {
+    await undefined;
+    try {
+      return { kind: "result" as const, result: await run() };
+    } catch (error) {
+      // leaf-catch: the race below rethrows every error, fatal ones included
+      return { kind: "error" as const, error };
+    }
+  };
+  const settled = settle();
   const aborted = new Promise<{ kind: "abort" } | { kind: "deadline" }>(
     (resolve) => {
       const finishAbort = () => {

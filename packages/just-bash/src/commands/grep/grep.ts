@@ -8,6 +8,7 @@ import type {
   RuntimeCommandContext,
 } from "../../types.js";
 import { matchGlob } from "../../utils/glob.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import { showHelp, unknownOption } from "../help.js";
 import {
   buildRegex,
@@ -645,7 +646,7 @@ export const grepCommand: RuntimeCommand = {
       const batch = filesToSearch.slice(i, i + BATCH_SIZE);
 
       // Process batch in parallel
-      const results = await Promise.all(
+      const results = await settleBatch(
         batch.map(async (fileEntry) => {
           const file = fileEntry.path;
           const basename = file.split("/").pop() || file;

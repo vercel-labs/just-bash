@@ -113,7 +113,7 @@ export const rgCommand: RuntimeCommand = {
       };
     }
 
-    return executeSearch({
+    return await executeSearch({
       ctx,
       options: parseResult.options,
       paths: parseResult.paths,

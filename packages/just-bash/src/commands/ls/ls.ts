@@ -11,6 +11,7 @@ import type {
 } from "../../types.js";
 import { parseArgs } from "../../utils/args.js";
 import { DEFAULT_BATCH_SIZE } from "../../utils/constants.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 
 function appendLsOutput(
@@ -590,7 +591,7 @@ async function listPath(
 
       for (let i = 0; i < regularEntries.length; i += DEFAULT_BATCH_SIZE) {
         const batch = regularEntries.slice(i, i + DEFAULT_BATCH_SIZE);
-        const batchResults = await Promise.all(
+        const batchResults = await settleBatch(
           batch.map(async (entry) => {
             const entryPath =
               fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
@@ -643,7 +644,7 @@ async function listPath(
 
       for (let i = 0; i < regularEntries.length; i += DEFAULT_BATCH_SIZE) {
         const batch = regularEntries.slice(i, i + DEFAULT_BATCH_SIZE);
-        const batchResults = await Promise.all(
+        const batchResults = await settleBatch(
           batch.map(async (entry) => {
             const entryPath =
               fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
@@ -689,7 +690,7 @@ async function listPath(
         // Fall back to lstat calls (never follow symlinks during ls -R)
         for (let i = 0; i < filteredEntries.length; i += DEFAULT_BATCH_SIZE) {
           const batch = filteredEntries.slice(i, i + DEFAULT_BATCH_SIZE);
-          const results = await Promise.all(
+          const results = await settleBatch(
             batch.map(async (entry) => {
               const entryPath =
                 fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;

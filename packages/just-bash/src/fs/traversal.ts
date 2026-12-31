@@ -5,6 +5,7 @@ import {
   ExecutionLimitError,
 } from "../interpreter/errors.js";
 import type { ExecutionLimits } from "../limits.js";
+import { settleBatch } from "../utils/settle-batch.js";
 import type { FsStat, IFileSystem } from "./interface.js";
 import {
   dirname,
@@ -154,7 +155,7 @@ export async function compareFileIdentity(
   left: string,
   right: string,
 ): Promise<SameFileResult> {
-  const [leftIdentity, rightIdentity] = await Promise.all([
+  const [leftIdentity, rightIdentity] = await settleBatch([
     resolveFileIdentity(fs, left),
     resolveFileIdentity(fs, right),
   ]);
@@ -202,7 +203,7 @@ export async function compareCanonicalContainment(
   destination: string,
   budget?: FileTraversalBudget,
 ): Promise<PathContainmentResult> {
-  const [source, candidate] = await Promise.all([
+  const [source, candidate] = await settleBatch([
     resolveFileIdentity(fs, sourceDirectory, budget),
     resolveFileIdentity(fs, destination, budget),
   ]);
