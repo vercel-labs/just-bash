@@ -10,7 +10,9 @@ import {
 } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { describeFsError } from "../../interpreter/helpers/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
+import { resolveFileOperand } from "../../utils/file-reader.js";
 import { unknownOption } from "../help.js";
 
 export interface HeadTailOptions {
@@ -160,7 +162,7 @@ export async function processHeadTailFiles(
     const file = files[i];
 
     try {
-      const filePath = ctx.fs.resolvePath(ctx.cwd, file);
+      const filePath = resolveFileOperand(ctx, file);
       const stat = await ctx.fs.stat(filePath);
       if (stat.size > ctx.limits.maxInputBytes - aggregateInput) {
         throw new ExecutionLimitError(
@@ -196,7 +198,7 @@ export async function processHeadTailFiles(
       filesProcessed++;
     } catch (error) {
       rethrowFatalExecutionError(error);
-      stderr.append(`${cmdName}: ${file}: No such file or directory\n`);
+      stderr.append(`${cmdName}: ${file}: ${describeFsError(error)}\n`);
       exitCode = 1;
     }
   }

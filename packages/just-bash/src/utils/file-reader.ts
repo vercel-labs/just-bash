@@ -7,6 +7,7 @@
 
 import { type ByteString, EMPTY_BYTES, readBytesFrom } from "../encoding.js";
 import { ExecutionLimitError } from "../interpreter/errors.js";
+import { describeFsError } from "../interpreter/helpers/errors.js";
 import type { ExecResult, RuntimeCommandContext } from "../types.js";
 import { DEFAULT_BATCH_SIZE } from "./constants.js";
 
@@ -113,18 +114,18 @@ export async function readFiles(
           };
         }
         try {
-          const filePath = ctx.fs.resolvePath(ctx.cwd, file);
+          const filePath = resolveFileOperand(ctx, file);
           // Use binary encoding to preserve all bytes (including non-UTF-8).
           // This is important for piping binary data through commands like cat.
           // Text-processing commands must explicitly call `decodeBytesToUtf8`
           // on the content before regex / parsing.
           const content = await readBytesFrom(ctx.fs, filePath);
           return { filename: file, content, error: null as string | null };
-        } catch {
+        } catch (error) {
           return {
             filename: file,
             content: EMPTY_BYTES,
-            error: `${cmdName}: ${file}: No such file or directory\n`,
+            error: `${cmdName}: ${file}: ${describeFsError(error)}\n`,
           };
         }
       }),
@@ -184,4 +185,18 @@ export async function readAndConcat(
     .map((f) => f.content as unknown as string)
     .join("");
   return { ok: true, content: joined as unknown as ByteString };
+}
+
+/**
+ * The absolute path of a file operand. An empty operand names no file, where
+ * resolving it would give the working directory.
+ */
+export function resolveFileOperand(
+  ctx: Pick<RuntimeCommandContext, "cwd" | "fs">,
+  file: string,
+): string {
+  if (file === "") {
+    throw new Error("ENOENT: no such file or directory, open ''");
+  }
+  return ctx.fs.resolvePath(ctx.cwd, file);
 }

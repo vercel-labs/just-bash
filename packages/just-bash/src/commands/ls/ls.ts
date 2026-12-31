@@ -4,6 +4,7 @@ import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { FsStat } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { describeFsError } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -261,7 +262,7 @@ export const lsCommand: RuntimeCommand = {
           stderr = appendLsOutput(
             ctx,
             stderr,
-            `ls: cannot access '${path}': No such file or directory\n`,
+            `ls: cannot access '${path}': ${describeFsError(error)}\n`,
           );
           exitCode = 2;
         }
@@ -299,7 +300,7 @@ export const lsCommand: RuntimeCommand = {
         stderr = appendLsOutput(
           ctx,
           stderr,
-          `ls: ${path}: No such file or directory\n`,
+          `ls: ${path}: ${describeFsError(error)}\n`,
         );
         exitCode = 2;
       }
@@ -779,7 +780,7 @@ async function listPath(
     rethrowFatalExecutionError(error);
     return {
       stdout: "",
-      stderr: `ls: ${path}: No such file or directory\n`,
+      stderr: `ls: ${path}: ${describeFsError(error)}\n`,
       exitCode: 2,
     };
   }

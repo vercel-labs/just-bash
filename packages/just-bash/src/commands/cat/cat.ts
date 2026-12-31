@@ -1,13 +1,17 @@
 import { latin1FromBytes, readBytesFrom } from "../../encoding.js";
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
+import { describeFsError } from "../../interpreter/helpers/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
 import { parseArgs } from "../../utils/args.js";
-import { accountFileInput } from "../../utils/file-reader.js";
+import {
+  accountFileInput,
+  resolveFileOperand,
+} from "../../utils/file-reader.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 
 const catHelp = {
@@ -116,7 +120,7 @@ export const catCommand: RuntimeCommand = {
         const content =
           file === "-"
             ? ctx.stdin
-            : await readBytesFrom(ctx.fs, ctx.fs.resolvePath(ctx.cwd, file));
+            : await readBytesFrom(ctx.fs, resolveFileOperand(ctx, file));
         const rawContent = latin1FromBytes(content);
         const contentLength = rawContent.length;
         const inputLimit = Math.min(
@@ -134,7 +138,7 @@ export const catCommand: RuntimeCommand = {
         stream += rawContent;
       } catch (error) {
         rethrowFatalExecutionError(error);
-        stderr += `cat: ${file}: No such file or directory\n`;
+        stderr += `cat: ${file}: ${describeFsError(error)}\n`;
         exitCode = 1;
       }
     }
