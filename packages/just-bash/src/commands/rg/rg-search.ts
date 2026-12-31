@@ -22,6 +22,7 @@ import {
   type UserRegex,
 } from "../../regex/index.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import {
   buildRegex,
   convertReplacement,
@@ -165,7 +166,7 @@ export async function executeSearch(
   // In --files mode, positional args (including the pattern) are paths.
   if (options.files) {
     const filesPaths = [...options.patterns, ...inputPaths];
-    return listFiles(ctx, filesPaths, options, typeRegistry);
+    return await listFiles(ctx, filesPaths, options, typeRegistry);
   }
 
   if (options.patterns.length > ctx.limits.maxArrayElements) {
@@ -406,7 +407,7 @@ export async function executeSearch(
   }
 
   // Search files
-  return searchFiles(
+  return await searchFiles(
     ctx,
     files,
     regex,
@@ -1204,7 +1205,7 @@ async function searchFiles(
   outer: for (let i = 0; i < files.length; i += BATCH_SIZE) {
     const batch = files.slice(i, i + BATCH_SIZE);
 
-    const results = await Promise.all(
+    const results = await settleBatch(
       batch.map(async (file) => {
         const filePath = ctx.fs.resolvePath(ctx.cwd, file);
         const fileData = await readFileContent(

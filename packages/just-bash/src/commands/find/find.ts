@@ -77,6 +77,7 @@ function emitTraceSummary(
   });
 }
 
+import { settleBatch } from "../../utils/settle-batch.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 import {
   applyWidth,
@@ -721,7 +722,7 @@ export const findCommand: RuntimeCommand = {
             );
             const batch = workQueue.slice(workCursor, batchEnd);
             workCursor = batchEnd;
-            const nodes = await Promise.all(
+            const nodes = await settleBatch(
               batch.map((q) => processNode(q.item)),
             );
             traceCounters.batchCount++;
@@ -824,7 +825,7 @@ export const findCommand: RuntimeCommand = {
             );
             const batch = workQueue.slice(workCursor, batchEnd);
             workCursor = batchEnd;
-            const processed: Array<NodeWithOrder | null> = await Promise.all(
+            const processed: Array<NodeWithOrder | null> = await settleBatch(
               batch.map(async ({ item, orderIndex }) => {
                 const node = await processNode(item);
                 return node ? { node, orderIndex } : null;

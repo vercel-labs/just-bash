@@ -7,6 +7,7 @@ import type {
 } from "../../types.js";
 import { parseArgs } from "../../utils/args.js";
 import { DEFAULT_BATCH_SIZE } from "../../utils/constants.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import { hasHelpFlag, showHelp } from "../help.js";
 
 const treeHelp = {
@@ -162,7 +163,7 @@ async function buildTree(
       for (let i = 0; i < entries.length; i += DEFAULT_BATCH_SIZE) {
         budget.checkpoint(0);
         const batch = entries.slice(i, i + DEFAULT_BATCH_SIZE);
-        const stats = await Promise.all(
+        const stats = await settleBatch(
           batch.map(async (entry) => {
             const entryPath =
               fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
@@ -279,7 +280,7 @@ async function buildTreeRecursive(
       for (let i = 0; i < entries.length; i += DEFAULT_BATCH_SIZE) {
         budget.checkpoint(0);
         const batch = entries.slice(i, i + DEFAULT_BATCH_SIZE);
-        const stats = await Promise.all(
+        const stats = await settleBatch(
           batch.map(async (entry) => {
             const entryPath = path === "/" ? `/${entry}` : `${path}/${entry}`;
             try {

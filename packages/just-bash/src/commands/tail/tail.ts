@@ -42,7 +42,7 @@ export const tailCommand: RuntimeCommand = {
 
     const { lines, bytes, fromLine } = parsed.options;
 
-    return processHeadTailFiles(ctx, parsed.options, "tail", (content) =>
+    return await processHeadTailFiles(ctx, parsed.options, "tail", (content) =>
       getTail(content, lines, bytes, fromLine ?? false),
     );
   },

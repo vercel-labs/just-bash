@@ -8,6 +8,7 @@ import type {
   RuntimeCommand,
   RuntimeCommandContext,
 } from "../../types.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import { hasHelpFlag, showHelp, unknownOption } from "../help.js";
 import { utf8ByteLength } from "../printf/escapes.js";
 
@@ -336,7 +337,7 @@ export const xargsCommand: RuntimeCommand = {
           ctx.executionScope?.throwIfAborted("xargs");
           if (ctx.signal?.aborted) break;
           const batch = cmdArgsList.slice(i, i + maxProcs);
-          const results = await Promise.all(batch.map(executeCommand));
+          const results = await settleBatch(batch.map(executeCommand));
           for (const result of results) {
             appendOutput(result);
             if (result.exitCode !== 0) {

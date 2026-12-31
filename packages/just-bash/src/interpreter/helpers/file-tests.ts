@@ -1,4 +1,5 @@
 import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
+import { settleBatch } from "../../utils/settle-batch.js";
 import type { InterpreterContext } from "../types.js";
 
 /**
@@ -249,7 +250,7 @@ export async function evaluateBinaryFileTest(
 
   switch (operator) {
     case "-nt": {
-      const [leftStat, rightStat] = await Promise.all([
+      const [leftStat, rightStat] = await settleBatch([
         statOrNull(leftPath),
         statOrNull(rightPath),
       ]);
@@ -261,7 +262,7 @@ export async function evaluateBinaryFileTest(
 
     case "-ot": {
       // left is older than right
-      const [leftStat, rightStat] = await Promise.all([
+      const [leftStat, rightStat] = await settleBatch([
         statOrNull(leftPath),
         statOrNull(rightPath),
       ]);
@@ -274,13 +275,13 @@ export async function evaluateBinaryFileTest(
     case "-ef": {
       // Same file (same device and inode)
       try {
-        const [leftReal, rightReal] = await Promise.all([
+        const [leftReal, rightReal] = await settleBatch([
           ctx.fs.realpath(leftPath),
           ctx.fs.realpath(rightPath),
         ]);
         if (leftReal === rightReal) return true;
 
-        const [leftStat, rightStat] = await Promise.all([
+        const [leftStat, rightStat] = await settleBatch([
           ctx.fs.stat(leftPath),
           ctx.fs.stat(rightPath),
         ]);

@@ -41,7 +41,7 @@ export const bashCommand: RuntimeCommand = {
       const command = args[1];
       const scriptName = args[2] || "bash";
       const scriptArgs = args.slice(3);
-      return executeScript(command, scriptName, scriptArgs, ctx);
+      return await executeScript(command, scriptName, scriptArgs, ctx);
     }
 
     // No arguments - read script from stdin if available. Decode bytes — a
@@ -49,7 +49,7 @@ export const bashCommand: RuntimeCommand = {
     if (args.length === 0) {
       const stdinText = decodeBytesToUtf8(ctx.stdin);
       if (stdinText.trim()) {
-        return executeScript(stdinText, "bash", [], ctx);
+        return await executeScript(stdinText, "bash", [], ctx);
       }
       // No stdin - return success (interactive mode not supported)
       return { stdout: "", stderr: "", exitCode: 0 };
@@ -71,7 +71,7 @@ export const bashCommand: RuntimeCommand = {
         exitCode: 127,
       };
     }
-    return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
+    return await executeScript(scriptContent, scriptPath, scriptArgs, ctx);
   },
 };
 
@@ -98,7 +98,7 @@ export const shCommand: RuntimeCommand = {
       const command = args[1];
       const scriptName = args[2] || "sh";
       const scriptArgs = args.slice(3);
-      return executeScript(command, scriptName, scriptArgs, ctx);
+      return await executeScript(command, scriptName, scriptArgs, ctx);
     }
 
     // No arguments - read script from stdin if available. Decode bytes — a
@@ -106,7 +106,7 @@ export const shCommand: RuntimeCommand = {
     if (args.length === 0) {
       const stdinText = decodeBytesToUtf8(ctx.stdin);
       if (stdinText.trim()) {
-        return executeScript(stdinText, "sh", [], ctx);
+        return await executeScript(stdinText, "sh", [], ctx);
       }
       // No stdin - return success (interactive mode not supported)
       return { stdout: "", stderr: "", exitCode: 0 };
@@ -127,7 +127,7 @@ export const shCommand: RuntimeCommand = {
         exitCode: 127,
       };
     }
-    return executeScript(scriptContent, scriptPath, scriptArgs, ctx);
+    return await executeScript(scriptContent, scriptPath, scriptArgs, ctx);
   },
 };
 

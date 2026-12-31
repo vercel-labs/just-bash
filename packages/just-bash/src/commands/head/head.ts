@@ -41,7 +41,7 @@ export const headCommand: RuntimeCommand = {
 
     const { lines, bytes } = parsed.options;
 
-    return processHeadTailFiles(ctx, parsed.options, "head", (content) =>
+    return await processHeadTailFiles(ctx, parsed.options, "head", (content) =>
       getHead(content, lines, bytes),
     );
   },
