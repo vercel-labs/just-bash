@@ -336,7 +336,7 @@ function createSubReplacement(
         result.append("\\");
         i += 2;
       } else {
-        result.append(replacement[i + 1]);
+        result.append(`\\${next}`);
         i += 2;
       }
     } else if (replacement[i] === "&") {
