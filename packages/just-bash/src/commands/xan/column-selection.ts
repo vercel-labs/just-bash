@@ -2,10 +2,35 @@
  * Shared utilities for xan subcommands
  */
 
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import { createUserRegex, type RegexLike } from "../../regex/index.js";
+import type { RuntimeCommandContext } from "../../types.js";
+import type { EvaluateOptions } from "../query-engine/index.js";
 import type { AstNode } from "../query-engine/parser.js";
 import { type MoonbladeLimits, parseMoonblade } from "./moonblade-parser.js";
 import { moonbladeToJq } from "./moonblade-to-jq.js";
+
+/**
+ * Build full query-engine evaluation options for xan row expressions,
+ * sharing one work budget across all rows of a command invocation.
+ */
+export function createXanEvalOptions(
+  ctx: RuntimeCommandContext,
+): EvaluateOptions {
+  return {
+    limits: ctx.limits
+      ? {
+          maxIterations: ctx.limits.maxJqIterations,
+          maxStringLength: ctx.limits.maxStringLength,
+          maxOutputSize: ctx.limits.maxOutputSize,
+          maxArrayElements: ctx.limits.maxQueryElements,
+          maxDepth: ctx.limits.maxQueryDepth,
+        }
+      : undefined,
+    requireDefenseContext: ctx.requireDefenseContext,
+    budget: { operations: 0, callDepth: 0 },
+  };
+}
 
 /**
  * Parse a moonblade expression and transform to jq AST
@@ -38,20 +63,48 @@ function globToRegex(pattern: string): RegexLike {
  * - Negation (e.g., "!name" excludes column)
  * Returns an array of column names
  */
-export function parseColumnSpec(spec: string, headers: string[]): string[] {
+export function parseColumnSpec(
+  spec: string,
+  headers: string[],
+  maxColumns?: number,
+): string[] {
   const result: string[] = [];
   const excludes = new Set<string>();
+  const pushColumn = (col: string): void => {
+    if (maxColumns !== undefined && result.length >= maxColumns) {
+      throw new ExecutionLimitError(
+        `xan: selected column limit exceeded (${maxColumns})`,
+        "array_elements",
+      );
+    }
+    result.push(col);
+  };
 
-  for (const part of spec.split(",")) {
+  const parts = spec.split(",");
+  if (maxColumns !== undefined && parts.length > maxColumns) {
+    throw new ExecutionLimitError(
+      `xan: selected column limit exceeded (${maxColumns})`,
+      "array_elements",
+    );
+  }
+
+  for (const part of parts) {
     const trimmed = part.trim();
 
-    // Handle negation (exclude)
+    // Handle negation (exclude) iteratively to prevent stack overflow on `!!!!!...`
     if (trimmed.startsWith("!")) {
-      const toExclude = trimmed.slice(1);
-      // Recursively parse what to exclude
-      const excluded = parseColumnSpec(toExclude, headers);
-      for (const col of excluded) {
-        excludes.add(col);
+      let bangCount = 0;
+      while (bangCount < trimmed.length && trimmed[bangCount] === "!") {
+        bangCount++;
+      }
+      const target = trimmed.slice(bangCount).trim();
+      if (!target) continue;
+      // Single (odd) negation excludes; double (even) negation is a no-op for excludes
+      if (bangCount % 2 === 1) {
+        const excluded = parseColumnSpec(target, headers, maxColumns);
+        for (const col of excluded) {
+          excludes.add(col);
+        }
       }
       continue;
     }
@@ -59,7 +112,7 @@ export function parseColumnSpec(spec: string, headers: string[]): string[] {
     // Check if it's * (select all)
     if (trimmed === "*") {
       for (const h of headers) {
-        if (!result.includes(h)) result.push(h);
+        if (!result.includes(h)) pushColumn(h);
       }
       continue;
     }
@@ -69,7 +122,7 @@ export function parseColumnSpec(spec: string, headers: string[]): string[] {
       const regex = globToRegex(trimmed);
       for (const h of headers) {
         if (regex.test(h) && !result.includes(h)) {
-          result.push(h);
+          pushColumn(h);
         }
       }
       continue;
@@ -91,7 +144,7 @@ export function parseColumnSpec(spec: string, headers: string[]): string[] {
           i += step
         ) {
           if (!result.includes(headers[i])) {
-            result.push(headers[i]);
+            pushColumn(headers[i]);
           }
         }
       }
@@ -104,7 +157,7 @@ export function parseColumnSpec(spec: string, headers: string[]): string[] {
       const start = Number.parseInt(rangeMatch[1], 10);
       const end = Number.parseInt(rangeMatch[2], 10);
       for (let i = start; i <= end && i < headers.length; i++) {
-        result.push(headers[i]);
+        pushColumn(headers[i]);
       }
       continue;
     }
@@ -112,13 +165,13 @@ export function parseColumnSpec(spec: string, headers: string[]): string[] {
     // Check if it's an index
     const idx = Number.parseInt(trimmed, 10);
     if (!Number.isNaN(idx) && idx >= 0 && idx < headers.length) {
-      result.push(headers[idx]);
+      pushColumn(headers[idx]);
       continue;
     }
 
     // Otherwise treat as column name
     if (headers.includes(trimmed)) {
-      result.push(trimmed);
+      pushColumn(trimmed);
     }
   }
 

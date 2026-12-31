@@ -21,6 +21,7 @@ import type {
   WhileNode,
 } from "../ast/types.js";
 import { utf8ByteLength } from "../encoding.js";
+import { rethrowFatalExecutionError } from "../fatal-execution-error.js";
 import type { ExecResult } from "../types.js";
 import { evaluateArithmetic } from "./arithmetic.js";
 import { matchPattern } from "./conditionals.js";
@@ -35,15 +36,19 @@ import {
   SubshellExitError,
 } from "./errors.js";
 import {
-  escapeGlobChars,
   expandWord,
+  expandWordForPattern,
   expandWordWithGlob,
-  isWordFullyQuoted,
 } from "./expansion.js";
 import { appendBoundedElements } from "./helpers/bounded-array.js";
 import { executeCondition } from "./helpers/condition.js";
 import { getErrorMessage } from "./helpers/errors.js";
-import { handleLoopError } from "./helpers/loop.js";
+import {
+  adoptLoopStatus,
+  BREAK_CONTINUE_STATUS,
+  handleLoopError,
+} from "./helpers/loop.js";
+import { checkNamerefReadonlyError } from "./helpers/readonly.js";
 import { failure, throwExecutionLimit } from "./helpers/result.js";
 import {
   type PreparedRedirections,
@@ -160,6 +165,7 @@ async function executeBoundedStatements(
       error.prependOutput(output.stdout, output.stderr);
       throw error;
     }
+    rethrowFatalExecutionError(error);
     output.appendUnaccounted("", `${getErrorMessage(error)}\n`);
     return output.build(1);
   }
@@ -258,6 +264,7 @@ async function executeForBody(
         );
       }
 
+      checkNamerefReadonlyError(ctx, node.variable);
       ctx.state.env.set(node.variable, value);
 
       try {
@@ -274,6 +281,13 @@ async function executeForBody(
           ctx.state.loopDepth,
         );
         output.replace(loopResult.stdout, loopResult.stderr);
+        // `break`/`continue` are builtins that return 0, and they were the
+        // last command this body ran - so they, not the command that failed
+        // before them, set the loop's status. `$?` moves with it, or the next
+        // iteration would still see the failure (see adoptLoopStatus).
+        if (loopResult.exitCode !== undefined) {
+          exitCode = adoptLoopStatus(ctx, loopResult.exitCode);
+        }
         if (loopResult.action === "break") break;
         if (loopResult.action === "continue") continue;
         if (loopResult.action === "error") {
@@ -358,6 +372,13 @@ async function executeCStyleForBody(
           ctx.state.loopDepth,
         );
         output.replace(loopResult.stdout, loopResult.stderr);
+        // `break`/`continue` are builtins that return 0, and they were the
+        // last command this body ran - so they, not the command that failed
+        // before them, set the loop's status. `$?` moves with it, or the next
+        // iteration would still see the failure (see adoptLoopStatus).
+        if (loopResult.exitCode !== undefined) {
+          exitCode = adoptLoopStatus(ctx, loopResult.exitCode);
+        }
         if (loopResult.action === "break") break;
         if (loopResult.action === "continue") {
           // Still need to run the update expression on continue
@@ -437,6 +458,7 @@ async function executeWhileBody(
           conditionExitCode = result.exitCode;
         }
       } catch (error) {
+        rethrowFatalExecutionError(error);
         // break/continue in condition should affect THIS while loop
         if (error instanceof BreakError) {
           output.append(error.stdout, error.stderr);
@@ -466,6 +488,11 @@ async function executeWhileBody(
         ctx.state.inCondition = savedInCondition;
       }
 
+      if (shouldBreak || shouldContinue) {
+        // A `break`/`continue` in the condition is still the last command the
+        // loop ran, and it returned 0.
+        exitCode = adoptLoopStatus(ctx, BREAK_CONTINUE_STATUS);
+      }
       if (shouldBreak) break;
       if (shouldContinue) continue;
       if (conditionExitCode !== 0) break;
@@ -484,6 +511,13 @@ async function executeWhileBody(
           ctx.state.loopDepth,
         );
         output.replace(loopResult.stdout, loopResult.stderr);
+        // `break`/`continue` are builtins that return 0, and they were the
+        // last command this body ran - so they, not the command that failed
+        // before them, set the loop's status. `$?` moves with it, or the next
+        // iteration would still see the failure (see adoptLoopStatus).
+        if (loopResult.exitCode !== undefined) {
+          exitCode = adoptLoopStatus(ctx, loopResult.exitCode);
+        }
         if (loopResult.action === "break") break;
         if (loopResult.action === "continue") continue;
         if (loopResult.action === "error") {
@@ -562,6 +596,13 @@ async function executeUntilBody(
           ctx.state.loopDepth,
         );
         output.replace(loopResult.stdout, loopResult.stderr);
+        // `break`/`continue` are builtins that return 0, and they were the
+        // last command this body ran - so they, not the command that failed
+        // before them, set the loop's status. `$?` moves with it, or the next
+        // iteration would still see the failure (see adoptLoopStatus).
+        if (loopResult.exitCode !== undefined) {
+          exitCode = adoptLoopStatus(ctx, loopResult.exitCode);
+        }
         if (loopResult.action === "break") break;
         if (loopResult.action === "continue") continue;
         if (loopResult.action === "error") {
@@ -607,13 +648,9 @@ async function executeCaseBody(
     let matched = fallThrough; // If falling through, automatically match
 
     if (!fallThrough) {
-      // Normal pattern matching
+      // Normal pattern matching: expand preserving escaped and quoted literals
       for (const pattern of item.patterns) {
-        let patternStr = await expandWord(ctx, pattern);
-        // If the pattern is fully quoted, escape glob characters for literal matching
-        if (isWordFullyQuoted(pattern)) {
-          patternStr = escapeGlobChars(patternStr);
-        }
+        const patternStr = await expandWordForPattern(ctx, pattern);
         const nocasematch = ctx.state.shoptOptions.nocasematch;
         const extglob = ctx.state.shoptOptions.extglob;
         if (

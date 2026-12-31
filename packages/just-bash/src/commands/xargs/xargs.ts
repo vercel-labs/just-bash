@@ -148,6 +148,9 @@ export const xargsCommand: RuntimeCommand = {
       } else if (arg === "-r" || arg === "--no-run-if-empty") {
         noRunIfEmpty = true;
         commandStart = i + 1;
+      } else if (arg === "--") {
+        commandStart = i + 1;
+        break;
       } else if (arg.startsWith("--")) {
         return unknownOption("xargs", arg);
       } else if (arg.startsWith("-") && arg.length > 1) {
@@ -330,6 +333,8 @@ export const xargsCommand: RuntimeCommand = {
       if (maxProcs !== null && maxProcs > 1) {
         // Run in parallel batches
         for (let i = 0; i < cmdArgsList.length; i += maxProcs) {
+          ctx.executionScope?.throwIfAborted("xargs");
+          if (ctx.signal?.aborted) break;
           const batch = cmdArgsList.slice(i, i + maxProcs);
           const results = await Promise.all(batch.map(executeCommand));
           for (const result of results) {
@@ -342,6 +347,8 @@ export const xargsCommand: RuntimeCommand = {
       } else {
         // Sequential execution
         for (const cmdArgs of cmdArgsList) {
+          ctx.executionScope?.throwIfAborted("xargs");
+          if (ctx.signal?.aborted) break;
           const result = await executeCommand(cmdArgs);
           appendOutput(result);
           if (result.exitCode !== 0) {

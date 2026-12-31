@@ -311,6 +311,17 @@ async function writeToFile(
       evalExpr(ctx, fileExpr),
     ),
   );
+  const textBytes = utf8ByteLength(text);
+  if (
+    ctx.maxOutputSize > 0 &&
+    textBytes > ctx.maxOutputSize - ctx.fileWriteBytes
+  ) {
+    throw new ExecutionLimitError(
+      `awk: output size limit exceeded (${ctx.maxOutputSize} bytes)`,
+      "output_size",
+    );
+  }
+  ctx.fileWriteBytes += textBytes;
   const filePath = fs.resolvePath(ctx.cwd, filename);
 
   if (redirect === ">") {

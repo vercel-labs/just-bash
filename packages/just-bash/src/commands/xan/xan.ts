@@ -200,101 +200,127 @@ EXAMPLES:
   options: ["    --help    display this help and exit"],
 };
 
-const subHelps: Record<
-  string,
-  {
-    name: string;
-    summary: string;
-    usage: string;
-    description: string;
-    options: string[];
-  }
-> = {
-  headers: {
-    name: "xan headers",
-    summary: "Show column names",
-    usage: "xan headers [OPTIONS] [FILE]",
-    description: "Display column names from a CSV file.",
-    options: ["-j, --just-names    show names only (no index)"],
-  },
-  count: {
-    name: "xan count",
-    summary: "Count rows",
-    usage: "xan count [FILE]",
-    description: "Count the number of data rows (excluding header).",
-    options: [],
-  },
-  filter: {
-    name: "xan filter",
-    summary: "Filter rows by expression",
-    usage: "xan filter [OPTIONS] EXPR [FILE]",
-    description: "Filter CSV rows using moonblade expressions.",
-    options: [
-      "-v, --invert    invert match",
-      "-l, --limit N   limit output rows",
-    ],
-  },
-  search: {
-    name: "xan search",
-    summary: "Filter rows by regex",
-    usage: "xan search [OPTIONS] PATTERN [FILE]",
-    description: "Filter CSV rows by regex match on columns.",
-    options: [
-      "-s, --select COLS   search only these columns",
-      "-v, --invert        invert match",
-      "-i, --ignore-case   case insensitive",
-    ],
-  },
-  select: {
-    name: "xan select",
-    summary: "Select columns",
-    usage: "xan select COLS [FILE]",
-    description: "Select columns by name, index, glob, or range.",
-    options: [
-      "Supports: col names, indices (0,1), ranges (a:c), globs (vec_*), negation (!col)",
-    ],
-  },
-  explode: {
-    name: "xan explode",
-    summary: "Split column into rows",
-    usage: "xan explode COLUMN [OPTIONS] [FILE]",
-    description: "Split delimited column values into multiple rows.",
-    options: [
-      "-s, --separator SEP  separator (default: |)",
-      "--drop-empty         drop empty values",
-      "-r, --rename NAME    rename column",
-    ],
-  },
-  implode: {
-    name: "xan implode",
-    summary: "Combine rows",
-    usage: "xan implode COLUMN [OPTIONS] [FILE]",
-    description: "Combine consecutive rows, joining column values.",
-    options: [
-      "-s, --sep SEP        separator (default: |)",
-      "-r, --rename NAME    rename column",
-    ],
-  },
-  join: {
-    name: "xan join",
-    summary: "Join CSV files",
-    usage: "xan join KEY1 FILE1 KEY2 FILE2 [OPTIONS]",
-    description: "Join two CSV files on key columns.",
-    options: [
-      "--left               left outer join",
-      "--right              right outer join",
-      "--full               full outer join",
-      "-D, --default VAL    default for missing",
-    ],
-  },
-  pivot: {
-    name: "xan pivot",
-    summary: "Reshape to columns",
-    usage: "xan pivot COLUMN AGG_EXPR [OPTIONS] [FILE]",
-    description: "Turn row values into columns.",
-    options: ["-g, --groupby COLS   group by columns"],
-  },
-};
+interface SubHelp {
+  name: string;
+  summary: string;
+  usage: string;
+  description: string;
+  options: string[];
+}
+
+const subHelps = new Map<string, SubHelp>([
+  [
+    "headers",
+    {
+      name: "xan headers",
+      summary: "Show column names",
+      usage: "xan headers [OPTIONS] [FILE]",
+      description: "Display column names from a CSV file.",
+      options: ["-j, --just-names    show names only (no index)"],
+    },
+  ],
+  [
+    "count",
+    {
+      name: "xan count",
+      summary: "Count rows",
+      usage: "xan count [FILE]",
+      description: "Count the number of data rows (excluding header).",
+      options: [],
+    },
+  ],
+  [
+    "filter",
+    {
+      name: "xan filter",
+      summary: "Filter rows by expression",
+      usage: "xan filter [OPTIONS] EXPR [FILE]",
+      description: "Filter CSV rows using moonblade expressions.",
+      options: [
+        "-v, --invert    invert match",
+        "-l, --limit N   limit output rows",
+      ],
+    },
+  ],
+  [
+    "search",
+    {
+      name: "xan search",
+      summary: "Filter rows by regex",
+      usage: "xan search [OPTIONS] PATTERN [FILE]",
+      description: "Filter CSV rows by regex match on columns.",
+      options: [
+        "-s, --select COLS   search only these columns",
+        "-v, --invert        invert match",
+        "-i, --ignore-case   case insensitive",
+      ],
+    },
+  ],
+  [
+    "select",
+    {
+      name: "xan select",
+      summary: "Select columns",
+      usage: "xan select COLS [FILE]",
+      description: "Select columns by name, index, glob, or range.",
+      options: [
+        "Supports: col names, indices (0,1), ranges (a:c), globs (vec_*), negation (!col)",
+      ],
+    },
+  ],
+  [
+    "explode",
+    {
+      name: "xan explode",
+      summary: "Split column into rows",
+      usage: "xan explode COLUMN [OPTIONS] [FILE]",
+      description: "Split delimited column values into multiple rows.",
+      options: [
+        "-s, --separator SEP  separator (default: |)",
+        "--drop-empty         drop empty values",
+        "-r, --rename NAME    rename column",
+      ],
+    },
+  ],
+  [
+    "implode",
+    {
+      name: "xan implode",
+      summary: "Combine rows",
+      usage: "xan implode COLUMN [OPTIONS] [FILE]",
+      description: "Combine consecutive rows, joining column values.",
+      options: [
+        "-s, --sep SEP        separator (default: |)",
+        "-r, --rename NAME    rename column",
+      ],
+    },
+  ],
+  [
+    "join",
+    {
+      name: "xan join",
+      summary: "Join CSV files",
+      usage: "xan join KEY1 FILE1 KEY2 FILE2 [OPTIONS]",
+      description: "Join two CSV files on key columns.",
+      options: [
+        "--left               left outer join",
+        "--right              right outer join",
+        "--full               full outer join",
+        "-D, --default VAL    default for missing",
+      ],
+    },
+  ],
+  [
+    "pivot",
+    {
+      name: "xan pivot",
+      summary: "Reshape to columns",
+      usage: "xan pivot COLUMN AGG_EXPR [OPTIONS] [FILE]",
+      description: "Turn row values into columns.",
+      options: ["-g, --groupby COLS   group by columns"],
+    },
+  ],
+]);
 
 export const xanCommand: RuntimeCommand = {
   name: "xan",
@@ -303,7 +329,7 @@ export const xanCommand: RuntimeCommand = {
     args: string[],
     ctx: RuntimeCommandContext,
   ): Promise<ExecResult> {
-    if (args.length === 0 || hasHelpFlag(args)) {
+    if (args.length === 0 || hasHelpFlag(args.slice(0, 1))) {
       return showHelp(xanHelp);
     }
 
@@ -312,7 +338,7 @@ export const xanCommand: RuntimeCommand = {
 
     // Check for subcommand --help
     if (hasHelpFlag(subArgs)) {
-      const help = subHelps[subcommand];
+      const help = subHelps.get(subcommand);
       if (help) {
         return showHelp(help);
       }
