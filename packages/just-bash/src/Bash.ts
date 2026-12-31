@@ -316,7 +316,8 @@ export interface ExecOptions {
   stdinKind?: "text" | "bytes";
   /**
    * Abort signal for cooperative cancellation.
-   * When aborted, the interpreter stops executing at the next statement boundary.
+   * When aborted, the interpreter stops at the next statement boundary, or inside
+   * a command at its next filesystem call.
    */
   signal?: AbortSignal;
   /**
