@@ -268,6 +268,16 @@ describe("fd duplication ordering through pipelines", () => {
       "E1\nO1\n",
     ],
     [
+      "an earlier stage's stderr before a last stage's UTF-8 bytes",
+      "{ { echo E1 >&2; echo é; } | cat; } 2>&1",
+      "E1\né\n",
+    ],
+    [
+      "UTF-8 bytes in order through a function and a loop",
+      "f() { for i in 1 2; do { echo E$i >&2; echo é$i; } | cat; done; }; f 2>&1",
+      "E1\né1\nE2\né2\n",
+    ],
+    [
       "a `break` outside a loop",
       'eval "{ echo E >&2; echo O; break; }; echo A" 2>&1',
       "E\nO\nA\n",

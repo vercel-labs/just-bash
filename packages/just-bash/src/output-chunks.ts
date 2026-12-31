@@ -131,6 +131,31 @@ export function chunksToText(
 }
 
 /**
+ * The sequence with stdout as Unicode text, for a result whose stdout was
+ * decoded after it was recorded. Neighboring byte pieces are decoded together,
+ * since a character can be split between them.
+ */
+export function decodeStdoutChunks(chunks: OutputChunk[]): OutputChunk[] {
+  const decoded: OutputChunk[] = [];
+  let bytes: OutputChunk[] = [];
+  const flush = () => {
+    if (bytes.length === 0) return;
+    decoded.push({ stream: "stdout", text: chunksToText(bytes), kind: "text" });
+    bytes = [];
+  };
+  for (const chunk of chunks) {
+    if (chunk.stream === "stdout" && chunk.kind === "bytes") {
+      bytes.push(chunk);
+      continue;
+    }
+    flush();
+    decoded.push(chunk);
+  }
+  flush();
+  return decoded;
+}
+
+/**
  * The pieces as one byte buffer, each encoded by its own shape -- what a pipe
  * carries, since the reading end sees bytes and nothing else.
  */

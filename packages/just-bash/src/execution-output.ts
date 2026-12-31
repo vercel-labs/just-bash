@@ -1,7 +1,7 @@
 import { type OutputKind, utf8ByteLength } from "./encoding.js";
 import type { ExecutionScope } from "./execution-scope.js";
 import { ControlFlowError } from "./interpreter/errors.js";
-import { chunksDescribe } from "./output-chunks.js";
+import { chunksDescribe, decodeStdoutChunks } from "./output-chunks.js";
 import type { ExecResult, OutputChunk } from "./types.js";
 
 /**
@@ -97,9 +97,12 @@ export class ExecutionOutputAccumulator {
       result.stderr,
       result.internalOutputAccounting?.stderr ?? 0,
     );
+    const recorded = result.internalOutputChunks;
     this.adoptChunks(
       orderMark,
-      result.internalOutputChunks,
+      recorded && stdout !== result.stdout
+        ? decodeStdoutChunks(recorded)
+        : recorded,
       stdout,
       result.stderr,
     );
