@@ -214,6 +214,11 @@ export class ProtocolBuffer {
 
   getPath(): string {
     const length = this.getPathLength();
+    if (length < 0 || length > Size.PATH_BUFFER) {
+      throw new RangeError(
+        `Invalid path length: ${length} (max ${Size.PATH_BUFFER})`,
+      );
+    }
     const bytes = this.uint8View.slice(
       Offset.PATH_BUFFER,
       Offset.PATH_BUFFER + length,
@@ -232,6 +237,11 @@ export class ProtocolBuffer {
 
   getData(): Uint8Array {
     const length = this.getDataLength();
+    if (length < 0 || length > Size.DATA_BUFFER) {
+      throw new RangeError(
+        `Invalid data length: ${length} (max ${Size.DATA_BUFFER})`,
+      );
+    }
     return this.uint8View.slice(
       Offset.DATA_BUFFER,
       Offset.DATA_BUFFER + length,
@@ -258,6 +268,11 @@ export class ProtocolBuffer {
 
   getResult(): Uint8Array {
     const length = this.getResultLength();
+    if (length < 0 || length > Size.DATA_BUFFER) {
+      throw new RangeError(
+        `Invalid result length: ${length} (max ${Size.DATA_BUFFER})`,
+      );
+    }
     return this.uint8View.slice(
       Offset.DATA_BUFFER,
       Offset.DATA_BUFFER + length,

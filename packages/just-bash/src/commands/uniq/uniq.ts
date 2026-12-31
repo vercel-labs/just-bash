@@ -1,4 +1,6 @@
+import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8, latin1FromBytes } from "../../encoding.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -98,27 +100,39 @@ export const uniqCommand: RuntimeCommand = {
       filtered = result.filter((r) => r.count === 1);
     }
 
-    // Format output
-    let output = "";
-    for (const { line, count: c } of filtered) {
-      if (count) {
-        // Real bash right-justifies count in 4-char field followed by space
-        output += `${String(c).padStart(4)} ${line}\n`;
-      } else {
-        output += `${line}\n`;
-      }
-    }
-
-    // ignore-case mode produces decoded text; default mode forwards bytes.
+    // Format output within maxOutputSize budget
+    const maxOutputBytes = Math.min(
+      ctx.limits.maxOutputSize,
+      ctx.limits.maxStringLength,
+    );
     if (ignoreCase) {
+      const output = new BoundedStringBuilder(maxOutputBytes, "uniq");
+      for (const { line, count: c } of filtered) {
+        output.append(
+          count ? `${String(c).padStart(4)} ${line}\n` : `${line}\n`,
+        );
+      }
       return {
-        stdout: output,
+        stdout: output.build(),
         stderr: "",
         exitCode: 0,
       };
     }
+    const chunks: string[] = [];
+    let outputBytes = 0;
+    for (const { line, count: c } of filtered) {
+      const entry = count ? `${String(c).padStart(4)} ${line}\n` : `${line}\n`;
+      if (entry.length > maxOutputBytes - outputBytes) {
+        throw new ExecutionLimitError(
+          `uniq: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      outputBytes += entry.length;
+      chunks.push(entry);
+    }
     return {
-      stdout: output,
+      stdout: chunks.join(""),
       stderr: "",
       exitCode: 0,
       stdoutKind: "bytes",

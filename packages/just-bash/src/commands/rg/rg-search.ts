@@ -16,7 +16,11 @@ import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
 import { shellJoinArgs } from "../../helpers/shell-quote.js";
 import { ExecutionLimitError } from "../../interpreter/errors.js";
-import { createUserRegex, type UserRegex } from "../../regex/index.js";
+import {
+  createUserRegex,
+  DEFAULT_MAX_REGEX_PATTERN_LENGTH,
+  type UserRegex,
+} from "../../regex/index.js";
 import type { ExecResult, RuntimeCommandContext } from "../../types.js";
 import {
   buildRegex,
@@ -271,7 +275,8 @@ export async function executeSearch(
       );
       regex = regexResult.regex;
       kResetGroup = regexResult.kResetGroup;
-    } catch {
+    } catch (error) {
+      rethrowFatalExecutionError(error);
       return {
         stdout: "",
         stderr: `rg: invalid regex: ${patterns.join(", ")}\n`,
@@ -282,16 +287,19 @@ export async function executeSearch(
     for (const lease of patternSourceLeases) lease.release();
   }
 
-  // If no paths given and stdin has content, search stdin (like real rg).
-  // In a pipeline, the previous command's stdout becomes this command's
-  // stdin — search that text instead of defaulting to the current directory.
+  // If no paths are given and stdin was provided, search stdin (like real rg).
+  // Pipeline stages and explicit redirections can provide an empty stdin, which
+  // must still suppress rg's fallback recursive search of the current directory.
   // Skip when `-f -` already consumed stdin for patterns to avoid
   // double-consuming it as both pattern source and search input.
   const stdinConsumedByPatternFile = options.patternFiles.includes("-");
   const stdinText = decodeBytesToUtf8(ctx.stdin);
+  // Ripgrep treats character devices and closed descriptors as absent input.
+  // https://github.com/BurntSushi/ripgrep/blob/15.2.0/crates/cli/src/lib.rs#L204-L208
   if (
     inputPaths.length === 0 &&
-    stdinText.length > 0 &&
+    (ctx.stdinProvided || stdinText.length > 0) &&
+    !ctx.stdinUnavailable &&
     !stdinConsumedByPatternFile
   ) {
     const content = stdinText;
@@ -316,6 +324,10 @@ export async function executeSearch(
       kResetGroup,
       maxWork: ctx.limits.maxLoopIterations,
       maxMatches: ctx.limits.maxArrayElements,
+      maxOutputBytes: Math.min(
+        ctx.limits.maxOutputSize,
+        ctx.limits.maxStringLength,
+      ),
       signal: ctx.signal,
     });
 
@@ -793,6 +805,22 @@ function shouldIncludeFile(
 
 // Explicit glob matches override ignore rules, hidden filtering, and types.
 // Unmatched directories must remain traversable even with positive globs.
+// @banned-pattern-ignore: derived directly from DEFAULT_MAX_REGEX_PATTERN_LENGTH before regex conversion
+const MAX_GLOB_PATTERN_LENGTH = DEFAULT_MAX_REGEX_PATTERN_LENGTH * 2;
+const globRegexCacheByOptions = new WeakMap<
+  RgOptions,
+  Map<string, UserRegex>
+>();
+
+function getGlobRegexCache(options: RgOptions): Map<string, UserRegex> {
+  let cache = globRegexCacheByOptions.get(options);
+  if (!cache) {
+    cache = new Map<string, UserRegex>();
+    globRegexCacheByOptions.set(options, cache);
+  }
+  return cache;
+}
+
 // https://github.com/BurntSushi/ripgrep/blob/15.2.0/crates/ignore/src/dir.rs#L505-L541
 function matchGlobOverride(
   path: string,
@@ -800,6 +828,7 @@ function matchGlobOverride(
 ): boolean | undefined {
   const relativePath = path.replace(/^\.\//, "");
   const filename = relativePath.split("/").pop() || relativePath;
+  const cache = getGlobRegexCache(options);
   // rg appends iglobs after globs, independent of their CLI ordering.
   // Scan that unified override order backwards so the last match wins.
   // https://github.com/BurntSushi/ripgrep/blob/15.2.0/crates/core/flags/hiargs.rs#L1210-L1231
@@ -816,19 +845,27 @@ function matchGlobOverride(
     const negative = value.startsWith("!");
     const glob = negative ? value.slice(1) : value;
     const matched = glob.startsWith("/")
-      ? matchGlob(relativePath, glob.slice(1), ignoreCase)
-      : matchGlob(filename, glob, ignoreCase) ||
-        matchGlob(relativePath, glob, ignoreCase);
+      ? matchGlob(relativePath, glob.slice(1), ignoreCase, cache)
+      : matchGlob(filename, glob, ignoreCase, cache) ||
+        matchGlob(relativePath, glob, ignoreCase, cache);
     if (matched) return !negative;
   }
   return undefined;
 }
 
 /**
- * Simple glob matching
+ * Compile a simple glob pattern to a UserRegex in linear time.
  */
-function matchGlob(str: string, pattern: string, ignoreCase = false): boolean {
+function compileGlobRegex(pattern: string, ignoreCase: boolean): UserRegex {
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    throw new ExecutionLimitError(
+      `rg: glob pattern length limit exceeded (${MAX_GLOB_PATTERN_LENGTH})`,
+      "string_length",
+    );
+  }
+
   let regexStr = "^";
+  let noCloseBracket = false;
   for (let i = 0; i < pattern.length; i++) {
     const char = pattern[i];
     if (char === "*") {
@@ -841,6 +878,10 @@ function matchGlob(str: string, pattern: string, ignoreCase = false): boolean {
     } else if (char === "?") {
       regexStr += "[^/]";
     } else if (char === "[") {
+      if (noCloseBracket) {
+        regexStr += "\\[";
+        continue;
+      }
       let j = i + 1;
       if (j < pattern.length && pattern[j] === "!") j++;
       if (j < pattern.length && pattern[j] === "]") j++;
@@ -853,6 +894,7 @@ function matchGlob(str: string, pattern: string, ignoreCase = false): boolean {
         regexStr += charClass;
         i = j;
       } else {
+        noCloseBracket = true;
         regexStr += "\\[";
       }
     } else {
@@ -861,7 +903,25 @@ function matchGlob(str: string, pattern: string, ignoreCase = false): boolean {
   }
   regexStr += "$";
 
-  return createUserRegex(regexStr, ignoreCase ? "i" : "").test(str);
+  return createUserRegex(regexStr, ignoreCase ? "i" : "");
+}
+
+/**
+ * Simple glob matching
+ */
+function matchGlob(
+  str: string,
+  pattern: string,
+  ignoreCase = false,
+  cache?: Map<string, UserRegex>,
+): boolean {
+  const key = `${ignoreCase ? "i" : "s"}:${pattern}`;
+  let regex = cache?.get(key);
+  if (!regex) {
+    regex = compileGlobRegex(pattern, ignoreCase);
+    cache?.set(key, regex);
+  }
+  return regex.test(str);
 }
 
 /**
@@ -921,11 +981,15 @@ async function listFiles(
 /**
  * Check if a file matches any pre-glob patterns
  */
-function matchesPreGlob(filename: string, preGlobs: string[]): boolean {
+function matchesPreGlob(
+  filename: string,
+  preGlobs: string[],
+  cache: Map<string, UserRegex>,
+): boolean {
   if (preGlobs.length === 0) return true; // No patterns = match all
 
   for (const glob of preGlobs) {
-    if (matchGlob(filename, glob, false)) {
+    if (matchGlob(filename, glob, false, cache)) {
       return true;
     }
   }
@@ -951,7 +1015,13 @@ async function readFileContent(
     // Check for preprocessing with --pre
     if (options.preprocessor && ctx.exec) {
       const filename = file.split("/").pop() || file;
-      if (matchesPreGlob(filename, options.preprocessorGlobs)) {
+      if (
+        matchesPreGlob(
+          filename,
+          options.preprocessorGlobs,
+          getGlobRegexCache(options),
+        )
+      ) {
         // Run preprocessor on this file
         const result = await ctx.exec(shellJoinArgs([options.preprocessor]), {
           cwd: ctx.cwd,
@@ -1185,6 +1255,10 @@ async function searchFiles(
             kResetGroup,
             maxWork: ctx.limits.maxLoopIterations,
             maxMatches: ctx.limits.maxArrayElements,
+            maxOutputBytes: Math.min(
+              ctx.limits.maxOutputSize,
+              ctx.limits.maxStringLength,
+            ),
             signal: ctx.signal,
           });
 

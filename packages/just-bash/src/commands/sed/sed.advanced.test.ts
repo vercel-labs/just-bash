@@ -32,6 +32,22 @@ describe("sed advanced commands", () => {
   });
 
   describe("y command (transliterate)", () => {
+    it("pairs characters by code point", async () => {
+      const result = await new Bash().exec("echo 😀a | sed 'y/😀a/XZ/'");
+      expect(result.stdout).toBe("XZ\n");
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+    });
+
+    it("rejects unequal code point counts even at equal UTF-16 lengths", async () => {
+      const result = await new Bash().exec("echo ab | sed 'y/ab/😀/'");
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(
+        "sed: transliteration sets must have same length\n",
+      );
+      expect(result.exitCode).toBe(1);
+    });
+
     it("transliterates lowercase to uppercase", async () => {
       const env = new Bash({
         files: { "/test.txt": "hello world\n" },

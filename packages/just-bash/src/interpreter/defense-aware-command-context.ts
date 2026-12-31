@@ -1,3 +1,4 @@
+import { wrapAtomicSymlinkReplaceWriter } from "../fs/safe-write.js";
 import { assertDefenseContext } from "../security/defense-context.js";
 import type { RuntimeCommandContext } from "../types.js";
 
@@ -197,6 +198,15 @@ function wrapFileSystem(
       "fs.createExclusive",
     );
   }
+
+  wrapAtomicSymlinkReplaceWriter(fs, wrappedFs, (writer) =>
+    wrapFunction(
+      writer,
+      requireDefenseContext,
+      component,
+      "fs.writeFileReplacingSymlink",
+    ),
+  );
 
   return wrappedFs;
 }

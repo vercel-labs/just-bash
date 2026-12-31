@@ -226,15 +226,14 @@ export class Sandbox {
   async writeFiles(files: WriteFilesInput): Promise<void> {
     const cwd = this.bashEnv.getCwd();
     for (const [path, content] of Object.entries(files)) {
-      let data: string;
+      let data: string | Uint8Array;
       if (typeof content === "string") {
         data = content;
+      } else if (content.encoding === "base64") {
+        // Write raw decoded bytes so non-UTF-8 binary payloads round-trip intact.
+        data = Buffer.from(content.content, "base64");
       } else {
-        if (content.encoding === "base64") {
-          data = Buffer.from(content.content, "base64").toString("utf-8");
-        } else {
-          data = content.content;
-        }
+        data = content.content;
       }
 
       // Ensure parent directory exists
@@ -245,16 +244,20 @@ export class Sandbox {
         await this.bashEnv.fs.mkdir(parentDir, { recursive: true });
       }
 
-      await this.bashEnv.writeFile(resolvedPath, data);
+      await this.bashEnv.fs.writeFile(resolvedPath, data);
     }
   }
 
   async readFile(path: string, encoding?: "utf-8" | "base64"): Promise<string> {
-    const content = await this.bashEnv.readFile(path);
     if (encoding === "base64") {
-      return Buffer.from(content).toString("base64");
+      const resolvedPath = this.bashEnv.fs.resolvePath(
+        this.bashEnv.getCwd(),
+        path,
+      );
+      const bytes = await this.bashEnv.fs.readFileBuffer(resolvedPath);
+      return Buffer.from(bytes).toString("base64");
     }
-    return content;
+    return await this.bashEnv.readFile(path);
   }
 
   async mkDir(path: string, opts?: { recursive?: boolean }): Promise<void> {

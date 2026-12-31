@@ -1,5 +1,6 @@
 // Matcher functions for find command
 
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { createUserRegex } from "../../regex/index.js";
 import { matchGlob } from "../../utils/glob.js";
 import type { EvalContext, EvalResult, Expression } from "./types.js";
@@ -102,7 +103,8 @@ export function evaluateExpressionWithPrune(
           pruned: false,
           printed: false,
         };
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return { matches: false, pruned: false, printed: false };
       }
     }
@@ -455,7 +457,8 @@ export function evaluateSimpleExpression(
           pruned: false,
           printed: false,
         };
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         return { matches: false, pruned: false, printed: false };
       }
     }

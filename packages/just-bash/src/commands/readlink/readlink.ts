@@ -1,8 +1,5 @@
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -91,7 +88,8 @@ export const readlinkCommand: RuntimeCommand = {
                   currentPath.substring(0, currentPath.lastIndexOf("/")) || "/";
                 currentPath = ctx.fs.resolvePath(dir, target);
               }
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               // Not a symlink or doesn't exist - we've reached the end
               break;
             }
@@ -103,12 +101,7 @@ export const readlinkCommand: RuntimeCommand = {
           stdout += `${target}\n`;
         }
       } catch (error) {
-        if (
-          error instanceof ExecutionLimitError ||
-          error instanceof ExecutionAbortedError
-        ) {
-          throw error;
-        }
+        rethrowFatalExecutionError(error);
         if (!canonicalize) {
           // Only error for non-canonicalize mode on non-symlinks
           anyError = true;

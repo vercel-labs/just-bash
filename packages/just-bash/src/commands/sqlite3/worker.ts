@@ -13,6 +13,7 @@
  * 3. Execute phase: User SQL runs with all dangerous globals blocked
  */
 
+import * as nodeModule from "node:module";
 import { parentPort, workerData } from "node:worker_threads";
 import initSqlJs, {
   type Database,
@@ -20,11 +21,55 @@ import initSqlJs, {
   type Statement,
 } from "sql.js";
 import { sanitizeHostErrorMessage } from "../../fs/sanitize-error.js";
+import { isBlockedWorkerModuleRequest } from "../../security/defense-shared.js";
 import {
   WorkerDefenseInDepth,
   type WorkerDefenseStats,
 } from "../../security/index.js";
 import { sanitizeUnknownError } from "../../security/wasm-callback.js";
+
+// Pre-defense Module._load guard: block dangerous builtins during sql.js WASM
+// bootstrap before WorkerDefenseInDepth activates.
+try {
+  type WorkerNodeModule = {
+    _load?: (request: string, ...args: unknown[]) => unknown;
+    _resolveFilename?: (request: string, ...args: unknown[]) => unknown;
+  };
+  const moduleApi = nodeModule as unknown as {
+    Module?: WorkerNodeModule;
+    default?: WorkerNodeModule;
+  };
+  const NodeModule = moduleApi.Module ?? moduleApi.default;
+  if (
+    NodeModule &&
+    typeof NodeModule._load === "function" &&
+    typeof NodeModule._resolveFilename === "function"
+  ) {
+    const originalLoad = NodeModule._load;
+    const originalResolveFilename = NodeModule._resolveFilename;
+    NodeModule._load = function (request: string, ...rest: unknown[]) {
+      if (isBlockedWorkerModuleRequest(request)) {
+        throw new Error(
+          `[Defense-in-depth] require('${request}') is blocked in worker context`,
+        );
+      }
+      return originalLoad.apply(this, [request, ...rest]);
+    };
+    NodeModule._resolveFilename = function (
+      request: string,
+      ...rest: unknown[]
+    ) {
+      if (isBlockedWorkerModuleRequest(request)) {
+        throw new Error(
+          `[Defense-in-depth] resolving '${request}' is blocked in worker context`,
+        );
+      }
+      return originalResolveFilename.apply(this, [request, ...rest]);
+    };
+  }
+} catch {
+  // Best-effort
+}
 
 const MIN_SQLITE_HEAP_LIMIT = 32 * 1024 * 1024;
 const MAX_SQLITE_HEAP_LIMIT = 128 * 1024 * 1024;
@@ -87,6 +132,26 @@ async function initializeSqlJs(): Promise<SqlJsStatic> {
 
 function activateDefense(): void {
   if (defense) return;
+  // Remove Node's lazy undici globals before WorkerDefenseInDepth inspects
+  // globalThis: even Object.getOwnPropertyDescriptor(globalThis, "WebSocket" |
+  // "Headers") triggers Node 22's lazy undici loader, which schedules an async
+  // lazyllhttp() -> WebAssembly.instantiate() promise that later trips
+  // WorkerDefenseInDepth's WebAssembly block.
+  for (const name of [
+    "WebSocket",
+    "Headers",
+    "Request",
+    "Response",
+    "FormData",
+    "EventSource",
+  ]) {
+    try {
+      // @banned-pattern-ignore: static allowlist of Node lazy undici globals only
+      Reflect.deleteProperty(globalThis, name);
+    } catch {
+      // leaf-catch: best-effort pre-defense removal of lazy undici globals
+    }
+  }
   // Violations throw synchronously and are returned through the authenticated
   // final response. Calling parentPort.postMessage from inside the loader trap
   // can itself lazily load Node internals and recursively trigger the trap.
@@ -297,6 +362,7 @@ async function executeQuery(data: WorkerInput): Promise<WorkerOutput> {
     // ever executing inside a trusted bootstrap window.
     activateDefense();
   } catch (e) {
+    // leaf-catch: isolated worker thread bootstrap returns structured error to parentPort
     const message = sanitizeHostErrorMessage((e as Error).message);
     return {
       success: false,

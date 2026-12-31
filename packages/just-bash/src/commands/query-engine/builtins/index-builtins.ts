@@ -4,7 +4,11 @@
  * Handles index, rindex, and indices functions for finding positions in arrays/strings.
  */
 
-import type { EvalContext } from "../evaluator.js";
+import {
+  assertQueryResultCapacity,
+  chargeQueryWork,
+  type EvalContext,
+} from "../evaluator.js";
 import type { AstNode } from "../parser.js";
 import type { QueryValue } from "../value-operations.js";
 
@@ -44,6 +48,7 @@ export function evalIndexBuiltin(
           // If needle is an array, search for it as a subsequence
           if (Array.isArray(needle)) {
             for (let i = 0; i <= value.length - needle.length; i++) {
+              chargeQueryWork(ctx);
               let match = true;
               for (let j = 0; j < needle.length; j++) {
                 if (!deepEqual(value[i + j], needle[j])) {
@@ -56,8 +61,11 @@ export function evalIndexBuiltin(
             return null;
           }
           // Otherwise search for the element
-          const idx = value.findIndex((x) => deepEqual(x, needle));
-          return idx >= 0 ? idx : null;
+          for (let i = 0; i < value.length; i++) {
+            chargeQueryWork(ctx);
+            if (deepEqual(value[i], needle)) return i;
+          }
+          return null;
         }
         return null;
       });
@@ -76,6 +84,7 @@ export function evalIndexBuiltin(
           // If needle is an array, search for it as a subsequence from the end
           if (Array.isArray(needle)) {
             for (let i = value.length - needle.length; i >= 0; i--) {
+              chargeQueryWork(ctx);
               let match = true;
               for (let j = 0; j < needle.length; j++) {
                 if (!deepEqual(value[i + j], needle[j])) {
@@ -89,6 +98,7 @@ export function evalIndexBuiltin(
           }
           // Otherwise search for the element
           for (let i = value.length - 1; i >= 0; i--) {
+            chargeQueryWork(ctx);
             if (deepEqual(value[i], needle)) return i;
           }
           return null;
@@ -104,8 +114,13 @@ export function evalIndexBuiltin(
       return needles.map((needle) => {
         const result: number[] = [];
         if (typeof value === "string" && typeof needle === "string") {
+          // jq: indices("") returns [] (and avoids JS indexOf("", fromIndex)
+          // clamping at value.length forever)
+          if (needle.length === 0) return result;
           let idx = value.indexOf(needle);
           while (idx !== -1) {
+            chargeQueryWork(ctx);
+            assertQueryResultCapacity(ctx, result.length);
             result.push(idx);
             idx = value.indexOf(needle, idx + 1);
           }
@@ -115,9 +130,14 @@ export function evalIndexBuiltin(
             const needleLen = needle.length;
             if (needleLen === 0) {
               // Empty array matches at every position
-              for (let i = 0; i <= value.length; i++) result.push(i);
+              assertQueryResultCapacity(ctx, 0, value.length + 1);
+              for (let i = 0; i <= value.length; i++) {
+                chargeQueryWork(ctx);
+                result.push(i);
+              }
             } else {
               for (let i = 0; i <= value.length - needleLen; i++) {
+                chargeQueryWork(ctx);
                 let match = true;
                 for (let j = 0; j < needleLen; j++) {
                   if (!deepEqual(value[i + j], needle[j])) {
@@ -125,13 +145,20 @@ export function evalIndexBuiltin(
                     break;
                   }
                 }
-                if (match) result.push(i);
+                if (match) {
+                  assertQueryResultCapacity(ctx, result.length);
+                  result.push(i);
+                }
               }
             }
           } else {
             // Search for individual element
             for (let i = 0; i < value.length; i++) {
-              if (deepEqual(value[i], needle)) result.push(i);
+              chargeQueryWork(ctx);
+              if (deepEqual(value[i], needle)) {
+                assertQueryResultCapacity(ctx, result.length);
+                result.push(i);
+              }
             }
           }
         }

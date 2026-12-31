@@ -1239,8 +1239,17 @@ export interface QueryParseLimits {
   maxSourceLength?: number;
 }
 
+// @banned-pattern-ignore: V8 call-stack invariant (~14 JS frames per recursive-descent level)
+const MAX_SAFE_PARSER_DEPTH = 256;
+
 export function parse(input: string, limits: QueryParseLimits = {}): AstNode {
-  const maxDepth = limits.maxDepth ?? 256;
+  // Recursive descent uses ~14 JS stack frames per nesting level; cap at a
+  // V8-safe ceiling so deeply nested queries throw a clean depth error
+  // rather than RangeError: Maximum call stack size exceeded.
+  const maxDepth = Math.min(
+    limits.maxDepth ?? MAX_SAFE_PARSER_DEPTH,
+    MAX_SAFE_PARSER_DEPTH,
+  );
   const maxTokens = limits.maxTokens ?? 100_000;
   const maxSourceLength = limits.maxSourceLength ?? 1_048_576;
   if (input.length > maxSourceLength) {

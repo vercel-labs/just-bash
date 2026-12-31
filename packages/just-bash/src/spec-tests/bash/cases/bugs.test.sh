@@ -372,7 +372,6 @@ printf '%u\n' 2147483648
 ## END
 
 #### (( status bug
-## SKIP (unimplementable): 64-bit integers not supported (1 << 32 overflows 32-bit)
 case $SH in dash|ash) exit ;; esac
 
 # from Koiche on Zulip
