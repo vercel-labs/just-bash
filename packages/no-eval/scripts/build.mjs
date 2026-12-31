@@ -93,11 +93,14 @@ fs.writeFileSync(
 );
 
 // 4. Browser ESM bundles (zero node:* imports; code-split so browser, lock.browser, audit.browser share state)
-const browserAsyncContextPlugin = {
-  name: "browser-async-context",
+const browserShimsPlugin = {
+  name: "browser-shims",
   setup(build) {
     build.onResolve({ filter: /^\.\/async-context\.js$/ }, () => ({
       path: path.join(pkgDir, "src", "async-context.browser.ts"),
+    }));
+    build.onResolve({ filter: /^\.\/node-hooks\.js$/ }, () => ({
+      path: path.join(pkgDir, "src", "node-hooks.browser.ts"),
     }));
   },
 };
@@ -115,7 +118,7 @@ await esbuild.build({
   target: "es2022",
   outdir: distDir,
   chunkNames: "chunks/browser-[name]-[hash]",
-  plugins: [browserAsyncContextPlugin],
+  plugins: [browserShimsPlugin],
 });
 
 // 4b. Browser CJS bundles (zero node:* imports; used by CJS browser bundlers
@@ -127,7 +130,7 @@ await esbuild.build({
   format: "cjs",
   target: "es2022",
   outfile: path.join(distDir, "browser.cjs"),
-  plugins: [browserAsyncContextPlugin],
+  plugins: [browserShimsPlugin],
 });
 
 fs.writeFileSync(
