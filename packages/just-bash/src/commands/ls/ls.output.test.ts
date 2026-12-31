@@ -71,10 +71,16 @@ describe("ls output", () => {
     expect(result.exitCode).toBe(2);
   });
 
-  it("lists every form under an unbounded output limit", async () => {
+  it.each([
+    { maxOutputSize: Number.POSITIVE_INFINITY },
+    {
+      maxOutputSize: Number.POSITIVE_INFINITY,
+      maxStringLength: Number.POSITIVE_INFINITY,
+    },
+  ])("lists every form under unbounded limits: %o", async (executionLimits) => {
     const bash = new Bash({
       files: { "/d/a": { content: "", mtime: new Date(2020, 0, 1, 12, 0) } },
-      executionLimits: { maxOutputSize: Number.POSITIVE_INFINITY },
+      executionLimits,
     });
 
     const long = await bash.exec("ls -l /d");
@@ -86,6 +92,25 @@ describe("ls output", () => {
     const missing = await bash.exec("ls /missing");
     expect(missing.stderr).toBe("ls: /missing: No such file or directory\n");
     expect(missing.exitCode).toBe(2);
+  });
+
+  it("bounds output by maxOutputSize when maxStringLength is smaller", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 40; i++) files[`/d/file-${i}.txt`] = "";
+    const bash = new Bash({
+      files,
+      executionLimits: { maxStringLength: 200, maxOutputSize: 1_000 },
+    });
+
+    const listed = await bash.exec("ls /d");
+    expect(listed.stdout.length).toBeGreaterThan(200);
+    expect(listed.exitCode).toBe(0);
+
+    const long = await bash.exec("ls -l /d");
+    expect(long.stderr).toContain(
+      "ls: output size limit exceeded (1000 bytes)",
+    );
+    expect(long.exitCode).toBe(126);
   });
 
   it("lists a large directory in long format in linear time", async () => {

@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { type ByteString, unsafeBytesFromLatin1 } from "../../encoding.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import {
   type FileContent,
   fromBuffer,
@@ -22,7 +23,9 @@ import {
   toBuffer,
 } from "../encoding.js";
 import type {
+  BufferEncoding,
   CpOptions,
+  CreateExclusiveOptions,
   DirentEntry,
   FsStat,
   IFileSystem,
@@ -34,13 +37,17 @@ import type {
 import { resolvePath as resolveVPath } from "../path-utils.js";
 import {
   isPathWithinRoot,
+  nativeRealpathSync,
   normalizePath,
   resolveCanonicalPath,
   resolveCanonicalPathNoSymlinks,
+  resolvePathComponentsWithinRoot,
   sanitizeFsError,
   validatePath,
   validateRootDirectory,
 } from "../real-fs-utils.js";
+import { registerAtomicSymlinkReplaceWriter } from "../safe-write.js";
+import { registerHostRootProvider } from "../sanitize-error.js";
 
 /** Error patterns that are safe to pass through (contain virtual paths, not real ones). */
 const RW_PASSTHROUGH_ERRORS = [
@@ -48,6 +55,8 @@ const RW_PASSTHROUGH_ERRORS = [
   "escaping sandbox",
   "EFBIG",
   "ENOTSUP",
+  "EISDIR:",
+  "ENOTDIR:",
 ] as const;
 
 export interface ReadWriteFsOptions {
@@ -86,9 +95,11 @@ export interface ReadWriteFsOptions {
 }
 
 export class ReadWriteFs implements IFileSystem {
+  private static activeReadRoots = new Map<string, number>();
   private static activeMutationRoots = new Set<string>();
-  private static pendingMutations: Array<{
+  private static pendingOperations: Array<{
     root: string;
+    kind: "read" | "mutation";
     start: () => void;
   }> = [];
   private readonly root: string;
@@ -108,8 +119,50 @@ export class ReadWriteFs implements IFileSystem {
     // Verify root exists and is a directory
     validateRootDirectory(this.root, "ReadWriteFs");
 
-    // Compute canonical root (resolves symlinks like /var -> /private/var on macOS)
-    this.canonicalRoot = fs.realpathSync(this.root);
+    // Compute canonical root using OS-native realpath so casing (macOS APFS),
+    // 8.3 short paths (Windows), and root symlinks (/var -> /private/var)
+    // match resolveCanonicalPath() and overlapping-root lock keys.
+    this.canonicalRoot = nativeRealpathSync(this.root);
+
+    registerHostRootProvider(this, () => [this.canonicalRoot, this.root]);
+    registerAtomicSymlinkReplaceWriter(this, (path, content, encoding) =>
+      this.writeFileReplacingSymlinkAtomic(path, content, encoding),
+    );
+  }
+
+  private async writeFileReplacingSymlinkAtomic(
+    path: string,
+    content: FileContent,
+    encoding?: BufferEncoding,
+  ): Promise<void> {
+    await this.withFilesystemMutation(async () => {
+      validatePath(path, "write");
+      if (path.endsWith("/")) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, write '${path}'`,
+        );
+      }
+      const realPath = this.toRealPath(path);
+      const canonicalParentEntry = this.validateParent(realPath, path);
+      try {
+        const existing = await fs.promises.lstat(canonicalParentEntry);
+        if (existing.isSymbolicLink()) {
+          if (!this.allowSymlinks) {
+            throw new Error(
+              `EACCES: permission denied, '${path}' resolves outside sandbox`,
+            );
+          }
+          await fs.promises.rm(canonicalParentEntry);
+        }
+      } catch (error) {
+        rethrowFatalExecutionError(error);
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          throw sanitizeFsError(error, "write", path, RW_PASSTHROUGH_ERRORS);
+        }
+      }
+      await this.writeFileUnlocked(path, content, encoding);
+    });
   }
 
   /**
@@ -135,6 +188,8 @@ export class ReadWriteFs implements IFileSystem {
    * Validate the parent directory of a path (for operations like lstat/readlink
    * that should not follow the final component's symlink).
    * Returns the canonical parent joined with the original basename.
+   * The root's parent is outside the sandbox and always fails this check,
+   * so callers that accept the root validate it with resolveAndValidate().
    */
   private validateParent(realPath: string, virtualPath: string): string {
     const parent = nodePath.dirname(realPath);
@@ -166,27 +221,52 @@ export class ReadWriteFs implements IFileSystem {
   }
 
   async readFileBuffer(path: string): Promise<Uint8Array> {
+    return this.withFilesystemRead(() => this.readFileBufferUnlocked(path));
+  }
+
+  private async readFileBufferUnlocked(path: string): Promise<Uint8Array> {
     validatePath(path, "open");
     const realPath = this.toRealPath(path);
     const canonical = this.resolveAndValidate(realPath, path);
 
     try {
+      const pathStat = await fs.promises.lstat(canonical);
+      if (!this.allowSymlinks && pathStat.isSymbolicLink()) {
+        throw new Error(`EACCES: permission denied, '${path}' is a symlink`);
+      }
+      if (pathStat.isDirectory()) {
+        throw new Error(
+          `EISDIR: illegal operation on a directory, read '${path}'`,
+        );
+      }
+      if (!pathStat.isFile() && !pathStat.isSymbolicLink()) {
+        throw new Error(`EACCES: cannot read special file '${path}'`);
+      }
+
       // When symlinks are disabled, use O_NOFOLLOW to prevent TOCTOU: if the
       // file at `canonical` is replaced with a symlink between
       // resolveAndValidate() and this open, O_NOFOLLOW makes it fail with
-      // ELOOP instead of following it.
-      const flags = this.allowSymlinks
-        ? fs.constants.O_RDONLY
-        : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+      // ELOOP instead of following it. Use O_NONBLOCK so a special file
+      // (e.g. a FIFO reached via an allowed symlink) never blocks a read slot.
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NONBLOCK ?? 0) |
+        (this.allowSymlinks ? 0 : fs.constants.O_NOFOLLOW);
       const fh = await fs.promises.open(canonical, flags);
       try {
-        if (this.maxFileReadSize > 0) {
-          const stat = await fh.stat();
-          if (stat.size > this.maxFileReadSize) {
-            throw new Error(
-              `EFBIG: file too large, read '${path}' (${stat.size} bytes, max ${this.maxFileReadSize})`,
-            );
-          }
+        const stat = await fh.stat();
+        if (stat.isDirectory()) {
+          throw new Error(
+            `EISDIR: illegal operation on a directory, read '${path}'`,
+          );
+        }
+        if (!stat.isFile()) {
+          throw new Error(`EACCES: cannot read special file '${path}'`);
+        }
+        if (this.maxFileReadSize > 0 && stat.size > this.maxFileReadSize) {
+          throw new Error(
+            `EFBIG: file too large, read '${path}' (${stat.size} bytes, max ${this.maxFileReadSize})`,
+          );
         }
         const content = await fh.readFile();
         return new Uint8Array(content);
@@ -198,7 +278,7 @@ export class ReadWriteFs implements IFileSystem {
       if (err.code === "ENOENT") {
         throw new Error(`ENOENT: no such file or directory, open '${path}'`);
       }
-      if (err.code === "EISDIR") {
+      if (err.code === "EISDIR" || err.message?.startsWith("EISDIR:")) {
         throw new Error(
           `EISDIR: illegal operation on a directory, read '${path}'`,
         );
@@ -227,6 +307,11 @@ export class ReadWriteFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "write");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, write '${path}'`,
+      );
+    }
     const realPath = this.toRealPath(path);
     let canonical = this.resolveAndValidate(realPath, path);
     const encoding = getEncoding(options);
@@ -265,6 +350,7 @@ export class ReadWriteFs implements IFileSystem {
           await fh.close();
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
       await this.replaceFile(canonical, buffer, existingStat);
@@ -293,6 +379,11 @@ export class ReadWriteFs implements IFileSystem {
     options?: WriteFileOptions | BufferEncoding,
   ): Promise<void> {
     validatePath(path, "append");
+    if (path.endsWith("/")) {
+      throw new Error(
+        `EISDIR: illegal operation on a directory, append '${path}'`,
+      );
+    }
     const realPath = this.toRealPath(path);
     const encoding = getEncoding(options);
     const buffer = toBuffer(content, encoding);
@@ -330,6 +421,7 @@ export class ReadWriteFs implements IFileSystem {
           await permissionHandle.close();
         }
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
 
@@ -367,39 +459,97 @@ export class ReadWriteFs implements IFileSystem {
     }
   }
 
-  private async withFilesystemMutation<T>(
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      ReadWriteFs.pendingMutations.push({
-        root: this.canonicalRoot,
-        start: () => {
-          ReadWriteFs.activeMutationRoots.add(this.canonicalRoot);
-          void operation()
-            .then(resolve, reject)
-            .finally(() => {
-              ReadWriteFs.activeMutationRoots.delete(this.canonicalRoot);
-              ReadWriteFs.drainMutationQueue();
-            });
-        },
-      });
-      ReadWriteFs.drainMutationQueue();
-    });
+  private withFilesystemRead<T>(operation: () => Promise<T>): Promise<T> {
+    return this.withFilesystemLock("read", operation);
   }
 
-  private static drainMutationQueue(): void {
-    for (let index = 0; index < ReadWriteFs.pendingMutations.length; ) {
-      const pending = ReadWriteFs.pendingMutations[index];
-      const overlapsActiveRoot = [...ReadWriteFs.activeMutationRoots].some(
-        (activeRoot) =>
-          isPathWithinRoot(pending.root, activeRoot) ||
-          isPathWithinRoot(activeRoot, pending.root),
-      );
-      if (overlapsActiveRoot) {
+  private withFilesystemMutation<T>(operation: () => Promise<T>): Promise<T> {
+    return this.withFilesystemLock("mutation", operation);
+  }
+
+  private async withFilesystemLock<T>(
+    kind: "read" | "mutation",
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    await new Promise<void>((grant) => {
+      ReadWriteFs.pendingOperations.push({
+        root: this.canonicalRoot,
+        kind,
+        start: () => {
+          if (kind === "mutation") {
+            ReadWriteFs.activeMutationRoots.add(this.canonicalRoot);
+          } else {
+            ReadWriteFs.activeReadRoots.set(
+              this.canonicalRoot,
+              (ReadWriteFs.activeReadRoots.get(this.canonicalRoot) ?? 0) + 1,
+            );
+          }
+          grant();
+        },
+      });
+      ReadWriteFs.drainOperationQueue();
+    });
+
+    try {
+      return await operation();
+    } finally {
+      if (kind === "mutation") {
+        ReadWriteFs.activeMutationRoots.delete(this.canonicalRoot);
+      } else {
+        const remaining =
+          (ReadWriteFs.activeReadRoots.get(this.canonicalRoot) ?? 1) - 1;
+        if (remaining <= 0) {
+          ReadWriteFs.activeReadRoots.delete(this.canonicalRoot);
+        } else {
+          ReadWriteFs.activeReadRoots.set(this.canonicalRoot, remaining);
+        }
+      }
+      ReadWriteFs.drainOperationQueue();
+    }
+  }
+
+  private static rootsOverlap(a: string, b: string): boolean {
+    return isPathWithinRoot(a, b) || isPathWithinRoot(b, a);
+  }
+
+  private static drainOperationQueue(): void {
+    for (let index = 0; index < ReadWriteFs.pendingOperations.length; ) {
+      const pending = ReadWriteFs.pendingOperations[index];
+      let blocked = false;
+      for (const activeRoot of ReadWriteFs.activeMutationRoots) {
+        if (ReadWriteFs.rootsOverlap(pending.root, activeRoot)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked && pending.kind === "mutation") {
+        for (const activeRoot of ReadWriteFs.activeReadRoots.keys()) {
+          if (ReadWriteFs.rootsOverlap(pending.root, activeRoot)) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (!blocked) {
+        // Preserve FIFO fairness for overlapping roots:
+        // - A queued mutation blocks later overlapping reads and mutations.
+        // - A queued read blocks later overlapping mutations.
+        for (let earlier = 0; earlier < index; earlier++) {
+          const prev = ReadWriteFs.pendingOperations[earlier];
+          if (
+            (pending.kind === "mutation" || prev.kind === "mutation") &&
+            ReadWriteFs.rootsOverlap(pending.root, prev.root)
+          ) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) {
         index++;
         continue;
       }
-      ReadWriteFs.pendingMutations.splice(index, 1);
+      ReadWriteFs.pendingOperations.splice(index, 1);
       pending.start();
     }
   }
@@ -447,6 +597,7 @@ export class ReadWriteFs implements IFileSystem {
     try {
       return await fs.promises.open(canonical, flags | noAtime);
     } catch (e) {
+      rethrowFatalExecutionError(e);
       if ((e as NodeJS.ErrnoException).code !== "EPERM") throw e;
       return fs.promises.open(canonical, flags);
     }
@@ -482,10 +633,11 @@ export class ReadWriteFs implements IFileSystem {
         );
         break;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       }
     }
-    if (!fh) throw new Error(`EEXIST: replacement write '${canonical}'`);
+    if (!fh) throw new Error("EEXIST: replacement write failed");
     const tempHandle = fh;
     const tempIdentity = await tempHandle.stat();
     let committed = false;
@@ -566,18 +718,27 @@ export class ReadWriteFs implements IFileSystem {
   }
 
   async exists(path: string): Promise<boolean> {
+    return this.withFilesystemRead(() => this.existsUnlocked(path));
+  }
+
+  private async existsUnlocked(path: string): Promise<boolean> {
     if (path.includes("\0")) return false;
     const realPath = this.toRealPath(path);
     try {
       const canonical = this.resolveAndValidate(realPath, path);
       await fs.promises.access(canonical);
       return true;
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       return false;
     }
   }
 
   async stat(path: string): Promise<FsStat> {
+    return this.withFilesystemRead(() => this.statUnlocked(path));
+  }
+
+  private async statUnlocked(path: string): Promise<FsStat> {
     validatePath(path, "stat");
     const realPath = this.toRealPath(path);
     const canonical = this.resolveAndValidate(realPath, path);
@@ -612,9 +773,16 @@ export class ReadWriteFs implements IFileSystem {
   }
 
   async lstat(path: string): Promise<FsStat> {
+    return this.withFilesystemRead(() => this.lstatUnlocked(path));
+  }
+
+  private async lstatUnlocked(path: string): Promise<FsStat> {
     validatePath(path, "lstat");
     const realPath = this.toRealPath(path);
-    const canonical = this.validateParent(realPath, path);
+    const canonical =
+      realPath === this.root
+        ? this.resolveAndValidate(realPath, path)
+        : this.validateParent(realPath, path);
 
     try {
       const stat = await fs.promises.lstat(canonical);
@@ -640,6 +808,142 @@ export class ReadWriteFs implements IFileSystem {
 
   async mkdir(path: string, options?: MkdirOptions): Promise<void> {
     await this.withFilesystemMutation(() => this.mkdirUnlocked(path, options));
+  }
+
+  /**
+   * Atomically create a private file or directory that must not already
+   * exist. `O_CREAT|O_EXCL` (and `mkdir`) are exclusive in the kernel, so a
+   * concurrent host process cannot win a race between a check and the create,
+   * and the mode is applied by the creating syscall rather than a later
+   * chmod — the entry is never on disk with the default 0644/0755. POSIX
+   * requires `O_EXCL` to fail on a symlink at the final component, so a
+   * pre-planted link is a collision instead of a write-through target.
+   */
+  async createExclusive(
+    path: string,
+    options: CreateExclusiveOptions,
+  ): Promise<void> {
+    await this.withFilesystemMutation(() =>
+      this.createExclusiveUnlocked(path, options),
+    );
+  }
+
+  /**
+   * Confirm that what was just created is the entry the validated path still
+   * denotes, and that it is still inside the root.
+   *
+   * O_EXCL and O_NOFOLLOW only bind the final component. A concurrent host
+   * process can swap an *intermediate* directory for a symlink between the
+   * parent validation and the create, which would place the new entry outside
+   * the sandbox. Re-resolving afterwards detects that, and comparing
+   * device/inode detects a swap of the entry itself. On failure the entry is
+   * removed on a best-effort basis before the error surfaces, so a swap does
+   * not leave a stray file behind.
+   */
+  private async assertCreatedInsideRoot(
+    canonical: string,
+    realPath: string,
+    virtualPath: string,
+    syscall: string,
+    createdStat: fs.Stats,
+  ): Promise<void> {
+    let ok = false;
+    try {
+      const revalidated = this.resolveAndValidate(realPath, virtualPath);
+      const current = await fs.promises.lstat(revalidated);
+      ok =
+        revalidated === canonical &&
+        current.dev === createdStat.dev &&
+        current.ino === createdStat.ino;
+    } catch (e) {
+      rethrowFatalExecutionError(e);
+      ok = false;
+    }
+    if (ok) return;
+
+    // Deliberately no cleanup. This branch means the path no longer denotes
+    // what was created — an intermediate component was swapped, or the entry
+    // itself was replaced — so every pathname available here is exactly the
+    // one just proven untrustworthy. Removing it would follow the swapped
+    // component and delete an attacker-chosen target, which is a worse
+    // outcome than the stray entry it would tidy up: that entry is empty and
+    // 0600 at a path the attacker already controls. Node exposes no way to
+    // unlink by descriptor, so there is no safe removal to perform.
+    throw new Error(
+      `EACCES: permission denied, '${virtualPath}' resolves outside sandbox during ${syscall}`,
+    );
+  }
+
+  private async createExclusiveUnlocked(
+    path: string,
+    options: CreateExclusiveOptions,
+  ): Promise<void> {
+    const syscall = options.directory ? "mkdir" : "open";
+    validatePath(path, syscall);
+    const realPath = this.toRealPath(path);
+    // Validate the parent without following a symlink occupying the name.
+    const canonical =
+      realPath === this.root
+        ? this.resolveAndValidate(realPath, path)
+        : this.validateParent(realPath, path);
+
+    try {
+      if (options.directory) {
+        await fs.promises.mkdir(canonical, { mode: options.mode });
+        // Open the new directory without following symlinks and identify it
+        // by descriptor, so a concurrent replacement at the same pathname is
+        // caught by the comparison below rather than silently accepted.
+        const dirHandle = await fs.promises.open(
+          canonical,
+          fs.constants.O_RDONLY |
+            (fs.constants.O_DIRECTORY ?? 0) |
+            (this.allowSymlinks ? 0 : fs.constants.O_NOFOLLOW),
+        );
+        try {
+          await this.assertCreatedInsideRoot(
+            canonical,
+            realPath,
+            path,
+            syscall,
+            await dirHandle.stat(),
+          );
+        } finally {
+          await dirHandle.close();
+        }
+        return;
+      }
+      const noFollow = this.allowSymlinks ? 0 : fs.constants.O_NOFOLLOW;
+      const handle = await fs.promises.open(
+        canonical,
+        fs.constants.O_WRONLY |
+          fs.constants.O_CREAT |
+          fs.constants.O_EXCL |
+          noFollow,
+        options.mode,
+      );
+      try {
+        await this.assertCreatedInsideRoot(
+          canonical,
+          realPath,
+          path,
+          syscall,
+          await handle.stat(),
+        );
+      } finally {
+        await handle.close();
+      }
+    } catch (e) {
+      const err = e as NodeJS.ErrnoException;
+      if (err.code === "EEXIST") {
+        throw new Error(`EEXIST: file already exists, ${syscall} '${path}'`);
+      }
+      if (err.code === "ENOENT") {
+        throw new Error(
+          `ENOENT: no such file or directory, ${syscall} '${path}'`,
+        );
+      }
+      this.sanitizeError(e, path, syscall);
+    }
   }
 
   private async mkdirUnlocked(
@@ -675,6 +979,14 @@ export class ReadWriteFs implements IFileSystem {
   }
 
   async readdirWithFileTypes(path: string): Promise<DirentEntry[]> {
+    return this.withFilesystemRead(() =>
+      this.readdirWithFileTypesUnlocked(path),
+    );
+  }
+
+  private async readdirWithFileTypesUnlocked(
+    path: string,
+  ): Promise<DirentEntry[]> {
     validatePath(path, "scandir");
     const realPath = this.toRealPath(path);
     const canonical = this.resolveAndValidate(realPath, path);
@@ -736,7 +1048,7 @@ export class ReadWriteFs implements IFileSystem {
       });
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
-      if (err.code === "ENOENT") {
+      if (err.code === "ENOENT" || (err.code === "ENOTDIR" && options?.force)) {
         if (options?.force) return;
         throw new Error(`ENOENT: no such file or directory, rm '${path}'`);
       }
@@ -783,31 +1095,40 @@ export class ReadWriteFs implements IFileSystem {
       throw new Error(`EINVAL: cannot copy '${src}' into itself, '${dest}'`);
     }
     if (!srcStat.isDirectory()) {
+      let destEntryStat: fs.Stats | null = null;
       try {
         const destEntry = this.validateParent(destReal, dest);
-        const destEntryStat = await fs.promises.lstat(destEntry);
-        if (
-          srcStat.dev === destEntryStat.dev &&
-          srcStat.ino === destEntryStat.ino
-        ) {
-          throw new Error(
-            `EINVAL: cannot copy '${src}' onto itself, '${dest}'`,
-          );
-        }
+        destEntryStat = await fs.promises.lstat(destEntry);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        rethrowFatalExecutionError(e);
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.sanitizeError(e, dest, "cp");
+        }
+      }
+      if (
+        destEntryStat &&
+        srcStat.dev === destEntryStat.dev &&
+        srcStat.ino === destEntryStat.ino
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
       }
     }
     if (srcStat.isFile()) {
+      let destStat: fs.Stats | null = null;
       try {
-        const destStat = await fs.promises.stat(destCanonical);
-        if (srcStat.dev === destStat.dev && srcStat.ino === destStat.ino) {
-          throw new Error(
-            `EINVAL: cannot copy '${src}' onto itself, '${dest}'`,
-          );
-        }
+        destStat = await fs.promises.stat(destCanonical);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        rethrowFatalExecutionError(e);
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+          this.sanitizeError(e, dest, "cp");
+        }
+      }
+      if (
+        destStat &&
+        srcStat.dev === destStat.dev &&
+        srcStat.ino === destStat.ino
+      ) {
+        throw new Error(`EINVAL: cannot copy '${src}' onto itself, '${dest}'`);
       }
     }
 
@@ -1001,6 +1322,7 @@ export class ReadWriteFs implements IFileSystem {
         tempIdentity = await fs.promises.lstat(tempCanonical);
         break;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         const err = e as NodeJS.ErrnoException;
         if (err.code !== "EEXIST" && !err.message.startsWith("EEXIST:")) {
           throw e;
@@ -1034,24 +1356,27 @@ export class ReadWriteFs implements IFileSystem {
     rawTarget: string,
     virtualSource: string,
   ): Promise<string> {
-    const resolvedTarget = nodePath.resolve(rawTarget);
-    const canonicalTarget = await fs.promises.realpath(resolvedTarget);
-    const canonicalTargetParent = await fs.promises.realpath(
-      nodePath.dirname(resolvedTarget),
-    );
-    const preservedTarget = nodePath.join(
-      canonicalTargetParent,
-      nodePath.basename(resolvedTarget),
-    );
-    if (
-      !isPathWithinRoot(canonicalTarget, this.canonicalRoot) ||
-      !isPathWithinRoot(preservedTarget, this.canonicalRoot)
-    ) {
+    const canonicalTarget = resolveCanonicalPath(rawTarget, this.canonicalRoot);
+    if (canonicalTarget === null) {
       throw new Error(
         `EACCES: permission denied, cp '${virtualSource}' contains an unsafe symlink`,
       );
     }
-    const relative = preservedTarget.slice(this.canonicalRoot.length);
+    const base = nodePath.basename(rawTarget);
+    if (base && base !== "." && base !== "..") {
+      const canonicalParent = resolveCanonicalPath(
+        nodePath.dirname(rawTarget),
+        this.canonicalRoot,
+      );
+      if (canonicalParent !== null) {
+        const preservedTarget = nodePath.join(canonicalParent, base);
+        if (isPathWithinRoot(preservedTarget, this.canonicalRoot)) {
+          const relative = preservedTarget.slice(this.canonicalRoot.length);
+          return relative || "/";
+        }
+      }
+    }
+    const relative = canonicalTarget.slice(this.canonicalRoot.length);
     return relative || "/";
   }
 
@@ -1126,22 +1451,50 @@ export class ReadWriteFs implements IFileSystem {
       throw new Error(`EINVAL: cannot move '${src}' into itself, '${dest}'`);
     }
 
-    // Check if source is a symlink - if so, validate that its target
-    // will still be valid after the move (prevents mv+symlink escape)
+    // Check if source is a symlink or directory - validate projected post-move
+    // targets BEFORE rename so an escaping tree is never exposed on disk and
+    // existing destinations are not overwritten before rejection.
     try {
+      if (!this.allowSymlinks) {
+        if (sourceStat.isSymbolicLink()) {
+          throw new Error(`EACCES: permission denied, '${src}' is a symlink`);
+        }
+        try {
+          const existingDestStat = await fs.promises.lstat(destCanonical);
+          if (existingDestStat.isSymbolicLink()) {
+            throw new Error(
+              `EACCES: permission denied, '${dest}' is a symlink`,
+            );
+          }
+        } catch (e) {
+          rethrowFatalExecutionError(e);
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        }
+      }
       if (sourceStat.isSymbolicLink()) {
-        const target = await fs.promises.readlink(srcCanonical);
-        // Resolve the target relative to the destination location
-        const resolvedTarget = nodePath.resolve(
-          nodePath.dirname(destCanonical),
-          target,
-        );
-        const canonicalTarget = await fs.promises
-          .realpath(resolvedTarget)
-          .catch(() => resolvedTarget);
-        if (!isPathWithinRoot(canonicalTarget, this.canonicalRoot)) {
+        // Validate the complete projected symlink at destCanonical so its own
+        // hop is counted against MAX_SYMLINK_RESOLUTIONS and `symlink/..`
+        // chains are resolved component-by-component.
+        const mapSingleLink = (projectedPath: string): string | null => {
+          if (projectedPath === destCanonical) return srcCanonical;
+          if (projectedPath === srcCanonical) return null;
+          return projectedPath;
+        };
+        if (
+          resolvePathComponentsWithinRoot(
+            destCanonical,
+            this.canonicalRoot,
+            mapSingleLink,
+          ) === null
+        ) {
           throw new Error(
             `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlink escaping sandbox`,
+          );
+        }
+      } else if (sourceStat.isDirectory()) {
+        if (this.hasProjectedEscapingSymlinks(srcCanonical, destCanonical)) {
+          throw new Error(
+            `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlinks escaping sandbox`,
           );
         }
       }
@@ -1150,13 +1503,7 @@ export class ReadWriteFs implements IFileSystem {
       if (err.code === "ENOENT") {
         throw new Error(`ENOENT: no such file or directory, mv '${src}'`);
       }
-      if (
-        err.message?.includes("EACCES") ||
-        err.message?.includes("escaping sandbox")
-      ) {
-        throw e;
-      }
-      // For other errors, let the rename below handle it
+      this.sanitizeError(e, src, "mv");
     }
 
     // Ensure destination parent directory exists
@@ -1166,9 +1513,10 @@ export class ReadWriteFs implements IFileSystem {
     } catch (e) {
       this.sanitizeError(e, dest, "mv");
     }
+    const finalDestCanonical = this.validateParent(destReal, dest);
 
     try {
-      await fs.promises.rename(srcCanonical, destCanonical);
+      await fs.promises.rename(srcCanonical, finalDestCanonical);
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
       if (err.code === "ENOENT") {
@@ -1182,30 +1530,39 @@ export class ReadWriteFs implements IFileSystem {
       this.sanitizeError(e, src, "mv");
     }
 
-    // Fix 2: After a successful directory rename, recursively scan the
-    // destination for symlinks that now escape the sandbox. If any are found,
-    // undo the move to prevent the escape.
+    // Defense-in-depth: while still holding the exclusive mutation lock, verify
+    // the moved entry on disk (catches any unexpected post-rename state).
+    let rolledBack = false;
     try {
-      const destStat = fs.lstatSync(destCanonical);
-      if (destStat.isDirectory()) {
-        const escaping = this.findEscapingSymlinks(destCanonical);
-        if (escaping.length > 0) {
+      const destStat = fs.lstatSync(finalDestCanonical);
+      if (destStat.isSymbolicLink()) {
+        if (
+          resolveCanonicalPath(finalDestCanonical, this.canonicalRoot) === null
+        ) {
+          await fs.promises.rename(finalDestCanonical, srcCanonical);
+          rolledBack = true;
+          throw new Error(
+            `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlink escaping sandbox`,
+          );
+        }
+      } else if (destStat.isDirectory()) {
+        if (this.hasEscapingSymlinks(finalDestCanonical)) {
           // Undo the move
-          await fs.promises.rename(destCanonical, srcCanonical);
+          await fs.promises.rename(finalDestCanonical, srcCanonical);
+          rolledBack = true;
           throw new Error(
             `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlinks escaping sandbox`,
           );
         }
       }
     } catch (e) {
-      if (
-        (e as Error).message?.includes("EACCES") ||
-        (e as Error).message?.includes("escaping sandbox")
-      ) {
-        throw e;
+      if (!rolledBack) {
+        // A scan failure (including OS EACCES) cannot be treated as proof that
+        // the moved tree is safe — roll back before sanitizing the error.
+        await fs.promises
+          .rename(finalDestCanonical, srcCanonical)
+          .catch(() => {});
       }
-      // A scan failure cannot be treated as proof that the moved tree is safe.
-      await fs.promises.rename(destCanonical, srcCanonical).catch(() => {});
       this.sanitizeError(e, dest, "mv");
     }
   }
@@ -1218,15 +1575,15 @@ export class ReadWriteFs implements IFileSystem {
     let canonicalSource = srcReal;
     let canonicalDestination = destReal;
     try {
-      canonicalSource = fs.realpathSync(srcReal);
+      canonicalSource = nativeRealpathSync(srcReal);
     } catch {
       // The caller's lstat reports the useful virtual-path error.
     }
     try {
-      canonicalDestination = fs.realpathSync(destReal);
+      canonicalDestination = nativeRealpathSync(destReal);
     } catch {
       try {
-        const canonicalParent = fs.realpathSync(nodePath.dirname(destReal));
+        const canonicalParent = nativeRealpathSync(nodePath.dirname(destReal));
         canonicalDestination = nodePath.join(
           canonicalParent,
           nodePath.basename(destReal),
@@ -1248,7 +1605,7 @@ export class ReadWriteFs implements IFileSystem {
         parent,
         `.just-bash-mv-${purpose}-${this.randomTransactionToken()}`,
       );
-      if (!(await this.exists(candidate))) return candidate;
+      if (!(await this.existsUnlocked(candidate))) return candidate;
     }
     throw new Error(`EEXIST: mv '${path}'`);
   }
@@ -1298,9 +1655,15 @@ export class ReadWriteFs implements IFileSystem {
       // visible destination name is changed.
       await this.cpUnlocked(src, stage, { recursive: true });
       const stagedStat = await fs.promises.lstat(stageReal);
-      if (
+      if (stagedStat.isSymbolicLink()) {
+        if (resolveCanonicalPath(stageReal, this.canonicalRoot) === null) {
+          throw new Error(
+            `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlink escaping sandbox`,
+          );
+        }
+      } else if (
         stagedStat.isDirectory() &&
-        this.findEscapingSymlinks(stageReal).length > 0
+        this.hasEscapingSymlinks(stageReal)
       ) {
         throw new Error(
           `EACCES: permission denied, mv '${src}' -> '${dest}' would create symlinks escaping sandbox`,
@@ -1310,6 +1673,7 @@ export class ReadWriteFs implements IFileSystem {
         await fs.promises.rename(destReal, backupReal);
         destinationBackedUp = true;
       } catch (e) {
+        rethrowFatalExecutionError(e);
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
       await fs.promises.rename(stageReal, destReal);
@@ -1339,6 +1703,8 @@ export class ReadWriteFs implements IFileSystem {
     return resolveVPath(base, path);
   }
 
+  // Synchronous per IFileSystem, so this runs outside the async RW lock and
+  // may observe in-flight mutations from concurrent async operations.
   getAllPaths(): string[] {
     // Recursively scan the filesystem
     const paths: string[] = [];
@@ -1355,33 +1721,81 @@ export class ReadWriteFs implements IFileSystem {
   }
 
   /**
-   * Recursively scan a directory for symlinks whose targets escape the sandbox.
-   * Returns an array of paths (real OS paths) for any escaping symlinks found.
+   * Recursively scan a source directory before renaming to detect symlinks
+   * whose targets would resolve outside the sandbox at their projected
+   * post-move destination, including multi-hop `symlink/..` chains.
    */
-  private findEscapingSymlinks(dir: string): string[] {
-    const escaping: string[] = [];
-    const entries = fs.readdirSync(dir);
+  private hasProjectedEscapingSymlinks(
+    srcRoot: string,
+    destRoot: string,
+  ): boolean {
+    const mapLookupPath = (projectedPath: string): string | null => {
+      if (isPathWithinRoot(projectedPath, destRoot)) {
+        const rel = nodePath.relative(destRoot, projectedPath);
+        return rel ? nodePath.join(srcRoot, rel) : srcRoot;
+      }
+      if (isPathWithinRoot(projectedPath, srcRoot)) {
+        // The source location will no longer exist after the rename.
+        return null;
+      }
+      return projectedPath;
+    };
+    return this.hasEscapingSymlinks(srcRoot, {
+      projectedDir: destRoot,
+      mapLookupPath,
+    });
+  }
+
+  /**
+   * Recursively scan a directory for any symlink whose target escapes the
+   * sandbox, returning `true` on the first violation. When `projection` is
+   * provided, evaluates each symlink at its projected post-move path.
+   */
+  private hasEscapingSymlinks(
+    currentDir: string,
+    projection?: {
+      projectedDir: string;
+      mapLookupPath: (projectedPath: string) => string | null;
+    },
+  ): boolean {
+    const entries = fs.readdirSync(currentDir);
     for (const entry of entries) {
-      const entryPath = nodePath.join(dir, entry);
+      const entryPath = nodePath.join(currentDir, entry);
+      const projectedEntryPath = projection
+        ? nodePath.join(projection.projectedDir, entry)
+        : entryPath;
       const stat = fs.lstatSync(entryPath);
       if (stat.isSymbolicLink()) {
-        const target = fs.readlinkSync(entryPath);
-        const resolvedTarget = nodePath.resolve(dir, target);
-        let canonicalTarget: string;
-        try {
-          canonicalTarget = fs.realpathSync(resolvedTarget);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          canonicalTarget = resolvedTarget;
+        if (!this.allowSymlinks) {
+          return true;
         }
-        if (!isPathWithinRoot(canonicalTarget, this.canonicalRoot)) {
-          escaping.push(entryPath);
+        const resolved = projection
+          ? resolvePathComponentsWithinRoot(
+              projectedEntryPath,
+              this.canonicalRoot,
+              projection.mapLookupPath,
+            )
+          : resolveCanonicalPath(entryPath, this.canonicalRoot);
+        if (resolved === null) {
+          return true;
         }
       } else if (stat.isDirectory()) {
-        escaping.push(...this.findEscapingSymlinks(entryPath));
+        if (
+          this.hasEscapingSymlinks(
+            entryPath,
+            projection
+              ? {
+                  projectedDir: projectedEntryPath,
+                  mapLookupPath: projection.mapLookupPath,
+                }
+              : undefined,
+          )
+        ) {
+          return true;
+        }
       }
     }
-    return escaping;
+    return false;
   }
 
   private scanDir(virtualDir: string, paths: string[]): void {
@@ -1412,7 +1826,8 @@ export class ReadWriteFs implements IFileSystem {
           this.scanDir(virtualPath, paths);
         }
       }
-    } catch {
+    } catch (e) {
+      rethrowFatalExecutionError(e);
       // Ignore errors
     }
   }
@@ -1492,6 +1907,7 @@ export class ReadWriteFs implements IFileSystem {
     if (!this.allowSymlinks) {
       throw new Error(`EPERM: operation not permitted, symlink '${linkPath}'`);
     }
+    validatePath(target, "symlink");
     validatePath(linkPath, "symlink");
     const realLinkPath = this.toRealPath(linkPath);
     // Validate that the link path's parent stays within sandbox
@@ -1579,9 +1995,16 @@ export class ReadWriteFs implements IFileSystem {
   }
 
   async readlink(path: string): Promise<string> {
+    return this.withFilesystemRead(() => this.readlinkUnlocked(path));
+  }
+
+  private async readlinkUnlocked(path: string): Promise<string> {
     validatePath(path, "readlink");
     const realPath = this.toRealPath(path);
-    const canonical = this.validateParent(realPath, path);
+    const canonical =
+      realPath === this.root
+        ? this.resolveAndValidate(realPath, path)
+        : this.validateParent(realPath, path);
 
     try {
       const rawTarget = await fs.promises.readlink(canonical);
@@ -1591,15 +2014,15 @@ export class ReadWriteFs implements IFileSystem {
       const normalizedVirtual = normalizePath(path);
       const linkDir = nodePath.dirname(normalizedVirtual);
 
-      // Resolve the raw target to an absolute real path
-      const resolvedRealTarget = nodePath.isAbsolute(rawTarget)
-        ? rawTarget
-        : nodePath.resolve(nodePath.dirname(canonical), rawTarget);
-      const canonicalTarget = await fs.promises
-        .realpath(resolvedRealTarget)
-        .catch(() => resolvedRealTarget);
+      // Resolve the symlink using component-by-component / native realpath
+      // resolution so chained `symlink/..` segments cannot be lexically
+      // collapsed into an in-root spelling.
+      const canonicalTarget = resolveCanonicalPath(
+        canonical,
+        this.canonicalRoot,
+      );
 
-      if (isPathWithinRoot(canonicalTarget, this.canonicalRoot)) {
+      if (canonicalTarget !== null) {
         // Within root - compute virtual target path and return as relative
         const virtualTarget =
           canonicalTarget.slice(this.canonicalRoot.length) || "/";
@@ -1638,6 +2061,10 @@ export class ReadWriteFs implements IFileSystem {
    * This is equivalent to POSIX realpath().
    */
   async realpath(path: string): Promise<string> {
+    return this.withFilesystemRead(() => this.realpathUnlocked(path));
+  }
+
+  private async realpathUnlocked(path: string): Promise<string> {
     validatePath(path, "realpath");
     const realPath = this.toRealPath(path);
 

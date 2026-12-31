@@ -1,10 +1,8 @@
 import { BoundedStringBuilder } from "../../bounded-builder.js";
+import { rethrowFatalExecutionError } from "../../fatal-execution-error.js";
 import type { FsStat } from "../../fs/interface.js";
 import { FileTraversalBudget } from "../../fs/traversal.js";
-import {
-  ExecutionAbortedError,
-  ExecutionLimitError,
-} from "../../interpreter/errors.js";
+import { ExecutionLimitError } from "../../interpreter/errors.js";
 import type {
   ExecResult,
   RuntimeCommand,
@@ -25,11 +23,11 @@ interface LsOutput {
 }
 
 /**
- * The builder capacity for `ls` output. `maxOutputSize` may be Infinity, which
- * the builder rejects, and no string can outgrow `maxStringLength` anyway.
+ * The builder capacity for `ls` output: `maxOutputSize`, which may be Infinity,
+ * as the finite count the builder requires.
  */
 function outputLimit(ctx: RuntimeCommandContext): number {
-  return Math.min(ctx.limits.maxStringLength, ctx.limits.maxOutputSize);
+  return Math.min(ctx.limits.maxOutputSize, Number.MAX_SAFE_INTEGER);
 }
 
 function createLsOutput(ctx: RuntimeCommandContext): LsOutput {
@@ -262,7 +260,8 @@ export const lsCommand: RuntimeCommand = {
               : "";
             output.stdout.append(`${path}${suffix}\n`);
           }
-        } catch {
+        } catch (error) {
+          rethrowFatalExecutionError(error);
           output.stderr.append(
             `ls: cannot access '${path}': No such file or directory\n`,
           );
@@ -301,7 +300,8 @@ export const lsCommand: RuntimeCommand = {
         } else {
           fileOperands.push(path);
         }
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         output.stderr.append(`ls: ${path}: No such file or directory\n`);
         exitCode = 2;
       }
@@ -442,7 +442,8 @@ async function sortNames(
             ? (stat.size ?? 0)
             : (stat.mtime ?? new Date(0)).getTime(),
         );
-      } catch {
+      } catch (error) {
+        rethrowFatalExecutionError(error);
         keys.set(name, 0);
       }
     }
@@ -612,7 +613,8 @@ async function listPath(
                 name: entry,
                 line: `${mode} 1 user user ${sizeStr} ${dateStr} ${entry}${suffix}\n`,
               };
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return {
                 name: entry,
                 line: `-rw-r--r-- 1 user user     0 Jan  1 00:00 ${entry}\n`,
@@ -651,7 +653,8 @@ async function listPath(
             try {
               const entryStat = await ctx.fs.lstat(entryPath);
               return `${entry}${classifySuffix(entryStat)}`;
-            } catch {
+            } catch (error) {
+              rethrowFatalExecutionError(error);
               return entry;
             }
           }),
@@ -680,10 +683,13 @@ async function listPath(
         // fresh allocation without reserving the same children twice.
         checkEntryCount(ctx, entriesWithTypes.length);
         dirEntries = entriesWithTypes
-          .filter((e) => e.isDirectory && listedEntries.has(e.name))
+          .filter(
+            (e) =>
+              e.isDirectory && !e.isSymbolicLink && listedEntries.has(e.name),
+          )
           .map((e) => ({ name: e.name, isDirectory: true }));
       } else {
-        // Fall back to stat calls - parallelize them
+        // Fall back to lstat calls (never follow symlinks during ls -R)
         for (let i = 0; i < filteredEntries.length; i += DEFAULT_BATCH_SIZE) {
           const batch = filteredEntries.slice(i, i + DEFAULT_BATCH_SIZE);
           const results = await Promise.all(
@@ -691,9 +697,14 @@ async function listPath(
               const entryPath =
                 fullPath === "/" ? `/${entry}` : `${fullPath}/${entry}`;
               try {
-                const entryStat = await ctx.fs.stat(entryPath);
-                return { name: entry, isDirectory: entryStat.isDirectory };
-              } catch {
+                const entryStat = await ctx.fs.lstat(entryPath);
+                return {
+                  name: entry,
+                  isDirectory:
+                    entryStat.isDirectory && !entryStat.isSymbolicLink,
+                };
+              } catch (error) {
+                rethrowFatalExecutionError(error);
                 return { name: entry, isDirectory: false };
               }
             }),
@@ -714,12 +725,7 @@ async function listPath(
       );
     }
   } catch (error) {
-    if (
-      error instanceof ExecutionLimitError ||
-      error instanceof ExecutionAbortedError
-    ) {
-      throw error;
-    }
+    rethrowFatalExecutionError(error);
     output.stderr.append(`ls: ${path}: No such file or directory\n`);
     return 2;
   }

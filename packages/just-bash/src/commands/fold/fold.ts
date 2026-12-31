@@ -7,6 +7,7 @@
  * If no FILE is specified, standard input is read.
  */
 
+import { BoundedStringBuilder } from "../../bounded-builder.js";
 import { decodeBytesToUtf8, utf8ByteLength } from "../../encoding.js";
 import type {
   ExecResult,
@@ -67,13 +68,22 @@ function getCharWidth(
   return 1;
 }
 
-function foldLine(line: string, options: FoldOptions): string {
+function foldLine(
+  line: string,
+  options: FoldOptions,
+  output: BoundedStringBuilder,
+): void {
   if (line.length === 0) {
-    return line;
+    return;
   }
 
   const { width, breakAtSpaces, countBytes } = options;
-  const result: string[] = [];
+  let emittedAny = false;
+  const emitSegment = (segment: string): void => {
+    if (emittedAny) output.append("\n");
+    output.append(segment);
+    emittedAny = true;
+  };
   let currentLine = "";
   let currentColumn = 0;
   let lastSpaceIndex = -1;
@@ -89,14 +99,14 @@ function foldLine(line: string, options: FoldOptions): string {
     if (currentColumn + charWidth > width && currentLine.length > 0) {
       if (breakAtSpaces && lastSpaceIndex >= 0) {
         // Break at the last space
-        result.push(currentLine.slice(0, lastSpaceIndex + 1));
+        emitSegment(currentLine.slice(0, lastSpaceIndex + 1));
         currentLine = currentLine.slice(lastSpaceIndex + 1) + char;
         currentColumn = currentColumn - lastSpaceColumn - 1 + charWidth;
         lastSpaceIndex = -1;
         lastSpaceColumn = 0;
       } else {
         // Break at current position
-        result.push(currentLine);
+        emitSegment(currentLine);
         currentLine = char;
         currentColumn = charWidth;
         lastSpaceIndex = -1;
@@ -115,16 +125,18 @@ function foldLine(line: string, options: FoldOptions): string {
   }
 
   if (currentLine.length > 0) {
-    result.push(currentLine);
+    emitSegment(currentLine);
   }
-
-  return result.join("\n");
 }
 
-function processContent(content: string, options: FoldOptions): string {
+function processContent(
+  content: string,
+  options: FoldOptions,
+  output: BoundedStringBuilder,
+): void {
   // Handle empty input
   if (content === "") {
-    return "";
+    return;
   }
 
   const lines = content.split("\n");
@@ -134,8 +146,13 @@ function processContent(content: string, options: FoldOptions): string {
     lines.pop();
   }
 
-  const foldedLines = lines.map((line) => foldLine(line, options));
-  return foldedLines.join("\n") + (hasTrailingNewline ? "\n" : "");
+  for (let idx = 0; idx < lines.length; idx++) {
+    if (idx > 0) output.append("\n");
+    foldLine(lines[idx], options, output);
+  }
+  if (hasTrailingNewline) {
+    output.append("\n");
+  }
 }
 
 export const fold: RuntimeCommand = {
@@ -248,13 +265,16 @@ export const fold: RuntimeCommand = {
       }
     }
 
-    let output = "";
+    const output = new BoundedStringBuilder(
+      Math.min(ctx.limits.maxOutputSize, ctx.limits.maxStringLength),
+      "fold",
+    );
 
     if (files.length === 0) {
       // Read from stdin. fold counts width in codepoints (and tab-stops),
       // so decode bytes — wrapping mid-multibyte would corrupt the data.
       const input = decodeBytesToUtf8(ctx.stdin) ?? "";
-      output = processContent(input, options);
+      processContent(input, options, output);
     } else {
       // Process each file
       for (const file of files) {
@@ -263,18 +283,18 @@ export const fold: RuntimeCommand = {
         if (content === null) {
           return {
             exitCode: 1,
-            stdout: output,
+            stdout: output.build(),
             stderr: `fold: ${file}: No such file or directory\n`,
           };
         }
-        output += processContent(content, options);
+        processContent(content, options, output);
       }
     }
 
     // fold emits text; the pipeline handles encoding.
     return {
       exitCode: 0,
-      stdout: output,
+      stdout: output.build(),
       stderr: "",
     };
   },

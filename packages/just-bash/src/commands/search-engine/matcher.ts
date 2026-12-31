@@ -2,6 +2,8 @@
  * Core content matching logic for search commands
  */
 
+import { BoundedStringBuilder } from "../../bounded-builder.js";
+import { utf8ByteLength } from "../../encoding.js";
 import {
   ExecutionAbortedError,
   ExecutionLimitError,
@@ -29,22 +31,57 @@ function preFilterMatches(preFilter: PreFilter, line: string): boolean {
  * Apply a replacement pattern using capture groups from a regex match
  * Supports: $& (full match), $1-$9 (numbered groups), $<name> (named groups)
  */
-function applyReplacement(replacement: string, match: RegExpExecArray): string {
-  return replacement.replace(
-    /\$(&|\d+|<([^>]+)>)/g,
-    (_, ref: string, namedGroup: string | undefined) => {
-      if (ref === "&") {
-        return match[0];
-      }
-      if (namedGroup !== undefined) {
-        // Named group: $<name>
-        return match.groups?.[namedGroup] ?? "";
-      }
-      // Numbered group: $1, $2, etc.
+function applyReplacement(
+  replacement: string,
+  match: RegExpExecArray,
+  maxBytes?: number,
+): string {
+  const builder =
+    maxBytes !== undefined
+      ? new BoundedStringBuilder(
+          Math.max(0, maxBytes),
+          "search replacement",
+          () =>
+            new ExecutionLimitError(
+              `search: output size limit exceeded (${maxBytes} bytes)`,
+              "output_size",
+            ),
+        )
+      : null;
+  const tokenRe = /\$(&|\d+|<([^>]+)>)/g;
+  let lastIndex = 0;
+  let result = "";
+  for (
+    let tok = tokenRe.exec(replacement);
+    tok !== null;
+    tok = tokenRe.exec(replacement)
+  ) {
+    const literal = replacement.slice(lastIndex, tok.index);
+    const ref = tok[1];
+    const namedGroup = tok[2];
+    let sub: string;
+    if (ref === "&") {
+      sub = match[0];
+    } else if (namedGroup !== undefined) {
+      sub = match.groups?.[namedGroup] ?? "";
+    } else {
       const groupNum = parseInt(ref, 10);
-      return match[groupNum] ?? "";
-    },
-  );
+      sub = match[groupNum] ?? "";
+    }
+    if (builder) {
+      builder.append(literal);
+      builder.append(sub);
+    } else {
+      result += literal + sub;
+    }
+    lastIndex = tok.index + tok[0].length;
+  }
+  const tail = replacement.slice(lastIndex);
+  if (builder) {
+    builder.append(tail);
+    return builder.build();
+  }
+  return result + tail;
 }
 
 export interface SearchOptions {
@@ -60,12 +97,16 @@ export interface SearchOptions {
   filename?: string;
   /** Show only the matching parts of lines */
   onlyMatching?: boolean;
+  /** Skip printing zero-length full matches in -o mode (GNU/BusyBox grep behavior) */
+  skipEmptyOnlyMatching?: boolean;
   /** Print NUM lines of leading context */
   beforeContext?: number;
   /** Print NUM lines of trailing context */
   afterContext?: number;
   /** Stop after NUM matches (0 = unlimited) */
   maxCount?: number;
+  /** rg classifies matches in trailing context; grep treats them as context after its limit. */
+  matchBeyondMaxCount?: boolean;
   /** Separator between context groups (default: --) */
   contextSeparator?: string;
   /** Show column number of first match */
@@ -91,6 +132,8 @@ export interface SearchOptions {
   maxWork?: number;
   /** Maximum retained match objects. */
   maxMatches?: number;
+  /** Maximum formatted output size in UTF-8 bytes. */
+  maxOutputBytes?: number;
   /** Cooperative cancellation signal checked during long scans. */
   signal?: AbortSignal;
 }
@@ -127,9 +170,11 @@ export function searchContent(
     countMatches = false,
     filename = "",
     onlyMatching = false,
+    skipEmptyOnlyMatching = false,
     beforeContext = 0,
     afterContext = 0,
     maxCount = 0,
+    matchBeyondMaxCount = true,
     contextSeparator = "--",
     showColumn = false,
     vimgrep = false,
@@ -141,6 +186,7 @@ export function searchContent(
     preFilter,
     maxWork,
     maxMatches,
+    maxOutputBytes,
     signal,
   } = options;
 
@@ -164,6 +210,7 @@ export function searchContent(
       preFilter,
       maxWork,
       maxMatches,
+      maxOutputBytes,
       signal,
     });
   }
@@ -179,12 +226,23 @@ export function searchContent(
       );
     }
   };
+  let outputBytes = 0;
   const pushOutput = (lines: string[], value: string): void => {
     if (maxMatches !== undefined && lines.length >= maxMatches) {
       throw new ExecutionLimitError(
         `search: result limit exceeded (${maxMatches})`,
         "array_elements",
       );
+    }
+    if (maxOutputBytes !== undefined) {
+      const lineBytes = utf8ByteLength(value) + 1;
+      if (lineBytes > maxOutputBytes - outputBytes) {
+        throw new ExecutionLimitError(
+          `search: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      outputBytes += lineBytes;
     }
     lines.push(value);
   };
@@ -212,10 +270,15 @@ export function searchContent(
   // Fast path: count only mode
   if (countOnly || countMatches) {
     let matchCount = 0;
+    let matchingLineCount = 0;
     // --count --only-matching behaves like --count-matches
     const shouldCountMatches = (countMatches || onlyMatching) && !invertMatch;
     for (let i = 0; i < lastIdx; i++) {
       chargeWork();
+      // -m limits selected lines, not the number of occurrences counted on each.
+      // https://github.com/BurntSushi/ripgrep/blob/15.2.0/crates/searcher/src/searcher/core.rs#L334-L373
+      if (maxCount > 0 && matchingLineCount >= maxCount) break;
+      const countBeforeLine = matchCount;
       const line = lines[i];
       // Pre-filter: skip lines that can't contain any required literal.
       // For invertMatch=true (-vc), a no-match line still counts, so we
@@ -241,6 +304,7 @@ export function searchContent(
           matchCount++;
         }
       }
+      if (matchCount > countBeforeLine) matchingLineCount++;
     }
     const countStr = filename
       ? `${filename}:${matchCount}`
@@ -289,14 +353,30 @@ export function searchContent(
             // If \K was used, extract from the capture group instead of full match
             const rawMatch =
               kResetGroup !== undefined ? (match[kResetGroup] ?? "") : match[0];
+            const remainingBytes =
+              maxOutputBytes !== undefined
+                ? Math.max(0, maxOutputBytes - outputBytes)
+                : undefined;
             const matchText =
-              replace !== null ? applyReplacement(replace, match) : rawMatch;
-            let prefix = filename ? `${filename}:` : "";
-            if (showByteOffset) prefix += `${byteOffset + match.index}:`;
-            if (showLineNumbers) prefix += `${i + 1}:`;
-            if (showColumn) prefix += `${match.index + 1}:`;
-            pushOutput(outputLines, prefix + matchText);
-            if (match[0].length === 0) regex.lastIndex++;
+              replace !== null
+                ? applyReplacement(replace, match, remainingBytes)
+                : rawMatch;
+            if (
+              !(
+                skipEmptyOnlyMatching &&
+                match[0].length === 0 &&
+                replace === null
+              )
+            ) {
+              let prefix = filename ? `${filename}:` : "";
+              if (showByteOffset) prefix += `${byteOffset + match.index}:`;
+              if (showLineNumbers) prefix += `${i + 1}:`;
+              if (showColumn) prefix += `${match.index + 1}:`;
+              pushOutput(outputLines, prefix + matchText);
+            }
+            if (match[0].length === 0 && regex.lastIndex <= match.index) {
+              regex.lastIndex = match.index + 1;
+            }
           }
         } else if (vimgrep) {
           // Vimgrep mode: output each match separately with full line
@@ -321,6 +401,7 @@ export function searchContent(
           let outputLine = line;
           if (replace !== null) {
             regex.lastIndex = 0;
+            let lineReplaceBytes = 0;
             // Use replacer function to skip empty matches (ripgrep behavior)
             outputLine = regex.replace(line, (...args) => {
               const matchText = args[0] as string;
@@ -341,7 +422,21 @@ export function searchContent(
                 match.input = args[args.length - 1] as string;
                 match.index = args[args.length - 2] as number;
               }
-              return applyReplacement(replace, match);
+              const remaining =
+                maxOutputBytes !== undefined
+                  ? Math.max(0, maxOutputBytes - outputBytes - lineReplaceBytes)
+                  : undefined;
+              const replaced = applyReplacement(replace, match, remaining);
+              if (maxOutputBytes !== undefined) {
+                lineReplaceBytes += utf8ByteLength(replaced);
+                if (lineReplaceBytes > maxOutputBytes - outputBytes) {
+                  throw new ExecutionLimitError(
+                    `search: output size limit exceeded (${maxOutputBytes} bytes)`,
+                    "output_size",
+                  );
+                }
+              }
+              return replaced;
             });
           }
 
@@ -406,7 +501,6 @@ export function searchContent(
   // Slow path: context lines needed
   const outputLines: string[] = [];
   let matchCount = 0;
-  const printedLines = new Set<number>();
   let lastPrintedLine = -1;
 
   // First pass: find all matching lines (respecting maxCount)
@@ -448,26 +542,27 @@ export function searchContent(
       pushOutput(outputLines, contextSeparator);
     }
 
-    // Before context
-    for (let i = contextStart; i < lineNum; i++) {
+    // Print each line once and classify it independently of the context range.
+    // A later match can overlap earlier context, or lie in trailing context
+    // after maxCount. rg still uses a match prefix; grep uses a context prefix
+    // after its last counted match. Neither extends the final context window.
+    // https://github.com/BurntSushi/ripgrep/blob/15.2.0/crates/searcher/src/searcher/core.rs#L334-L373
+    const contextEnd = Math.min(lastIdx - 1, lineNum + afterContext);
+    for (
+      let i = Math.max(contextStart, lastPrintedLine + 1);
+      i <= contextEnd;
+      i++
+    ) {
       chargeWork();
-      if (!printedLines.has(i)) {
-        printedLines.add(i);
-        lastPrintedLine = i;
-        let outputLine = lines[i];
-        if (showLineNumbers) outputLine = `${i + 1}-${outputLine}`;
-        if (filename) outputLine = `${filename}-${outputLine}`;
-        pushOutput(outputLines, outputLine);
-      }
-    }
+      lastPrintedLine = i;
+      const line = lines[i];
+      regex.lastIndex = 0;
+      const isMatch =
+        (matchBeyondMaxCount ||
+          i <= matchingLineNumbers[matchingLineNumbers.length - 1]) &&
+        regex.test(line) !== invertMatch;
 
-    // The matching line
-    if (!printedLines.has(lineNum)) {
-      printedLines.add(lineNum);
-      lastPrintedLine = lineNum;
-      const line = lines[lineNum];
-
-      if (onlyMatching) {
+      if (isMatch && onlyMatching) {
         regex.lastIndex = 0;
         for (
           let match = regex.exec(line);
@@ -480,29 +575,16 @@ export function searchContent(
             kResetGroup !== undefined ? (match[kResetGroup] ?? "") : match[0];
           const matchText = replace !== null ? replace : rawMatch;
           let prefix = filename ? `${filename}:` : "";
-          if (showLineNumbers) prefix += `${lineNum + 1}:`;
+          if (showLineNumbers) prefix += `${i + 1}:`;
           if (showColumn) prefix += `${match.index + 1}:`;
           pushOutput(outputLines, prefix + matchText);
           if (match[0].length === 0) regex.lastIndex++;
         }
       } else {
         let outputLine = line;
-        if (showLineNumbers) outputLine = `${lineNum + 1}:${outputLine}`;
-        if (filename) outputLine = `${filename}:${outputLine}`;
-        pushOutput(outputLines, outputLine);
-      }
-    }
-
-    // After context
-    const maxAfter = Math.min(lastIdx - 1, lineNum + afterContext);
-    for (let i = lineNum + 1; i <= maxAfter; i++) {
-      chargeWork();
-      if (!printedLines.has(i)) {
-        printedLines.add(i);
-        lastPrintedLine = i;
-        let outputLine = lines[i];
-        if (showLineNumbers) outputLine = `${i + 1}-${outputLine}`;
-        if (filename) outputLine = `${filename}-${outputLine}`;
+        const separator = isMatch ? ":" : "-";
+        if (showLineNumbers) outputLine = `${i + 1}${separator}${outputLine}`;
+        if (filename) outputLine = `${filename}${separator}${outputLine}`;
         pushOutput(outputLines, outputLine);
       }
     }
@@ -540,6 +622,7 @@ function searchContentMultiline(
     preFilter?: PreFilter | null;
     maxWork?: number;
     maxMatches?: number;
+    maxOutputBytes?: number;
     signal?: AbortSignal;
   },
 ): SearchResult {
@@ -561,6 +644,7 @@ function searchContentMultiline(
     preFilter,
     maxWork,
     maxMatches,
+    maxOutputBytes,
     signal,
   } = options;
 
@@ -574,6 +658,20 @@ function searchContentMultiline(
         "iterations",
       );
     }
+  };
+  let outputBytes = 0;
+  const pushMultilineOutput = (lines: string[], value: string): void => {
+    if (maxOutputBytes !== undefined) {
+      const lineBytes = utf8ByteLength(value) + 1;
+      if (lineBytes > maxOutputBytes - outputBytes) {
+        throw new ExecutionLimitError(
+          `search: output size limit exceeded (${maxOutputBytes} bytes)`,
+          "output_size",
+        );
+      }
+      outputBytes += lineBytes;
+    }
+    lines.push(value);
   };
 
   // File-level preFilter: if no needle appears anywhere in the content, no line can match.
@@ -773,7 +871,7 @@ function searchContentMultiline(
         let line = lines[i];
         if (showLineNumbers) line = `${i + 1}-${line}`;
         if (filename) line = `${filename}-${line}`;
-        outputLines.push(line);
+        pushMultilineOutput(outputLines, line);
       }
     }
 
@@ -785,7 +883,7 @@ function searchContentMultiline(
       if (showByteOffset) prefix += `${span.byteOffset}:`;
       if (showLineNumbers) prefix += `${span.startLine + 1}:`;
       if (showColumn) prefix += `${span.column}:`;
-      outputLines.push(prefix + matchText);
+      pushMultilineOutput(outputLines, prefix + matchText);
       // Mark lines as printed to handle context correctly
       for (let i = span.startLine; i <= span.endLine; i++) {
         chargeWork();
@@ -810,7 +908,7 @@ function searchContentMultiline(
             prefix += `${span.byteOffset}:`;
           if (showLineNumbers) prefix += `${i + 1}:`;
           if (showColumn && i === span.startLine) prefix += `${span.column}:`;
-          outputLines.push(prefix + line);
+          pushMultilineOutput(outputLines, prefix + line);
         }
       }
     }
@@ -824,7 +922,7 @@ function searchContentMultiline(
         let line = lines[i];
         if (showLineNumbers) line = `${i + 1}-${line}`;
         if (filename) line = `${filename}-${line}`;
-        outputLines.push(line);
+        pushMultilineOutput(outputLines, line);
       }
     }
   }

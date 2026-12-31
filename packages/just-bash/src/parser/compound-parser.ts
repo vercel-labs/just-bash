@@ -126,6 +126,7 @@ export function parseFor(
         TokenType.EOF,
       )
     ) {
+      p.checkIterationLimit();
       if (p.isWord()) {
         words.push(p.parseWord());
       } else {
@@ -170,6 +171,7 @@ function parseCStyleFor(
 
   // Read until ))
   while (!p.check(TokenType.DPAREN_END, TokenType.EOF)) {
+    p.checkIterationLimit();
     const token = p.advance();
     if (token.type === TokenType.SEMICOLON && depth === 0) {
       partIdx++;
@@ -272,43 +274,45 @@ export function parseCase(
   p: Parser,
   options?: { skipRedirections?: boolean },
 ): CaseNode {
-  p.expect(TokenType.CASE);
+  return p.withDepth(() => {
+    p.expect(TokenType.CASE);
 
-  if (!p.isWord()) {
-    p.error("Expected word after 'case'");
-  }
-  const word = p.parseWord();
-
-  p.skipNewlines();
-  p.expect(TokenType.IN);
-  p.skipNewlines();
-
-  const items: CaseItemNode[] = [];
-
-  // Parse case items
-  while (!p.check(TokenType.ESAC, TokenType.EOF)) {
-    p.checkIterationLimit();
-    const posBefore = p.getPos();
-
-    const item = parseCaseItem(p);
-    if (item) {
-      items.push(item);
+    if (!p.isWord()) {
+      p.error("Expected word after 'case'");
     }
+    const word = p.parseWord();
+
+    p.skipNewlines();
+    p.expect(TokenType.IN);
     p.skipNewlines();
 
-    // Safety: if we didn't advance and didn't get an item, break to prevent infinite loop
-    if (p.getPos() === posBefore && !item) {
-      break;
+    const items: CaseItemNode[] = [];
+
+    // Parse case items
+    while (!p.check(TokenType.ESAC, TokenType.EOF)) {
+      p.checkIterationLimit();
+      const posBefore = p.getPos();
+
+      const item = parseCaseItem(p);
+      if (item) {
+        items.push(item);
+      }
+      p.skipNewlines();
+
+      // Safety: if we didn't advance and didn't get an item, break to prevent infinite loop
+      if (p.getPos() === posBefore && !item) {
+        break;
+      }
     }
-  }
 
-  p.expect(TokenType.ESAC);
+    p.expect(TokenType.ESAC);
 
-  const redirections = options?.skipRedirections
-    ? []
-    : p.parseOptionalRedirections();
+    const redirections = options?.skipRedirections
+      ? []
+      : p.parseOptionalRedirections();
 
-  return AST.caseNode(word, items, redirections);
+    return AST.caseNode(word, items, redirections);
+  });
 }
 
 function parseCaseItem(p: Parser): CaseItemNode | null {
