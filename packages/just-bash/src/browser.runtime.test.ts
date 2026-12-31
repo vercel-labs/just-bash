@@ -128,17 +128,19 @@ describe("browser bundle runtime without process", () => {
         });
         const tree = await bash.exec("tree /src");
         const rg = await bash.exec("rg hello /readme.md");
+        const rgZip = await bash.exec("rg -z hello /readme.md");
         const gzip = await bash.exec("gzip -c /readme.md");
         const defense = await (new globalThis.__JustBashBrowser({
           files: { "a.txt": "ok" },
           defenseInDepth: true,
         })).exec("cat /a.txt");
-        return { tree, rg, gzip, defense };
+        return { tree, rg, rgZip, gzip, defense };
       })()`,
       ctx,
     )) as {
       tree: { stdout: string; stderr: string; exitCode: number };
       rg: { stdout: string; stderr: string; exitCode: number };
+      rgZip: { stdout: string; stderr: string; exitCode: number };
       gzip: { stdout: string; stderr: string; exitCode: number };
       defense: { stdout: string; stderr: string; exitCode: number };
     };
@@ -152,6 +154,12 @@ describe("browser bundle runtime without process", () => {
     expect(result.rg.exitCode).toBe(0);
     expect(result.rg.stderr).toBe("");
     expect(result.rg.stdout).toBe("hello bash\n");
+
+    expect(result.rgZip.exitCode).toBe(2);
+    expect(result.rgZip.stdout).toBe("");
+    expect(result.rgZip.stderr).toBe(
+      "rg: -z/--search-zip is not available in browser environments\n",
+    );
 
     expect(result.gzip.exitCode).toBe(1);
     expect(result.gzip.stdout).toBe("");
