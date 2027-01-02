@@ -2,7 +2,13 @@
  * read - Read a line of input builtin
  */
 
-import { utf8ByteLength } from "../../encoding.js";
+import {
+  decodeBytesToUtf8,
+  encodeUtf8ToBytes,
+  latin1FromBytes,
+  unsafeBytesFromLatin1,
+  utf8ByteLength,
+} from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { advanceFd, getFdEntry, readFd } from "../fd-table.js";
@@ -15,6 +21,25 @@ import {
 import { checkNamerefReadonlyError } from "../helpers/readonly.js";
 import { result } from "../helpers/result.js";
 import type { InterpreterContext } from "../types.js";
+
+/**
+ * Byte length of the character starting at `pos` in a latin1 byte buffer:
+ * the whole UTF-8 sequence when `pos` holds a lead byte followed by its
+ * continuation bytes, otherwise a single byte. bash counts `-n`/`-N` in
+ * characters under a UTF-8 locale, so a multibyte letter is never split.
+ */
+function utf8CharLength(input: string, pos: number): number {
+  const lead = input.charCodeAt(pos);
+  let expected = 1;
+  if (lead >= 0xc2 && lead <= 0xdf) expected = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) expected = 3;
+  else if (lead >= 0xf0 && lead <= 0xf4) expected = 4;
+  for (let k = 1; k < expected; k++) {
+    const next = input.charCodeAt(pos + k);
+    if (!(next >= 0x80 && next <= 0xbf)) return 1;
+  }
+  return expected;
+}
 
 export function handleRead(
   ctx: InterpreterContext,
@@ -273,7 +298,10 @@ export function handleRead(
 
   // Handle -d '' (empty delimiter) - reads until NUL byte
   // Empty string delimiter means read until NUL byte (\0)
-  const effectiveDelimiter = delimiter === "" ? "\0" : delimiter;
+  // Input is a latin1 byte buffer, and bash ends the line at the first
+  // byte of the delimiter, so compare against that byte.
+  const effectiveDelimiter =
+    delimiter === "" ? "\0" : latin1FromBytes(encodeUtf8ToBytes(delimiter))[0];
 
   // Get input
   let line = "";
@@ -319,18 +347,21 @@ export function handleRead(
 
   if (ncharsExact >= 0) {
     // -N: Read exactly N characters (ignores delimiters, no IFS splitting)
-    const toRead = Math.min(ncharsExact, effectiveStdin.length);
-    line = effectiveStdin.substring(0, toRead);
+    let charCount = 0;
+    while (consumed < effectiveStdin.length && charCount < ncharsExact) {
+      consumed += utf8CharLength(effectiveStdin, consumed);
+      charCount++;
+    }
+    line = effectiveStdin.substring(0, consumed);
     assertLineLimit(line);
-    consumed = toRead;
-    foundDelimiter = toRead >= ncharsExact;
+    foundDelimiter = charCount >= ncharsExact;
 
     // Consume from appropriate source
     consumeInput(consumed);
 
     // With -N, assign entire content to first variable (no IFS splitting)
     const varName = varNames[0] || "REPLY";
-    ctx.state.env.set(varName, line);
+    ctx.state.env.set(varName, decodeBytesToUtf8(unsafeBytesFromLatin1(line)));
     // Set remaining variables to empty
     for (let j = 1; j < varNames.length; j++) {
       ctx.state.env.set(varNames[j], "");
@@ -368,13 +399,17 @@ export function handleRead(
           consumed = inputPos;
           continue;
         }
-        appendLine(nextChar);
-        inputPos += 2;
+        const escapedLength = utf8CharLength(effectiveStdin, inputPos + 1);
+        appendLine(
+          effectiveStdin.substring(inputPos + 1, inputPos + 1 + escapedLength),
+        );
+        inputPos += 1 + escapedLength;
         charCount++;
         consumed = inputPos;
       } else {
-        appendLine(char);
-        inputPos++;
+        const charLength = utf8CharLength(effectiveStdin, inputPos);
+        appendLine(effectiveStdin.substring(inputPos, inputPos + charLength));
+        inputPos += charLength;
         charCount++;
         consumed = inputPos;
       }
@@ -452,6 +487,9 @@ export function handleRead(
     // Consume from appropriate source
     consumeInput(consumed);
   }
+
+  // The line was collected as raw bytes; shell variables hold text.
+  line = decodeBytesToUtf8(unsafeBytesFromLatin1(line));
 
   // Remove trailing newline if present and delimiter is newline
   if (effectiveDelimiter === "\n" && line.endsWith("\n")) {
