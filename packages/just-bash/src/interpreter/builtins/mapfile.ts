@@ -13,7 +13,11 @@
  *   array      Array name (default: MAPFILE)
  */
 
-import { utf8ByteLength } from "../../encoding.js";
+import {
+  decodeBytesToUtf8,
+  unsafeBytesFromLatin1,
+  utf8ByteLength,
+} from "../../encoding.js";
 import type { ExecResult } from "../../types.js";
 import { ExecutionLimitError } from "../errors.js";
 import { clearArray, setArrayElement } from "../helpers/array.js";
@@ -94,7 +98,10 @@ export function handleMapfile(
         "string_length",
       );
     }
-    lines.push(line);
+    // The array holds text: decode each line, as command substitution does,
+    // or every multibyte character is stored byte by byte (#554). Lines are
+    // cut on an ASCII delimiter, so a line never splits a UTF-8 sequence.
+    lines.push(decodeBytesToUtf8(unsafeBytesFromLatin1(line)));
   };
 
   while (cursor < effectiveStdin.length) {
